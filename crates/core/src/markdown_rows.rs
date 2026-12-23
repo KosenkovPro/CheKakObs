@@ -1,0 +1,375 @@
+use crate::{Inline, ReadingLine, markup, properties};
+pub use pulldown_cmark::Alignment as ColumnAlignment;
+use pulldown_cmark::{Event, Options, Parser, Tag};
+use std::{ops::Range, sync::Arc};
+
+#[derive(Debug)]
+pub struct MarkdownRow {
+    pub row: usize,
+    pub header: usize,
+    pub(crate) incomplete: bool,
+    pub source: Range<usize>,
+    pub cells: Vec<Range<usize>>,
+    pub align: Arc<[ColumnAlignment]>,
+}
+impl MarkdownRow {
+    pub fn contains_span(&self, span: &Range<usize>) -> bool {
+        !self.divider()
+            && self
+                .cells
+                .iter()
+                .any(|cell| cell.start <= span.start && span.end <= cell.end)
+    }
+    pub fn divider(&self) -> bool {
+        self.row == self.header + 1
+    }
+}
+
+pub struct ReadingRow {
+    pub raw: Arc<str>,
+    pub original: MarkdownRow,
+    pub cells: Vec<Range<usize>>,
+}
+
+fn cells(line: &str, start: usize) -> Vec<Range<usize>> {
+    let mut result = Vec::new();
+    let mut left = 0;
+    let mut escaped = false;
+    for (i, b) in line.bytes().enumerate() {
+        if b == b'|' && !escaped {
+            if left != 0 || !line[..i].trim().is_empty() {
+                result.push(start + left..start + i)
+            }
+            left = i + 1;
+        }
+        escaped = b == b'\\' && !escaped;
+    }
+    if !line[left..].trim().is_empty() {
+        result.push(start + left..start + line.len())
+    }
+    result
+}
+
+/// Absolute UTF-8 positions in the original document. Never synthesize missing
+/// cells or discard surplus text when a permissive GFM parser accepts a row.
+pub fn markdown_rows(source: &str) -> Vec<MarkdownRow> {
+    let body = if let Some(rest) = source.strip_prefix("---\r\n") {
+        let mut lines = rest.split_inclusive('\n');
+        let Some(end) =
+            lines.find(|line| matches!(line.trim_end_matches(['\n', '\r']), "---" | "..."))
+        else {
+            return vec![];
+        };
+        &source[end.as_ptr() as usize - source.as_ptr() as usize + end.len()..]
+    } else {
+        properties::body(source)
+    };
+    if !body.contains('|') || (source.starts_with("---\n") && source.len() == body.len()) {
+        return vec![];
+    }
+    let offset = source.len() - body.len();
+    let mut result = Vec::new();
+    let mut row = 0;
+    let mut pos = 0;
+    let mut depth = 0;
+    for (event, span) in Parser::new_ext(body, Options::ENABLE_TABLES).into_offset_iter() {
+        let align = match event {
+            Event::Start(tag) => {
+                depth += 1;
+                let Tag::Table(align) = tag else { continue };
+                if depth != 1 || !(1..=64).contains(&align.len()) {
+                    continue;
+                }
+                Arc::<[ColumnAlignment]>::from(align)
+            }
+            Event::End(_) => {
+                depth -= 1;
+                continue;
+            }
+            _ => continue,
+        };
+        let begin = offset + span.start;
+        row += source[pos..begin].bytes().filter(|b| *b == b'\n').count();
+        pos = begin;
+        let first = result.len();
+        let lines = body[span].lines();
+        let count = lines.clone().count();
+        for (i, line) in lines.enumerate() {
+            let start = line.as_ptr() as usize - source.as_ptr() as usize;
+            if line.len() > 8192 {
+                break;
+            }
+            let cells = cells(line, start);
+            if cells.len() != align.len() || (i >= 2 && !line.contains('|')) {
+                break;
+            }
+            result.push(MarkdownRow {
+                row: row + i,
+                header: row,
+                incomplete: false,
+                source: start..start + line.len(),
+                cells,
+                align: align.clone(),
+            });
+        }
+        if result.len() - first < 2 {
+            result.truncate(first)
+        } else if result.len() - first != count {
+            result[first].incomplete = true;
+        }
+    }
+    result
+}
+
+pub fn table_spans(
+    src: &str,
+    spans: &mut Vec<(Range<usize>, crate::LiveStyle)>,
+) -> Vec<MarkdownRow> {
+    use crate::LiveStyle;
+    let rows = markdown_rows(src);
+    if rows.is_empty() {
+        return rows;
+    }
+    let mut extra = Vec::new();
+    for row in &rows {
+        let first = spans.partition_point(|(range, _)| range.start < row.source.start);
+        for (_, style) in spans[first..]
+            .iter_mut()
+            .take_while(|(r, _)| r.start < row.source.end)
+        {
+            if let LiveStyle::Link(target) = style
+                && target.contains("\\|")
+            {
+                *target = target.replace("\\|", "|");
+            }
+        }
+        if row.row == row.header {
+            extra.push((row.source.clone(), LiveStyle::Heading));
+        }
+        let mut escape = false;
+        for (i, b) in src[row.source.clone()].bytes().enumerate() {
+            let at = row.source.start + i;
+            if b == b'|' {
+                if escape {
+                    extra.push((at - 1..at, LiveStyle::Marker))
+                } else {
+                    extra.push((at..at + 1, LiveStyle::TableRule('│')))
+                }
+            } else if row.divider() && b == b'-' {
+                extra.push((at..at + 1, LiveStyle::TableRule('─')));
+            }
+            escape = b == b'\\' && !escape;
+        }
+    }
+    spans.extend(extra);
+    spans.sort_by_key(|(r, _)| r.start);
+    rows
+}
+
+pub fn cell_content(src: &str, r: Range<usize>) -> Option<Range<usize>> {
+    let raw = src.get(r.clone())?;
+    if raw.trim().is_empty() {
+        let mid = r.start + raw.len().min(1);
+        let at = if src.is_char_boundary(mid) {
+            mid
+        } else {
+            r.start
+        };
+        return Some(at..at);
+    }
+    Some(r.end - raw.trim_start().len()..r.start + raw.trim_end().len())
+}
+
+pub fn adjacent_cell(
+    src: &str,
+    rows: &[MarkdownRow],
+    selection: Range<usize>,
+    back: bool,
+) -> Option<Range<usize>> {
+    let i = rows.partition_point(|r| r.source.end < selection.start);
+    let row = rows.get(i)?;
+    if row.divider() || selection.start < row.source.start || selection.end > row.source.end {
+        return None;
+    }
+    let j = row
+        .cells
+        .iter()
+        .position(|c| selection.start >= c.start && selection.end <= c.end)?;
+    let target = if back && j > 0 {
+        row.cells[j - 1].clone()
+    } else if !back && j + 1 < row.cells.len() {
+        row.cells[j + 1].clone()
+    } else {
+        let next = if back {
+            rows[..i].iter().rev().find(|r| !r.divider())
+        } else {
+            rows[i + 1..].iter().find(|r| !r.divider())
+        }?;
+        if next.header != row.header {
+            return None;
+        }
+        if back {
+            next.cells.last()?.clone()
+        } else {
+            next.cells.first()?.clone()
+        }
+    };
+    cell_content(src, target)
+}
+
+pub(crate) fn render(
+    src: &str,
+    row: MarkdownRow,
+    depth: usize,
+    mut tokens: Vec<(Range<usize>, String, Inline)>,
+) -> ReadingLine {
+    let mut line = ReadingLine {
+        source_row: row.row as u32,
+        depth,
+        ..Default::default()
+    };
+    let mut cells = Vec::new();
+    tokens.sort_by_key(|t| t.0.start);
+    let mut tokens = tokens.into_iter().peekable();
+    for cell in &row.cells {
+        if !cells.is_empty() {
+            line.text.push_str(" │ ")
+        }
+        let r = cell_content(src, cell.clone()).unwrap();
+        let mut actions = vec![];
+        while let Some((span, label, mut action)) = tokens.next_if(|t| t.0.start < r.end) {
+            if span.start < r.start || span.end > r.end {
+                continue;
+            }
+            if let Inline::Link { target, .. } = &mut action {
+                *target = target.replace("\\|", "|")
+            }
+            actions.push((span, label.replace("\\|", "|"), action));
+        }
+        let raw = &src[r.clone()];
+        let out = markup::Markup::parse(raw, r.start).render_cell(raw, r.start, actions);
+        let base = line.text.len();
+        line.text.push_str(&out.text);
+        let shift = |r: Range<usize>| base + r.start..base + r.end;
+        line.spans
+            .extend(out.spans.into_iter().map(|(r, a)| (shift(r), a)));
+        line.formats
+            .extend(out.formats.into_iter().map(|(r, f)| (shift(r), f)));
+        cells.push(base..line.text.len());
+    }
+    line.table = Some(ReadingRow {
+        raw: Arc::from(&src[row.source.clone()]),
+        original: row,
+        cells,
+    });
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SRC: &str = "---\nx: y\n---\nЖ 🌱\n\n| Имя | Счёт | Где |\n| :--- | ---: | :---: |\n| **ёж** | 42 | [[Цель\\|сюда]] |\n| а\\|б |  | [там](B.md) |\n\n~~~\n| Нет |\n| --- |\n~~~";
+    #[test]
+    fn markdown_table_cells_keep_offsets_alignment_and_empty_fields() {
+        let rows = markdown_rows(SRC);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].row, 5);
+        assert_eq!(
+            &*rows[0].align,
+            &[
+                ColumnAlignment::Left,
+                ColumnAlignment::Right,
+                ColumnAlignment::Center
+            ]
+        );
+        let at = SRC.find("Где").unwrap();
+        let next = adjacent_cell(SRC, &rows, at..at, false).unwrap();
+        assert_eq!(&SRC[next.clone()], "**ёж**");
+        assert_eq!(&SRC[adjacent_cell(SRC, &rows, next, true).unwrap()], "Где");
+        let p = SRC.find("а\\|б").unwrap();
+        let blank = adjacent_cell(SRC, &rows, p..p, false).unwrap();
+        assert!(blank.is_empty());
+        assert_eq!(
+            &SRC[adjacent_cell(SRC, &rows, blank, false).unwrap()],
+            "[там](B.md)"
+        );
+        assert!(markdown_rows("a|b\n--|--\nx|y|z").iter().all(|r| r.row < 2));
+        assert!(markdown_rows("> | a | b |\n> | - | - |").is_empty());
+    }
+    #[test]
+    fn markdown_table_limits_and_code_escape() {
+        assert!(markdown_rows(&format!("| a | b |\n| {} | - |", "-".repeat(8192))).is_empty());
+        assert!(markdown_rows(&format!("{}\n{}", "a|".repeat(65), "---|".repeat(65))).is_empty());
+        let src = r"текст \| и `код\|пример`";
+        let output = markup::Markup::parse(src, 0).render_cell(src, 0, vec![]);
+        assert_eq!(output.text, "текст | и код|пример");
+    }
+    #[test]
+    fn markdown_table_image_sizes_and_formula_keep_source_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = r"| Фото | Значок | Формула |
+| :--- | :----: | ------: |
+| ![[Круг.svg\|24]] | ![Подпись\|32x20](Круг.svg) | $x^2$ |";
+        std::fs::write(dir.path().join("A.md"), raw).unwrap();
+        std::fs::write(dir.path().join("Круг.svg"), "<svg/>").unwrap();
+        let v = crate::Vault::open(dir.path()).unwrap();
+        let page = v.reading("A.md").unwrap();
+        let row = page.iter().find(|r| r.source_row == 2).unwrap();
+        let table = row.table.as_ref().unwrap();
+        assert_eq!(table.cells.len(), 3);
+        assert_eq!(row.spans.len(), 3, "{}", row.text);
+        for (i, (r, span)) in row.spans.iter().enumerate() {
+            assert_eq!(r, &table.cells[i]);
+            match span {
+                Inline::Picture(p) => {
+                    assert_eq!(p.path, "Круг.svg");
+                    assert_eq!(p.size, Some([(24, None), (32, Some(20))][i]));
+                }
+                Inline::Formula(f) => assert_eq!((i, f.source.as_ref()), (2, "x^2")),
+                _ => panic!("unexpected cell"),
+            }
+        }
+        let mut spans = crate::live_spans(raw);
+        let rows = table_spans(raw, &mut spans);
+        let embeds = crate::live_embeds(raw, &spans);
+        assert_eq!(embeds.len(), 2);
+        for (_, r) in embeds {
+            assert!(rows[2].contains_span(&r));
+            assert_eq!(
+                v.picture_at("A.md", &raw[r.clone()], &r, Some(&rows[2]))
+                    .unwrap()
+                    .unwrap()
+                    .path,
+                "Круг.svg"
+            );
+        }
+        assert!(!rows[2].contains_span(&rows[2].source));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("A.md")).unwrap(),
+            raw
+        );
+    }
+    #[test]
+    fn markdown_table_reading_preserves_format_and_wiki_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("A.md"), SRC).unwrap();
+        let v = crate::Vault::open(dir.path()).unwrap();
+        let rows = v.reading("A.md").unwrap();
+        let grid = rows
+            .iter()
+            .filter(|l| l.table.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(grid.len(), 3);
+        assert_eq!(grid[1].source_row, 7);
+        assert_eq!(grid[1].text, "ёж │ 42 │ сюда");
+        assert_eq!(grid[1].formats, [(0.."ёж".len(), crate::Format::Strong)]);
+        let (r, link) = &grid[1].spans[0];
+        assert_eq!(&grid[1].text[r.clone()], "сюда");
+        assert!(matches!(link,Inline::Link{target,..} if target=="Цель|сюда"));
+        assert_eq!(grid[2].text, "а|б │  │ там");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("A.md")).unwrap(),
+            SRC
+        );
+    }
+}

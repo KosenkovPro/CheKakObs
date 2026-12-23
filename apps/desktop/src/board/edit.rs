@@ -1,0 +1,940 @@
+use super::*;
+use gpui_component::input::{Textarea, TextareaState};
+use vault::board::{
+    BackgroundDraft, BackgroundMode, CardDraft, CardPlan, Geometry, NewCard, ObjectDraft,
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum Tool {
+    New,
+    Background,
+    Style,
+    Remove,
+}
+enum Draft {
+    Background(BackgroundDraft),
+    Style(vault::board::StyleDraft),
+    Object(ObjectDraft),
+    Connection(vault::board::Connection),
+    Card(CardDraft),
+    Edge(vault::board::EdgeDraft),
+}
+impl Draft {
+    fn id(&self) -> &str {
+        match self {
+            Self::Background(d) => d.id(),
+            Self::Style(d) => d.id(),
+            Self::Object(d) => d.id(),
+            Self::Card(c) => c.id(),
+            Self::Edge(e) => e.id(),
+            Self::Connection(c) => c.id(),
+        }
+    }
+    fn text(&self) -> &str {
+        match self {
+            Self::Background(d) => d.image(),
+            Self::Style(d) => d.color(),
+            Self::Object(_) => "",
+            Self::Card(c) => c.text(),
+            Self::Edge(e) => e.text(),
+            Self::Connection(c) => c.before(),
+        }
+    }
+    fn removing(&self) -> bool {
+        matches!(self,Self::Object(d) if d.removing())
+    }
+    fn creating(&self) -> bool {
+        matches!(self,Self::Object(d) if !d.removing())
+    }
+    fn is_group(&self) -> bool {
+        matches!(self,Self::Card(c) if c.is_group())
+    }
+    fn is_edge(&self) -> bool {
+        matches!(self, Self::Edge(_))
+    }
+}
+impl View {
+    pub(super) fn edge_at(&self, p: Point<Pixels>, lines: bool, cycle: bool) -> Option<usize> {
+        // Labels precede strokes. Keep a deterministic order when multiple edges coincide.
+        let mut hits = Vec::new();
+        for (index, edge) in self.data.edges.iter().enumerate().rev() {
+            let a = self.screen(&self.data.nodes[self.data.index[&edge.from_node]]);
+            let b = self.screen(&self.data.nodes[self.data.index[&edge.to_node]]);
+            let curve = edge_curve(a, b, edge);
+            if !curve_visible(&curve, self.bounds.get().size) {
+                continue;
+            }
+            let marked = matches!(&self.marked,Some(vault::CanvasMatch::Edge(id)) if id==&edge.id);
+            let offset = p - cubic(curve, 0.5);
+            if edge.label.as_ref().is_some_and(|s| !s.is_empty())
+                && show_label(
+                    self.scale(),
+                    curve[3] - curve[0],
+                    marked || self.selected_edge == Some(index),
+                )
+                && offset.x.abs() <= px(48.)
+                && offset.y.abs() <= px(11.)
+            {
+                hits.push((index, if marked { -2.0 } else { -1.0 }));
+                continue;
+            }
+            if !lines {
+                continue;
+            }
+            let mut best = 6.0f32;
+            let steps = curve_steps(curve);
+            let mut last = curve[0];
+            for i in 1..=steps {
+                let next = cubic(curve, i as f32 / steps as f32);
+                let d = next - last;
+                let v = p - last;
+                let dot = |a: Point<Pixels>, b: Point<Pixels>| {
+                    f32::from(a.x) * f32::from(b.x) + f32::from(a.y) * f32::from(b.y)
+                };
+                let t = (dot(d, v) / dot(d, d).max(f32::EPSILON)).clamp(0., 1.);
+                let diff = v - d * t;
+                let distance = dot(diff, diff).sqrt();
+                best = best.min(distance);
+                last = next;
+            }
+            if best < 6.0 {
+                hits.push((index, best))
+            }
+        }
+        hits.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some(selected) = self.selected_edge
+            && let Some(i) = hits.iter().position(|(id, _)| *id == selected)
+        {
+            if cycle {
+                return Some(hits[(i + 1) % hits.len()].0);
+            }
+            // Opening the label editor after cycling must target the chosen edge.
+            return Some(selected);
+        }
+        hits.first().map(|(i, _)| *i)
+    }
+}
+struct Sample {
+    image: Arc<RenderImage>,
+    natural: [u32; 2],
+}
+pub(super) struct Edit {
+    mode: BackgroundMode,
+    sample: Option<Entity<Sample>>,
+    _watch: Option<Subscription>,
+    draft: Arc<Draft>,
+    ends: Option<[bool; 2]>,
+    kind: NewCard,
+    input: Option<Entity<TextareaState>>,
+    geometry: Option<Geometry>,
+    pending: bool,
+    plan: Option<CardPlan>,
+    reviewed: bool,
+    error: Option<String>,
+}
+#[derive(Clone, Copy)]
+enum Action {
+    Mode(BackgroundMode),
+    Tint(&'static str),
+    Arrows([bool; 2]),
+    Kind(NewCard),
+    Cancel,
+    Preview,
+    Back,
+    Review,
+    Save,
+}
+
+#[cfg(all(test, windows))]
+impl View {
+    pub(crate) fn object_preview(&self) -> Option<&str> {
+        Some(self.edit.as_ref()?.plan.as_ref()?.token())
+    }
+    pub(crate) fn card_input(&self) -> Option<Entity<TextareaState>> {
+        self.edit.as_ref()?.input.clone()
+    }
+    pub(crate) fn card_error(&self) -> Option<&str> {
+        self.edit.as_ref()?.error.as_deref()
+    }
+}
+
+impl Desk {
+    pub(super) fn edit_card_at(
+        &mut self,
+        position: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = &mut self.board else {
+            return false;
+        };
+        if !self.workspace.canvas
+            || view.edit.is_some()
+            || self.review.is_some()
+            || self.move_progress.is_some()
+        {
+            return false;
+        }
+        let p = position - view.bounds.get().origin;
+        let node = view
+            .data
+            .nodes
+            .iter()
+            .rev()
+            .find(|n| view.screen(n).contains(&p));
+        let draft = if let Some(index) = view.edge_at(p, node.is_none(), false) {
+            let edge = &view.data.edges[index];
+            view.data.edge_draft(&view.path, &edge.id).map(Draft::Edge)
+        } else {
+            node.and_then(|n| view.data.card_draft(&view.path, &n.id))
+                .map(Draft::Card)
+        };
+        let Some(draft) = draft else {
+            if let Some(n) = node {
+                view.selected_node = view.data.index.get(&n.id).copied();
+                view.selected_edge = None;
+                self.view_focus.focus(w, cx);
+                cx.notify();
+                return true;
+            }
+            return self.new_canvas_card(Some(p), w, cx);
+        };
+        self.open_card_input(draft, w, cx);
+        true
+    }
+    fn open_card_input(&mut self, draft: Draft, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.board else { return };
+        view.drag = None;
+        view.gesture = None;
+        view.wire = None;
+        let input = cx
+            .new(|cx| TextareaState::new(w, cx).default_value(draft.text().replace("\r\n", "\n")));
+        input.update(cx, |i, cx| i.focus(w, cx));
+        view.edit = Some(Edit {
+            mode: if let Draft::Background(d) = &draft {
+                d.mode().unwrap_or(BackgroundMode::Cover)
+            } else {
+                BackgroundMode::Cover
+            },
+            sample: None,
+            _watch: matches!(draft, Draft::Background(_))
+                .then(|| cx.observe(&input, |_, _, cx| cx.notify())),
+            ends: if let Draft::Style(d) = &draft {
+                d.arrows()
+            } else {
+                None
+            },
+            draft: Arc::new(draft),
+            kind: NewCard::Text,
+            input: Some(input),
+            geometry: None,
+            pending: false,
+            plan: None,
+            reviewed: false,
+            error: None,
+        });
+        cx.notify();
+    }
+    fn new_canvas_card(
+        &mut self,
+        p: Option<Point<Pixels>>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = &self.board else {
+            return false;
+        };
+        if view.pending.is_some()
+            || view.error.is_some()
+            || view.edit.is_some()
+            || view.history.is_some()
+            || !self.workspace.canvas
+            || self.review.is_some()
+            || self.move_progress.is_some()
+        {
+            return false;
+        }
+        let delta = p.unwrap_or_else(|| middle(view)) - middle(view) - view.pan;
+        let world = view.center + delta * (1. / view.scale());
+        let g = Geometry {
+            x: (f32::from(world.x) - 130.).round() as i32,
+            y: (f32::from(world.y) - 70.).round() as i32,
+            width: 260,
+            height: 140,
+        };
+        match view.data.new_card(&view.path, g) {
+            Ok(new) => self.open_card_input(Draft::Object(new), w, cx),
+            Err(error) => {
+                self.status = error;
+                cx.notify()
+            }
+        }
+        true
+    }
+    fn delete_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.edit_selection(Tool::Remove, w, cx)
+    }
+    fn edit_selection(&mut self, tool: Tool, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspace.canvas || self.review.is_some() {
+            return;
+        }
+        let Some(v) = &self.board else { return };
+        if v.history.is_some() || v.edit.is_some() || v.pending.is_some() {
+            return;
+        }
+        let Some((id, edge)) = v
+            .selected_edge
+            .and_then(|i| v.data.edges.get(i))
+            .map(|e| (&e.id, true))
+            .or_else(|| {
+                v.selected_node
+                    .and_then(|i| v.data.nodes.get(i))
+                    .map(|n| (&n.id, false))
+            })
+        else {
+            return;
+        };
+        if matches!(tool, Tool::Background) && !edge {
+            if let Some(d) = v.data.background_draft(&v.path, id) {
+                match d.mode() {
+                    Ok(_) => self.open_card_input(Draft::Background(d), w, cx),
+                    Err(e) => {
+                        self.status = e;
+                        cx.notify()
+                    }
+                }
+            }
+        } else if matches!(tool, Tool::Style) {
+            if let Some(d) = v.data.style_draft(&v.path, id, edge) {
+                self.open_card_input(Draft::Style(d), w, cx)
+            }
+        } else if let Some(d) = v.data.remove_object(&v.path, id, edge) {
+            self.review_change(Draft::Object(d), None, w, cx)
+        }
+    }
+    pub(super) fn object_button(
+        &self,
+        v: &View,
+        tool: Tool,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let viewport = v.bounds.clone();
+        let tint = self.selected();
+        let (key, label) = if matches!(tool, Tool::Background) {
+            (145090usize, "Фон")
+        } else if matches!(tool, Tool::Style) {
+            (
+                145066usize,
+                if compact {
+                    "Цвет"
+                } else {
+                    "Оформление"
+                },
+            )
+        } else if matches!(tool, Tool::Remove) {
+            (
+                145061usize,
+                if compact {
+                    "Удал."
+                } else {
+                    "Удалить"
+                },
+            )
+        } else {
+            (
+                145060usize,
+                if compact {
+                    "+ □"
+                } else {
+                    "+ Карточка"
+                },
+            )
+        };
+        let d = div()
+            .id(key)
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(move |d| d.bg(tint))
+            .child(label)
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if s.board
+                    .as_ref()
+                    .is_some_and(|active| std::rc::Rc::ptr_eq(&active.bounds, &viewport))
+                {
+                    if !matches!(tool, Tool::New) {
+                        s.edit_selection(tool, w, cx)
+                    } else {
+                        s.new_canvas_card(None, w, cx);
+                    }
+                }
+            }));
+        #[cfg(all(test, windows))]
+        let d = if self
+            .board
+            .as_ref()
+            .is_some_and(|a| std::rc::Rc::ptr_eq(&a.bounds, &v.bounds))
+        {
+            smoke::toolbar_point(d, key)
+        } else {
+            d
+        };
+        d
+    }
+    pub(super) fn review_geometry(
+        &mut self,
+        draft: CardDraft,
+        next: Geometry,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_change(Draft::Card(draft), Some(next), w, cx)
+    }
+    pub(super) fn review_connection(
+        &mut self,
+        c: vault::board::Connection,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_change(Draft::Connection(c), None, w, cx)
+    }
+    fn review_change(
+        &mut self,
+        draft: Draft,
+        geometry: Option<Geometry>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = &mut self.board else { return };
+        if view.edit.is_some()
+            || !self.workspace.canvas
+            || self.move_progress.is_some()
+            || self.review.is_some()
+        {
+            return;
+        }
+        view.edit = Some(Edit {
+            draft: Arc::new(draft),
+            kind: NewCard::Text,
+            geometry,
+            mode: BackgroundMode::Cover,
+            sample: None,
+            _watch: None,
+            ends: None,
+            input: None,
+            pending: false,
+            plan: None,
+            reviewed: false,
+            error: None,
+        });
+        self.card_action(Action::Preview, w, cx)
+    }
+    pub(super) fn reload_cards(&mut self, path: &str, fit: bool, cx: &mut Context<Self>) {
+        let panes = self
+            .split
+            .iter_mut()
+            .chain(self.grid.branches.iter_mut().map(|(_, p)| p))
+            .filter_map(|p| match p.file.as_mut()? {
+                pane_file::Preview::Board(v) => Some(v.as_mut()),
+                _ => None,
+            });
+        for v in self
+            .board
+            .iter_mut()
+            .chain(panes)
+            .filter(|v| v.path == path)
+        {
+            let mut next = View::loading(path.into(), &self.v, cx);
+            if !fit {
+                next.zoom = v.zoom;
+                next.pan = v.pan;
+                next.retain_camera(v);
+            }
+            *v = next;
+        }
+    }
+
+    fn card_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.board else { return };
+        let Some(edit) = &mut view.edit else { return };
+        if edit
+            .input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).is_composing())
+        {
+            return;
+        }
+        match action {
+            Action::Mode(mode)
+                if matches!(edit.draft.as_ref(), Draft::Background(_))
+                    && !edit.pending
+                    && edit.plan.is_none() =>
+            {
+                edit.mode = mode;
+                edit.error = None;
+            }
+            Action::Tint(tint)
+                if matches!(edit.draft.as_ref(), Draft::Style(_) | Draft::Background(_))
+                    && !edit.pending
+                    && edit.plan.is_none() =>
+            {
+                if let Some(input) = &edit.input {
+                    input.update(cx, |v, cx| v.set_value(tint, w, cx));
+                    edit.error = None;
+                }
+            }
+            Action::Arrows(pair) if edit.ends.is_some() && !edit.pending && edit.plan.is_none() => {
+                edit.ends = Some(pair);
+                edit.error = None;
+            }
+            Action::Kind(kind) if edit.draft.creating() && !edit.pending && edit.plan.is_none() => {
+                edit.kind = kind;
+                edit.error = None;
+                if let Some(input) = &edit.input {
+                    input.update(cx, |v, cx| v.focus(w, cx));
+                }
+            }
+            Action::Cancel => {
+                view.edit = None;
+                self.view_focus.focus(w, cx)
+            }
+            Action::Preview if !edit.pending && edit.plan.is_none() => {
+                let draft = edit.draft.clone();
+                let text = edit.input.as_ref().map(|i| i.read(cx).value());
+                let geometry = edit.geometry;
+                let kind = edit.kind;
+                let ends = edit.ends;
+                let mode = edit.mode;
+                let vault = self.v.clone();
+                let id = Arc::downgrade(&edit.draft);
+                edit.pending = true;
+                edit.error = None;
+                self.view_focus.focus(w, cx);
+                let task = cx.background_executor().spawn(async move {
+                    if let (Draft::Background(d), Some(value)) = (draft.as_ref(), text.as_ref()) {
+                        let (plan, bytes) = vault.plan_background(d, value, mode)?;
+                        let sample = bytes
+                            .map(|bytes| pictures::group_image(value, &bytes))
+                            .transpose()?;
+                        return Ok((plan, sample));
+                    }
+                    match (draft.as_ref(), geometry, text) {
+                        (Draft::Style(d), _, Some(text)) => vault.plan_style(d, &text, ends),
+                        (Draft::Object(d), _, _) if d.removing() => vault.plan_remove_object(d),
+                        (Draft::Object(d), _, Some(text)) => vault.plan_new_card(d, kind, &text),
+                        (Draft::Card(c), Some(next), _) => vault.plan_card_geometry(c, next),
+                        (Draft::Card(c), _, Some(text)) => vault.plan_card_text(c, &text),
+                        (Draft::Connection(c), _, _) => vault.plan_connection(c),
+                        (Draft::Edge(e), _, Some(text)) => vault.plan_edge_label(e, &text),
+                        _ => Err("Нет правки".into()),
+                    }
+                    .map(|plan| (plan, None))
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |s, cx| {
+                        let Some(edit) = s.board.as_mut().and_then(|v| v.edit.as_mut()) else {
+                            return;
+                        };
+                        if !id.ptr_eq(&Arc::downgrade(&edit.draft)) || !edit.pending {
+                            return;
+                        }
+                        edit.pending = false;
+                        match result {
+                            Ok((plan, sample)) => {
+                                edit.plan = Some(plan);
+                                edit.sample = sample.map(|(image, natural)| {
+                                    cx.new(|cx| {
+                                        cx.on_release(|s: &mut Sample, cx| {
+                                            cx.drop_image(s.image.clone(), None)
+                                        })
+                                        .detach();
+                                        Sample { image, natural }
+                                    })
+                                });
+                            }
+                            Err(e) => edit.error = Some(e),
+                        }
+                        cx.notify()
+                    });
+                })
+                .detach();
+            }
+            Action::Back => {
+                edit.sample = None;
+                edit.plan = None;
+                edit.reviewed = false;
+                edit.error = None;
+                if let Some(input) = &edit.input {
+                    input.update(cx, |i, cx| i.focus(w, cx));
+                }
+            }
+            Action::Review if edit.plan.is_some() => edit.reviewed = !edit.reviewed,
+            Action::Save if edit.reviewed && self.workspace.canvas => {
+                let Some(plan) = &edit.plan else { return };
+                match self.v.apply_card(plan, edit.reviewed) {
+                    Err(e) => {
+                        edit.reviewed = false;
+                        edit.error = Some(e)
+                    }
+                    Ok(()) => {
+                        let path = view.path.clone();
+                        self.reload_cards(&path, false, cx);
+                        self.view_focus.focus(w, cx);
+                        self.status = "Холст сохранён".into();
+                    }
+                }
+            }
+            _ => return,
+        }
+        cx.notify()
+    }
+    pub(crate) fn card_edit_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.history_key(e, w, cx) {
+            return true;
+        }
+        if e.keystroke.key == "delete"
+            && self.view_focus.is_focused(w)
+            && e.keystroke.modifiers == gpui::Modifiers::default()
+            && self.board.as_ref().is_some_and(|v| {
+                v.edit.is_none() && (v.selected_edge.is_some() || v.selected_node.is_some())
+            })
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !e.is_held {
+                self.delete_selection(w, cx)
+            }
+            return true;
+        }
+        if e.keystroke.key == "escape"
+            && let Some(view) = &mut self.board
+            && view.edit.is_none()
+            && (view.gesture.take().is_some()
+                || view.wire.take().is_some()
+                || view.selected_edge.take().is_some()
+                || view.selected_node.take().is_some())
+        {
+            view.drag = None;
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return true;
+        }
+        let Some(edit) = self.board.as_ref().and_then(|v| v.edit.as_ref()) else {
+            return false;
+        };
+        if e.keystroke.key == "escape"
+            && !edit
+                .input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).is_composing())
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !e.is_held {
+                self.card_action(Action::Cancel, w, cx)
+            }
+        }
+        true
+    }
+    pub(crate) fn card_overlay(&self, cx: &Context<Self>) -> Option<Div> {
+        let view = self.board.as_ref()?;
+        if view.history.is_some() {
+            return self.history_overlay(view, cx);
+        }
+        let edit = view.edit.as_ref()?;
+        let id = Arc::downgrade(&edit.draft);
+        let tint = self.selected();
+        let button = |key: usize, label: &'static str, action: Action| {
+            let id = id.clone();
+            let d = div()
+                .id(key)
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .rounded_md()
+                .hover(move |d| d.bg(tint))
+                .child(label)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    if s.board
+                        .as_ref()
+                        .and_then(|v| v.edit.as_ref())
+                        .is_some_and(|e| id.ptr_eq(&Arc::downgrade(&e.draft)))
+                    {
+                        s.card_action(action, w, cx)
+                    }
+                }));
+            #[cfg(all(test, windows))]
+            let d = smoke::toolbar_point(d, key);
+            d
+        };
+        let mut area = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(px(760.))
+            .max_h_full()
+            .rounded_lg()
+            .shadow_lg()
+            .border_1()
+            .border_color(tint)
+            .bg(self.panel())
+            .p_4()
+            .gap_2()
+            .child(div().truncate().child(format!(
+                "{} · {} {}",
+                view.path,
+                if matches!(edit.draft.as_ref(), Draft::Background(_)) {
+                    "Фон группы"
+                } else if matches!(edit.draft.as_ref(), Draft::Style(_)) {
+                    if edit.ends.is_some() {
+                        "Оформление связи"
+                    } else {
+                        "Цвет карточки"
+                    }
+                } else if let Draft::Object(d) = edit.draft.as_ref() {
+                    if d.edge() {
+                        "Удаление связи"
+                    } else if d.removing() {
+                        "Удаление карточки"
+                    } else {
+                        "Новая карточка"
+                    }
+                } else if matches!(edit.draft.as_ref(), Draft::Connection(_)) {
+                    "Связь"
+                } else if edit.draft.is_edge() {
+                    "Подпись связи"
+                } else if edit.draft.is_group() {
+                    "Группа"
+                } else {
+                    "Карточка"
+                },
+                edit.draft.id()
+            )));
+        let mut actions =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .child(button(145020, "Отмена", Action::Cancel));
+        if let Some(error) = &edit.error {
+            area = area.child(div().text_color(self.accent()).child(error.clone()))
+        }
+        if edit.pending {
+            area = area.child("Проверяем исходный JSON…")
+        } else if let Some(plan) = &edit.plan {
+            let mut source = div()
+                .id("card-review")
+                .flex_1()
+                .min_h_0()
+                .overflow_scroll()
+                .p_3()
+                .font_family("Consolas")
+                .when(!matches!(edit.draft.as_ref(),Draft::Object(_)),|d|d.child("Было"))
+                .child(div().child(
+                    if let (Draft::Card(c), Some(_)) = (edit.draft.as_ref(), edit.geometry) {
+                        c.geometry().to_string()
+                    } else if let Draft::Background(d)=edit.draft.as_ref(){d.description()}else if let Draft::Style(d)=edit.draft.as_ref(){d.description()}else{
+                        edit.draft.text().to_owned()
+                    },
+                ))
+                .child(if edit.draft.removing(){"Будут удалены перечисленные объекты со всеми их полями. Файлы останутся в хранилище."}
+                else if matches!(edit.draft.as_ref(),Draft::Style(_)|Draft::Background(_)){"Станет"}
+                else if edit.draft.creating(){"Будет добавлена карточка"}
+                else if edit.geometry.is_some() {
+                    "Новые координаты и размер"
+                } else if matches!(edit.draft.as_ref(), Draft::Connection(_)) {
+                    "Изменение связи"
+                } else if edit.draft.is_edge() {
+                    "Новая подпись связи в JSON"
+                } else if edit.draft.is_group() {
+                    "Новое название группы в JSON"
+                } else {
+                    "Новое значение text в JSON"
+                })
+                .child(div().child(plan.token().to_owned()))
+                .when_some(edit.sample.as_ref(),|s,sample|{
+                    let data=sample.read(cx);
+                    let n=&view.data.nodes[view.data.index[edit.draft.id()]];
+                    let k=(480.0/n.width as f32).min(150.0/n.height as f32);
+                    let space=size(px(n.width as f32*k),px(n.height as f32*k));
+                    let frame=div().relative().flex_none().w(space.width).h(space.height).overflow_hidden().bg(tint);
+                    let mut budget=256;
+                    s.child(paint_background(frame,data.image.clone(),edit.mode.key(),space,data.natural,k,&mut budget))
+                })
+                .child(format!(
+                    "Дополнительные поля исходного холста · {}",
+                    plan.fields().len()
+                ));
+            for field in plan.fields() {
+                source = source.child(div().child(field.clone()))
+            }
+            area = area.h_full().child(source).child(button(
+                145022,
+                if edit.reviewed {
+                    "☑ Изменения и поля проверены"
+                } else {
+                    "☐ Изменения и поля проверены"
+                },
+                Action::Review,
+            ));
+            if edit.input.is_some() {
+                actions = actions.child(button(145023, "Назад", Action::Back));
+            }
+            if edit.reviewed {
+                actions = actions.child(button(
+                    145024,
+                    if edit.draft.removing() {
+                        "Удалить"
+                    } else {
+                        "Сохранить"
+                    },
+                    Action::Save,
+                ))
+            }
+        } else if let Some(input) = &edit.input {
+            if matches!(edit.draft.as_ref(), Draft::Style(_)) {
+                let mut palette = div().flex().flex_wrap().gap_1().items_center();
+                for (i, key) in ["1", "2", "3", "4", "5", "6"].into_iter().enumerate() {
+                    palette = palette.child(
+                        button(145070 + i, key, Action::Tint(key))
+                            .bg(rgb(color(Some(key), 0)))
+                            .text_color(rgb(0x171719)),
+                    )
+                }
+                area = area.child(palette.child(button(145076, "Сбросить", Action::Tint(""))));
+                if let Some(ends) = edit.ends {
+                    let mut arrows = div().flex().flex_wrap().gap_1();
+                    for (i, (pair, label)) in [
+                        ([false, false], "Без стрелок"),
+                        ([true, false], "← Начало"),
+                        ([false, true], "Конец →"),
+                        ([true, true], "↔ Обе"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        arrows = arrows.child(
+                            div()
+                                .rounded_md()
+                                .when(pair == ends, |d| d.bg(tint))
+                                .child(button(145080 + i, label, Action::Arrows(pair))),
+                        )
+                    }
+                    area = area.child(arrows)
+                }
+                area = area
+                    .child("Цвет от 1 до 6 или #RRGGBB. Пустое поле вернёт исходный цвет темы.");
+            }
+            if matches!(edit.draft.as_ref(), Draft::Background(_)) {
+                let mut modes = div().flex().flex_wrap().gap_1();
+                for (i, (mode, name)) in [
+                    (BackgroundMode::Cover, "Заполнить"),
+                    (BackgroundMode::Ratio, "Вписать"),
+                    (BackgroundMode::Repeat, "Повторять"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    modes = modes.child(
+                        div()
+                            .rounded_md()
+                            .when(edit.mode == mode, |d| d.bg(tint))
+                            .child(button(145091 + i, name, Action::Mode(mode))),
+                    )
+                }
+                area = area
+                    .child(modes.child(button(145094, "Без фона", Action::Tint(""))))
+                    .child("Путь к изображению от корня хранилища. Пустое поле удаляет фон.");
+                for (i, path) in self
+                    .v
+                    .image_choices(&input.read(cx).value())
+                    .into_iter()
+                    .enumerate()
+                {
+                    let name = path.to_owned();
+                    let id = id.clone();
+                    let key = 145095usize + i;
+                    let choice = div()
+                        .id(key)
+                        .cursor_pointer()
+                        .truncate()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .hover(move |d| d.bg(tint))
+                        .child(name.clone())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if let Some(edit) = s.board.as_mut().and_then(|v| v.edit.as_mut())
+                                && id.ptr_eq(&Arc::downgrade(&edit.draft))
+                                && !edit.pending
+                                && edit.plan.is_none()
+                                && let Some(input) = &edit.input
+                                && !input.read(cx).is_composing()
+                            {
+                                edit.error = None;
+                                input.update(cx, |v, cx| v.set_value(name.clone(), w, cx))
+                            }
+                        }));
+                    #[cfg(all(test, windows))]
+                    let choice = smoke::toolbar_point(choice, key);
+                    area = area.child(choice)
+                }
+            }
+            if edit.draft.creating() {
+                let mut types = div().flex().flex_wrap().gap_1();
+                for (id, kind, name) in [
+                    (145062, NewCard::Text, "Текст"),
+                    (145063, NewCard::Group, "Группа"),
+                    (145064, NewCard::File, "Файл"),
+                    (145065, NewCard::Link, "Ссылка"),
+                ] {
+                    types = types.child(
+                        div()
+                            .rounded_md()
+                            .when(edit.kind == kind, |d| d.bg(tint))
+                            .child(button(id, name, Action::Kind(kind))),
+                    )
+                }
+                area = area.child(types).child(match edit.kind {
+                    NewCard::Text => "Текст в формате Markdown",
+                    NewCard::Group => "Название группы (необязательно)",
+                    NewCard::File => "Путь от корня хранилища, включая расширение",
+                    NewCard::Link => "Адрес http:// или https://",
+                });
+            }
+            area = area.child(Textarea::new(input).h(px(
+                if matches!(edit.draft.as_ref(), Draft::Style(_) | Draft::Background(_))
+                    || edit.draft.is_group()
+                    || edit.draft.is_edge()
+                    || edit.kind != NewCard::Text
+                {
+                    64.
+                } else {
+                    240.
+                },
+            )));
+            actions = actions.child(button(145021, "Проверить", Action::Preview))
+        }
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000066))
+                .p_4()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(area.child(actions)),
+        )
+    }
+}

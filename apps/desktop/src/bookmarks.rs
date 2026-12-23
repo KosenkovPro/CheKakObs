@@ -1,0 +1,502 @@
+use super::*;
+use gpui_component::menu::PopupMenu;
+use mark_edit::Action;
+use vault::{Bookmark, MarkChange, MarkItem};
+
+pub(super) fn menu_item(menu: PopupMenu, desk: &WeakEntity<Desk>, cmd: Cmd, cx: &App) -> PopupMenu {
+    let Some(owner) = desk.upgrade() else {
+        return menu;
+    };
+    let s = owner.read(cx);
+    if !s.workspace.bookmarks_enabled {
+        return menu;
+    }
+    let active = match &cmd {
+        Cmd::MarkFile(path) => s.workspace.bookmarks.contains(path),
+        Cmd::ToggleMark(mark) => s.workspace.targets.contains(mark),
+        _ => return menu,
+    };
+    let multiple = matches!(&cmd,Cmd::MarkFile(path) if s.selection.files.contains(path) && s.selection.files.len()>1);
+    let label = if multiple {
+        format!("Добавить в закладки · {}", s.selection.files.len())
+    } else if active {
+        "Изменить закладку…".to_string()
+    } else {
+        "Добавить в закладки…".to_string()
+    };
+    let cmd = if multiple { Cmd::MarkSelection } else { cmd };
+    let desk = desk.clone();
+    menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+        let _ = desk.update(cx, |s, cx| s.action(cmd.clone(), w, cx));
+    }))
+}
+
+impl Desk {
+    pub(super) fn can_mark_tab(&self) -> bool {
+        if self.empty_index().is_some() || !self.workspace.bookmarks_enabled {
+            return false;
+        }
+        if let Some(g) = &self.graph {
+            return g.options.local.is_none();
+        }
+        if let Some(i) = self.web.active {
+            return self.web.items.get(i).is_some_and(|p| p.loaded);
+        }
+        self.special_view() || !self.tabs.is_empty()
+    }
+    pub(super) fn mark_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.empty_index().is_some() {
+            return;
+        }
+        if let Some(g) = &self.graph {
+            match vault::GraphBookmark::try_from(g.state(true, cx)) {
+                Ok(graph) => {
+                    self.place_marks(vec![MarkItem::Target(Bookmark::Graph(graph))], w, cx)
+                }
+                Err(e) => self.status = e,
+            }
+        } else if let Some(i) = self.web.active {
+            let p = &self.web.items[i];
+            if !p.loaded {
+                self.status = "Дождитесь загрузки страницы".into();
+                return;
+            }
+            match vault::web::address(&p.url) {
+                Ok(url) => self.place_marks(vec![MarkItem::Target(Bookmark::Link(url))], w, cx),
+                Err(e) => self.status = e,
+            }
+        } else if let Some(path) = self
+            .pdf
+            .active
+            .as_ref()
+            .map(|p| &p.path)
+            .or_else(|| self.board.as_ref().map(|b| &b.path))
+            .or_else(|| self.base.as_ref().map(|b| &b.path))
+            .or_else(|| self.tabs.get(self.active).map(|t| &t.n.path))
+        {
+            self.place_marks(vec![MarkItem::File(path.clone())], w, cx)
+        }
+    }
+    pub(super) fn mark_tabs(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut items = Vec::new();
+        items.extend(
+            self.group_tabs()
+                .into_iter()
+                .filter(|t| t.popout.is_none())
+                .map(|t| MarkItem::File(t.n.path.clone())),
+        );
+        items.extend(self.boards.iter().map(|b| MarkItem::File(b.path.clone())));
+        items.extend(self.bases.iter().map(|b| MarkItem::File(b.path.clone())));
+        items.extend(self.pdf.tabs.iter().map(|b| MarkItem::File(b.path.clone())));
+        for p in self.web.items.iter().filter(|p| p.loaded) {
+            if let Ok(url) = vault::web::address(&p.url) {
+                items.push(MarkItem::Target(Bookmark::Link(url)));
+            }
+        }
+        if let Some(g) = self.graph.as_ref().or(self.graph_tab.as_ref())
+            && let Ok(graph) = vault::GraphBookmark::try_from(g.state(true, cx))
+        {
+            items.push(MarkItem::Target(Bookmark::Graph(graph)));
+        }
+        self.place_marks(items, w, cx);
+    }
+    pub(super) fn mark_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let term = self.q.read(cx).value().to_string();
+        if term.trim().is_empty() {
+            self.status = "Введите запрос".into();
+            return;
+        }
+        self.place_marks(
+            vec![MarkItem::Target(Bookmark::Search {
+                term,
+                case_sensitive: self.case_sensitive,
+            })],
+            w,
+            cx,
+        );
+    }
+    pub(super) fn mark_at_cursor(&mut self, block: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self
+            .tabs
+            .get(self.active)
+            .filter(|_| !self.preview() && self.graph.is_none())
+        else {
+            self.status = "Установите курсор в редакторе заметки".into();
+            return;
+        };
+        let e = t.e.read(cx);
+        let row = e.cursor_position().line as usize;
+        let text = e.value();
+        match if block {
+            Bookmark::block(&t.n.path, &text, row)
+        } else {
+            Bookmark::heading(&t.n.path, &text, row)
+        } {
+            Ok(mark) => self.place_marks(vec![MarkItem::Target(mark)], w, cx),
+            Err(e) => self.status = e,
+        }
+    }
+    pub(super) fn visit_mark(&mut self, target: Bookmark, w: &mut Window, cx: &mut Context<Self>) {
+        match &target {
+            Bookmark::Link(url) => self.open_web(url, w, cx),
+            Bookmark::Graph(g) => {
+                if !self.workspace.graph {
+                    self.status = "Граф выключен".into();
+                    return;
+                }
+                if !self.sync(w, cx) {
+                    return;
+                }
+                self.leave_base();
+                self.leave_board();
+                self.graph_tab = None;
+                self.restore_graph(g.state().clone(), w, cx);
+            }
+            Bookmark::Heading { path, .. } | Bookmark::Block { path, .. } => {
+                let local = self.at_note(path);
+                if !local {
+                    self.navigate(path.clone(), w, cx);
+                }
+                let Some(t) = self.tabs.get(self.active).filter(|t| t.n.path == *path) else {
+                    return;
+                };
+                match target.row(&t.e.read(cx).value()) {
+                    Ok(row) => {
+                        if local {
+                            self.remember_jump(row, false, cx);
+                        }
+                        self.jump_in_mode(row, w, cx)
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Bookmark::Folder(folder) => self.reveal_tree_path(folder.clone(), w, cx),
+            Bookmark::Search {
+                term,
+                case_sensitive,
+            } => {
+                self.case_sensitive = *case_sensitive;
+                self.bookmarks = false;
+                self.left = true;
+                self.offset = 0;
+                self.search_panel = Default::default();
+                self.term = term.clone();
+                self.q.update(cx, |q, cx| {
+                    q.set_value(term.clone(), w, cx);
+                    q.focus(w, cx);
+                    q.select_all(w, cx);
+                });
+                self.refresh(cx);
+            }
+        }
+    }
+    pub(super) fn marks_panel(&self, width: Pixels, cx: &Context<Self>) -> Stateful<Div> {
+        let list = div()
+            .id("bookmarks")
+            .w(width)
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .bg(self.panel())
+            .p_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(self.btn(
+                        80040,
+                        "← Файлы и поиск".into(),
+                        Cmd::Bookmarks,
+                        cx,
+                    )))
+                    .child(self.tool(80042, Icon::FolderPlus, Cmd::NewMarkGroup, cx))
+                    .when(self.can_mark_tab(), |d| {
+                        d.child(self.tool(80041, Icon::Bookmark, Cmd::Bookmark, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_color(self.accent())
+                    .child("Закладки"),
+            );
+        let mut body = div()
+            .id("mark-items")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        let rows = self.workspace.mark_rows();
+        if rows.is_empty() {
+            body = body.child(
+                div()
+                    .p_2()
+                    .text_sm()
+                    .child("Пока нет закладок. Откройте меню файла, папки, заголовка или поиска."),
+            );
+        }
+        let mut hidden = None;
+        for (i, row) in rows.into_iter().enumerate() {
+            if hidden.is_some_and(|depth| row.depth > depth) {
+                continue;
+            }
+            hidden = None;
+            let key = row.item;
+            let group = key.group();
+            let (default_label, open, remove) = match &key {
+                MarkItem::File(p) => (
+                    p.trim_end_matches(".md").to_string(),
+                    Cmd::Open(p.clone()),
+                    Cmd::ManageMark(Action::Remove(key.clone())),
+                ),
+                MarkItem::Group(_) => {
+                    if row.folded {
+                        hidden = Some(row.depth);
+                    }
+                    (
+                        row.title.clone(),
+                        Cmd::ManageMark(Action::Fold(key.clone())),
+                        Cmd::ManageMark(Action::Remove(key.clone())),
+                    )
+                }
+                MarkItem::Target(m) => {
+                    let label = target_label(m);
+                    (
+                        label,
+                        Cmd::VisitMark(m.clone()),
+                        Cmd::ManageMark(Action::Remove(key.clone())),
+                    )
+                }
+            };
+            let label = if group {
+                format!("{}  {}", if row.folded { "▸" } else { "▾" }, row.title)
+            } else if row.title.is_empty() {
+                default_label.clone()
+            } else {
+                row.title
+            };
+            let desk = cx.weak_entity();
+            let rename = key.clone();
+            let delete = remove.clone();
+            let drag = mark_edit::Drag {
+                item: key.clone(),
+                label: label.clone(),
+            };
+            let accent = self.accent();
+            let hover = self.selected();
+            let preview = match &open {
+                Cmd::Open(path) if self.workspace.page_preview && self.v.can_preview(path) => {
+                    Some(vault::PreviewTarget::File(path.clone(), None))
+                }
+                _ => None,
+            };
+            let button = div().id(("bookmark", i));
+            #[cfg(all(test, windows))]
+            let button = button.when(
+                group || matches!(&open,Cmd::Open(path) if path=="План.md"),
+                |d| {
+                    d.relative().child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, _, _| {
+                                let handle = if group {
+                                    &crate::smoke::MARK_GROUP
+                                } else {
+                                    &crate::smoke::MARK_FILE
+                                };
+                                handle.with(|p| p.set(Some(bounds.center())));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            );
+            #[cfg(all(test, windows))]
+            let button = button.when(
+                matches!(open, Cmd::VisitMark(Bookmark::Heading { .. })),
+                |d| {
+                    d.relative().child(
+                        canvas(
+                            |_, _, _| (),
+                            |bounds, _, _, _| {
+                                crate::smoke::MARK_POINT.with(|p| p.set(Some(bounds.center())));
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                },
+            );
+            body = body.child(
+                div()
+                    .ml(px(10. * row.depth as f32))
+                    .flex()
+                    .items_center()
+                    .rounded_md()
+                    .hover(move |d| d.bg(hover))
+                    .child(
+                        button
+                            .when_some(preview, |d, t| {
+                                d.on_mouse_move(
+                                    cx.listener(move |s, e, _, cx| {
+                                        s.hover_target(t.clone(), e, cx)
+                                    }),
+                                )
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .child(div().truncate().child(label.clone()))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(default_label.clone())
+                                    .build(w, cx)
+                            })
+                            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                            .drag_over::<mark_edit::Drag>(move |d, _, w, _| {
+                                if group && !w.modifiers().shift {
+                                    d.bg(hover).border_1().border_color(accent)
+                                } else {
+                                    d.border_t_2().border_color(accent)
+                                }
+                            })
+                            .on_drop(cx.listener(move |s, drag: &mark_edit::Drag, w, cx| {
+                                if drag.item != key {
+                                    s.organize_marks(
+                                        MarkChange::Move {
+                                            source: drag.item.clone(),
+                                            before: Some(key.clone()),
+                                            inside: group && !w.modifiers().shift,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .on_click(cx.listener(move |s, _, w, cx| s.action(open.clone(), w, cx)))
+                            .context_menu(move |menu, _, _| {
+                                let owner = desk.clone();
+                                let item = rename.clone();
+                                let owner2 = desk.clone();
+                                let remove = delete.clone();
+                                menu.item(
+                                    PopupMenuItem::new(if group {
+                                        "Изменить название"
+                                    } else {
+                                        "Изменить закладку…"
+                                    })
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = owner.update(cx, |s, cx| {
+                                                s.action(
+                                                    Cmd::ManageMark(Action::Rename(item.clone())),
+                                                    w,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(if group {
+                                        "Удалить группу…"
+                                    } else {
+                                        "Удалить закладку"
+                                    })
+                                    .on_click(
+                                        move |_, w, cx| {
+                                            let _ = owner2.update(cx, |s, cx| {
+                                                s.action(remove.clone(), w, cx)
+                                            });
+                                        },
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(("unmark", i))
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |d| d.text_color(rgb(0xef6374)))
+                            .child("×")
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("Удалить закладку")
+                                    .build(w, cx)
+                            })
+                            .on_click(
+                                cx.listener(move |s, _, w, cx| s.action(remove.clone(), w, cx)),
+                            ),
+                    ),
+            );
+        }
+        let accent = self.accent();
+        body = body.child(
+            div()
+                .id("end-marks")
+                .min_h(px(36.))
+                .px_2()
+                .py_2()
+                .text_xs()
+                .when(!self.workspace.mark_order.is_empty(), |d| {
+                    d.opacity(0.65)
+                        .child("Перетащите сюда для возврата в корень")
+                })
+                .drag_over::<mark_edit::Drag>(move |d, _, _, _| d.border_t_2().border_color(accent))
+                .on_drop(cx.listener(|s, drag: &mark_edit::Drag, _, cx| {
+                    s.organize_marks(
+                        MarkChange::Move {
+                            source: drag.item.clone(),
+                            before: None,
+                            inside: false,
+                        },
+                        cx,
+                    )
+                })),
+        );
+        list.child(body)
+    }
+}
+
+pub(super) fn target_label(m: &Bookmark) -> String {
+    match m {
+        Bookmark::Link(url) => format!("↗  {url}"),
+        Bookmark::Graph(g) => {
+            let state = g.state();
+            let query = state.options.query.trim();
+            let name = if query.is_empty() {
+                "Все заметки"
+            } else {
+                query
+            };
+            format!("Граф · {name} · {:.0}%", state.zoom * 100.)
+        }
+        Bookmark::Folder(path) => format!("▸  {path}"),
+        Bookmark::Search {
+            term,
+            case_sensitive,
+        } => format!("⌕  {}{term}", if *case_sensitive { "Aa · " } else { "" }),
+        Bookmark::Heading {
+            path,
+            trail,
+            occurrence,
+        } => format!(
+            "{}  # {}{}",
+            path.trim_end_matches(".md"),
+            trail.join(" › "),
+            if *occurrence == 0 {
+                String::new()
+            } else {
+                format!(" ({})", occurrence + 1)
+            }
+        ),
+        Bookmark::Block { path, id } => {
+            format!("{}  {id}", path.trim_end_matches(".md"))
+        }
+    }
+}

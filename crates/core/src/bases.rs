@@ -1,0 +1,655 @@
+//! Read-only query evaluation. Only a reviewed rename can patch the YAML definition.
+use super::{Result, Vault, err, properties, tags};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{collections::BTreeMap, fs, io::Read};
+mod expr;
+mod watch;
+pub use watch::RowWatch;
+mod links;
+mod rename;
+pub use links::{ViewLinks, view_fragment};
+pub use rename::RenamePlan;
+mod embed;
+mod views;
+pub use embed::{Embed, LiveBase, live_bases};
+use expr::{Expr, Plan};
+pub use views::{Cover, Marker, Presentation};
+
+pub const PAGE_SIZE: usize = 80;
+
+/// Local workspace state only. The definition and view must still describe
+/// the same columns before a saved column index can be used again.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Position {
+    revision: String,
+    pub sort: Option<(usize, bool)>,
+    pub page: u16,
+    pub scroll: [u16; 2],
+}
+fn position_revision(source: &str, index: usize) -> String {
+    let mut revision = blake3::Hasher::new();
+    revision.update(&(index as u64).to_le_bytes());
+    revision.update(source.as_bytes());
+    revision.finalize().to_hex().to_string()
+}
+impl Position {
+    pub(crate) fn valid(&self) -> bool {
+        self.revision.len() == 64
+            && self.revision.bytes().all(|c| c.is_ascii_hexdigit())
+            && self.sort.is_none_or(|(i, _)| i < 64)
+    }
+}
+pub struct Document {
+    pub rows_watch: std::sync::Arc<RowWatch>,
+    origin: Option<(String, usize)>,
+    revision: String,
+    pub source: String,
+    pub views: Vec<String>,
+    pub table: Result<Table>,
+}
+impl Document {
+    pub fn file_revision(&self) -> Option<&str> {
+        self.origin.as_ref().map(|(r, _)| r.as_str())
+    }
+    pub fn position(
+        &self,
+        sort: Option<(usize, bool)>,
+        offset: usize,
+        scroll: [u16; 2],
+    ) -> Option<Position> {
+        self.table.as_ref().ok()?;
+        if sort.is_none() && offset == 0 && scroll == [0; 2] {
+            return None;
+        }
+        Some(Position {
+            revision: self.revision.clone(),
+            sort,
+            page: (offset / PAGE_SIZE).try_into().ok()?,
+            scroll,
+        })
+    }
+    pub fn restore_position(&mut self, saved: Option<Position>) -> Option<Position> {
+        let mut saved = saved.filter(|p| p.revision == self.revision && p.valid())?;
+        let table = self.table.as_mut().ok()?;
+        if let Some((column, desc)) = saved.sort {
+            if column >= table.headers.len() || table.presentation != Presentation::Table {
+                return None;
+            }
+            table.sort(Some(column), desc);
+        }
+        let last = table.rows.len().saturating_sub(1) / PAGE_SIZE;
+        if usize::from(saved.page) > last {
+            saved.page = last as u16;
+            saved.scroll = [0; 2];
+        }
+        Some(saved)
+    }
+}
+#[derive(Debug)]
+pub struct Table {
+    pub presentation: Presentation,
+    pub summaries: BTreeMap<usize, Vec<String>>,
+    pub headers: Vec<String>,
+    pub rows: Vec<Row>,
+    pub skipped: usize,
+    pub group_label: Option<String>,
+    descending: bool,
+    directions: Vec<bool>,
+}
+#[derive(Debug)]
+pub struct Row {
+    pub path: String,
+    pub cells: Vec<String>,
+    numbers: Vec<Option<f64>>,
+    pub group: Option<String>,
+    group_number: Option<f64>,
+    rank: Option<usize>,
+    checks: Vec<Option<bool>>,
+    pub cover: Option<Cover>,
+    sort_keys: Vec<(String, Option<f64>)>,
+}
+impl Row {
+    pub fn same_group(&self, other: &Self) -> bool {
+        self.rank == other.rank
+            && match (self.group_number, other.group_number) {
+                (Some(a), Some(b)) => a.total_cmp(&b).is_eq(),
+                (None, None) => self.group == other.group,
+                _ => false,
+            }
+    }
+}
+impl Table {
+    pub fn sort(&mut self, column: Option<usize>, desc: bool) {
+        fn compare(a: &str, x: Option<f64>, b: &str, y: Option<f64>) -> std::cmp::Ordering {
+            match (x, y) {
+                (Some(n), Some(m)) => n.total_cmp(&m),
+                (None, None) => a.cmp(b),
+                _ => x.is_none().cmp(&y.is_none()),
+            }
+        }
+        let column = column.filter(|&k| k < self.headers.len());
+        self.rows.sort_by(|a, b| {
+            let rank = a.rank.cmp(&b.rank);
+            if !rank.is_eq() {
+                return rank;
+            }
+            let group = compare(
+                a.group.as_deref().unwrap_or_default(),
+                a.group_number,
+                b.group.as_deref().unwrap_or_default(),
+                b.group_number,
+            );
+            if !group.is_eq() {
+                return if self.descending {
+                    group.reverse()
+                } else {
+                    group
+                };
+            }
+            let Some(k) = column else {
+                for ((x, y), desc) in a.sort_keys.iter().zip(&b.sort_keys).zip(&self.directions) {
+                    let cmp = compare(&x.0, x.1, &y.0, y.1);
+                    if !cmp.is_eq() {
+                        return if *desc { cmp.reverse() } else { cmp };
+                    }
+                }
+                return group;
+            };
+            let order = compare(&a.cells[k], a.numbers[k], &b.cells[k], b.numbers[k]);
+            if desc { order.reverse() } else { order }
+        })
+    }
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+enum Direction {
+    #[default]
+    Asc,
+    Desc,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    property: String,
+    #[serde(default)]
+    direction: Direction,
+}
+#[derive(Deserialize)]
+struct Definition {
+    #[serde(default)]
+    formulas: BTreeMap<String, Value>,
+    #[serde(default)]
+    filters: Value,
+    #[serde(default)]
+    properties: BTreeMap<String, Value>,
+    views: Vec<Value>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct View {
+    #[serde(rename = "type")]
+    kind: String,
+    name: String,
+    #[serde(default)]
+    filters: Value,
+    #[serde(default)]
+    order: Vec<String>,
+    limit: Option<usize>,
+    #[serde(rename = "groupBy")]
+    group_by: Option<Group>,
+    #[serde(rename = "groupOrder")]
+    group_order: Option<Vec<Value>>,
+    #[serde(default)]
+    sort: Vec<Group>,
+    #[serde(default)]
+    summaries: BTreeMap<String, String>,
+    #[serde(rename = "cardSize")]
+    card_size: Option<f32>,
+    #[serde(rename = "imageAspectRatio")]
+    image_aspect_ratio: Option<f32>,
+    #[serde(default, rename = "imageFit")]
+    image_fit: String,
+    image: Option<String>,
+    #[serde(default)]
+    markers: String,
+    #[serde(rename = "indentProperties")]
+    indent_properties: Option<bool>,
+    separator: Option<String>,
+    #[serde(default)]
+    column_size: Value,
+}
+fn label(key: &str) -> &str {
+    match key {
+        "file.name" => "Имя",
+        "file.folder" => "Папка",
+        "file.ext" => "Расширение",
+        "file.path" => "Путь",
+        "file.basename" => "Имя без расширения",
+        other => other
+            .strip_prefix("note.")
+            .or_else(|| other.strip_prefix("formula."))
+            .unwrap_or(other),
+    }
+}
+struct File<'a> {
+    path: &'a str,
+    folder: &'a str,
+    name: &'a str,
+    stem: &'a str,
+    ext: &'a str,
+    props: BTreeMap<String, Value>,
+    tags: Vec<String>,
+}
+impl<'a> File<'a> {
+    fn new(path: &'a str) -> Self {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("/", path));
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        Self {
+            path,
+            folder,
+            name,
+            stem,
+            ext,
+            props: Default::default(),
+            tags: vec![],
+        }
+    }
+    fn source(path: &str, v: &Vault, scan_tags: bool) -> Result<String> {
+        let mut raw = String::new();
+        let mut reader = fs::File::open(v.checked(path)?)
+            .map_err(err)?
+            .take(4_194_305);
+        if scan_tags {
+            reader.read_to_string(&mut raw).map_err(err)?;
+        } else {
+            use std::io::{BufRead, BufReader};
+            let mut reader = BufReader::new(reader);
+            loop {
+                let start = raw.len();
+                if reader.read_line(&mut raw).map_err(err)? == 0 {
+                    break;
+                }
+                let line = raw[start..].trim_end_matches(['\n', '\r']);
+                if start == 0 {
+                    if line.trim_start_matches('\u{feff}') != "---" {
+                        return Ok(String::new());
+                    }
+                } else if matches!(line, "---" | "...") {
+                    break;
+                }
+            }
+        }
+        if raw.len() > 4_194_304 {
+            return Err("Большой файл".into());
+        }
+        Ok(raw)
+    }
+    fn parse(&mut self, raw: &str, scan_tags: bool) -> Result<()> {
+        let text = raw.trim_start_matches('\u{feff}');
+        if scan_tags {
+            self.tags = tags::occurrences(text)
+                .into_iter()
+                .map(|t| t.name.to_lowercase())
+                .collect();
+        }
+        for field in properties::fields(text)? {
+            let mut values = field
+                .values
+                .into_iter()
+                .map(|p| match p.kind {
+                    properties::Kind::Boolean | properties::Kind::Number => {
+                        serde_json::from_str(&p.text).unwrap_or(Value::String(p.text))
+                    }
+                    _ => Value::String(p.text),
+                })
+                .collect::<Vec<_>>();
+            let value = if field.list {
+                Value::Array(values)
+            } else {
+                values.pop().unwrap_or_default()
+            };
+            self.props.insert(field.key, value);
+        }
+        Ok(())
+    }
+    fn value(&self, k: &str) -> Value {
+        match k {
+            "file.name" => self.name.into(),
+            "file.basename" => self.stem.into(),
+            "file.path" => self.path.into(),
+            "file.folder" => self.folder.into(),
+            "file.ext" => self.ext.into(),
+            _ => self
+                .props
+                .get(k.strip_prefix("note.").unwrap_or(k))
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+    fn display(&self, k: &str, val: Value) -> String {
+        fn cell(v: Value) -> String {
+            match v {
+                Value::Null => String::new(),
+                Value::String(t) => t,
+                Value::Array(a) => a.into_iter().map(cell).collect::<Vec<_>>().join(", "),
+                other => other.to_string(),
+            }
+        }
+        if k == "file.name" && self.ext.eq_ignore_ascii_case("md") {
+            self.stem.into()
+        } else {
+            cell(val)
+        }
+    }
+}
+
+impl Vault {
+    pub fn is_base(&self, p: &str) -> bool {
+        self.bases.contains(p)
+    }
+    pub fn base_target(&self, from: &str, link: &str) -> Option<Result<String>> {
+        let name = link.split(['|', '#']).next()?.trim();
+        if !percent_encoding::percent_decode_str(name)
+            .decode_utf8()
+            .ok()?
+            .to_ascii_lowercase()
+            .ends_with(".base")
+        {
+            return None;
+        }
+        self.attachment_target(from, name)
+    }
+    pub fn base(&self, path: &str, index: usize, cancelled: impl Fn() -> bool) -> Result<Document> {
+        self.base_selected(path, index, None, cancelled)
+            .map(|(_, doc)| doc)
+    }
+    pub fn base_selected(
+        &self,
+        path: &str,
+        index: usize,
+        name: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(usize, Document)> {
+        self.base_in(path, index, name, path, cancelled)
+    }
+    fn read_definition(&self, path: &str) -> Result<String> {
+        if !self.is_base(path) {
+            return Err("База не найдена".into());
+        }
+        let mut source = String::new();
+        fs::File::open(self.checked_entry(path)?)
+            .map_err(err)?
+            .take(1_048_577)
+            .read_to_string(&mut source)
+            .map_err(err)?;
+        if source.len() > 1_048_576 {
+            return Err("Описание базы больше 1 МиБ".into());
+        }
+        Ok(source)
+    }
+    pub fn base_changed(&self, path: &str, rev: &str) -> bool {
+        self.read_definition(path)
+            .ok()
+            .is_none_or(|source| self.revision(path, source.as_bytes()) != rev)
+    }
+    fn base_in(
+        &self,
+        path: &str,
+        index: usize,
+        name: Option<&str>,
+        context: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(usize, Document)> {
+        let source = self.read_definition(path)?;
+        let index = if let Some(name) = name {
+            let def: Definition =
+                serde_saphyr::from_str(source.trim_start_matches('\u{feff}')).map_err(err)?;
+            let mut ids = def
+                .views
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v["name"].as_str() == Some(name));
+            let (id, _) = ids
+                .next()
+                .ok_or_else(|| format!("Представление «{name}» не найдено"))?;
+            if ids.next().is_some() {
+                return Err(format!("Несколько представлений с именем «{name}»"));
+            }
+            id
+        } else {
+            index
+        };
+        let rev = self.revision(path, source.as_bytes());
+        let mut doc = self.source_in(source, index, Some(context), cancelled)?;
+        doc.origin = Some((rev, index));
+        Ok((index, doc))
+    }
+
+    /// Read-only evaluation of an in-memory definition against this vault's index.
+    pub fn base_source(
+        &self,
+        source: String,
+        index: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Document> {
+        self.source_in(source, index, None, cancelled)
+    }
+    fn source_in(
+        &self,
+        source: String,
+        index: usize,
+        context: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Document> {
+        if source.len() > 1_048_576 {
+            return Err("Описание базы больше 1 МиБ".into());
+        }
+        let mut views = vec![];
+        let mut rows_watch = RowWatch::default();
+        let table = (|| {
+            let def: Definition =
+                serde_saphyr::from_str(source.trim_start_matches('\u{feff}')).map_err(err)?;
+            if def.views.len() > 128 {
+                return Err("Больше 128 представлений".into());
+            }
+            views = def
+                .views
+                .iter()
+                .map(|v| v["name"].as_str().unwrap_or("Без названия").to_owned())
+                .collect();
+            let mut view: View = serde_json::from_value(
+                def.views
+                    .get(index)
+                    .ok_or("Представление отсутствует")?
+                    .clone(),
+            )
+            .map_err(err)?;
+            let presentation = view.presentation()?;
+            let ranks = views::ranks(&view)?;
+            if view.sort.len() > 16 || view.separator.as_ref().is_some_and(|s| s.len() > 128) {
+                return Err("Превышен лимит настроек представления".into());
+            }
+            if view.kind != "table" && !view.summaries.is_empty() {
+                return Err("Сводки поддерживаются в таблицах".into());
+            }
+            let image_key = view
+                .image
+                .as_ref()
+                .filter(|k| view.kind == "cards" && !k.is_empty());
+            let _ = view.column_size;
+            if view.order.is_empty() {
+                view.order.push("file.name".into())
+            }
+            if view.order.len() > 64 {
+                return Err("Больше 64 столбцов".into());
+            }
+            let filters = [
+                Expr::filter(&def.filters, 0)?,
+                Expr::filter(&view.filters, 0)?,
+            ];
+            let mut plan = Plan::default();
+            for filter in &filters {
+                plan.check(filter, &def.formulas, 0)?
+            }
+            for key in view
+                .order
+                .iter()
+                .chain(view.group_by.iter().map(|g| &g.property))
+                .chain(view.sort.iter().map(|s| &s.property))
+                .chain(image_key)
+            {
+                plan.check(&Expr::Key(key.clone()), &def.formulas, 0)?;
+            }
+            let title = |key: &str| {
+                def.properties
+                    .get(key)
+                    .and_then(|p| p["displayName"].as_str())
+                    .unwrap_or_else(|| label(key))
+                    .to_owned()
+            };
+            let headers = view.order.iter().map(|key| title(key)).collect();
+            let group_label = view.group_by.as_ref().map(|g| title(&g.property));
+            let descending = view
+                .group_by
+                .as_ref()
+                .is_some_and(|g| matches!(g.direction, Direction::Desc));
+            let mut context = context.map(File::new);
+            if plan.context {
+                let host = context
+                    .as_mut()
+                    .ok_or("Для this требуется файл базы или заметка")?;
+                if plan.context_fields {
+                    rows_watch.load(host, self, false, None)?;
+                }
+            }
+            let scan_tags = plan.tags;
+            let need = plan.fields || scan_tags;
+            let mut scan = crate::index::Scan::default();
+            let mut rows = Vec::new();
+            let mut skipped = 0;
+            let mut bytes = 0;
+            for p in self.paths.iter().chain(&self.canvases).chain(&self.assets) {
+                if cancelled() {
+                    return Err("Отменено".into());
+                }
+                if view.group_by.is_none()
+                    && view.sort.is_empty()
+                    && view.limit.is_some_and(|n| rows.len() >= n)
+                {
+                    break;
+                }
+                let mut file = File::new(p);
+                if need
+                    && rows_watch
+                        .load(&mut file, self, scan_tags, Some(&mut scan))
+                        .is_err()
+                {
+                    skipped += 1;
+                    continue;
+                }
+                let mut eval = plan.evaluator(&file, context.as_ref());
+                let error = |msg: String| format!("{p} · {msg}");
+                if !eval.test(&filters[0]).map_err(error)?
+                    || !eval.test(&filters[1]).map_err(error)?
+                {
+                    continue;
+                }
+                let mut rank = None;
+                let mut group_number = None;
+                let group = if let Some(g) = &view.group_by {
+                    let val = eval.column(&g.property).map_err(error)?;
+                    if let Some(order) = &ranks {
+                        let Some(i) = order.get(&views::rank_key(&val)?) else {
+                            continue;
+                        };
+                        rank = Some(*i);
+                    }
+                    group_number = val.as_f64();
+                    let text = file.display(&g.property, val);
+                    bytes += text.len();
+                    Some(text)
+                } else {
+                    None
+                };
+                let mut sort_keys = Vec::new();
+                for s in &view.sort {
+                    let v = eval.column(&s.property).map_err(error)?;
+                    let num = v.as_f64();
+                    let text = file.display(&s.property, v);
+                    bytes += text.len() + 40;
+                    sort_keys.push((text, num));
+                }
+                let cover = if let Some(key) = image_key {
+                    self.base_cover(p, eval.column(key).map_err(error)?)
+                } else {
+                    None
+                };
+                if let Some(Cover::Image(path)) = &cover {
+                    bytes += path.len()
+                }
+                let mut checks = Vec::new();
+                let mut cells = Vec::new();
+                let mut numbers = Vec::new();
+                for key in &view.order {
+                    let val = eval.column(key).map_err(error)?;
+                    checks.push(val.as_bool());
+                    numbers.push(val.as_f64());
+                    let cell = file.display(key, val);
+                    bytes += cell.len() + 40;
+                    if bytes > 32 * 1024 * 1024 {
+                        return Err("Слишком большая таблица. Уточните фильтр".into());
+                    }
+                    cells.push(cell);
+                }
+
+                bytes += p.len();
+                if bytes > 32 * 1024 * 1024 {
+                    return Err("Слишком большая таблица. Уточните фильтр".into());
+                }
+                rows.push(Row {
+                    path: p.clone(),
+                    cells,
+                    numbers,
+                    group,
+                    group_number,
+                    rank,
+                    checks,
+                    sort_keys,
+                    cover,
+                });
+            }
+            let mut table = Table {
+                presentation,
+                summaries: BTreeMap::new(),
+                directions: view
+                    .sort
+                    .iter()
+                    .map(|s| matches!(s.direction, Direction::Desc))
+                    .collect(),
+                headers,
+                rows,
+                skipped,
+                group_label,
+                descending,
+            };
+            if table.group_label.is_some() || !view.sort.is_empty() {
+                table.sort(None, false)
+            }
+            if let Some(n) = view.limit {
+                table.rows.truncate(n)
+            }
+            table.summaries = views::summaries(&view, &table.rows)?;
+            Ok(table)
+        })();
+        Ok(Document {
+            rows_watch: std::sync::Arc::new(rows_watch),
+            origin: None,
+            revision: position_revision(&source, index),
+            source,
+            views,
+            table,
+        })
+    }
+}

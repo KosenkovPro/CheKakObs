@@ -1,0 +1,12 @@
+[package]
+name = "chekakobs-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+vault = {path = "../../crates/core"}
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,198 @@
+//! A sealed journal is the rollback point. Its removal commits the confirmed batch.
+//! Scanning history never writes. Recovery is explicit and can itself be retried.
+use super::*;
+use std::io::{BufRead, BufReader};
+
+const BAD: &str = "Не удалось проверить журнал очистки. Исходные данные оставлены в профиле";
+const OCCUPIED: &str = "В истории уже есть другой файл с таким именем. Журнал сохранён";
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    name: String,
+    modified: SystemTime,
+    raw: String,
+}
+
+fn digest_name(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn valid_stage(stage: &Path) -> bool {
+    stage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(".ck-expire-"))
+        .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+// Restrict every path component before considering the contents of the profile.
+pub(super) fn sources(stage: &Path) -> Result<Vec<PathBuf>> {
+    if !valid_stage(stage)
+        || !stage.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || stage.canonicalize().map_err(err)? != stage
+    {
+        return Ok(vec![]);
+    }
+    let mut files = Vec::new();
+    for file in fs::read_dir(stage).map_err(err)? {
+        let file = file.map_err(err)?;
+        let name = file.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if (name.strip_suffix(".rollback").is_some_and(digest_name) || version_id(name).is_some())
+            && file.file_type().map_err(err)?.is_file()
+        {
+            files.push(file.path());
+        }
+    }
+    // Discard any still-isolated copy only after restoration. Keep the journal last.
+    files.sort_by_key(|file| file.extension().is_some_and(|e| e == "rollback"));
+    Ok(files)
+}
+
+pub(crate) fn pending(stage: &Path) -> Result<bool> {
+    Ok(!sources(stage)?.is_empty())
+}
+
+impl Vault {
+    pub(super) fn seal_history(&self, plan: &HistoryPlan, stage: &Path) -> Result<PathBuf> {
+        let mut tmp = tempfile::NamedTempFile::new_in(stage).map_err(err)?;
+        let mut hash = blake3::Hasher::new();
+        for s in &plan.entries {
+            let raw = fs::read_to_string(&s.source).map_err(err)?;
+            if self.revision(plan.path(), raw.as_bytes()) != revision_name(s).ok_or(CHANGED)? {
+                return Err(CHANGED.into());
+            }
+            let record = Record {
+                name: s
+                    .source
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(CHANGED)?
+                    .into(),
+                modified: s.modified,
+                raw,
+            };
+            let mut line = serde_json::to_vec(&record).map_err(err)?;
+            line.push(b'\n');
+            write_bytes(&mut tmp, &line)?;
+            hash.update(&line);
+        }
+        sync_file(tmp.as_file())?;
+        let journal = stage.join(format!("{}.rollback", hash.finalize().to_hex()));
+        tmp.persist_noclobber(&journal).map_err(err)?;
+        self.read_backup(plan.path(), &journal, |_| Ok(()))?;
+        Ok(journal)
+    }
+
+    fn read_backup(
+        &self,
+        path: &str,
+        file: &Path,
+        mut visit: impl FnMut(Record) -> Result<()>,
+    ) -> Result<()> {
+        if !file.symlink_metadata().map_err(err)?.is_file()
+            || file.canonicalize().map_err(err)? != file
+        {
+            return Err(BAD.into());
+        }
+        let check = |row: &Record| -> Result<()> {
+            if version_id(&row.name) != Some(&self.revision(path, row.raw.as_bytes())) {
+                return Err(BAD.into());
+            }
+            Ok(())
+        };
+        if file.extension().is_some_and(|e| e == "md") {
+            // Also support snapshots left by versions predating the journal.
+            let row = Record {
+                name: file.file_name().and_then(|n| n.to_str()).ok_or(BAD)?.into(),
+                modified: file.metadata().map_err(err)?.modified().map_err(err)?,
+                raw: fs::read_to_string(file).map_err(err)?,
+            };
+            check(&row)?;
+            return visit(row);
+        }
+        let mut input = BufReader::new(fs::File::open(file).map_err(err)?);
+        let mut hash = blake3::Hasher::new();
+        let mut line = Vec::new();
+        let mut names = BTreeSet::new();
+        loop {
+            line.clear();
+            if input.read_until(b'\n', &mut line).map_err(err)? == 0 {
+                break;
+            }
+            hash.update(&line);
+            let record: Record = serde_json::from_slice(&line).map_err(|_| BAD)?;
+            check(&record)?;
+            if !names.insert(record.name.clone()) {
+                return Err(BAD.into());
+            }
+            visit(record)?;
+        }
+        if names.is_empty()
+            || file.file_stem().and_then(|s| s.to_str()) != Some(hash.finalize().to_hex().as_str())
+        {
+            return Err(BAD.into());
+        }
+        Ok(())
+    }
+
+    pub fn recover_history_cleanup(&self, path: &str) -> Result<usize> {
+        let dir = self.cleanup_dir(path)?;
+        if !dir.try_exists().map_err(err)? {
+            return Ok(0);
+        }
+        let _guard = Self::writer(&dir)?;
+        let mut files = Vec::new();
+        for stage in fs::read_dir(&dir).map_err(err)? {
+            files.extend(sources(&stage.map_err(err)?.path())?);
+        }
+        let mut count = 0;
+        // Preflight the entire set before publishing any missing file.
+        for file in &files {
+            self.read_backup(path, file, |row| already_present(&dir, &row).map(|_| ()))?;
+        }
+        for file in &files {
+            self.read_backup(path, file, |row| {
+                if already_present(&dir, &row)? {
+                    return Ok(());
+                }
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(err)?;
+                write_bytes(&mut tmp, row.raw.as_bytes())?;
+                tmp.as_file().set_modified(row.modified).map_err(err)?;
+                sync_file(tmp.as_file())?;
+                if fs::read(tmp.path()).map_err(err)? != row.raw.as_bytes() {
+                    return Err(BAD.into());
+                }
+                tmp.persist_noclobber(dir.join(&row.name)).map_err(err)?;
+                #[cfg(test)]
+                trash::interrupt("expiry-restore");
+                count += 1;
+                Ok(())
+            })?;
+        }
+        for file in files {
+            self.read_backup(path, &file, |row| {
+                if already_present(&dir, &row)? {
+                    Ok(())
+                } else {
+                    Err(BAD.into())
+                }
+            })?;
+            fs::remove_file(&file).map_err(err)?;
+            if let Some(stage) = file.parent() {
+                let _ = fs::remove_dir(stage);
+            }
+        }
+        Ok(count)
+    }
+}
+
+fn already_present(dir: &Path, row: &Record) -> Result<bool> {
+    let target = dir.join(&row.name);
+    match target.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(m) if m.is_file() && fs::read(target).map_err(err)? == row.raw.as_bytes() => Ok(true),
+        _ => Err(OCCUPIED.into()),
+    }
+}

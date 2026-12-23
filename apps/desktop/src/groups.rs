@@ -1,0 +1,844 @@
+use super::*;
+use file_window::FileState;
+use gpui_component::input::Rope;
+use ropey::extra::esoterica::ropes_are_instances;
+use vault::{Split, View};
+
+// Hidden views have no EditorState. Keep their last text as a shared rope,
+// never in the layout file, so their byte offsets can follow local edits.
+fn track_ranges(view: &mut View, before: &Rope, after: &Rope) {
+    if (view.selections.is_empty() && view.scroll_anchor.is_none() && view.reading_anchor.is_none())
+        || ropes_are_instances(before, after)
+        || before == after
+    {
+        return;
+    }
+    view.reading_anchor = reading::remap(view.reading_anchor, before, after);
+    let old = before.to_string();
+    let mut ranges = view
+        .selections
+        .iter()
+        .filter(|&&(a, b, _)| a <= b && old.is_char_boundary(a) && old.is_char_boundary(b))
+        .map(|&(a, b, r)| (a..b, r))
+        .collect();
+    view.scroll_anchor =
+        reload::remap_view(&old, &after.to_string(), &mut ranges, view.scroll_anchor);
+    view.selections = ranges
+        .into_iter()
+        .map(|(r, b)| (r.start, r.end, b))
+        .collect();
+}
+
+pub(super) struct Pane {
+    pub file: Option<pane_file::Preview>,
+    pub page: Vec<vault::ReadingLine>,
+    pub embeds: reading::Embeds,
+    pub scroll: reading::Viewport,
+    pub state: Split,
+    pub mirror: Entity<EditorState>,
+    pub branch_strip: tabs::Strip,
+    hidden: std::collections::HashMap<EntityId, Rope>,
+    pub live: live::Index,
+    pub(super) bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub resizing: Option<(Point<Pixels>, u16)>,
+}
+
+fn ratio_at(position: f32, span: f32, down: bool) -> u16 {
+    let min_size = if down { 155. } else { 235. };
+    let limit = (min_size / span.max(1.)).clamp(0.15, 0.5);
+    ((position / span.max(1.)).clamp(limit, 1. - limit) * 1000.).round() as u16
+}
+
+impl Pane {
+    pub(super) fn track_hidden(&mut self, id: EntityId, tabs: &[Tab], text: &Rope) {
+        let Some(old) = self.hidden.get_mut(&id) else {
+            return;
+        };
+        if ropes_are_instances(old, text) {
+            return;
+        }
+        if let Some(t) = tabs.iter().find(|t| t.e.entity_id() == id)
+            && let Some(view) = self.state.other.iter_mut().find(|v| v.path == t.n.path)
+        {
+            track_ranges(view, old, text);
+            *old = text.clone();
+        }
+    }
+
+    pub fn drag(&mut self, position: Point<Pixels>) {
+        let Some((start, ratio)) = self.resizing else {
+            return;
+        };
+        let b = self.bounds.get();
+        let (delta, span) = if self.state.down {
+            (position.y - start.y, b.size.height)
+        } else {
+            (position.x - start.x, b.size.width)
+        };
+        let span = f32::from(span);
+        self.state.ratio = if delta == px(0.) || span <= 0. {
+            ratio
+        } else {
+            ratio_at(
+                span * f32::from(ratio) / 1000. + f32::from(delta),
+                span,
+                self.state.down,
+            )
+        };
+    }
+}
+
+impl Tab {
+    pub(super) fn capture(&self, editor: &Entity<EditorState>, cx: &App) -> View {
+        let e = editor.read(cx);
+        let scroll = e.requested_scroll_offset();
+        View {
+            outline: None,
+            window: None,
+            detached: false,
+            window_tab: None,
+            window_order: None,
+            reading: Some(self.reading),
+            reading_anchor: self.reading_scroll.capture(e.text()),
+            reading_y: f32::from(self.reading_scroll.offset().y).round() as i32,
+            path: self.n.path.clone(),
+            revision: self.n.rev.clone(),
+            pinned: self.pinned,
+            selections: e
+                .selections()
+                .into_iter()
+                .map(|(r, b)| (r.start, r.end, b))
+                .collect(),
+            scroll_anchor: e.viewport_anchor(),
+            scroll: (
+                f32::from(scroll.x).round() as i32,
+                f32::from(scroll.y).round() as i32,
+            ),
+        }
+    }
+    pub(super) fn restore_view(&mut self, view: &View, cx: &mut Context<Desk>) {
+        self.reading = view.reading.unwrap_or(self.reading);
+        if view.revision == self.n.rev {
+            self.restore_position(view, cx);
+        }
+    }
+    // Navigation can refer to an unsaved buffer. Validate the displayed
+    // revision independently of the last successful save.
+    pub(super) fn restore_visit(&mut self, view: &View, v: &Vault, cx: &mut Context<Desk>) -> bool {
+        if self.n.path != view.path
+            || v.buffer_revision(&self.n, &self.e.read(cx).value())
+                .ok()
+                .as_ref()
+                != Some(&view.revision)
+        {
+            return false;
+        }
+        self.reading = view.reading.unwrap_or(self.reading);
+        self.restore_position(view, cx);
+        true
+    }
+    fn restore_position(&mut self, view: &View, cx: &mut Context<Desk>) {
+        self.reading_scroll.restore(view, self.e.read(cx).text());
+        restore_editor(&self.e, view, cx);
+    }
+}
+// Both endpoints may be visible while an entire callout between them is folded.
+pub(super) fn reveal_selection(
+    editor: &mut EditorState,
+    range: &std::ops::Range<usize>,
+    cx: &mut Context<EditorState>,
+) {
+    let folds = editor.display_map().folded_ranges();
+    if folds.is_empty() {
+        return;
+    }
+    let line = |at| editor.text().byte_to_line_idx(at, ropey::LineType::LF);
+    let first = line(range.start);
+    let last = line(range.end);
+    let open: Vec<_> = folds
+        .iter()
+        .filter(|r| first < r.end_line && last > r.start_line)
+        .map(|r| r.start_line)
+        .collect();
+    for row in open {
+        editor.set_folded(row, false, cx);
+    }
+}
+fn restore_editor(e: &Entity<EditorState>, view: &View, cx: &mut Context<Desk>) {
+    let text = e.read(cx).value();
+    let ranges: Vec<_> = view
+        .selections
+        .iter()
+        .filter(|(a, b, _)| text.is_char_boundary(*a) && text.is_char_boundary(*b))
+        .map(|&(a, b, r)| (a..b, r))
+        .collect();
+    e.update(cx, |e, cx| {
+        for (range, _) in &ranges {
+            reveal_selection(e, range, cx);
+        }
+        e.set_selections(ranges, cx);
+        e.restore_viewport(
+            point(
+                px(view.scroll.0.min(0) as f32),
+                px(view.scroll.1.min(0) as f32),
+            ),
+            view.scroll_anchor,
+            cx,
+        )
+    });
+}
+
+impl Desk {
+    pub(super) fn capture_split(&self, cx: &App) -> Option<Split> {
+        let pane = self.split.as_ref()?;
+        let mut state = self.capture_pane(pane, cx)?;
+        state.file_slots = self.group_file_slots(true);
+        state
+            .shared
+            .retain(|v| state.file_slots.iter().any(|(path, _)| path == v.path()));
+        state.selected_file = self.other_file_path().map(str::to_owned);
+        Some(state)
+    }
+    pub(super) fn capture_pane(&self, pane: &Pane, cx: &App) -> Option<Split> {
+        let mut state = pane.state.clone();
+        state.empty_slots.retain_notes(state.other.len());
+        if state.other.is_empty() {
+            state.selected.clear();
+            state.reading = false;
+            return Some(state);
+        }
+        // A save or a group switch can precede the editor notification.
+        for view in &mut state.other {
+            if let Some(t) = self.tabs.iter().find(|t| t.n.path == view.path)
+                && let Some(old) = pane.hidden.get(&t.e.entity_id())
+            {
+                track_ranges(view, old, t.e.read(cx).text());
+                view.revision.clone_from(&t.n.rev);
+            }
+        }
+        let tab = self.tabs.iter().find(|t| t.n.path == state.selected)?;
+        let view = state.other.iter_mut().find(|t| t.path == state.selected)?;
+        let y = f32::from(pane.scroll.offset().y).round() as i32;
+        *view = tab.capture(&pane.mirror, cx);
+        track_ranges(view, pane.mirror.read(cx).text(), tab.e.read(cx).text());
+        view.reading_anchor = pane.scroll.capture(tab.e.read(cx).text());
+        view.reading_y = y;
+        view.reading = Some(state.reading);
+        Some(state)
+    }
+    pub(super) fn restore_split(
+        &mut self,
+        mut state: Split,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        state
+            .current
+            .retain(|p| self.tabs.iter().any(|t| &t.n.path == p));
+        state
+            .other
+            .retain(|v| self.tabs.iter().any(|t| t.n.path == v.path));
+        state.empty_slots.retain_notes(state.other.len());
+        state
+            .shared
+            .retain(|v| state.file_slots.iter().any(|(path, _)| path == v.path()));
+        if state.other.is_empty() && state.empty_tabs.is_empty() && state.file_slots.is_empty() {
+            if !self.grid.branches.is_empty() {
+                self.promote_branch(state, w, cx);
+            } else {
+                self.order_tabs(state.current);
+            }
+            return;
+        }
+        if !state.current.is_empty()
+            && self
+                .tabs
+                .get(self.active)
+                .is_none_or(|active| !state.current.contains(&active.n.path))
+        {
+            return;
+        }
+        self.split = Some(self.make_pane(state, w, cx));
+        self.reload_other_page(cx);
+    }
+    pub(super) fn make_pane(
+        &self,
+        mut state: Split,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pane {
+        for v in &mut state.other {
+            v.reading.get_or_insert(state.reading);
+        }
+        let view = state
+            .other
+            .iter()
+            .find(|v| v.path == state.selected)
+            .or_else(|| state.other.first());
+        let source = view.and_then(|v| {
+            self.tabs
+                .iter()
+                .find(|t| t.n.path == v.path)
+                .map(|t| (v, t))
+        });
+        let text = if let Some((view, tab)) = source {
+            state.selected = view.path.clone();
+            state.reading = view.reading.unwrap_or(state.reading);
+            tab.e.read(cx).value().to_string()
+        } else {
+            state.selected.clear();
+            state.reading = false;
+            String::new()
+        };
+        // Only the canonical tab owns undo history, drafts and writes. The inactive
+        // editor is read-only and carries its own selection and scroll position.
+        let mirror = cx.new(|cx| {
+            EditorState::new(w, cx)
+                .language("markdown")
+                .line_number(self.workspace.numbers)
+                .tab_size(settings::tab_size(&self.workspace))
+                .soft_wrap(self.workspace.wrap)
+                .default_value(text)
+        });
+        let live = live::attach(&mirror, cx);
+        let scroll = reading::Viewport::default();
+        if let Some((view, tab)) = source
+            && view.revision == tab.n.rev
+        {
+            restore_editor(&mirror, view, cx);
+            scroll.restore(view, tab.e.read(cx).text());
+        }
+        if state.empty_tabs.contains(&true)
+            || state
+                .selected_file
+                .as_ref()
+                .is_some_and(|path| !state.file_slots.iter().any(|(p, _)| p == path))
+        {
+            state.selected_file = None;
+        }
+        if state.other.is_empty()
+            && state.selected_file.is_none()
+            && !state.empty_tabs.contains(&true)
+        {
+            if let Some((path, _)) = state.file_slots.first() {
+                state.selected_file = Some(path.clone());
+            } else if let Some(first) = state.empty_tabs.first_mut() {
+                *first = true;
+            }
+        }
+        let file = state
+            .selected_file
+            .as_deref()
+            .map(|path| self.preview_file(path, state.shared_view(path), cx));
+        let hidden = state
+            .other
+            .iter()
+            .filter(|v| v.path != state.selected)
+            .filter_map(|v| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.n.path == v.path && t.n.rev == v.revision)
+            })
+            .map(|t| (t.e.entity_id(), t.e.read(cx).text().clone()))
+            .collect();
+        Pane {
+            branch_strip: Default::default(),
+            hidden,
+            file,
+            page: vec![],
+            embeds: Default::default(),
+            scroll,
+            state,
+            mirror,
+            live,
+            bounds: Default::default(),
+            resizing: None,
+        }
+    }
+    pub(super) fn open_beside(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.sync(w, cx) {
+            return;
+        }
+        let Some(t) = self.tabs.iter().find(|t| t.n.path == path) else {
+            return;
+        };
+        let view = t.capture(&t.e, cx);
+        if let Some(p) = &mut self.split {
+            if !p.state.other.iter().any(|v| v.path == path) {
+                p.hidden
+                    .insert(t.e.entity_id(), t.e.read(cx).text().clone());
+                p.state.other.push(view);
+            }
+        } else {
+            let state = Split {
+                shared: vec![],
+                selected_file: None,
+                file_slots: vec![],
+                empty_tabs: vec![],
+                empty_slots: Default::default(),
+                current: self.tabs.iter().map(|t| t.n.path.clone()).collect(),
+                selected: path.clone(),
+                reading: t.reading,
+                other: vec![view],
+                ratio: 500,
+                stacked: false,
+                down: false,
+                second_active: false,
+                back: vec![],
+                ahead: vec![],
+            };
+            self.restore_split(state, w, cx);
+        }
+        self.switch_group(Some(path), w, cx);
+    }
+    pub(super) fn split_group(&mut self, down: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.split.is_some() {
+            self.add_branch(down, w, cx);
+            return;
+        }
+        if let Some(path) = self.active_file_path()
+            && !self.shared_file(&path)
+            && let Some(view) = vault::FileView::get(self, &path)
+        {
+            if self.files_out.contains_key(&path) {
+                self.status = "Сначала верните вкладку из отдельного окна".into();
+                cx.notify();
+                return;
+            }
+            self.file_slots = self.group_file_slots(false);
+            let state = Split {
+                shared: vec![view],
+                file_slots: vec![(path.clone(), 0)],
+                selected_file: Some(path),
+                empty_tabs: vec![],
+                empty_slots: Default::default(),
+                stacked: false,
+                reading: false,
+                down,
+                ratio: 500,
+                second_active: false,
+                current: self.tabs.iter().map(|t| t.n.path.clone()).collect(),
+                other: vec![],
+                selected: String::new(),
+                back: vec![],
+                ahead: vec![],
+            };
+            self.restore_split(state, w, cx);
+            self.focus_document(w, cx);
+            return;
+        }
+        self.split_distinct(down, w, cx)
+    }
+    pub(super) fn split_distinct(&mut self, down: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.split {
+            p.state.down = down;
+            return;
+        }
+        let active_file = self
+            .file_items()
+            .into_iter()
+            .find(|(_, a)| *a)
+            .map(|(p, _)| p.to_owned());
+        let next = active_file.as_ref().and_then(|path| {
+            self.group_file_slots(false)
+                .into_iter()
+                .find(|(p, _)| p != path)
+                .map(|(p, _)| p)
+        });
+        let blank = self.empty_index().is_some() || active_file.is_some();
+        let t = self.tabs.get(self.active).filter(|_| !blank);
+        if !blank && t.is_none() {
+            return;
+        }
+        let state = Split {
+            shared: vec![],
+            file_slots: next.iter().map(|p| (p.clone(), 0)).collect(),
+            empty_tabs: if blank && next.is_none() {
+                vec![true]
+            } else {
+                vec![]
+            },
+            selected_file: next.clone(),
+            empty_slots: Default::default(),
+            stacked: false,
+            reading: !blank && self.preview(),
+            ratio: 500,
+            down,
+            second_active: false,
+            current: self.tabs.iter().map(|t| t.n.path.clone()).collect(),
+            other: t.map(|t| t.capture(&t.e, cx)).into_iter().collect(),
+            selected: t.map(|t| t.n.path.clone()).unwrap_or_default(),
+            back: vec![],
+            ahead: vec![],
+        };
+        self.file_slots.retain(|(p, _)| Some(p) != next.as_ref());
+        self.restore_split(state, w, cx);
+        self.focus_document(w, cx);
+    }
+    pub(super) fn sync_mirror(&self, w: &mut Window, cx: &mut Context<Self>) {
+        for p in self
+            .split
+            .iter()
+            .chain(self.grid.branches.iter().map(|(_, p)| p))
+        {
+            self.sync_one(p, w, cx);
+        }
+    }
+    fn sync_one(&self, p: &Pane, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(t) = self.tabs.iter().find(|t| t.n.path == p.state.selected) else {
+            return;
+        };
+        if t.e.read(cx).text() != p.mirror.read(cx).text() {
+            let text = t.e.read(cx).value();
+            let old = p.mirror.read(cx).value();
+            p.mirror
+                .update(cx, |e, cx| reload::replace(e, &old, &text, w, cx));
+        }
+    }
+    pub(super) fn switch_group(
+        &mut self,
+        path: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split.is_none() || self.tabs.iter().any(|t| t.e.read(cx).is_composing()) {
+            return;
+        }
+        if self.split.as_ref().is_some_and(|p| {
+            !p.state.current.is_empty()
+                && path.as_ref().map_or(p.state.reading, |target| {
+                    if *target == p.state.selected {
+                        p.state.reading
+                    } else {
+                        p.state
+                            .other
+                            .iter()
+                            .any(|v| v.path == *target && v.reading == Some(true))
+                    }
+                })
+        }) && !self.sync(w, cx)
+        {
+            return;
+        }
+        self.sync_mirror(w, cx);
+        let Some(mut state) = self.capture_split(cx) else {
+            return;
+        };
+        let resume_empty = path.is_none();
+        let target = path.unwrap_or_else(|| state.selected.clone());
+        if !(resume_empty
+            && state.other.is_empty()
+            && (state.empty_tabs.contains(&true) || !state.file_slots.is_empty()))
+            && !state.other.iter().any(|v| v.path == target)
+        {
+            return;
+        }
+        let same_target = !target.is_empty() && target == state.selected;
+        let views = self
+            .group_tabs()
+            .into_iter()
+            .map(|t| t.capture(&t.e, cx))
+            .collect();
+        state.selected = self
+            .tabs
+            .get(self.active)
+            .filter(|t| state.current.contains(&t.n.path))
+            .map(|t| t.n.path.clone())
+            .unwrap_or_default();
+        state.current = state.other.iter().map(|v| v.path.clone()).collect();
+        for v in std::mem::replace(&mut state.other, views) {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.n.path == v.path) {
+                t.restore_view(&v, cx);
+            }
+        }
+        let previous_files = self.group_file_slots(false);
+        state.selected_file = self
+            .file_items()
+            .into_iter()
+            .find(|(path, active)| *active && previous_files.iter().any(|(p, _)| p == path))
+            .map(|(path, _)| path.to_owned());
+        self.file_slots = std::mem::replace(&mut state.file_slots, previous_files);
+        state.second_active = !state.second_active;
+        std::mem::swap(&mut self.stacked, &mut state.stacked);
+        std::mem::swap(&mut self.back, &mut state.back);
+        std::mem::swap(&mut self.ahead, &mut state.ahead);
+        let previous = self.split.take().unwrap();
+        std::mem::swap(&mut self.empty_tabs, &mut state.empty_tabs);
+        std::mem::swap(&mut self.empty_slots, &mut state.empty_slots);
+        let blank = self.empty_index().filter(|_| resume_empty);
+        self.empty_tabs.fill(false);
+        let active_page = std::mem::take(&mut self.page);
+        state.reading = !state.selected.is_empty() && self.preview();
+        if !target.is_empty() {
+            self.open(target, w, cx);
+        } else {
+            self.leave_board();
+            self.leave_base();
+        }
+        // The outgoing viewer has committed its zoom, scroll and page to the tab.
+        for incoming in &mut state.shared {
+            if let Some(previous) = vault::FileView::get(self, incoming.path()) {
+                std::mem::replace(incoming, previous).put(
+                    &mut self.boards,
+                    &mut self.bases,
+                    &mut self.pdf.tabs,
+                );
+            }
+        }
+        self.restore_split(state, w, cx);
+        if let Some(i) = blank {
+            self.show_empty(Some(i), w, cx);
+        }
+        if same_target {
+            reading::retain_folds(&previous.page, &mut self.page);
+        }
+        if let Some(p) = &mut self.split {
+            reading::retain_folds(&active_page, &mut p.page);
+            if same_target
+                && let Some(t) = self.tabs.get(self.active)
+                && t.n.path == p.state.selected
+                && t.n.path == previous.state.selected
+            {
+                t.live.exchange_folds(&previous.live, &p.live, &t.e, cx);
+            }
+        }
+    }
+    // Collapse only when the group has lost its last tab of any supported kind.
+    pub(super) fn settle_groups(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.split else { return };
+        if p.state.other.is_empty()
+            && !p.state.empty_tabs.contains(&true)
+            && self.other_file_path().is_none()
+            && let Some(state) = self.capture_split(cx)
+        {
+            self.split = None;
+            self.restore_split(state, w, cx);
+        }
+        if self
+            .split
+            .as_ref()
+            .is_some_and(|p| p.state.current.is_empty())
+            && !self.special_view()
+        {
+            if !self.empty_tabs.is_empty() {
+                self.show_empty(Some(0), w, cx);
+            } else if let Some((path, _)) = self.group_file_slots(false).first() {
+                self.action(Cmd::Open(path.clone()), w, cx);
+            } else {
+                let survivor = self.other_file_path().map(str::to_owned);
+                self.switch_group(None, w, cx);
+                if let Some(path) = survivor {
+                    self.action(Cmd::Open(path), w, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+    pub(super) fn after_file_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.split.is_none() {
+            return false;
+        }
+        if let Some(path) = self
+            .tabs
+            .get(self.active)
+            .filter(|t| {
+                self.split
+                    .as_ref()
+                    .is_some_and(|p| p.state.current.contains(&t.n.path))
+            })
+            .map(|t| t.n.path.clone())
+        {
+            self.open(path, w, cx);
+        }
+        self.settle_groups(w, cx);
+        true
+    }
+    pub(super) fn close_group_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let t = &self.tabs[self.active];
+        let index = self
+            .group_tabs()
+            .iter()
+            .position(|v| v.n.path == t.n.path)
+            .unwrap_or(self.active);
+        self.remember_note(t.capture(&t.e, cx), index, false);
+        self.forget_note_rank(index);
+        let Some(p) = &mut self.split else {
+            return self.close_active(w, cx);
+        };
+        let path = self.tabs[self.active].n.path.clone();
+        p.state.current.retain(|s| s != &path);
+        self.empty_slots.close_note(index);
+        self.empty_slots.retain_notes(p.state.current.len());
+        let keep = self.grid.contains(&path) || p.state.other.iter().any(|v| v.path == path);
+        let next = p.state.current.last().cloned();
+        if !keep {
+            self.tabs.remove(self.active);
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+        if let Some(next) = next {
+            self.open(next, w, cx);
+        } else {
+            self.history = None;
+            self.settle_groups(w, cx);
+        }
+    }
+    pub(super) fn close_other_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.sync(w, cx) {
+            return;
+        }
+        self.sync_mirror(w, cx);
+        let Some(mut state) = self.capture_split(cx) else {
+            return;
+        };
+        if let Some(i) = state.empty_tabs.iter().position(|&a| a) {
+            let pane = &mut self.split.as_mut().unwrap().state;
+            pane.empty_slots.remove(i);
+            let other = &mut pane.empty_tabs;
+            other.remove(i);
+            if !other.is_empty() {
+                let next = i.min(other.len() - 1);
+                other[next] = true;
+            }
+            self.remember_closed(reopen::Closed::Empty);
+            self.settle_groups(w, cx);
+            return;
+        }
+        let selected = &state.selected;
+        if let Some(i) = state.other.iter().position(|v| v.path == *selected) {
+            state.empty_slots.close_note(i);
+            self.remember_note(state.other[i].clone(), i, true);
+        }
+        if !state.current.contains(selected) && !self.grid.contains(selected) {
+            let active = self.tabs[self.active].n.path.clone();
+            self.tabs.retain(|t| t.n.path != *selected);
+            self.active = self
+                .tabs
+                .iter()
+                .position(|t| t.n.path == active)
+                .unwrap_or_default();
+        }
+        state.other.retain(|v| v.path != *selected);
+        self.split = None;
+        if let Some(view) = state.other.last() {
+            state.selected = view.path.clone();
+            state.reading = view.reading.unwrap_or(state.reading);
+            self.restore_split(state, w, cx);
+        } else {
+            self.restore_split(state, w, cx);
+        }
+        self.focus_document(w, cx);
+    }
+    pub(super) fn groups(&self, top: Div, area: Div, cx: &Context<Self>) -> Div {
+        let active = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(top)
+            .child(area);
+        let Some(p) = self.split.as_ref().filter(|_| self.graph.is_none()) else {
+            return active;
+        };
+        let tabs = self.empty_strip(self.tab_strip(true, None, cx), true, cx);
+        let blank = p.state.empty_tabs.contains(&true);
+        let file = self.other_file_path().zip(p.file.as_ref());
+        let other = div()
+            .id("other-group")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .bg(self.panel())
+                    .h(px(40.))
+                    .px_1()
+                    .items_center()
+                    .flex_none()
+                    .child(tabs)
+                    .child(self.tool(90997, Icon::Add, Cmd::NewOtherTab, cx))
+                    .when(!self.workspace.header && !blank && file.is_none(), |d| {
+                        d.child(self.note_actions(PaneTarget::Secondary, p.state.reading, cx))
+                    })
+                    .when(!blank && file.is_none(), |d| {
+                        d.child(self.btn(90999, "×".into(), Cmd::CloseOtherTab, cx))
+                    }),
+            )
+            .child(if let Some((path, view)) = file {
+                self.stack_area(true, self.inactive_file(path, view, cx), cx)
+            } else if blank {
+                self.stack_area(true, self.empty_view(PaneTarget::Secondary, cx), cx)
+            } else {
+                self.stack_area(true, self.inactive_note(p, PaneTarget::Secondary, cx), cx)
+            });
+        let other = div().flex().flex_1().min_w_0().min_h_0().child(other);
+        let (active, other) = self.branch_views(active, other, cx);
+        let accent = self.accent();
+        let divider = div()
+            .id("group-divider")
+            .flex_none()
+            .bg(self.selected())
+            .hover(move |d| d.bg(accent))
+            .when(p.state.down, |d| d.h(px(5.)).cursor(CursorStyle::ResizeRow))
+            .when(!p.state.down, |d| {
+                d.w(px(5.)).cursor(CursorStyle::ResizeColumn)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                    if let Some(p) = &mut s.split {
+                        if e.click_count == 2 {
+                            p.state.ratio = 500;
+                        }
+                        p.resizing = (e.click_count == 1).then_some((e.position, p.state.ratio));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            );
+        let bounds = p.bounds.clone();
+        let group = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .when(p.state.down, |d| d.flex_col());
+        let first = relative(p.state.ratio as f32 / 1000.);
+        let second = relative(1. - p.state.ratio as f32 / 1000.);
+        if p.state.second_active {
+            group
+                .child(other.flex_basis(first))
+                .child(divider)
+                .child(active.flex_basis(second))
+        } else {
+            group
+                .child(active.flex_basis(first))
+                .child(divider)
+                .child(other.flex_basis(second))
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::ratio_at;
+    #[test]
+    fn pane_ratio_is_bounded_in_both_orientations() {
+        assert_eq!(ratio_at(605., 1000., false), 605);
+        assert_eq!(ratio_at(-4., 1000., false), 235);
+        assert_eq!(ratio_at(2000., 1000., true), 845);
+        assert_eq!(ratio_at(0., 2000., true), 150);
+        assert_eq!(ratio_at(400., 320., false), 500);
+        assert_eq!(ratio_at(0., 0., true), 500);
+    }
+}

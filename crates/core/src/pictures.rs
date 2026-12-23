@@ -1,0 +1,211 @@
+use super::*;
+use std::io::Read;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Picture {
+    pub path: String,
+    pub size: Option<(u32, Option<u32>)>,
+}
+
+pub(super) fn dimensions(raw: &str) -> Option<(u32, Option<u32>)> {
+    let valid = |s: &str| s.parse::<u32>().ok().filter(|v| (1..=16384).contains(v));
+    if let Some((w, h)) = raw.split_once(['x', 'X']) {
+        Some((valid(w)?, Some(valid(h)?)))
+    } else {
+        Some((valid(raw)?, None))
+    }
+}
+
+pub(super) fn is_image(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "svg"
+        )
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalMedia {
+    Pdf,
+    Picture,
+    Audio,
+}
+impl Vault {
+    /// A path supplied by the file index is already resolved. Never parse #, | or
+    /// percent escapes here, or fall back to another folder with the same basename.
+    pub fn local_media(&self, path: &str) -> Option<LocalMedia> {
+        if !self.assets.contains(path) {
+            return None;
+        }
+        if is_image(path) {
+            Some(LocalMedia::Picture)
+        } else if path.to_ascii_lowercase().ends_with(".pdf") {
+            Some(LocalMedia::Pdf)
+        } else if playback::supported(path) {
+            Some(LocalMedia::Audio)
+        } else {
+            None
+        }
+    }
+    pub fn picture_target(&self, from: &str, link: &str) -> Option<Result<String>> {
+        let name = link.split(['|', '#']).next()?.trim();
+        if !is_image(name)
+            && !is_image(
+                &percent_encoding::percent_decode_str(name)
+                    .decode_utf8()
+                    .ok()?,
+            )
+        {
+            return None;
+        }
+        self.attachment_target(from, name)
+    }
+    pub(super) fn attachment_target(&self, from: &str, name: &str) -> Option<Result<String>> {
+        self.locate_attachment(from, name).or_else(|| {
+            let decoded = percent_encoding::percent_decode_str(name)
+                .decode_utf8()
+                .ok()?;
+            (decoded != name)
+                .then(|| self.locate_attachment(from, &decoded))
+                .flatten()
+        })
+    }
+    fn locate_attachment(&self, from: &str, name: &str) -> Option<Result<String>> {
+        if !name.contains('.') || name.contains([':', '\\', '\0']) || name.starts_with('/') {
+            return None;
+        }
+        if name.contains('/') {
+            let mut parts = from.split('/').collect::<Vec<_>>();
+            parts.pop();
+            for component in name.split('/') {
+                match component {
+                    ".." => {
+                        parts.pop()?;
+                    }
+                    "." => {}
+                    _ => parts.push(component),
+                }
+            }
+            let local = parts.join("/");
+            if self.assets.contains(&local) || self.canvases.contains(&local) {
+                return Some(Ok(local));
+            }
+            return (self.assets.contains(name) || self.canvases.contains(name))
+                .then(|| Ok(name.into()));
+        }
+        let mut candidates = self
+            .assets
+            .iter()
+            .chain(&self.canvases)
+            .filter(|p| p.rsplit('/').next() == Some(name));
+        let path = candidates.next()?;
+        if candidates.next().is_some() {
+            return Some(Err(format!("Уточните путь к вложению · {name}")));
+        }
+        Some(Ok(path.clone()))
+    }
+
+    /// A table escapes pipe separators in wiki sizes and Markdown alt text.
+    /// Only unescape after confirming the full embed belongs to one cell.
+    pub fn picture_at(
+        &self,
+        from: &str,
+        raw: &str,
+        span: &std::ops::Range<usize>,
+        row: Option<&MarkdownRow>,
+    ) -> Option<Result<Picture>> {
+        if let Some(row) = row {
+            if !row.contains_span(span) {
+                return None;
+            }
+            if raw.contains("\\|") {
+                return self.picture(from, &raw.replace("\\|", "|"));
+            }
+        }
+        self.picture(from, raw)
+    }
+
+    pub fn picture(&self, from: &str, line: &str) -> Option<Result<Picture>> {
+        let (target, size) =
+            if let Some(inner) = line.strip_prefix("![[").and_then(|s| s.strip_suffix("]]")) {
+                if inner.contains(['[', ']']) {
+                    return None;
+                }
+                let (path, caption) = inner.split_once('|').unwrap_or((inner, ""));
+                (path, dimensions(caption))
+            } else {
+                let source = line.strip_prefix('!')?;
+                let (range, _, path) = graph::visible_links(source, source).next()?;
+                if range != (0..source.len()) {
+                    return None;
+                }
+                let caption = graph::inline_label(source, path);
+                (path, dimensions(caption.rsplit('|').next()?))
+            };
+        let name = target.split('#').next()?.trim();
+        if name.is_empty() || name.contains(':') || name.starts_with('/') {
+            return None;
+        }
+        let decoded = percent_encoding::percent_decode_str(name)
+            .decode_utf8()
+            .ok()?;
+        if !is_image(&decoded) && !is_image(name) {
+            return None;
+        }
+        let path = self.picture_target(from, name);
+        if path.is_none() && self.resolve(from, name).is_some() {
+            return None;
+        }
+        Some(
+            path.unwrap_or_else(|| Err(format!("Изображение недоступно · {name}")))
+                .map(|path| Picture { path, size }),
+        )
+    }
+
+    pub fn image_choices<'a>(&'a self, query: &str) -> Vec<&'a str> {
+        let q = query.to_lowercase();
+        self.assets
+            .iter()
+            .filter(|s| is_image(s) && (q.is_empty() || s.to_lowercase().contains(&q)))
+            .take(4)
+            .map(String::as_str)
+            .collect()
+    }
+    fn image_path(&self, path: &str) -> Result<PathBuf> {
+        if self.assets.contains(path) && is_image(path) {
+            let p = self.root.join(path);
+            if p.canonicalize().map_err(err)? == p && p.is_file() {
+                return Ok(p);
+            }
+        }
+        Err("Изображение недоступно".into())
+    }
+
+    pub fn image_stamp(&self, path: &str) -> Option<(u64, std::time::SystemTime)> {
+        let m = self.image_path(path).ok()?.metadata().ok()?;
+        Some((m.len(), m.modified().ok()?))
+    }
+
+    /// Return the revision of exactly the bytes handed to the image decoder.
+    /// A replacement may preserve both file size and modification time.
+    pub fn image_snapshot(&self, path: &str) -> Result<(String, Vec<u8>)> {
+        let bytes = self.image_bytes(path)?;
+        Ok((hash(&bytes), bytes))
+    }
+
+    pub fn image_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let file = fs::File::open(self.image_path(path)?).map_err(err)?;
+        let limit = if path.to_ascii_lowercase().ends_with(".svg") {
+            2 << 20
+        } else {
+            16 << 20
+        };
+        let mut bytes = Vec::new();
+        file.take(limit + 1).read_to_end(&mut bytes).map_err(err)?;
+        if bytes.len() as u64 > limit {
+            return Err("Слишком большой файл изображения".into());
+        }
+        Ok(bytes)
+    }
+}

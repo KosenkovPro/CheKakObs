@@ -1,0 +1,447 @@
+use super::*;
+
+/// A branch can trade roles while retaining its position. Reject an old
+/// gesture if that happened, even when both headers have the same title.
+#[derive(Clone)]
+pub(crate) struct BranchDrag {
+    branch: usize,
+    mirror: EntityId,
+    index: usize,
+    key: Pick,
+    title: String,
+}
+impl BranchDrag {
+    pub(super) fn new(branch: usize, p: &Pane, index: usize, key: Pick, title: String) -> Self {
+        Self {
+            branch,
+            mirror: p.mirror.entity_id(),
+            index,
+            key,
+            title,
+        }
+    }
+    pub(crate) fn tear(
+        &self,
+        s: &mut Desk,
+        at: &vault::Placement,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) {
+        if !self.valid(s) {
+            return;
+        }
+        match &self.key {
+            Pick::File(path) => s.detach_file(path.clone(), Some(at), w, cx),
+            Pick::Note(path) => s.tear_note(path, at, w, cx),
+            Pick::Blank(k) => {
+                let side = s.split.as_ref().map(|p| p.state.second_active);
+                s.pick_branch(self.branch, self.key.clone(), w, cx);
+                if s.split
+                    .as_ref()
+                    .is_some_and(|p| Some(p.state.second_active) != side)
+                    && s.empty_index() == Some(*k)
+                {
+                    s.detach_group(vec![], Some(at), Default::default(), w, cx)
+                }
+            }
+            _ => {}
+        }
+    }
+    fn valid(&self, s: &Desk) -> bool {
+        s.grid.branches.get(self.branch).is_some_and(|(_, p)| {
+            p.mirror.entity_id() == self.mirror
+                && Desk::branch_items(&p.state)
+                    .get(self.index)
+                    .is_some_and(|(_, _, key)| *key == self.key)
+        })
+    }
+}
+impl Render for BranchDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .py_1()
+            .px_3()
+            .bg(rgb(0x513b74))
+            .text_color(rgb(0xffffff))
+            .child(self.title.clone())
+    }
+}
+
+#[derive(Default)]
+struct Slots {
+    notes: Vec<String>,
+    blanks: Vec<bool>,
+    slots: vault::EmptySlots,
+    files: Vec<(String, usize)>,
+}
+impl Slots {
+    fn pack(row: &[Pick], selected: Option<&Pick>) -> Self {
+        let mut out = Self::default();
+        for key in row {
+            match key {
+                Pick::Note(path) => out.notes.push(path.clone()),
+                Pick::Blank(_) => {
+                    out.slots.insert(out.notes.len());
+                    out.blanks.push(Some(key) == selected);
+                }
+                Pick::File(p) => out
+                    .files
+                    .push((p.clone(), out.notes.len() + out.blanks.len())),
+                _ => unreachable!(),
+            }
+        }
+        out.slots.retain_notes(out.notes.len());
+        out
+    }
+    fn remove_other(state: &mut Split, key: &Pick, mut row: Vec<Pick>, from: usize) {
+        let selected = state
+            .empty_tabs
+            .iter()
+            .position(|&b| b)
+            .map(Pick::Blank)
+            .or_else(|| state.selected_file.clone().map(Pick::File))
+            .unwrap_or_else(|| Pick::Note(state.selected.clone()));
+        row.remove(from);
+        let next = if &selected == key {
+            row.get(from).or_else(|| row.last())
+        } else {
+            Some(&selected)
+        };
+        let out = Self::pack(&row, next);
+        state.empty_slots = out.slots;
+        state.empty_tabs = out.blanks;
+        state.file_slots = out.files;
+        state.selected_file = match next {
+            Some(Pick::File(p)) => Some(p.clone()),
+            _ => None,
+        };
+        if let Pick::Note(p) = key {
+            state.other.retain(|v| v.path != *p);
+        }
+        if let Some(Pick::Note(path)) = next {
+            state.selected.clone_from(path);
+        }
+        if !out.notes.contains(&state.selected) {
+            state.selected = out.notes.last().cloned().unwrap_or_default();
+        }
+        state.reading = state
+            .other
+            .iter()
+            .find(|v| v.path == state.selected)
+            .is_some_and(|v| v.reading == Some(true));
+    }
+}
+
+// Blank IDs are local to a strip. A blank from another group never
+// replaces a blank already present there. Files and notes have stable paths.
+fn insert(row: &mut Vec<Pick>, mut at: usize, key: &Pick, crossing: bool) -> Pick {
+    let moved = if crossing && matches!(key, Pick::Blank(_)) {
+        Pick::Blank(usize::MAX)
+    } else {
+        key.clone()
+    };
+    if let Some(old) = row.iter().position(|k| k == &moved) {
+        row.remove(old);
+        at -= usize::from(old < at);
+    }
+    row.insert(at, moved.clone());
+    moved
+}
+
+impl Desk {
+    pub(super) fn branch_strip(
+        &self,
+        i: usize,
+        p: &Pane,
+        active: Option<usize>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let row = &p.branch_strip;
+        row.select(active.map(|j| (None, j)));
+        row.row()
+            .id("nested-tabs")
+            .flex()
+            .min_w_0()
+            .flex_1()
+            .overflow_x_scroll()
+            .track_scroll(&row.scroll)
+            .on_drop(cx.listener(move |s, d: &BranchDrag, w, cx| {
+                if d.valid(s) {
+                    s.drop_on_branch(i, d.branch + 2, d.key.clone(), w, cx);
+                }
+            }))
+            .on_drop(cx.listener(move |s, d: &tabs::DragTab, w, cx| {
+                if let Some((other, path)) = d.grid_origin(s) {
+                    s.drop_on_branch(i, s.pane_role(other), Pick::Note(path), w, cx);
+                }
+            }))
+            .on_drop(cx.listener(move |s, d: &empty_tabs::EmptyDrag, w, cx| {
+                if let Some((other, k)) = d.grid_origin(s) {
+                    s.drop_on_branch(i, s.pane_role(other), Pick::Blank(k), w, cx);
+                }
+            }))
+            .on_drop(cx.listener(move |s, d: &file_tabs::Drag, w, cx| {
+                if let Some((other, path)) = d.grid_origin(s) {
+                    s.drop_on_branch(i, s.pane_role(other), Pick::File(path), w, cx);
+                }
+            }))
+    }
+    fn pane_role(&self, other: bool) -> usize {
+        usize::from(other ^ self.split.as_ref().is_some_and(|p| p.state.second_active))
+    }
+    fn drop_on_branch(
+        &mut self,
+        i: usize,
+        source: usize,
+        key: Pick,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, pane)) = self.grid.branches.get(i) else {
+            return;
+        };
+        let s = &pane.state;
+        let count = s.other.len() + s.empty_tabs.len() + s.file_slots.len();
+        if let Some(pos) = tabs::boundary(&pane.branch_strip.scroll, w.mouse_position(), count) {
+            self.transfer_grid((source, i + 2), key, pos, None, w, cx);
+        }
+    }
+    pub(crate) fn drop_from_branch(
+        &mut self,
+        d: &BranchDrag,
+        other: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !d.valid(self) {
+            return;
+        }
+        let Some(site) = self.pane_drop(w.mouse_position(), other) else {
+            return;
+        };
+        let pos = self.grid_boundary(&site);
+        self.transfer_grid(
+            (d.branch + 2, self.pane_role(other)),
+            d.key.clone(),
+            pos,
+            None,
+            w,
+            cx,
+        );
+    }
+
+    fn grid_boundary(&self, site: &tabs::DropSite) -> usize {
+        let row = self.pane_row(site.notes, site.other);
+        row.order
+            .iter()
+            .take(site.pos)
+            .filter(|&&id| row.document(id) || row.file(id).is_some())
+            .count()
+    }
+    pub(crate) fn grid_file_owner(&self, path: &str) -> Option<usize> {
+        let key = Pick::File(path.into());
+        let mut owners = (0..self.grid.order.len()).filter(|&i| self.visual_keys(i).contains(&key));
+        let first = owners.next()?;
+        owners.next().is_none().then_some(first)
+    }
+
+    pub(crate) fn return_grid_file(
+        &mut self,
+        file: FileView,
+        local: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.grid_file_owner(file.path()) else {
+            return;
+        };
+        let destination = self
+            .grid
+            .branches
+            .iter()
+            .enumerate()
+            .find_map(|(i, (_, p))| {
+                let count =
+                    p.state.other.len() + p.state.empty_tabs.len() + p.state.file_slots.len();
+                tabs::boundary(&p.branch_strip.scroll, local, count).map(|pos| (i + 2, pos))
+            })
+            .or_else(|| {
+                let site = self
+                    .pane_drop(local, false)
+                    .or_else(|| self.pane_drop(local, true))?;
+                Some((self.pane_role(site.other), self.grid_boundary(&site)))
+            });
+        let Some((target, pos)) = destination else {
+            return;
+        };
+        self.transfer_grid(
+            (source, target),
+            Pick::File(file.path().into()),
+            pos,
+            Some(file),
+            w,
+            cx,
+        );
+    }
+    #[cfg(all(test, windows))]
+    pub(crate) fn grid_labels(&self, id: usize) -> Vec<String> {
+        self.visual_keys(id)
+            .into_iter()
+            .map(|k| match k {
+                Pick::File(p) | Pick::Note(p) => p,
+                Pick::Blank(_) => "_".into(),
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+    fn visual_keys(&self, id: usize) -> Vec<Pick> {
+        if id >= 2 {
+            return Self::branch_items(&self.grid.branches[id - 2].1.state)
+                .into_iter()
+                .map(|(_, _, key)| key)
+                .collect();
+        }
+        let other = id != self.pane_role(false);
+        let tabs = self.strip_tabs(other);
+        let row = self.pane_row(tabs.len(), other);
+        row.order
+            .iter()
+            .filter_map(|&id| {
+                if let Some(tab) = tabs.get(id) {
+                    Some(Pick::Note(tab.n.path.clone()))
+                } else if let Some(k) = row.file(id) {
+                    Some(Pick::File(row.files[k].0.into()))
+                } else {
+                    id.checked_sub(row.blank_start()).map(Pick::Blank)
+                }
+            })
+            .collect()
+    }
+
+    fn transfer_grid(
+        &mut self,
+        (source, target): (usize, usize),
+        key: Pick,
+        pos: usize,
+        returning: Option<FileView>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split.is_none()
+            || self.grid.branches.is_empty()
+            || source >= self.grid.order.len()
+            || target >= self.grid.order.len()
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
+        {
+            return;
+        }
+        let source_row = self.visual_keys(source);
+        let Some(from) = source_row.iter().position(|k| k == &key) else {
+            return;
+        };
+        let mut dest = self.visual_keys(target);
+        if pos > dest.len()
+            || (returning.is_none() && source == target && (pos == from || pos == from + 1))
+        {
+            return;
+        }
+        if matches!(&key,Pick::File(path) if self.files_out.contains_key(path) != returning.is_some())
+        {
+            return;
+        }
+        if matches!(key, Pick::File(_)) && !self.sync(w, cx) {
+            return;
+        }
+        self.sync_mirror(w, cx);
+        // Keep physical slots fixed. Make the destination active first, then
+        // bring the source into the secondary role without activating it.
+        let src_slot = self.grid.position(source);
+        let dst_slot = self.grid.position(target);
+        if target >= 2 && self.stage_secondary(target - 2, w, cx).is_none() {
+            return;
+        }
+        if self.grid.order[dst_slot] != self.pane_role(false) {
+            self.switch_group(None, w, cx);
+            if self.grid.order[dst_slot] != self.pane_role(false) {
+                return;
+            }
+        }
+        let src_id = self.grid.order[src_slot];
+        if src_id >= 2 && self.stage_secondary(src_id - 2, w, cx).is_none() {
+            return;
+        }
+        let Some(mut state) = self.capture_split(cx) else {
+            return;
+        };
+        let crossing = source != target;
+        let moved = insert(&mut dest, pos, &key, crossing);
+        let out = Slots::pack(&dest, Some(&moved));
+        let blank = out.blanks.iter().position(|&b| b);
+        if crossing {
+            if let Pick::Note(path) = &key
+                && let Some(view) = state.other.iter().find(|t| t.path == *path)
+                && let Some(t) = self.tabs.iter_mut().find(|t| t.n.path == *path)
+            {
+                t.restore_view(view, cx);
+            }
+            if let Pick::File(path) = &key
+                && let Some(i) = state.shared.iter().position(|v| v.path() == path)
+            {
+                self.leave_board();
+                self.leave_base();
+                state
+                    .shared
+                    .remove(i)
+                    .put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
+            }
+            Slots::remove_other(&mut state, &key, source_row, from);
+        }
+        // Keep the child window alive until the destination and both groups
+        // have been validated. Its view supersedes the parked snapshot.
+        if let Some(file) = returning {
+            self.finish_file_return(file, cx);
+            w.activate_window();
+        }
+        self.split = None;
+        self.file_slots = out.files;
+        self.empty_tabs = out.blanks;
+        self.empty_slots = out.slots;
+        state.current = out.notes;
+        if let Pick::Note(path) = &key {
+            self.open(path.clone(), w, cx);
+        }
+        self.restore_split(state, w, cx);
+        if let Some(i) = blank {
+            self.show_empty(Some(i), w, cx);
+        }
+        if let Pick::File(path) = key {
+            self.action(Cmd::Open(path), w, cx);
+        }
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Pick, Slots, insert};
+    #[test]
+    fn mixed_insert_keeps_local_blanks_and_merges_duplicate_paths() {
+        let a = Pick::Note("A.md".into());
+        let b = Pick::File("B.pdf".into());
+        let mut row = vec![Pick::Blank(0), b.clone(), a.clone()];
+        let moved = insert(&mut row, 2, &Pick::Blank(0), true);
+        let slots = Slots::pack(&row, Some(&moved));
+        assert_eq!(slots.blanks, [false, true]);
+        assert_eq!(slots.files, [("B.pdf".into(), 1)]);
+        assert_eq!(slots.slots.before(0), 0..2);
+        insert(&mut row, 4, &b, true);
+        insert(&mut row, 0, &a, true);
+        assert_eq!(row, [a, Pick::Blank(0), moved, b]);
+        let slots = Slots::pack(&row, None);
+        assert_eq!(slots.slots.tail(1), 0);
+        assert_eq!(slots.files, [("B.pdf".into(), 3)]);
+    }
+}

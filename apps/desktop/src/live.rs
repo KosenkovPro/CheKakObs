@@ -1,0 +1,1637 @@
+use super::*;
+use gpui_component::input::{Rope, TextDecoration};
+use ropey::{LineType, extra::esoterica::ropes_are_instances};
+use std::{cell::RefCell, ops::Range, rc::Rc};
+use vault::{Format, LiveStyle};
+
+#[path = "live_folds.rs"]
+mod folds;
+#[path = "table_grips.rs"]
+pub(super) mod grips;
+struct Snapshot {
+    window: Range<usize>,
+    tables: Vec<vault::MarkdownRow>,
+    dimensions: Option<(usize, usize)>,
+    folds: Vec<folds::Fold>,
+    properties_label: Option<String>,
+    fold_press: Option<(usize, Point<Pixels>)>,
+    source: Rope,
+    media: live_media::Sources,
+    spans: Spans,
+    parts: projection::Parts,
+    active: Vec<Range<usize>>,
+    press: Option<InlinePress>,
+}
+impl Snapshot {
+    // A picture replaces only its own Markdown delimiters. Keep table
+    // alignment, math and adjacent formatting outside that projection.
+    fn can_replace_picture(&self, r: &Range<usize>) -> bool {
+        let figures = &self.media.figures;
+        let first = self.parts.partition_point(|(p, _)| p.end <= r.start);
+        figures
+            .get(figures.partition_point(|f| f.range.end <= r.start))
+            .is_none_or(|f| f.range.start >= r.end)
+            && self.parts[first..]
+                .iter()
+                .take_while(|(p, _)| p.start < r.end)
+                .all(|(p, _)| r.start <= p.start && p.end <= r.end)
+    }
+    fn elements(&self, media: &live_media::Media) -> projection::Parts {
+        let inline = media.inline.borrow();
+        let blocks = media.blocks.borrow();
+        let first = self
+            .parts
+            .partition_point(|(p, _)| p.end <= self.window.start);
+        self.parts[first..]
+            .iter()
+            .take_while(|(p, _)| p.start < self.window.end)
+            .filter(|(r, _)| {
+                !self
+                    .active
+                    .iter()
+                    .any(|a| a.start < r.end && r.start < a.end)
+                    && inline
+                        .get(inline.partition_point(|i| i.range.end <= r.start))
+                        .is_none_or(|i| i.range.start >= r.end)
+                    && blocks
+                        .get(blocks.partition_point(|b| b.header.end <= r.start))
+                        .is_none_or(|b| b.header.start >= r.end)
+            })
+            // Keep the measured wrap advance in sync with projection::project.
+            .map(|(r, glyph)| (r.clone(), glyph.map(projection::measure_as)))
+            .collect()
+    }
+}
+pub(super) struct Index(
+    Rc<RefCell<Option<Snapshot>>>,
+    pub(super) Rc<live_media::Media>,
+    Rc<RefCell<folds::Choices>>,
+);
+impl Index {
+    #[cfg(all(test, windows))]
+    pub(super) fn card_text_contains(&self, text: &str) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.media.notes.as_ref())
+            .is_some_and(|notes| {
+                notes
+                    .cards
+                    .iter()
+                    .flat_map(|c| &c.rows)
+                    .any(|row| row.text.contains(text))
+            })
+    }
+    #[cfg(all(test, windows))]
+    pub(super) fn tail_for_test(&self, len: usize) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.window.start > 0 && s.window.end == len)
+    }
+    #[cfg(all(test, windows))]
+    pub(super) fn current_for_test(&self, editor: &EditorState) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| ropes_are_instances(editor.text(), &s.source) && !s.active.is_empty())
+    }
+    pub(super) fn dimensions(&self, editor: &EditorState) -> Option<(usize, usize)> {
+        self.0
+            .borrow()
+            .as_ref()
+            .filter(|s| ropes_are_instances(editor.text(), &s.source))?
+            .dimensions
+    }
+    pub(super) fn in_cell(&self, editor: &EditorState) -> bool {
+        let at = editor.selected_range().start;
+        if let Some(snapshot) = self
+            .0
+            .borrow()
+            .as_ref()
+            .filter(|s| ropes_are_instances(editor.text(), &s.source))
+        {
+            return vault::in_cell(&snapshot.tables, at);
+        }
+        vault::in_cell(&vault::markdown_rows(&editor.value()), at)
+    }
+    pub(super) fn next_cell(
+        &self,
+        src: &str,
+        rope: &Rope,
+        selection: Range<usize>,
+        back: bool,
+    ) -> Option<live_table::Step> {
+        let current = self.0.borrow();
+        if let Some(s) = current
+            .as_ref()
+            .filter(|s| ropes_are_instances(rope, &s.source))
+        {
+            return live_table::next(src, &s.tables, selection, back);
+        }
+        live_table::next(src, &vault::markdown_rows(src), selection, back)
+    }
+    // When the two views show the same note, the editor owning the undo
+    // stack stays in place. Move the fold choices with the physical panes.
+    pub(super) fn exchange_folds(
+        &self,
+        previous: &Self,
+        next: &Self,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Desk>,
+    ) {
+        self.2.swap(&next.2);
+        previous.2.swap(&self.2);
+        if let Some(s) = self.0.borrow_mut().as_mut()
+            && !s.folds.is_empty()
+            && ropes_are_instances(editor.read(cx).text(), &s.source)
+        {
+            editor.update(cx, |e, cx| s.install(e, &mut self.2.borrow_mut(), cx));
+        }
+    }
+}
+pub(super) struct Surface<'a> {
+    pub(super) path: &'a str,
+    live: &'a Index,
+    e: &'a Entity<EditorState>,
+    pub(super) reading: bool,
+    target: PaneTarget,
+}
+impl Surface<'_> {
+    fn press_block(&self, ev: &MouseDownEvent, cx: &App) -> bool {
+        let media = &self.live.1;
+        media.pressed.set(None);
+        if ev.button != MouseButton::Left
+            || ev.modifiers != Modifiers::default()
+            || self.e.read(cx).is_composing()
+        {
+            return false;
+        }
+        let Some(at) = media.hit(ev.position) else {
+            return false;
+        };
+        media.pressed.set(Some((ev.position, at)));
+        true
+    }
+    fn release_block(&self, ev: &MouseUpEvent, w: &mut Window, cx: &mut Context<Desk>) -> bool {
+        let media = &self.live.1;
+        let Some((pos, at)) = media.pressed.take() else {
+            return false;
+        };
+        if ev.button == MouseButton::Left
+            && ev.modifiers == Modifiers::default()
+            && (pos.x - ev.position.x).abs() <= px(3.)
+            && (pos.y - ev.position.y).abs() <= px(3.)
+            && media.hit(ev.position) == Some(at)
+            && !self.e.read(cx).is_composing()
+            && self
+                .live
+                .0
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| ropes_are_instances(&s.source, self.e.read(cx).text()))
+        {
+            self.e.update(cx, |editor, cx| {
+                editor.focus(w, cx);
+                editor.set_selected_range(at..at, cx);
+            });
+            cx.notify();
+        }
+        true
+    }
+    pub(super) fn visit_figures(&self, add: &mut impl FnMut(&vault::Figure, bool)) {
+        if let Some(s) = self.live.0.borrow().as_ref() {
+            let editing = |range: &Range<usize>| {
+                s.active
+                    .iter()
+                    .any(|a| a.start < range.end && range.start < a.end)
+            };
+            for f in &s.media.figures {
+                add(&f.figure, editing(&f.range));
+            }
+            if let Some(notes) = &s.media.notes {
+                for card in &notes.cards {
+                    let hidden = editing(&card.range);
+                    for (_, asset) in card.rows.iter().flat_map(|r| &r.assets) {
+                        if let vault::LiveAsset::Formula(f) = asset {
+                            add(f, hidden)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pub(super) fn live_paths(&self, v: &Arc<vault::Vault>) -> Vec<String> {
+        let mut current = self.live.0.borrow_mut();
+        let Some(snapshot) = current.as_mut() else {
+            return vec![];
+        };
+        snapshot.media.resolve(v, self.path, &snapshot.tables);
+        snapshot
+            .media
+            .pictures
+            .iter()
+            .map(|(_, _, p)| &p.path)
+            .chain(
+                snapshot
+                    .media
+                    .notes
+                    .iter()
+                    .flat_map(|n| &n.cards)
+                    .flat_map(|card| &card.rows)
+                    .flat_map(|r| &r.assets)
+                    .filter_map(|(_, key)| {
+                        if let vault::LiveAsset::Picture(p) = key {
+                            Some(&p.path)
+                        } else {
+                            None
+                        }
+                    }),
+            )
+            .take(256)
+            .cloned()
+            .collect()
+    }
+}
+impl Desk {
+    pub(super) fn live_views(&self) -> impl Iterator<Item = Surface<'_>> {
+        let main = self
+            .tabs
+            .get(self.active)
+            .filter(|_| !self.special_view() && self.graph.is_none())
+            .map(|t| Surface {
+                path: &t.n.path,
+                e: &t.e,
+                live: &t.live,
+                reading: self.preview(),
+                target: PaneTarget::Active,
+            });
+        let other = self
+            .split
+            .iter()
+            .map(|p| (PaneTarget::Secondary, p))
+            .chain(
+                self.grid
+                    .branches
+                    .iter()
+                    .map(|(_, p)| (PaneTarget::Branch(p.mirror.entity_id()), p)),
+            )
+            .filter(|(_, p)| {
+                !p.state.selected.is_empty()
+                    && p.file.is_none()
+                    && !p.state.empty_tabs.contains(&true)
+            })
+            .map(|(target, p)| Surface {
+                path: &p.state.selected,
+                e: &p.mirror,
+                live: &p.live,
+                reading: p.state.reading,
+                target,
+            });
+        main.into_iter().chain(other)
+    }
+
+    pub(super) fn card_events(
+        &self,
+        body: Stateful<Div>,
+        id: EntityId,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        body.capture_any_mouse_down(cx.listener(move |s, ev: &MouseDownEvent, w, cx| {
+            if s.live_views().any(|t| {
+                !t.reading
+                    && t.e.entity_id() == id
+                    && ((!t.e.read(cx).is_composing() && t.live.1.press_picture(ev))
+                        || t.press_block(ev, cx)
+                        || t.press_fold(ev, cx)
+                        || t.live.1.cards.press(ev))
+            }) {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+        }))
+        .capture_any_mouse_up(cx.listener(move |s, ev: &MouseUpEvent, w, cx| {
+            let picture = s
+                .live_views()
+                .find(|t| !t.reading && t.e.entity_id() == id)
+                .and_then(|t| {
+                    let path = t.live.1.release_picture(ev)?;
+                    let e = t.e.read(cx);
+                    (!e.is_composing()
+                        && t.live
+                            .0
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|p| ropes_are_instances(e.text(), &p.source)))
+                    .then_some((path, t.target))
+                });
+            if let Some((path, other)) = picture {
+                cx.stop_propagation();
+                w.prevent_default();
+                if s.workspace.live && s.zoom.is_none() && s.pictures.board_image(&path).is_some() {
+                    s.show_note_picture(path, other, w, cx);
+                }
+                return;
+            }
+            if s.live_views().any(|t| {
+                !t.reading
+                    && t.e.entity_id() == id
+                    && (t.release_block(ev, w, cx)
+                        || t.release_fold(ev, s.workspace.properties, cx))
+            }) {
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
+            let hit = s
+                .live_views()
+                .find(|t| !t.reading && t.e.entity_id() == id)
+                .and_then(|t| t.live.1.cards.release(ev));
+            if let Some((page, action)) = hit {
+                cx.stop_propagation();
+                w.prevent_default();
+                s.activate_card(id, page, action, w, cx);
+            }
+        }))
+    }
+    fn activate_card(
+        &mut self,
+        view_id: EntityId,
+        page: Arc<vault::LiveNotes>,
+        action: live_cards::Action,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.live
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self.graph.is_some()
+        {
+            return;
+        }
+        let Some(view) = self
+            .live_views()
+            .find(|v| !v.reading && v.e.entity_id() == view_id)
+        else {
+            return;
+        };
+        let Some(t) = self.tabs.iter().find(|t| t.n.path == view.path) else {
+            return;
+        };
+        let e = view.e.read(cx);
+        if e.is_composing()
+            || t.e.read(cx).is_composing()
+            || (view.target != PaneTarget::Active && e.value() != t.e.read(cx).value())
+        {
+            return;
+        }
+
+        let mark = {
+            let snapshot = view.live.0.borrow();
+            let Some(s) = snapshot.as_ref().filter(|s| {
+                ropes_are_instances(e.text(), &s.source)
+                    && s.media
+                        .notes
+                        .as_ref()
+                        .is_some_and(|n| Arc::ptr_eq(n, &page))
+            }) else {
+                return;
+            };
+            if let live_cards::Action::Task(task) = &action
+                && task.path == view.path
+            {
+                let Some(at) = s.spans.iter().find_map(|(r, style)| {
+                    (matches!(style,LiveStyle::Task(done) if *done==task.done)
+                        && s.source.byte_to_line_idx(r.start, LineType::LF) == task.row as usize)
+                        .then_some(r.start + 1)
+                }) else {
+                    return;
+                };
+                Some(at)
+            } else {
+                None
+            }
+        };
+        if t.conflict.is_some() || self.v.changed(&t.n.path, &t.n.rev) {
+            self.status = "Заметка изменилась. Проверьте источник вставки".into();
+            cx.notify();
+            return;
+        }
+        let id = t.e.entity_id();
+        // Only the canonical editor owns writes. The mirror may have a different selection.
+        if view.target != PaneTarget::Active
+            && (!view.target.focus(self, w, cx)
+                || self.preview()
+                || self
+                    .tabs
+                    .get(self.active)
+                    .is_none_or(|t| t.e.entity_id() != id)
+                || self
+                    .split
+                    .as_ref()
+                    .is_none_or(|p| p.mirror.entity_id() == view_id))
+        {
+            return;
+        }
+        self.focus_document(w, cx);
+        if let Some(at) = mark {
+            if let Err(err) = self.toggle_live(id, at, w, cx) {
+                self.status = err;
+                cx.notify();
+            }
+        } else {
+            let cmd = match action {
+                live_cards::Action::Task(task) => Cmd::ToggleTask(task),
+                live_cards::Action::Link(from, target) => Cmd::Link(from, target),
+            };
+            self.action(cmd, w, cx);
+        }
+    }
+    pub(super) fn live_task_key(&self, redo: bool, w: &Window, cx: &App) -> bool {
+        if !self.workspace.live || self.graph.is_some() || self.special_view() || self.preview() {
+            return false;
+        }
+        let Some((id, source)) = &self.live_task_origin else {
+            return false;
+        };
+        let Some(t) = self
+            .tabs
+            .get(self.active)
+            .filter(|t| t.e.entity_id() == *id)
+        else {
+            return false;
+        };
+        let e = t.e.read(cx);
+        !e.is_composing()
+            && e.focus_handle(cx).is_focused(w)
+            && ropes_are_instances(e.text(), source)
+            && if redo {
+                self.redo_task.is_some()
+            } else {
+                self.undo_task.is_some()
+            }
+    }
+    pub(super) fn invalidate_live_source(&self, path: &str) {
+        for view in self.live_views().filter(|v| !v.reading && v.path != path) {
+            let mut current = view.live.0.borrow_mut();
+            let Some(snapshot) = current.as_mut() else {
+                continue;
+            };
+            let media = &mut snapshot.media;
+            if media.checking
+                || media
+                    .notes
+                    .as_ref()
+                    .is_some_and(|notes| notes.sources.contains(path))
+            {
+                // Keep the last painted card until the new snapshot is ready.
+                if media.checking {
+                    Arc::make_mut(&mut media.embeds);
+                }
+                media.checking = false;
+                media.rebuild = true;
+            }
+        }
+    }
+    pub(super) fn refresh_live_task(&self) {
+        for t in self.live_views() {
+            let mut snapshot = t.live.0.borrow_mut();
+            let Some(s) = snapshot.as_mut() else { continue };
+            s.media.notes = None;
+            if s.media.checking {
+                // Retire any in-flight result that predates the write.
+                Arc::make_mut(&mut s.media.embeds);
+                s.media.checking = false;
+            }
+        }
+    }
+    pub(super) fn poll_live_notes(&self, refresh: bool, cx: &mut Context<Self>) {
+        if !self.workspace.live || self.graph.is_some() {
+            return;
+        }
+        for view in self.live_views().filter(|v| !v.reading) {
+            self.poll_surface(view, refresh, cx);
+        }
+    }
+    fn poll_surface(&self, t: Surface<'_>, refresh: bool, cx: &mut Context<Self>) {
+        let mut current = t.live.0.borrow_mut();
+        let Some(snapshot) = current.as_mut() else {
+            return;
+        };
+        let media = &mut snapshot.media;
+        if media.checking
+            || media.embeds.is_empty()
+            || (!media.rebuild
+                && media
+                    .notes
+                    .as_ref()
+                    .is_some_and(|n| !refresh || n.sources.is_empty()))
+        {
+            return;
+        }
+        media.checking = true;
+        media.rebuild = false;
+        let buffers = self.reading_buffers(t.path, cx);
+        let old = media.notes.clone();
+        let embeds = media.embeds.clone();
+        let source = snapshot.source.clone();
+        let from = t.path.to_owned();
+        let v = self.v.clone();
+        let index = Rc::downgrade(&t.live.0);
+        cx.spawn(async move |this, cx| {
+            let vault = v.clone();
+            let path = from.clone();
+            let input = embeds.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if old
+                        .as_ref()
+                        .is_some_and(|n| !n.sources.changed_with_buffers(&vault, &buffers))
+                    {
+                        return None;
+                    }
+                    Some(Arc::new(vault.live_notes_with_buffers(
+                        &path,
+                        source.to_string(),
+                        &input,
+                        &buffers,
+                    )))
+                })
+                .await;
+            let _ = this.update(cx, |desk, cx| {
+                let Some(index) = index.upgrade() else { return };
+                let mut current = index.borrow_mut();
+                let Some(s) = current
+                    .as_mut()
+                    .filter(|s| Arc::ptr_eq(&s.media.embeds, &embeds))
+                else {
+                    return;
+                };
+                s.media.checking = false;
+                if let Some(notes) = result
+                    && Arc::ptr_eq(&v, &desk.v)
+                    && desk
+                        .live_views()
+                        .any(|t| t.path == from && Rc::ptr_eq(&index, &t.live.0))
+                {
+                    s.media.notes = Some(notes);
+                }
+                cx.notify();
+            });
+        })
+        .detach()
+    }
+    pub(super) fn sync_live_media(&self, cx: &mut Context<Self>) {
+        self.poll_live_notes(false, cx);
+        for t in self.live_views() {
+            let mut blocks = vec![];
+            let mut inline = vec![];
+            let mut tiles = vec![];
+            let mut cards = vec![];
+            let mut bases = vec![];
+            if self.workspace.live
+                && !t.reading
+                && let Some(s) = t.live.0.borrow().as_ref()
+            {
+                if self.workspace.bases
+                    && ropes_are_instances(&s.source, t.e.read(cx).text())
+                    && !t.e.read(cx).is_composing()
+                {
+                    for d in &s.media.bases {
+                        if s.active
+                            .iter()
+                            .any(|a| a.start < d.range.end && d.range.start < a.end)
+                        {
+                            continue;
+                        }
+                        bases.push((d.first, cx.entity().downgrade(), t.target));
+                        blocks.push(live_media::Block {
+                            header: d.header.clone(),
+                            first: d.first,
+                            last: d.last,
+                            edit: d.header.start,
+                        });
+                    }
+                }
+                if let Some(notes) = &s.media.notes {
+                    for (i, c) in notes.cards.iter().enumerate() {
+                        if !s
+                            .active
+                            .iter()
+                            .any(|a| a.start < c.range.end && c.range.start < a.end)
+                        {
+                            cards.push((notes.clone(), i));
+                        }
+                    }
+                }
+                for f in &s.media.figures {
+                    if !s
+                        .active
+                        .iter()
+                        .any(|a| a.start < f.range.end && f.range.start < a.end)
+                        && let Some(mut tile) = self.figures.tile(&f.figure, f.last)
+                    {
+                        if f.figure.kind == vault::FigureKind::Inline
+                            && tile.width <= 240.
+                            && tile.height <= 40.
+                            && s.tables
+                                .binary_search_by_key(&f.first, |row| row.row)
+                                .ok()
+                                .is_none_or(|i| s.tables[i].contains_span(&f.range))
+                            && s.parts
+                                .get(s.parts.partition_point(|(r, _)| r.end <= f.range.start))
+                                .is_none_or(|(r, _)| r.start >= f.range.end)
+                        {
+                            inline.push(live_media::InlineImage::fit_inline(f.range.clone(), tile));
+                        } else {
+                            if let Some(header) = &f.header
+                                && s.parts
+                                    .get(s.parts.partition_point(|(r, _)| r.end <= header.start))
+                                    .is_none_or(|(r, _)| r.start >= header.end)
+                            {
+                                tile.line = f.first;
+                                let edit = if f.first == f.last {
+                                    f.range.start + 2
+                                } else {
+                                    header.end + 1
+                                };
+                                blocks.push(live_media::Block {
+                                    header: header.clone(),
+                                    first: f.first,
+                                    last: f.last,
+                                    edit,
+                                });
+                            }
+                            tiles.push(tile)
+                        }
+                    }
+                }
+                for (line, r, p) in &s.media.pictures {
+                    if !s.active.iter().any(|a| a.start < r.end && r.start < a.end)
+                        && let Some(tile) = live_media::Tile::new(*line, p, &self.pictures)
+                    {
+                        if s.media.standalone.contains(&r.start) {
+                            blocks.push(live_media::Block {
+                                header: r.clone(),
+                                first: *line,
+                                last: *line,
+                                edit: r.start,
+                            });
+                        } else if s.can_replace_picture(r) {
+                            if s.tables.binary_search_by_key(line, |row| row.row).is_ok() {
+                                inline.push(live_media::InlineImage::fit_box(
+                                    r.clone(),
+                                    tile,
+                                    160.,
+                                    240.,
+                                ));
+                                continue;
+                            }
+                            if tile.width <= 240. && tile.height <= 240. {
+                                inline.push(live_media::InlineImage::fit_box(
+                                    r.clone(),
+                                    tile,
+                                    240.,
+                                    240.,
+                                ));
+                                continue;
+                            }
+                        }
+                        tiles.push(tile);
+                    }
+                }
+            }
+            blocks.sort_by_key(|b| b.header.start);
+            inline.sort_by_key(|i| i.range.start);
+            let changed = t.live.1.replace_blocks(blocks) | t.live.1.replace_inline(inline);
+            t.live.1.bases.replace(bases);
+            if changed {
+                let blocks = t.live.1.blocks.borrow();
+                let ranges = blocks
+                    .iter()
+                    .filter(|b| b.first < b.last)
+                    .map(|b| gpui_component::input::FoldRange::new(b.first, b.last + 1))
+                    .collect();
+                let widths = t
+                    .live
+                    .1
+                    .inline
+                    .borrow()
+                    .iter()
+                    .map(|i| (i.range.clone(), i.advance))
+                    .chain(blocks.iter().map(|b| (b.header.clone(), px(4.))))
+                    .collect();
+                t.e.update(cx, |e, cx| {
+                    if let Some(s) = t.live.0.borrow().as_ref() {
+                        e.set_projected_elements(s.elements(&t.live.1), cx);
+                    }
+                    e.refresh_spacers(cx);
+                    e.set_preview_blocks(ranges, cx);
+                    e.set_projected_widths(widths, cx);
+                });
+            }
+            let footer = if t.reading {
+                None
+            } else {
+                self.document_owner(t.path).map(|id| {
+                    let map = t.e.read(cx).display_map();
+                    let last = map.buffer_line_count().saturating_sub(1);
+                    let row = map.display_row_to_buffer_line(map.buffer_line_to_display_row(last));
+                    (row, cx.entity().downgrade(), id)
+                })
+            };
+            let key = |(row, _, owner): &(usize, WeakEntity<Desk>, EntityId)| (*row, *owner);
+            let footer_changed =
+                t.live.1.footer.borrow().as_ref().map(key) != footer.as_ref().map(key);
+            t.live.1.footer.replace(footer);
+            tiles.sort_by_key(|t| t.line);
+            if footer_changed
+                | t.live.1.replace(tiles)
+                | t.live.1.cards.replace(
+                    cards,
+                    self.appearance.light,
+                    &self.figures,
+                    &self.pictures,
+                )
+            {
+                t.e.update(cx, |e, cx| e.refresh_spacers(cx));
+            }
+        }
+    }
+}
+type Spans = Vec<(Range<usize>, LiveStyle)>;
+
+fn decorate(
+    spans: &Spans,
+    window: &Range<usize>,
+    active: &[Range<usize>],
+    light: bool,
+) -> Vec<TextDecoration> {
+    spans
+        .iter()
+        .filter_map(|(r, kind)| {
+            if r.end <= window.start || r.start >= window.end {
+                return None;
+            }
+            if !matches!(
+                kind,
+                LiveStyle::Task(_) | LiveStyle::Link(_) | LiveStyle::Tag(_)
+            ) && active.iter().any(|a| a.start < r.end && r.start < a.end)
+            {
+                return None;
+            }
+            let mut style = HighlightStyle::default();
+            match kind {
+                LiveStyle::Tag(_) => {
+                    let color = rgb(if light { 0x6034a0 } else { 0xc4a7ff });
+                    style.color = Some(color.into());
+                    style.background_color = Some(Rgba { a: 0.14, ..color }.into());
+                }
+                LiveStyle::Link(_) => {
+                    style.color = Some(rgb(if light { 0x6034a0 } else { 0xc4a7ff }).into());
+                    style.underline = Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: None,
+                        wavy: false,
+                    });
+                }
+                LiveStyle::Task(done) => {
+                    style.font_weight = Some(FontWeight::BOLD);
+                    style.background_color = Some(
+                        rgb(match (light, done) {
+                            (true, true) => 0xcceedd,
+                            (true, false) => 0xeae5fa,
+                            (false, true) => 0x225341,
+                            (false, false) => 0x473b60,
+                        })
+                        .into(),
+                    );
+                }
+                LiveStyle::Callout { kind, glyph } => {
+                    let color = reading::callout_color(kind, light);
+                    style.color = Some(color.into());
+                    style.font_weight = Some(FontWeight::SEMIBOLD);
+                    if *glyph != Some('│') {
+                        style.background_color = Some(Rgba { a: 0.10, ..color }.into());
+                    }
+                }
+                LiveStyle::TableRule(_) => {
+                    style.color = Some(rgb(if light { 0x75688a } else { 0x9888ae }).into())
+                }
+                LiveStyle::Marker => style.fade_out = Some(1.0),
+                LiveStyle::Heading => {
+                    style.font_weight = Some(FontWeight::BOLD);
+                    style.color = Some(rgb(if light { 0x6541ad } else { 0xb59af5 }).into());
+                }
+                LiveStyle::Inline(f) => match f {
+                    Format::Strong => style.font_weight = Some(FontWeight::BOLD),
+                    Format::Emphasis => style.font_style = Some(FontStyle::Italic),
+                    Format::Strike => {
+                        style.strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: None,
+                        })
+                    }
+                    Format::Highlight => {
+                        style.background_color =
+                            Some(rgb(if light { 0xffec94 } else { 0x65521b }).into())
+                    }
+                    Format::Code => {
+                        style.background_color =
+                            Some(rgb(if light { 0xeae5fa } else { 0x413755 }).into())
+                    }
+                },
+            }
+            Some(TextDecoration::new(
+                r.start.max(window.start)..r.end.min(window.end),
+                style,
+            ))
+        })
+        .collect()
+}
+
+// Restrict font and projection metrics to nearby complete buffer lines.
+// The Markdown model, targets and folds still cover the entire note.
+fn live_window(text: &Rope, visible: Option<Range<usize>>, old: &Range<usize>) -> Range<usize> {
+    if text.len() < 512 * 1024 {
+        return 0..text.len();
+    }
+    let rows = text.byte_to_line_idx(text.len(), LineType::LF) + 1;
+    let visible = visible.unwrap_or(0..1);
+    let start = visible.start.min(rows - 1);
+    let end = visible.end.clamp(start + 1, rows);
+    let byte = |row| text.line_to_byte_idx(row, LineType::LF);
+    if !old.is_empty() && old.start <= byte(start) && byte(end) <= old.end {
+        return old.clone();
+    }
+    byte(start.saturating_sub(64))..byte((end + 64).min(rows))
+}
+
+fn lines(text: &Rope, r: Range<usize>) -> Range<usize> {
+    let start = text.line_to_byte_idx(text.byte_to_line_idx(r.start, LineType::LF), LineType::LF);
+    let end = text.line_to_byte_idx(text.byte_to_line_idx(r.end, LineType::LF) + 1, LineType::LF);
+    start..end
+}
+
+// Full-buffer work can outlive a keystroke. Delay launching it until a
+// short pause on larger notes. Replacing the owning Task cancels the timer.
+pub(super) fn analysis_delay(bytes: usize) -> Option<std::time::Duration> {
+    (bytes >= 64 * 1024).then(|| std::time::Duration::from_millis(100))
+}
+pub(super) fn attach(editor: &Entity<EditorState>, cx: &mut Context<Desk>) -> Index {
+    let index = Index(Rc::new(RefCell::new(None)), Rc::default(), Rc::default());
+    let projection = index.0.clone();
+    let media = index.1.clone();
+    let layer = editor.update(cx, |state, cx| {
+        state.set_spacer_provider(Some(index.1.clone()), cx);
+        let refresh = cx.weak_entity();
+        let scheduled = Rc::new(std::cell::Cell::new(false));
+        state.set_row_projection(
+            move |text, start, line, w| {
+                #[cfg(all(test, windows))]
+                smoke::input_bench::shaped(start, &line.text);
+                #[cfg(all(test, windows))]
+                smoke::hit_latency::stage(5);
+                let p = projection.borrow();
+                if let Some(p) = p.as_ref()
+                    && ropes_are_instances(text, &p.source)
+                {
+                    if !p.active.is_empty()
+                        && start < text.len()
+                        && !p.window.contains(&start)
+                        && !scheduled.replace(true)
+                    {
+                        let editor = refresh.clone();
+                        let flag = scheduled.clone();
+                        w.on_next_frame(move |_, cx| {
+                            flag.set(false);
+                            let _ = editor.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                    // Reveal the active Markdown syntax without moving its columns.
+                    if !p.active.iter().any(|r| r.start <= start && start < r.end) {
+                        let blocks = media.blocks.borrow();
+                        if let Ok(i) = blocks.binary_search_by_key(&start, |b| b.header.start) {
+                            projection::project(
+                                &[(blocks[i].header.clone(), Some(' '))],
+                                &[],
+                                None,
+                                start,
+                                line,
+                                w,
+                            );
+                        } else {
+                            projection::project(
+                                &p.parts,
+                                &media.inline.borrow(),
+                                p.properties_label.as_deref(),
+                                start,
+                                line,
+                                w,
+                            );
+                        }
+                    }
+                    if let Some(width) = media.width() {
+                        live_table::align(&p.tables, start, line, width);
+                    }
+                }
+            },
+            cx,
+        );
+        state.create_decorations_collection(vec![], cx)
+    });
+    let mut snapshot: Option<Rope> = None;
+    let mut projected = false;
+    let mut had_bases = false;
+    let choices = index.2.clone();
+
+    let cache = index.0.clone();
+    let inline_media = index.1.clone();
+    let mut last = None;
+    let mut job = None;
+    cx.observe(editor, move |desk, e, cx| {
+        let state = e.read(cx);
+        for pane in desk
+            .split
+            .iter_mut()
+            .chain(desk.grid.branches.iter_mut().map(|(_, p)| p))
+        {
+            pane.track_hidden(e.entity_id(), &desk.tabs, state.text());
+        }
+        if desk.live_task_origin.as_ref().is_some_and(|(id, src)| {
+            *id == e.entity_id() && !ropes_are_instances(state.text(), src)
+        }) {
+            desk.live_task_origin = None;
+            desk.undo_task = None;
+            desk.redo_task = None;
+        }
+        let live = desk.workspace.live;
+        if inline_media.property_rows.get() != 0
+            && (!live
+                || !desk.workspace.properties
+                || state.is_composing()
+                || !state.display_map().is_folded_at(0))
+        {
+            inline_media.property_rows.set(0);
+            e.update(cx, |editor, cx| editor.refresh_spacers(cx));
+            cx.notify();
+            return;
+        }
+        if (!live && !desk.workspace.page_preview) || state.is_composing() {
+            if snapshot.take().is_some() {
+                drop(job.take());
+                if let Some(old) = cache.borrow_mut().take() {
+                    e.update(cx, |state, cx| old.remove(state, cx));
+                }
+                last = None;
+                layer.set(vec![], cx);
+                e.update(cx, |state, cx| {
+                    state.set_projected_elements(vec![], cx);
+                    inline_media.inline.borrow_mut().clear();
+                    inline_media.reset_blocks();
+                    state.set_preview_blocks(vec![], cx);
+                    state.set_projected_widths(vec![], cx)
+                });
+            }
+            return;
+        }
+        let text = state.text();
+        if projected != live
+            || snapshot
+                .as_ref()
+                .is_none_or(|old| !ropes_are_instances(old, text))
+        {
+            let source = text.clone();
+            projected = live;
+            snapshot = Some(source.clone());
+            last = None;
+            if let Some(old) = cache.borrow_mut().take()
+                && (!live || ropes_are_instances(&old.source, &source))
+            {
+                e.update(cx, |state, cx| old.remove(state, cx));
+            }
+            layer.set(vec![], cx);
+            e.update(cx, |state, cx| {
+                state.set_projected_elements(vec![], cx);
+                inline_media.inline.borrow_mut().clear();
+                inline_media.reset_blocks();
+                state.set_preview_blocks(vec![], cx);
+                state.set_projected_widths(vec![], cx)
+            });
+            let saved = choices.clone();
+            let result = cache.clone();
+            let weak = e.downgrade();
+            job = Some(cx.spawn(async move |_, cx| {
+                if let Some(delay) = analysis_delay(source.len()) {
+                    cx.background_executor().timer(delay).await;
+                }
+                let input = source.clone();
+                let (spans, parts, media, folds, tables, properties_label) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let src = input.to_string();
+                        let (mut spans, mut ranges) = vault::live_model(&src);
+                        let tables = if live {
+                            vault::table_spans(&src, &mut spans)
+                        } else {
+                            vec![]
+                        };
+                        let mut parts = if live {
+                            vault::live_projection(&src, &spans)
+                        } else {
+                            spans.retain(|(_, style)| matches!(style, LiveStyle::Link(_)));
+                            vec![]
+                        };
+                        let media = if live {
+                            live_media::Sources::parse(&src, &spans)
+                        } else {
+                            Default::default()
+                        };
+                        let properties_label =
+                            if live && let Some((at, count)) = vault::live_properties(&src) {
+                                ranges.insert(
+                                    0,
+                                    vault::LiveFold {
+                                        row: 0,
+                                        end: src[..at].lines().count(),
+                                        marker: 0,
+                                        closed: true,
+                                    },
+                                );
+                                parts.insert(0, (0..3, Some('⚙')));
+                                Some(format!("  Свойства · {count}"))
+                            } else {
+                                None
+                            };
+                        let folds = folds::split_markers(&src, ranges, &mut parts);
+                        (spans, parts, media, folds, tables, properties_label)
+                    })
+                    .await;
+                let _ = weak.update(cx, |s, cx| {
+                    if ropes_are_instances(s.text(), &source) {
+                        let mut parsed = Snapshot {
+                            window: 0..0,
+                            tables,
+                            dimensions: None,
+                            folds,
+                            properties_label,
+                            fold_press: None,
+                            source,
+                            media,
+                            spans,
+                            parts,
+                            active: vec![],
+                            press: None,
+                        };
+                        if live {
+                            parsed.install(s, &mut saved.borrow_mut(), cx);
+                        }
+                        *result.borrow_mut() = Some(parsed);
+                        cx.notify();
+                    }
+                });
+            }));
+            return;
+        }
+        if !live {
+            return;
+        }
+        let mut cache = cache.borrow_mut();
+        let Some(current) = cache.as_mut() else {
+            return;
+        };
+        if inline_media.property_rows.get() != 0 {
+            if current.properties_label.is_none() {
+                inline_media.property_rows.set(0);
+                drop(cache);
+                e.update(cx, |editor, cx| editor.refresh_spacers(cx));
+                cx.notify();
+                return;
+            }
+            current.parts[0].1 = Some('▾');
+        }
+        if current.missing_ranges(state) {
+            e.update(cx, |editor, cx| {
+                current.install(editor, &mut choices.borrow_mut(), cx)
+            });
+            return;
+        }
+        // Editing the opening delimiter must expose all property lines as well.
+        if current.properties_label.is_some()
+            && state.display_map().is_folded_at(0)
+            && state.selections().iter().any(|(r, _)| r.start < 4)
+        {
+            drop(cache);
+            e.update(cx, |editor, cx| {
+                editor.set_folded(0, false, cx);
+            });
+            return;
+        }
+        // Ctrl+End and programmatic selections can land inside a collapsed
+        // final callout. Reveal both ends before laying out the caret.
+        if !current.folds.is_empty() && !state.display_map().folded_ranges().is_empty() {
+            let hidden: Vec<_> = state
+                .selections()
+                .into_iter()
+                .flat_map(|(r, _)| [r.start, r.end])
+                .map(|b| text.byte_to_line_idx(b, LineType::LF))
+                .filter(|&row| {
+                    state.display_map().is_buffer_line_hidden(row)
+                        && state
+                            .display_map()
+                            .folded_ranges()
+                            .iter()
+                            .any(|r| r.start_line < row && row < r.end_line)
+                })
+                .collect();
+            if !hidden.is_empty() {
+                drop(cache);
+                e.update(cx, |editor, cx| {
+                    for row in hidden {
+                        editor.unfold_at(gpui_component::input::Position::new(row as u32, 0), cx);
+                    }
+                });
+                return;
+            }
+        }
+        let active: Vec<_> = state
+            .selections()
+            .into_iter()
+            .map(|(r, _)| lines(text, r))
+            .collect();
+        let sel = state.selected_range();
+        let endpoints =
+            (!sel.is_empty() && !current.tables.is_empty() && active.len() == 1).then_some(sel);
+        let window = live_window(text, state.visible_row_range(), &current.window);
+        let key = (active, desk.appearance.light, endpoints, window);
+        if current.sync_arrows(state, &mut choices.borrow_mut()) || last.as_ref() != Some(&key) {
+            // Removing the final embed also needs a parent render to drop its
+            // cached rows and cancel any outstanding queries.
+            let has_bases = !current.media.bases.is_empty();
+            if had_bases && !has_bases {
+                cx.notify();
+            }
+            had_bases = has_bases;
+            // The parent owns the render cache and spacer tiles. Repaint it
+            // when the caret enters or leaves a figure, even without edits.
+            if (!current.media.figures.is_empty()
+                || !current.media.embeds.is_empty()
+                || !current.media.bases.is_empty())
+                && current.active != key.0
+            {
+                cx.notify();
+            }
+            current.active.clone_from(&key.0);
+            current.window.clone_from(&key.3);
+            let elements = current.elements(&inline_media);
+            e.update(cx, |state, cx| state.set_projected_elements(elements, cx));
+            let mut styles = decorate(&current.spans, &key.3, &key.0, key.1);
+            let block = key
+                .2
+                .as_ref()
+                .and_then(|sel| vault::selected_cells(&current.tables, sel));
+            let size = block.as_ref().map(|b| (b.height, b.width));
+            if size != current.dimensions {
+                current.dimensions = size;
+                cx.notify();
+            }
+            if let Some(block) = block {
+                let style = HighlightStyle {
+                    background_color: Some(rgb(if key.1 { 0xbdedf0 } else { 0x135353 }).into()),
+                    underline: Some(UnderlineStyle {
+                        thickness: px(2.),
+                        color: Some(rgb(if key.1 { 0x006a70 } else { 0x6af1d9 }).into()),
+                        wavy: false,
+                    }),
+                    ..Default::default()
+                };
+                styles.extend(
+                    block
+                        .ranges
+                        .into_iter()
+                        .filter(|r| !r.is_empty())
+                        .map(|r| TextDecoration::new(r, style)),
+                );
+                styles.sort_by_key(|s| s.range.start);
+            }
+            layer.set(styles, cx);
+            last = Some(key);
+        }
+    })
+    .detach();
+    // GPUI activates observers in a deferred effect. A mirror created while
+    // reading may never receive focus or a further selection change.
+    let weak = editor.downgrade();
+    cx.defer(move |cx| {
+        let _ = weak.update(cx, |_, cx| cx.notify());
+    });
+    index
+}
+
+pub(super) enum Hit {
+    Link(Cmd),
+    Tag(String, bool),
+    Task(usize),
+}
+
+impl Tab {
+    fn surface(&self) -> Surface<'_> {
+        Surface {
+            path: &self.n.path,
+            e: &self.e,
+            live: &self.live,
+            reading: self.reading,
+            target: PaneTarget::Active,
+        }
+    }
+    pub(super) fn live_hit(&self, ev: &ClickEvent, cx: &App) -> Option<Hit> {
+        let ClickEvent::Mouse(click) = ev else {
+            return None;
+        };
+        self.surface()
+            .release_inline(&click.up, Some(click.down.position), cx)
+    }
+    pub(super) fn live_press(&self, ev: &MouseDownEvent, cx: &App) {
+        self.surface().press_inline(ev, cx)
+    }
+    pub(super) fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<vault::PreviewTarget> {
+        self.surface().hover_link(ev, cx)
+    }
+}
+impl Surface<'_> {
+    fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<vault::PreviewTarget> {
+        if !ev.modifiers.control && !ev.modifiers.platform {
+            return None;
+        }
+        let index = self.live.0.borrow();
+        match self.target_at(index.as_ref()?, ev.position, ev.modifiers, cx)? {
+            Hit::Link(Cmd::Link(from, l)) => Some(vault::PreviewTarget::Link(from, l)),
+            _ => None,
+        }
+    }
+}
+
+struct InlinePress {
+    position: Point<Pixels>,
+    modifiers: Modifiers,
+    action: Hit,
+}
+impl Surface<'_> {
+    // Capture before the caret reveals Markdown and moves the rendered token.
+    fn press_inline(&self, ev: &MouseDownEvent, cx: &App) {
+        let mut index = self.live.0.borrow_mut();
+        let Some(current) = index.as_mut() else {
+            return;
+        };
+        current.press = None;
+        if ev.button != MouseButton::Left
+            || ev.click_count != 1
+            || ev.modifiers.alt
+            || ev.modifiers.shift
+        {
+            return;
+        }
+        current.press = self
+            .target_at(current, ev.position, ev.modifiers, cx)
+            .map(|action| InlinePress {
+                action,
+                position: ev.position,
+                modifiers: ev.modifiers,
+            });
+    }
+    fn release_inline(
+        &self,
+        ev: &MouseUpEvent,
+        down: Option<Point<Pixels>>,
+        cx: &App,
+    ) -> Option<Hit> {
+        let mut index = self.live.0.borrow_mut();
+        let current = index.as_mut()?;
+        let InlinePress {
+            position,
+            modifiers,
+            action,
+        } = current.press.take()?;
+        let e = self.e.read(cx);
+        if ev.button != MouseButton::Left
+            || down.is_some_and(|p| p != position)
+            || ev.modifiers != modifiers
+            || (position.x - ev.position.x).abs() > px(3.)
+            || (position.y - ev.position.y).abs() > px(3.)
+            || e.is_composing()
+            || !ropes_are_instances(e.text(), &current.source)
+        {
+            return None;
+        }
+        Some(action)
+    }
+    fn target_at(
+        &self,
+        current: &Snapshot,
+        position: Point<Pixels>,
+        m: Modifiers,
+        cx: &App,
+    ) -> Option<Hit> {
+        use gpui_component::input::InputHitArea;
+        let e = self.e.read(cx);
+        let Snapshot { source, spans, .. } = current;
+        if e.is_composing() || !ropes_are_instances(e.text(), source) {
+            return None;
+        }
+        let hit = e.hit_test(position)?;
+        let InputHitArea::Text { offset, .. } = hit.area else {
+            return None;
+        };
+        if hit.spacer {
+            return None;
+        }
+        let follow = m.control || m.platform;
+        let i = spans.partition_point(|(r, _)| r.start <= offset);
+        for (r, style) in spans[..i].iter().rev() {
+            if r.start < source.line_to_byte_idx(hit.row?, LineType::LF) {
+                break;
+            }
+            if r.end < offset {
+                continue;
+            }
+            let action = match style {
+                LiveStyle::Tag(name) => Hit::Tag(name.clone(), follow),
+                LiveStyle::Task(_) if !follow => Hit::Task(r.start + 1),
+                LiveStyle::Link(target) if follow => {
+                    Hit::Link(Cmd::Link(self.path.to_owned(), target.clone()))
+                }
+                _ => continue,
+            };
+            // The input clamps clicks in trailing whitespace to the end of the line.
+            // At either boundary require the pointer to lie on the token itself.
+            if (offset == r.end || offset == r.start)
+                && !e.range_to_bounds(r).is_some_and(|b| b.contains(&position))
+            {
+                continue;
+            }
+            return Some(action);
+        }
+        None
+    }
+}
+impl Desk {
+    pub(super) fn hover_under_pointer(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let hit = self
+            .live_views()
+            .filter(|v| !v.reading)
+            .find_map(|v| Some((v.hover_link(ev, cx)?, v.e.clone())));
+        if let Some((target, editor)) = hit {
+            self.editor_preview(target, ev, editor, None, cx)
+        }
+    }
+    pub(super) fn hover_editor(
+        &mut self,
+        id: EntityId,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.page_preview {
+            return;
+        }
+        let hit = self
+            .live_views()
+            .find(|v| !v.reading && v.e.entity_id() == id)
+            .and_then(|v| Some((v.hover_link(ev, cx)?, v.e.clone())));
+        if let Some((target, editor)) = hit {
+            self.editor_preview(target, ev, editor, None, cx)
+        }
+    }
+    pub(super) fn has_live_editor(&self, id: EntityId) -> bool {
+        self.live_views()
+            .any(|v| !v.reading && v.e.entity_id() == id)
+    }
+    pub(super) fn press_mirror(&self, id: EntityId, ev: &MouseDownEvent, cx: &App) {
+        if let Some(view) = self
+            .live_views()
+            .find(|v| !v.reading && v.target != PaneTarget::Active && v.e.entity_id() == id)
+        {
+            view.press_inline(ev, cx)
+        }
+    }
+    pub(super) fn release_mirror(
+        &mut self,
+        id: EntityId,
+        ev: &MouseUpEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self
+            .live_views()
+            .find(|v| !v.reading && v.target != PaneTarget::Active && v.e.entity_id() == id)
+        else {
+            return;
+        };
+        let target = view.target;
+        let Some(hit) = view.release_inline(ev, None, cx) else {
+            target.focus(self, w, cx);
+            return;
+        };
+        let Some(t) = self.tabs.iter().find(|t| t.n.path == view.path) else {
+            return;
+        };
+        if self.review.is_some()
+            || self.move_progress.is_some()
+            || self.graph.is_some()
+            || t.e.read(cx).is_composing()
+            || t.e.read(cx).text() != view.e.read(cx).text()
+            || (!self.workspace.live && !matches!(hit, Hit::Link(_)))
+        {
+            return;
+        }
+        let editor = t.e.entity_id();
+        let source = t.e.read(cx).text().clone();
+        if !target.focus(self, w, cx)
+            || self.preview()
+            || self.special_view()
+            || !self
+                .tabs
+                .get(self.active)
+                .is_some_and(|t| t.e.entity_id() == editor && t.e.read(cx).text() == &source)
+        {
+            return;
+        }
+        self.apply_inline_hit(editor, hit, w, cx)
+    }
+    pub(super) fn apply_inline_hit(
+        &mut self,
+        id: EntityId,
+        hit: Hit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match hit {
+            Hit::Tag(name, toggle) => self.select_tag(&name, toggle, w, cx),
+            Hit::Link(cmd) => self.action(cmd, w, cx),
+            Hit::Task(mark) => {
+                if let Err(err) = self.toggle_live(id, mark, w, cx) {
+                    self.status = err;
+                    cx.notify()
+                }
+            }
+        }
+    }
+}
+impl Desk {
+    pub(crate) fn sync_live_bases(&mut self, pane: PaneTarget, cx: &App) -> bool {
+        let host = self
+            .live_views()
+            .find(|t| t.target == pane && !t.reading && self.workspace.live && self.workspace.bases)
+            .map(|t| (t.path.to_owned(), t.live.0.clone(), t.e.clone()));
+        let epoch = self.window_epoch.clone();
+        let Some(slots) = self.reader_bases_mut(pane) else {
+            return false;
+        };
+        if let Some((owner, index, editor)) = host {
+            if let Some(s) = index
+                .borrow()
+                .as_ref()
+                .filter(|s| ropes_are_instances(&s.source, editor.read(cx).text()))
+            {
+                if !s.media.bases.is_empty() {
+                    slots.sync_live(&owner, &epoch, &s.media.bases);
+                    return true;
+                }
+            } else if slots.belongs_to(&owner, &epoch) {
+                // Parsing or IME in progress. Never render obsolete coordinates,
+                // but keep the last views until the new definitions are known.
+                return false;
+            }
+        }
+        *slots = Default::default();
+        false
+    }
+    pub(crate) fn focus_base_host(
+        &mut self,
+        pane: PaneTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if pane == PaneTarget::Active || pane.pane(self).is_some_and(|p| p.state.reading) {
+            return self.focus_reader(pane, w, cx);
+        }
+        let Some(path) = self
+            .live_views()
+            .find(|t| t.target == pane)
+            .map(|t| t.path.to_owned())
+        else {
+            return false;
+        };
+        pane.focus(self, w, cx) && self.tabs.get(self.active).is_some_and(|t| t.n.path == path)
+    }
+    pub(super) fn live_panel(
+        &self,
+        pane: PaneTarget,
+        row: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let t = self.live_views().find(|t| t.target == pane && !t.reading)?;
+        let snap = t.live.0.borrow();
+        let s = snap.as_ref()?;
+        let editor = t.e.clone();
+        if !ropes_are_instances(&s.source, editor.read(cx).text()) || editor.read(cx).is_composing()
+        {
+            return None;
+        }
+        let at = s.media.bases.iter().find(|d| d.first == row)?.header.start;
+        let source = s.source.clone();
+        let tint = self.selected();
+        let edit = div()
+            .id("edit-base-source")
+            .cursor_pointer()
+            .px_2()
+            .rounded_sm()
+            .hover(move |d| d.bg(tint))
+            .child("‹/›  Markdown")
+            .on_click(cx.listener(move |desk, _, w, cx| {
+                cx.stop_propagation();
+                if editor.read(cx).is_composing()
+                    || !ropes_are_instances(&source, editor.read(cx).text())
+                    || !desk.focus_base_host(pane, w, cx)
+                {
+                    return;
+                }
+                if let Some(tab) = desk.tabs.get(desk.active)
+                    && tab.e.read(cx).text() == &source
+                {
+                    tab.e.update(cx, |e, cx| {
+                        e.focus(w, cx);
+                        e.set_selected_range(at..at, cx)
+                    });
+                    cx.notify()
+                }
+            }));
+        #[cfg(all(test, windows))]
+        let edit = smoke::toolbar_point(edit, 189400 + row);
+        Some(
+            div()
+                .id(("live-base-panel", row))
+                .occlude()
+                .w_full()
+                .h(px(372.))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().flex().justify_end().h(px(30.)).child(edit))
+                .child(self.inline_base(pane, row, cx))
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Rope, decorate, lines};
+    #[test]
+    fn large_note_window_moves_by_complete_lines() {
+        let line = "## Тест🧭\n";
+        let src = line.repeat(40000);
+        let text = Rope::from_str(&src);
+        let first = super::live_window(&text, None, &(0..0));
+        assert_eq!(first, 0..65 * line.len());
+        assert_eq!(super::live_window(&text, Some(3..30), &first), first);
+        let last = super::live_window(&text, Some(39980..40001), &first);
+        assert_eq!(last, 39916 * line.len()..src.len());
+        let src = "**я**\n**т**";
+        let spans = vault::live_spans(src);
+        let bounds = 7..src.len();
+        let out = decorate(&spans, &bounds, &[], false);
+        assert_eq!(out.len(), 3);
+        assert_eq!(&src[out[1].range.clone()], "т");
+    }
+    #[test]
+    fn active_callout_line_reveals_its_source_only() {
+        let src = "Ж\n> [!tip] Заголовок\n> Текст";
+        let text = Rope::from_str(src);
+        let spans = vault::live_spans(src);
+        let active = lines(&text, 5..5);
+        for light in [true, false] {
+            let shown = decorate(&spans, &(0..src.len()), &[0..0, active.clone()], light);
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].range.start, src.rfind('>').unwrap());
+            let all = decorate(&spans, &(0..src.len()), &[], light);
+            assert_eq!(all.len(), 3);
+            assert_eq!(all[0].style.color, shown[0].style.color);
+            assert!(all[1].style.background_color.is_some());
+        }
+    }
+    #[test]
+    fn reveal_selected_lines_only() {
+        let src = "**A**\n==в==\n`z`";
+        let text = Rope::from_str(src);
+        let s = vault::live_spans(src);
+        let d = decorate(&s, &(0..src.len()), &[lines(&text, 6..src.len())], false);
+        assert_eq!(d.len(), 3);
+        assert_eq!(&src[d[1].range.clone()], "A");
+        assert_eq!(d[0].style.fade_out, Some(1.));
+        assert_eq!(
+            decorate(&s, &(0..src.len()), &[lines(&text, 0..0)], true).len(),
+            6
+        );
+    }
+}

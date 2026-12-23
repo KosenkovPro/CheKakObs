@@ -1,0 +1,400 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Icon {
+    Search,
+    New,
+    Graph,
+    Bookmark,
+    Terminal,
+    Layout,
+    Calendar,
+    Template,
+    Tag,
+    Dice,
+    Clock,
+    Mic,
+    Upload,
+    Sync,
+    Settings,
+    FolderPlus,
+    Folder,
+    Read,
+    Add,
+    File,
+    Canvas,
+    Table,
+    Close,
+    Left,
+    Right,
+    Back,
+    Forward,
+    More,
+    Detach,
+    Incoming,
+    Outgoing,
+    Outline,
+    Mention,
+    Footnote,
+}
+
+impl Desk {
+    pub(super) fn glyph(&self, icon: Icon, size: f32) -> impl IntoElement {
+        let color = rgb(if self.appearance.light {
+            0x56545f
+        } else {
+            0xbcbac5
+        });
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, w, _| {
+                let mut path = PathBuilder::stroke(px(size / 12.));
+                let pos =
+                    |x: f32, y: f32| bounds.origin + point(px(x * size / 24.), px(y * size / 24.));
+                let mut stroke = |points: &[(i8, i8)]| {
+                    for (i, &(x, y)) in points.iter().enumerate() {
+                        let p = pos(x.into(), y.into());
+                        if i == 0 {
+                            path.move_to(p)
+                        } else {
+                            path.line_to(p)
+                        }
+                    }
+                };
+                use Icon::*;
+                let rays: &[&[(i8, i8)]] = match icon {
+                    Search => &[&[(15, 15), (21, 21)]],
+                    New => &[
+                        &[(12, 4), (4, 4), (4, 20), (20, 20), (20, 12)],
+                        &[(10, 14), (11, 10), (19, 2), (22, 5), (14, 13), (10, 14)],
+                    ],
+                    Graph => &[
+                        &[(6, 8), (10, 16)],
+                        &[(8, 6), (16, 8)],
+                        &[(18, 11), (14, 16)],
+                    ],
+                    Bookmark => &[&[
+                        (5, 21),
+                        (5, 4),
+                        (6, 3),
+                        (18, 3),
+                        (19, 4),
+                        (19, 21),
+                        (12, 16),
+                        (5, 21),
+                        (5, 19),
+                    ]],
+                    Terminal => &[&[(4, 5), (11, 12), (4, 19)], &[(12, 19), (21, 19)]],
+                    Layout => &[
+                        &[(3, 4), (21, 4), (21, 20), (3, 20), (3, 3)],
+                        &[(10, 4), (10, 20)],
+                        &[(10, 12), (21, 12)],
+                    ],
+                    Calendar => &[
+                        &[(3, 5), (21, 5), (21, 21), (3, 21), (3, 4)],
+                        &[(3, 10), (21, 10)],
+                        &[(8, 2), (8, 8)],
+                        &[(16, 2), (16, 8)],
+                        &[(7, 15), (11, 15)],
+                    ],
+                    Template => &[
+                        &[(6, 7), (6, 3), (20, 3), (20, 16), (17, 16)],
+                        &[(3, 8), (16, 8), (16, 21), (3, 21), (3, 7)],
+                        &[(6, 12), (13, 12)],
+                        &[(6, 16), (11, 16)],
+                    ],
+                    Tag => &[&[(3, 3), (12, 3), (22, 13), (13, 22), (3, 12), (3, 2)]],
+                    Dice => &[&[
+                        (4, 3),
+                        (20, 3),
+                        (21, 4),
+                        (21, 20),
+                        (20, 21),
+                        (4, 21),
+                        (3, 20),
+                        (3, 4),
+                        (4, 3),
+                    ]],
+                    Clock => &[&[(12, 6), (12, 12), (16, 15)]],
+                    Mic => &[
+                        &[
+                            (9, 5),
+                            (10, 3),
+                            (14, 3),
+                            (15, 5),
+                            (15, 12),
+                            (14, 14),
+                            (10, 14),
+                            (9, 12),
+                            (9, 5),
+                        ],
+                        &[
+                            (5, 10),
+                            (5, 13),
+                            (7, 16),
+                            (10, 18),
+                            (14, 18),
+                            (17, 16),
+                            (19, 13),
+                            (19, 10),
+                        ],
+                        &[(12, 18), (12, 22)],
+                        &[(8, 22), (16, 22)],
+                    ],
+                    Upload => &[
+                        &[(6, 9), (12, 3), (18, 9)],
+                        &[(12, 3), (12, 16)],
+                        &[(3, 14), (3, 20), (21, 20), (21, 14)],
+                    ],
+                    Sync => &[&[(3, 8), (19, 8), (14, 3)], &[(21, 16), (5, 16), (10, 21)]],
+                    Settings => &[
+                        &[(3, 6), (8, 6)],
+                        &[(13, 6), (21, 6)],
+                        &[(3, 12), (14, 12)],
+                        &[(19, 12), (21, 12)],
+                        &[(3, 18), (5, 18)],
+                        &[(10, 18), (21, 18)],
+                    ],
+                    Folder => &[&[(3, 6), (9, 6), (11, 8), (21, 8), (21, 19), (3, 19), (3, 6)]],
+                    Read => &[&[
+                        (12, 6),
+                        (8, 4),
+                        (2, 4),
+                        (2, 18),
+                        (8, 18),
+                        (12, 20),
+                        (16, 18),
+                        (22, 18),
+                        (22, 4),
+                        (16, 4),
+                        (12, 6),
+                        (12, 20),
+                    ]],
+                    Add => &[&[(5, 12), (19, 12)], &[(12, 5), (12, 19)]],
+                    FolderPlus => &[
+                        &[
+                            (2, 20),
+                            (2, 4),
+                            (10, 4),
+                            (13, 7),
+                            (22, 7),
+                            (22, 20),
+                            (2, 20),
+                            (2, 18),
+                        ],
+                        &[(8, 13), (16, 13)],
+                        &[(12, 9), (12, 17)],
+                    ],
+                    File => &[
+                        &[(5, 2), (14, 2), (20, 8), (20, 22), (5, 22), (5, 1)],
+                        &[(14, 2), (14, 8), (20, 8)],
+                    ],
+                    Canvas => &[
+                        &[(2, 4), (10, 4), (10, 12), (2, 12), (2, 3)],
+                        &[(14, 12), (22, 12), (22, 20), (14, 20), (14, 11)],
+                        &[(6, 12), (6, 16), (14, 16)],
+                    ],
+                    Table => &[
+                        &[(2, 4), (22, 4), (22, 20), (2, 20), (2, 3)],
+                        &[(2, 10), (22, 10)],
+                        &[(9, 10), (9, 20)],
+                        &[(2, 15), (22, 15)],
+                    ],
+                    Close => &[&[(5, 5), (19, 19)], &[(5, 19), (19, 5)]],
+                    Left | Right => &[
+                        &[(2, 4), (22, 4), (22, 20), (2, 20), (2, 3)],
+                        if matches!(icon, Left) {
+                            &[(9, 4), (9, 20)]
+                        } else {
+                            &[(15, 4), (15, 20)]
+                        },
+                    ],
+                    Back => &[&[(11, 5), (4, 12), (11, 19)], &[(4, 12), (21, 12)]],
+                    Forward => &[&[(13, 5), (20, 12), (13, 19)], &[(20, 12), (3, 12)]],
+                    Incoming => &[&[(20, 5), (5, 20), (5, 10)], &[(5, 20), (15, 20)]],
+                    Outgoing => &[&[(5, 20), (20, 5), (10, 5)], &[(20, 5), (20, 15)]],
+                    Outline => &[
+                        &[(3, 5), (5, 5)],
+                        &[(3, 12), (5, 12)],
+                        &[(3, 19), (5, 19)],
+                        &[(9, 5), (21, 5)],
+                        &[(9, 12), (21, 12)],
+                        &[(9, 19), (18, 19)],
+                    ],
+                    Mention => &[&[
+                        (16, 8),
+                        (16, 14),
+                        (18, 16),
+                        (21, 14),
+                        (21, 9),
+                        (18, 5),
+                        (13, 3),
+                        (8, 4),
+                        (4, 8),
+                        (3, 13),
+                        (6, 19),
+                        (12, 21),
+                        (16, 20),
+                    ]],
+                    Footnote => &[
+                        &[(6, 4), (3, 4), (3, 20), (6, 20)],
+                        &[(18, 4), (21, 4), (21, 20), (18, 20)],
+                        &[(9, 10), (12, 7), (12, 17)],
+                        &[(9, 17), (15, 17)],
+                    ],
+                    Detach => &[
+                        &[(11, 4), (3, 4), (3, 21), (20, 21), (20, 13)],
+                        &[(10, 14), (21, 3)],
+                        &[(13, 3), (21, 3), (21, 11)],
+                    ],
+                    More => &[],
+                };
+                for points in rays {
+                    stroke(points);
+                }
+                let circles: &[(i8, i8, f32)] = match icon {
+                    Search => &[(10, 10, 7.)],
+                    Graph => &[(5, 6, 3.), (19, 8, 3.), (12, 19, 3.)],
+                    Tag => &[(8, 8, 1.3)],
+                    Mention => &[(12, 12, 4.)],
+                    Clock => &[(12, 12, 9.)],
+                    Dice => &[
+                        (7, 7, 0.8),
+                        (17, 7, 0.8),
+                        (12, 12, 0.8),
+                        (7, 17, 0.8),
+                        (17, 17, 0.8),
+                    ],
+                    Settings => &[(10, 6, 2.), (16, 12, 2.), (8, 18, 2.)],
+                    More => &[(4, 12, 1.), (12, 12, 1.), (20, 12, 1.)],
+                    _ => &[],
+                };
+                for &(x, y, r) in circles {
+                    for i in 0..=32 {
+                        let a = i as f32 * std::f32::consts::TAU / 32.;
+                        let p = pos(x as f32 + r * a.cos(), y as f32 + r * a.sin());
+                        if i == 0 {
+                            path.move_to(p)
+                        } else {
+                            path.line_to(p)
+                        }
+                    }
+                }
+                if let Ok(p) = path.build() {
+                    w.paint_path(p, color)
+                }
+            },
+        )
+        .size(px(size))
+        .flex_none()
+    }
+    pub(super) fn tool(
+        &self,
+        id: usize,
+        icon: Icon,
+        action: Cmd,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        self.pane_tool(PaneTarget::Active, id, icon, action, cx)
+    }
+    pub(super) fn pane_tool(
+        &self,
+        target: PaneTarget,
+        id: usize,
+        icon: Icon,
+        action: Cmd,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let hover = self.selected();
+        let label = hotkeys::Command::lookup(&action)
+            .map(|c| c.label(&self.workspace))
+            .or_else(|| matches!(action, Cmd::Menu).then(|| "Меню вкладки".into()));
+        let label = match action {
+            Cmd::Popout
+                if self
+                    .active_file_path()
+                    .is_some_and(|p| self.files_out.contains_key(&p)) =>
+            {
+                Some("Перейти в отдельное окно".into())
+            }
+            Cmd::Popout if self.special_view() => Some("Вынести файл в отдельное окно".into()),
+            Cmd::NewOtherTab => Some("Новая вкладка в соседней группе".into()),
+            Cmd::FilesPane => Some("Файлы".into()),
+            Cmd::SearchPane => Some("Поиск по хранилищу".into()),
+            Cmd::OtherRead => Some(
+                if matches!(icon, Icon::New) {
+                    "Редактировать заметку"
+                } else {
+                    "Режим чтения"
+                }
+                .into(),
+            ),
+            Cmd::Read
+                if self
+                    .tabs
+                    .get(self.active)
+                    .is_some_and(|t| t.popout.is_some()) =>
+            {
+                Some("Вернуть вкладку в окно".into())
+            }
+            Cmd::Read if self.preview() => Some("Редактировать заметку".into()),
+            Cmd::Read => Some("Режим чтения".into()),
+            _ => label,
+        };
+        let button = div().id(id);
+        #[cfg(all(test, windows))]
+        let button = button.when(
+            matches!(id, 6 | 12 | 13 | 187000 | 80062..=80064 | 90997),
+            |d| smoke::toolbar_point(d, id),
+        );
+        #[cfg(all(test, windows))]
+        let button = if matches!(target, PaneTarget::Branch(_)) {
+            smoke::toolbar_point(button, 188300 + id)
+        } else if target == PaneTarget::Secondary {
+            smoke::toolbar_point(button, 188400 + id)
+        } else {
+            button
+        };
+        let history = match action {
+            Cmd::GoBack => Some(true),
+            Cmd::GoForward => Some(false),
+            _ => None,
+        };
+        let button = button
+            .size(px(32.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .child(self.glyph(icon, 18.))
+            .when_some(label, |d, text| {
+                d.tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+                })
+            })
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                if matches!(action, Cmd::OtherRead) && matches!(target, PaneTarget::Branch(_)) {
+                    s.toggle_reader(target, w, cx);
+                    cx.notify();
+                } else if matches!(action, Cmd::OtherRead) || target.focus(s, w, cx) {
+                    s.action(action.clone(), w, cx);
+                }
+            }));
+        if let Some(back) = history
+            && (target != PaneTarget::Active || self.web.active.is_none())
+        {
+            let desk = cx.weak_entity();
+            button
+                .context_menu(move |menu, _, cx| {
+                    navigation::visit_menu(menu, &desk, target, back, cx)
+                })
+                .into_any_element()
+        } else {
+            button.into_any_element()
+        }
+    }
+}

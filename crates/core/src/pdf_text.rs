@@ -1,0 +1,331 @@
+//! Text geometry uses fractions of the rotated crop box, origin at the top left.
+use hayro_interpret::{
+    self as h, TransformExt,
+    font::{Glyph, GlyphRun},
+    hayro_cmap::BfString,
+    kurbo::{BezPath, Point, Rect},
+};
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+
+#[derive(Default, Serialize, Deserialize, Debug)]
+pub struct PdfText {
+    pub text: String,
+    // UTF-8 start offset and normalized glyph bounds
+    pub glyphs: Vec<(usize, [u16; 4])>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfHit {
+    pub page: u32,
+    pub range: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PdfSearch {
+    pub case_sensitive: bool,
+    pub whole_words: bool,
+    pub diacritics: bool,
+}
+
+// A match must map back to original UTF-8 bytes, including combining marks and
+// the exact spelling used by the document. ASCII needs no offset map.
+struct SearchText<'a> {
+    value: std::borrow::Cow<'a, str>,
+    boundaries: Vec<(usize, usize)>,
+}
+impl<'a> SearchText<'a> {
+    fn new(source: &'a str, diacritics: bool) -> Self {
+        use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+        use unicode_segmentation::UnicodeSegmentation;
+        if source.is_ascii() {
+            return Self {
+                value: source.into(),
+                boundaries: vec![],
+            };
+        }
+        let mut value = String::with_capacity(source.len());
+        let mut boundaries = vec![];
+        for (start, cluster) in source.grapheme_indices(true) {
+            let before = value.len();
+            if cluster.is_ascii() {
+                value.push_str(cluster)
+            } else if diacritics {
+                value.extend(cluster.nfc())
+            } else {
+                value.extend(cluster.nfd().filter(|&c| !is_combining_mark(c)).nfc())
+            }
+            if value.len() != before {
+                boundaries.push((before, start))
+            }
+        }
+        boundaries.push((value.len(), source.len()));
+        Self {
+            value: value.into(),
+            boundaries,
+        }
+    }
+    fn original(&self, range: Range<usize>) -> Option<Range<usize>> {
+        if self.boundaries.is_empty() {
+            return Some(range);
+        }
+        let offset = |n| {
+            self.boundaries
+                .binary_search_by_key(&n, |p| p.0)
+                .ok()
+                .map(|i| self.boundaries[i].1)
+        };
+        Some(offset(range.start)?..offset(range.end)?)
+    }
+}
+impl PdfSearch {
+    pub fn matches(self, pages: &[PdfText], query: &str) -> Vec<PdfHit> {
+        if query.len() > 4096 {
+            return vec![];
+        }
+        let mut pattern = SearchText::new(query, self.diacritics)
+            .value
+            .split_whitespace()
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            .join(r"\s+");
+        if pattern.is_empty() {
+            return vec![];
+        }
+        if self.whole_words {
+            pattern = format!(r"\b{{start-half}}{pattern}\b{{end-half}}")
+        }
+        let Ok(re) = regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!self.case_sensitive)
+            .build()
+        else {
+            return vec![];
+        };
+        let mut hits = vec![];
+        for (i, p) in pages.iter().enumerate() {
+            let text = SearchText::new(&p.text, self.diacritics);
+            for m in re.find_iter(&text.value) {
+                if let Some(range) = text.original(m.range()) {
+                    hits.push(PdfHit {
+                        page: i as u32 + 1,
+                        range,
+                    });
+                    if hits.len() >= 10000 {
+                        return hits;
+                    }
+                }
+            }
+        }
+        hits
+    }
+}
+pub fn pdf_matches(pages: &[PdfText], query: &str) -> Vec<PdfHit> {
+    PdfSearch::default().matches(pages, query)
+}
+impl PdfText {
+    pub fn rects(&self, range: Range<usize>) -> Vec<[u16; 4]> {
+        let mut lines: Vec<[u16; 4]> = Vec::new();
+        let start = self
+            .glyphs
+            .partition_point(|g| g.0 <= range.start)
+            .saturating_sub(1);
+        for &(_, b) in self.glyphs[start..].iter().take_while(|g| g.0 < range.end) {
+            if let Some(last) = lines.last_mut()
+                && last[1] == b[1]
+                && last[3] == b[3]
+                && b[0] >= last[0]
+                && b[0] <= last[2].saturating_add(900)
+            {
+                last[2] = last[2].max(b[2])
+            } else {
+                lines.push(b)
+            }
+        }
+        lines
+    }
+    pub fn at(&self, x: u16, y: u16) -> Option<Range<usize>> {
+        let i = self
+            .glyphs
+            .iter()
+            .position(|&(_, [l, t, r, b])| l <= x && x <= r && t <= y && y <= b)?;
+        Some(self.glyphs[i].0..self.glyphs.get(i + 1).map_or(self.text.len(), |g| g.0))
+    }
+}
+struct Layer {
+    width: f64,
+    height: f64,
+    prev: Option<(Point, f64)>,
+    page: PdfText,
+    remaining: usize,
+    overflow: bool,
+}
+impl h::Device<'_> for Layer {
+    fn draw_path(&mut self, _: &BezPath, _: h::DrawProps<'_>, _: &h::DrawMode) {}
+    fn push_clip_path(&mut self, _: &h::ClipPath) {}
+    fn pop_clip(&mut self) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<h::SoftMask<'_>>,
+        _: h::BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+    fn pop_transparency_group(&mut self) {}
+    fn draw_image(&mut self, _: h::Image<'_, '_>, _: h::ImageDrawProps<'_>) {}
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, '_>, props: h::DrawProps<'_>, _: &h::DrawMode) {
+        for g in run.glyphs() {
+            let Some(s) = g.as_unicode() else { continue };
+            let advance = match &**g {
+                Glyph::Outline(v) => v.advance_width(),
+                Glyph::Type3(v) => v.advance_width(),
+            }
+            .unwrap_or(500.);
+            let matrix = props.transform * g.transform();
+            let area = matrix.transform_rect_bbox(Rect::new(0., -210., advance as f64, 800.));
+            if !area.is_finite()
+                || area.x1 <= 0.
+                || area.y1 <= 0.
+                || area.x0 >= self.width
+                || area.y0 >= self.height
+            {
+                continue;
+            }
+            if self.remaining == 0 || self.page.text.len() >= 1 << 20 {
+                self.overflow = true;
+                return;
+            }
+            self.remaining -= 1;
+            let p = &mut self.page;
+            // Project the gap onto the baseline and its normal. Page rotation
+            // must not turn a single word into one line per character.
+            let origin = matrix * Point::ZERO;
+            let axis = matrix * Point::new(1000., 0.) - origin;
+            let height = (matrix * Point::new(0., 1000.) - origin).hypot();
+            if let Some((last, prev_height)) = self.prev
+                && axis.hypot() > 0.
+            {
+                let h = height.max(prev_height);
+                let delta = origin - last;
+                let unit = axis.normalize();
+                if delta.cross(unit).abs() > h * 0.55 {
+                    p.text.push('\n')
+                } else if delta.dot(unit) > h * 0.18 && !p.text.ends_with(' ') {
+                    p.text.push(' ')
+                }
+            }
+            self.prev = Some((matrix * Point::new(advance as f64, 0.), height));
+            let xy = |v: f64, dim: f64| (v / dim * 65535.).round() as u16;
+            p.glyphs.push((
+                p.text.len(),
+                [
+                    xy(area.x0, self.width),
+                    xy(area.y0, self.height),
+                    xy(area.x1, self.width),
+                    xy(area.y1, self.height),
+                ],
+            ));
+            match s {
+                BfString::Char(c) => p.text.push(c),
+                BfString::String(s) => p.text.push_str(&s),
+            }
+        }
+    }
+}
+/// Run in the PDF worker only. Never fetch external fonts or other resources.
+pub fn pdf_text(bytes: Vec<u8>) -> crate::Result<Vec<PdfText>> {
+    let doc =
+        h::hayro_syntax::Pdf::new(bytes).map_err(|_| "Не удалось открыть текстовый слой PDF")?;
+    let pages = doc.pages();
+    if pages.is_empty() || pages.len() > 5000 {
+        return Err("Ожидается от 1 до 5000 страниц".into());
+    }
+    let cache = h::InterpreterCache::new();
+    let mut remaining = 500_000;
+    let mut out = Vec::new();
+    for page in pages.iter() {
+        let (w, h) = page.render_dimensions();
+        let mut layer = Layer {
+            width: w.into(),
+            height: h.into(),
+            prev: None,
+            page: Default::default(),
+            remaining,
+            overflow: false,
+        };
+        let mut ctx = h::Context::new(
+            page.initial_transform(true).to_kurbo(),
+            Rect::new(0., 0., layer.width, layer.height),
+            &cache,
+            page.xref(),
+            Default::default(),
+        );
+        h::interpret_page(page, &mut ctx, &mut layer);
+        if layer.overflow {
+            return Err("Слишком большой текстовый слой PDF".into());
+        }
+        remaining = layer.remaining;
+        out.push(layer.page)
+    }
+    Ok(out)
+}
+
+#[test]
+fn literal_unicode_pdf_search() {
+    let p = PdfText {
+        text: "Ёж\n[тест] ёж [ТЕСТ]".into(),
+        ..Default::default()
+    };
+    let hits = pdf_matches(std::slice::from_ref(&p), "ёж [тест]");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(&p.text[hits[0].range.clone()], "Ёж\n[тест]");
+    assert!(pdf_matches(&[p], ".*").is_empty());
+}
+
+#[test]
+fn pdf_filters_preserve_source_bytes() {
+    let pages = [PdfText {
+        text: "🧭 Café Cafe\u{301} CAFÉ cafe cafes _cafe cafe2\nЁж Еж ёжик".into(),
+        ..Default::default()
+    }];
+    let search = |opts: PdfSearch, q: &str| {
+        opts.matches(&pages, q)
+            .into_iter()
+            .map(|h| &pages[0].text[h.range])
+            .collect::<Vec<_>>()
+    };
+    let mut opts = PdfSearch {
+        whole_words: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        search(opts, "cafe"),
+        ["Café", "Cafe\u{301}", "CAFÉ", "cafe"]
+    );
+    assert_eq!(search(opts, "еж"), ["Ёж", "Еж"]);
+    opts.diacritics = true;
+    assert_eq!(search(opts, "ёж"), ["Ёж"]);
+    assert_eq!(search(opts, "cafe"), ["cafe"]);
+    assert_eq!(search(opts, "café"), ["Café", "Cafe\u{301}", "CAFÉ"]);
+    opts.case_sensitive = true;
+    assert_eq!(search(opts, "Café"), ["Café", "Cafe\u{301}"]);
+    assert_eq!(search(opts, "café"), Vec::<&str>::new());
+    opts.whole_words = false;
+    assert_eq!(search(opts, "cafe"), ["cafe", "cafe", "cafe", "cafe"]);
+    assert!(search(Default::default(), "\u{301}").is_empty());
+}
+#[test]
+fn pdf_whole_word_handles_punctuation_and_lines() {
+    let pages = [PdfText {
+        text: "C++ C++17 aC++ [one]\ntwo. [one] twofold".into(),
+        ..Default::default()
+    }];
+    let opts = PdfSearch {
+        whole_words: true,
+        ..Default::default()
+    };
+    assert_eq!(opts.matches(&pages, "C++").len(), 1);
+    let hits = opts.matches(&pages, "[one] two");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(&pages[0].text[hits[0].range.clone()], "[one]\ntwo");
+}

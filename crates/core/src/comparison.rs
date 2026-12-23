@@ -1,0 +1,218 @@
+//! Read-only line comparison. Saving is always a separate user action.
+mod three_way;
+use similar::{ChangeTag, TextDiff};
+use std::time::Duration;
+pub use three_way::three_way;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Line {
+    pub left: Option<usize>,
+    pub right: Option<usize>,
+    pub text: String,
+    pub block: Option<usize>,
+}
+#[derive(Default, Debug)]
+pub struct Comparison {
+    pub lines: Vec<Line>,
+    pub added: usize,
+    pub removed: usize,
+    blocks: Vec<Block>,
+}
+#[derive(Debug)]
+struct Block {
+    local: std::ops::Range<usize>,
+    disk: String,
+    chosen: bool,
+    pending: bool,
+}
+impl Comparison {
+    pub fn from_disk(&self, index: usize) -> bool {
+        self.blocks.get(index).is_some_and(|b| b.chosen)
+    }
+    pub fn toggle(&mut self, index: usize) {
+        if let Some(b) = self.blocks.get_mut(index) {
+            b.chosen = !b.chosen;
+            b.pending = false;
+        }
+    }
+    pub fn remaining(&self) -> usize {
+        self.blocks.iter().filter(|b| b.pending).count()
+    }
+    pub fn pending(&self, i: usize) -> bool {
+        self.blocks.get(i).is_some_and(|b| b.pending)
+    }
+    pub fn keep_local(&mut self, i: usize) {
+        if let Some(b) = self.blocks.get_mut(i) {
+            b.pending = false;
+            b.chosen = false;
+        }
+    }
+    pub fn chosen(&self) -> usize {
+        self.blocks.iter().filter(|b| b.chosen).count()
+    }
+    pub fn preview(&self, local: &str) -> Option<String> {
+        if self.remaining() > 0 {
+            return None;
+        }
+        let mut out = String::new();
+        let mut cursor = 0;
+        for b in self.blocks.iter().filter(|b| b.chosen) {
+            out.push_str(local.get(cursor..b.local.start)?);
+            out.push_str(&b.disk);
+            cursor = b.local.end;
+        }
+        out.push_str(local.get(cursor..)?);
+        Some(out)
+    }
+}
+pub fn compare(left: &str, right: &str) -> Comparison {
+    let mut result = Comparison::default();
+    if left == right {
+        return result;
+    }
+    let diff = TextDiff::configure()
+        .timeout(Duration::from_millis(250))
+        .diff_lines(left, right);
+    let mut offsets = vec![0];
+    for line in diff.new_slices() {
+        offsets.push(offsets.last().unwrap() + line.len());
+    }
+    for group in diff.grouped_ops(3) {
+        let mut block = None;
+        if !result.lines.is_empty() {
+            result.lines.push(Line {
+                left: None,
+                right: None,
+                text: "⋯".into(),
+                block: None,
+            })
+        }
+        for op in group {
+            for change in diff.iter_changes(&op) {
+                let text = change.value();
+                if change.tag() == ChangeTag::Equal {
+                    block = None;
+                } else {
+                    let i = *block.get_or_insert_with(|| {
+                        // For deletions the operation's empty new range can point
+                        // past the actual gap. Count changes already consumed instead.
+                        let pos = change.new_index().unwrap_or_else(|| {
+                            change.old_index().unwrap() + result.added - result.removed
+                        });
+                        let at = offsets[pos];
+                        result.blocks.push(Block {
+                            local: at..at,
+                            disk: String::new(),
+                            chosen: false,
+                            pending: false,
+                        });
+                        result.blocks.len() - 1
+                    });
+                    let b = &mut result.blocks[i];
+                    if change.tag() == ChangeTag::Delete {
+                        b.disk.push_str(text)
+                    } else {
+                        b.local.end += text.len()
+                    }
+                }
+                let text = if let Some(line) = text.strip_suffix('\n') {
+                    line.to_owned()
+                } else {
+                    format!("{text}  ⟨нет перевода строки⟩")
+                };
+                match change.tag() {
+                    ChangeTag::Delete => result.removed += 1,
+                    ChangeTag::Insert => result.added += 1,
+                    ChangeTag::Equal => (),
+                }
+                result.lines.push(Line {
+                    left: change.old_index().map(|n| n + 1),
+                    right: change.new_index().map(|n| n + 1),
+                    text,
+                    block,
+                })
+            }
+        }
+    }
+    result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mix_changes_without_reformatting() {
+        let disk = "---\nx: 007\n---\n旧\n🧭\nend\n";
+        let local = "---\nx: 008\n---\nновое\n🧭\nend";
+        let mut d = compare(disk, local);
+        assert_eq!(d.blocks.len(), 3);
+        assert_eq!(d.lines[1].block, d.lines[2].block);
+        d.toggle(1);
+        assert_eq!(d.preview(local).unwrap(), "---\nx: 008\n---\n旧\n🧭\nend");
+        d.toggle(0);
+        d.toggle(2);
+        assert_eq!(d.preview(local).unwrap(), disk);
+        d.toggle(1);
+        assert_eq!(d.chosen(), 2);
+    }
+    #[test]
+    fn whole_blocks_reconstruct_both_versions() {
+        let long = "🧭\n".repeat(90);
+        for a in [
+            "a\rb\rc\r",
+            "",
+            "a",
+            "a\n",
+            "\n\nb\n",
+            "x\nb\na",
+            "🐾\na\n",
+            &long,
+        ] {
+            for b in [
+                "a\rb\rd\r",
+                "",
+                "a\nb\n",
+                "a\n\n",
+                "b",
+                "a\na\n",
+                &format!("new\n{long}tail"),
+            ] {
+                let mut d = compare(a, b);
+                assert_eq!(d.preview(b).unwrap(), b);
+                for i in 0..d.blocks.len() {
+                    d.toggle(i)
+                }
+                assert_eq!(d.preview(b).unwrap(), a);
+            }
+        }
+    }
+    #[test]
+    fn line_numbers_and_context() {
+        let text = (1..30).map(|i| format!("Строка {i}\n")).collect::<String>();
+        let next = text
+            .replace("Строка 2\n", "Локально 🧭\n")
+            .replace("Строка 28\n", "");
+        let diff = compare(&text, &next);
+        assert_eq!((diff.removed, diff.added), (2, 1));
+        assert_eq!(diff.lines[1].left, Some(2));
+        assert_eq!(diff.lines[1].right, None);
+        assert_eq!(diff.lines[2].right, Some(2));
+        assert_eq!(diff.lines[2].text, "Локально 🧭");
+        assert_eq!(
+            diff.lines
+                .iter()
+                .filter(|l| l.left.is_none() && l.right.is_none())
+                .count(),
+            1
+        );
+        assert!(!diff.lines.iter().any(|l| l.text == "Строка 13"));
+        assert_eq!(diff.lines.last().unwrap().right, Some(28));
+    }
+    #[test]
+    fn blank_lines_and_final_newline() {
+        assert!(compare("a\n", "a\n").lines.is_empty());
+        assert_eq!(compare("", "a\n\n").added, 2);
+        let diff = compare("текст", "текст\n");
+        assert_eq!((diff.removed, diff.added), (1, 1));
+        assert!(diff.lines[0].text.contains("нет перевода строки"));
+    }
+}

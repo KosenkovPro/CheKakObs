@@ -1,0 +1,295 @@
+//! Editable subset of YAML. Never serialize the document or guess at nested structures.
+use crate::Result;
+use jiff::civil::Date;
+use std::ops::Range;
+mod changes;
+pub use changes::{Action, Format, change};
+
+pub(crate) fn body(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    if let Some(open @ ("---\n" | "---\r\n")) = lines.next() {
+        let mut start = open.len();
+        for line in lines {
+            start += line.len();
+            if matches!(line.trim_end_matches(['\r', '\n']), "---" | "...") {
+                return &text[start..];
+            }
+        }
+    }
+    text
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub key: String,
+    pub row: usize,
+    pub values: Vec<Value>,
+    pub list: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub text: String,
+    pub kind: Kind,
+    pub(crate) span: Range<usize>,
+    quote: Option<char>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    Number,
+    Boolean,
+    Date,
+}
+
+fn kind(s: &str) -> Kind {
+    if matches!(s, "true" | "false") {
+        Kind::Boolean
+    } else if s.len() == 10 && s.parse::<Date>().is_ok() {
+        Kind::Date
+    } else if s.parse::<f64>().is_ok_and(f64::is_finite) {
+        Kind::Number
+    } else {
+        Kind::Text
+    }
+}
+
+fn plain(s: &str) -> bool {
+    !s.is_empty()
+        && s.trim() == s
+        && !s.starts_with(['-', '?', ':', '@', '%'])
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || " _-./+".contains(c))
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "null" | "yes" | "no" | "on" | "off" | "true" | "false" | ".inf" | ".nan"
+        )
+}
+
+fn atom(src: &str, raw: &str) -> Option<Value> {
+    let s = raw.trim();
+    let start = s.as_ptr() as usize - src.as_ptr() as usize;
+    let quote = s.chars().next().filter(|c| matches!(c, '\'' | '"'));
+    let text = match quote {
+        Some('"') => serde_json::from_str::<String>(s).ok()?,
+        Some('\'') => {
+            let inside = s.strip_prefix('\'')?.strip_suffix('\'')?;
+            if inside.replace("''", "").contains('\'') {
+                return None;
+            }
+            inside.replace("''", "'")
+        }
+        _ if plain(s) || kind(s) != Kind::Text => s.into(),
+        _ => return None,
+    };
+    if text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(Value {
+        kind: if quote.is_some() { Kind::Text } else { kind(s) },
+        text,
+        quote,
+        span: start..start + s.len(),
+    })
+}
+
+// Return the first delimiter outside single/double quoted atoms.
+fn split(s: &str, delimiter: char) -> Option<(&str, Option<&str>)> {
+    let mut quote = None;
+    let mut chars = s.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some('"') if c == '\\' => {
+                chars.next()?;
+            }
+            Some('\'') if c == '\'' && chars.peek().is_some_and(|(_, ch)| *ch == '\'') => {
+                chars.next();
+            }
+            Some(q) if c == q => quote = None,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            None if c == delimiter
+                && (c != '#' || i == 0 || s[..i].ends_with(char::is_whitespace)) =>
+            {
+                return Some((&s[..i], Some(&s[i + 1..])));
+            }
+            _ => (),
+        }
+    }
+    quote.is_none().then_some((s, None))
+}
+
+fn parse(src: &str) -> Option<Vec<Field>> {
+    let mut fields: Vec<Field> = vec![];
+    let mut lines = src.lines();
+    if lines.next() != Some("---") {
+        return Some(fields);
+    }
+    let mut block = false;
+    let mut indent = None;
+    let mut keys = std::collections::BTreeSet::new();
+    for (row, line) in lines.enumerate() {
+        if matches!(line, "---" | "...") {
+            return Some(fields);
+        }
+        let line = split(line, '#')?.0.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains('\t') {
+            return None;
+        }
+        if block && let Some(s) = line.trim_start().strip_prefix("- ") {
+            let width = line.len() - line.trim_start().len();
+            if *indent.get_or_insert(width) != width {
+                return None;
+            }
+            let f = fields.last_mut()?;
+            f.list = true;
+            f.values.push(atom(src, s)?);
+            continue;
+        }
+        let (key, raw) = line.split_once(':')?;
+        if key.is_empty()
+            || key.trim() != key
+            || !key
+                .chars()
+                .all(|c| c.is_alphanumeric() || " _-".contains(c))
+            || key.starts_with("- ")
+            || !keys.insert(key.to_lowercase())
+            || (!raw.is_empty() && !raw.starts_with(' '))
+        {
+            return None;
+        }
+        let s = raw.trim();
+        block = s.is_empty();
+        indent = None;
+        let mut values = vec![];
+        let flow = s.starts_with('[');
+        if flow && s.strip_prefix('[')?.strip_suffix(']')?.trim().is_empty() {
+            // An empty sequence is distinct from a missing scalar.
+        } else if flow {
+            let mut rest = s.strip_prefix('[')?.strip_suffix(']')?;
+            loop {
+                let (v, next) = split(rest, ',')?;
+                values.push(atom(src, v)?);
+                if let Some(n) = next { rest = n } else { break }
+            }
+        } else if !block {
+            values.push(atom(src, s)?);
+        }
+        fields.push(Field {
+            key: key.into(),
+            row: row + 1,
+            values,
+            list: flow,
+        });
+    }
+    None
+}
+
+pub fn fields(src: &str) -> Result<Vec<Field>> {
+    parse(src).ok_or_else(|| "Сложный или неполный YAML. Откройте исходный текст".into())
+}
+
+pub fn edit(src: &str, key: &str, index: usize, input: &str) -> Result<(Range<usize>, String)> {
+    let data = fields(src)?;
+    let v = data
+        .iter()
+        .find(|f| f.key == key)
+        .and_then(|f| f.values.get(index))
+        .ok_or("Свойство не найдено")?;
+    if input.chars().any(char::is_control) {
+        return Err("Введите одну строку".into());
+    }
+    if input == v.text {
+        return Ok((v.span.clone(), src[v.span.clone()].to_owned()));
+    }
+    let token = match v.quote {
+        Some('\'') => format!("'{}'", input.replace('\'', "''")),
+        Some(_) => serde_json::to_string(input).map_err(crate::err)?,
+        None if v.kind == Kind::Text => {
+            if plain(input) && kind(input) == Kind::Text && input.starts_with(char::is_alphabetic) {
+                input.into()
+            } else {
+                serde_json::to_string(input).map_err(crate::err)?
+            }
+        }
+        None if v.kind == kind(input) => input.into(),
+        _ => {
+            return Err(match v.kind {
+                Kind::Date => "Нужна дата ГГГГ-ММ-ДД",
+                Kind::Boolean => "Введите true или false",
+                _ => "Введите число",
+            }
+            .into());
+        }
+    };
+    Ok((v.span.clone(), token))
+}
+
+pub struct Month {
+    pub first: Date,
+    pub offset: usize,
+    pub days: u8,
+}
+pub fn month(value: &str, step: i32) -> Option<Month> {
+    let date = value
+        .parse::<Date>()
+        .ok()?
+        .first_of_month()
+        .checked_add(jiff::Span::new().months(step))
+        .ok()?;
+    if !(0..=9999).contains(&date.year()) {
+        return None;
+    }
+    Some(Month {
+        first: date,
+        offset: date.weekday().to_monday_zero_offset() as usize,
+        days: date.days_in_month() as u8,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lists_dates_and_escaping() {
+        let mut src="---\naliases: [Карта, 'А, Б', \"#код\"]  # комментарий\ntags:\n  - город/тест\n  - 'it''s'\ndate: 2026-12-15\nactive: true\nn: -12.7\n---\n# Тело".to_string();
+        let data = fields(&src).unwrap();
+        assert_eq!(data.len(), 5);
+        assert_eq!(data[0].values[1].text, "А, Б");
+        assert_eq!(data[1].values[1].text, "it's");
+        assert_eq!(data[2].values[0].kind, Kind::Date);
+        assert!(edit(&src, "date", 0, "2026-02-29").is_err());
+        assert!(edit(&src, "active", 0, "да").is_err());
+        assert!(edit(&src, "n", 0, "NaN").is_err());
+        let (r, t) = edit(&src, "aliases", 0, "007 # a: b").unwrap();
+        src.replace_range(r, &t);
+        assert!(src.contains("[\"007 # a: b\", 'А, Б', \"#код\"]  # комментарий"));
+        let (r, t) = edit(&src, "tags", 1, "a'b").unwrap();
+        src.replace_range(r, &t);
+        assert!(src.contains("- 'a''b'"));
+        assert_eq!(fields(&src).unwrap()[1].values[1].text, "a'b");
+        let feb = month("2028-01-31", 1).unwrap();
+        assert_eq!((feb.days, feb.offset), (29, 1));
+        assert!(month("9999-12-31", 1).is_none());
+    }
+    #[test]
+    fn reject_ambiguous_documents() {
+        for raw in [
+            "a: 1\na: 2",
+            "a: |\n  text",
+            "a: &x 7",
+            "a: [b, [c]]",
+            "a:\n  b: c",
+            "a: \"open",
+            "- a: 1",
+            "a: {x: 1}",
+        ] {
+            let src = format!("---\n{raw}\n---\n");
+            assert!(fields(&src).is_err(), "{raw}");
+            assert!(edit(&src, "a", 0, "b").is_err());
+        }
+        assert!(fields("---\na: 1").is_err());
+        assert!(fields("Текст\n---\na: 1\n---").unwrap().is_empty());
+    }
+}

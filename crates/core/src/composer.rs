@@ -1,0 +1,672 @@
+//! Plan all byte changes before writing. Destination first, source last.
+use super::*;
+use serde::Deserialize;
+use std::ops::Range;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PlacementMode {
+    Append,
+    Prepend,
+    New,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Replacement {
+    #[default]
+    Link,
+    Embed,
+    Empty,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposeRequest {
+    pub from: String,
+    pub rev: String,
+    pub to: String,
+    pub selection: Option<Range<usize>>,
+    pub mode: PlacementMode,
+    pub replacement: Replacement,
+    pub template: String,
+}
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Delta {
+    path: String,
+    before: Option<String>,
+    after: Option<String>,
+}
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Composition {
+    #[serde(default)]
+    format: LinkFormat,
+    request: ComposeRequest,
+    stamp: String,
+    changes: Vec<Delta>,
+    details: Vec<String>,
+}
+impl Composition {
+    pub fn request(&self) -> &ComposeRequest {
+        &self.request
+    }
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.changes.iter().map(|d| d.path.as_str())
+    }
+    pub fn details(&self) -> &[String] {
+        &self.details
+    }
+    pub fn preview(&self) -> &str {
+        self.changes[0].after.as_deref().unwrap_or_default()
+    }
+}
+
+fn header(text: &str) -> Result<&str> {
+    let body = properties::body(text);
+    if text.starts_with("---\n") && body.len() == text.len() {
+        return Err("Проверьте границы YAML".into());
+    }
+    Ok(&text[..text.len() - body.len()])
+}
+fn join(first: &str, second: &str) -> String {
+    let mut out = first.to_string();
+    if !out.is_empty() && !second.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n')
+        }
+        if !out.ends_with("\n\n") && !second.starts_with('\n') {
+            out.push('\n')
+        }
+    }
+    out.push_str(second);
+    out
+}
+
+fn render_template(
+    req: &ComposeRequest,
+    template: &str,
+    content: &str,
+    stamp: &str,
+) -> Result<String> {
+    static VARIABLES: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"\{\{(fromTitle|newTitle|content|date:([^{}\r\n]+))\}\}").unwrap()
+    });
+    let date = stamp.parse::<jiff::civil::DateTime>().map_err(err)?;
+    let yaml = if req.selection.is_none() {
+        header(content)?
+    } else {
+        ""
+    };
+    let body = &content[yaml.len()..];
+    let front = header(template)?;
+    if !yaml.is_empty() && !front.is_empty() {
+        return Err("Проверьте свойства источника и шаблона".into());
+    }
+    if front.contains("{{content}}") {
+        return Err("Перенесите {{content}} ниже свойств".into());
+    }
+    let mut result = yaml.to_owned();
+    if !result.is_empty() && !result.ends_with('\n') {
+        result.push('\n')
+    }
+    let mut offset = 0;
+    let mut inserted = false;
+    for cap in VARIABLES.captures_iter(template) {
+        let m = cap.get(0).unwrap();
+        result.push_str(&template[offset..m.start()]);
+        match &cap[1] {
+            "content" => {
+                if inserted {
+                    return Err("Используйте {{content}} один раз".into());
+                }
+                inserted = true;
+                result.push_str(body)
+            }
+            "fromTitle" => result.push_str(templates::title(&req.from)),
+            "newTitle" => result.push_str(templates::title(&req.to)),
+            _ => result.push_str(&templates::format_at(date, &cap[2])?),
+        }
+        offset = m.end();
+    }
+    result.push_str(&template[offset..]);
+    Ok(if inserted {
+        result
+    } else {
+        join(&result, body)
+    })
+}
+fn destination_text(
+    target: &str,
+    insert: &str,
+    mode: PlacementMode,
+    merge: bool,
+) -> Result<String> {
+    if mode == PlacementMode::New {
+        return Ok(insert.to_string());
+    }
+    let t = header(target)?;
+    let s = if merge { header(insert)? } else { "" };
+    if !s.is_empty() && !t.is_empty() && t.trim_end_matches('\n') != s.trim_end_matches('\n') {
+        return Err("Два разных блока YAML. Согласуйте свойства перед объединением".into());
+    }
+    let mut out = if t.is_empty() { s } else { t }.to_string();
+    let a = &target[t.len()..];
+    let b = &insert[s.len()..];
+    let body = if mode == PlacementMode::Prepend {
+        join(b, a)
+    } else {
+        join(a, b)
+    };
+    if !out.is_empty() && !out.ends_with('\n') && !body.is_empty() {
+        out.push('\n')
+    }
+    out.push_str(&body);
+    Ok(out)
+}
+
+fn address_for(
+    v: &Vault,
+    parent: &str,
+    target: &str,
+    old: &str,
+    wiki: bool,
+    asset: bool,
+) -> Result<String> {
+    let fits = |s: &str| {
+        let file = v.attachment_target(parent, s);
+        if asset {
+            file.and_then(Result::ok).as_deref() == Some(target) && v.resolve(parent, s).is_none()
+        } else {
+            file.is_none() && v.link_targets(parent, s) == [target]
+        }
+    };
+    let absolute = rename::address(parent, target, old, wiki);
+    let relative = rename::address(parent, target, &format!("./{old}"), wiki);
+    for s in [absolute, relative] {
+        if fits(&s) {
+            return Ok(s);
+        }
+    }
+    Err(format!("Неоднозначная ссылка · {parent} → {target}"))
+}
+
+struct Rewriter<'a> {
+    old: &'a Vault,
+    next: &'a Vault,
+    req: &'a ComposeRequest,
+    source: &'a Note,
+    details: Vec<String>,
+}
+impl Rewriter<'_> {
+    fn redirect(&self, link: &str) -> bool {
+        let Some(selection) = &self.req.selection else {
+            return true;
+        };
+        if !link.split('|').next().is_some_and(|s| s.contains('#')) {
+            return false;
+        }
+        let Some(row) = fragment_row(&self.source.text, link) else {
+            return false;
+        };
+        let Some(s) = self.source.text.lines().nth(row as usize) else {
+            return false;
+        };
+        let pos = s.as_ptr() as usize - self.source.text.as_ptr() as usize;
+        selection.start <= pos && pos + s.len() <= selection.end
+    }
+    fn rewrite(&mut self, n: &Note, span: Range<usize>, parent: &str) -> Result<String> {
+        let mut out = String::new();
+        let mut cursor = span.start;
+        let yaml = n.text.len() - properties::body(&n.text).len();
+        for (range, pos, raw) in graph::inline_links(&n.text) {
+            let start = range.start - usize::from(n.text[..range.start].ends_with('!'));
+            if range.end <= span.start || start >= span.end {
+                continue;
+            }
+            if start < span.start || range.end > span.end {
+                return Err("Выделите ссылку целиком".into());
+            }
+            let wiki = n.text[range].starts_with("[[");
+            let path = raw.split(['#', '|']).next().unwrap_or_default();
+            if path.contains(':') || path.starts_with("//") {
+                continue;
+            }
+            let original = self.old.resolve(&n.path, raw);
+            let attachment = self.old.attachment_target(&n.path, path);
+            let moving = parent != n.path;
+            let (target, asset) = match (original, attachment) {
+                (Some(t), None) => {
+                    let change = t == self.req.from && self.redirect(raw);
+                    if !moving && !change && self.next.resolve(parent, raw) == Some(t.clone()) {
+                        continue;
+                    }
+                    if self.old.link_targets(&n.path, raw).len() > 1 {
+                        return Err(format!("Уточните путь · {} · {raw}", n.path));
+                    }
+                    (if change { self.req.to.clone() } else { t }, false)
+                }
+                (None, Some(Ok(t))) if moving => (t, true),
+                (_, Some(_)) if moving => return Err(format!("Уточните путь к вложению · {raw}")),
+                _ => continue,
+            };
+            if path.is_empty() && target == parent {
+                continue;
+            }
+            let replacement = address_for(self.next, parent, &target, path, wiki, asset)?;
+            if replacement == path {
+                continue;
+            }
+            if pos < yaml {
+                return Err(format!("Ссылка в YAML требует проверки · {}", n.path));
+            }
+            self.details
+                .push(format!("{} · {path} → {replacement}", n.path));
+            out.push_str(&n.text[cursor..pos]);
+            out.push_str(&replacement);
+            cursor = pos + path.len();
+        }
+        out.push_str(&n.text[cursor..span.end]);
+        Ok(out)
+    }
+}
+impl Vault {
+    pub fn plan_composition(&self, req: ComposeRequest) -> Result<Composition> {
+        self.plan_composition_with(
+            req,
+            LinkFormat {
+                path: LinkPath::Vault,
+                markdown: false,
+            },
+        )
+    }
+    pub fn plan_composition_with(
+        &self,
+        req: ComposeRequest,
+        format: LinkFormat,
+    ) -> Result<Composition> {
+        let stamp = if req.mode == PlacementMode::New && !req.template.is_empty() {
+            templates::now()?.to_string()
+        } else {
+            String::new()
+        };
+        self.plan_at(req, stamp, format)
+    }
+    fn plan_at(
+        &self,
+        req: ComposeRequest,
+        stamp: String,
+        format: LinkFormat,
+    ) -> Result<Composition> {
+        let source = self.read(&req.from)?;
+        if source.rev != req.rev {
+            return Err("Исходная заметка изменилась".into());
+        }
+        let path = self.destination(&req.to)?;
+        if req.from == req.to || req.to.contains(['#', '[', ']', '^', '%', '|']) {
+            return Err("Проверьте имя целевой заметки".into());
+        }
+        let new = req.mode == PlacementMode::New;
+        if new
+            && (self.paths.contains(&req.to)
+                || self.missing.contains(&req.to)
+                || path.try_exists().map_err(err)?)
+        {
+            return Err("Имя уже занято".into());
+        }
+        let dest = if new { None } else { Some(self.read(&req.to)?) };
+        let merge = req.selection.is_none();
+        let range = req.selection.clone().unwrap_or(0..source.text.len());
+        let Some(fragment) = source.text.get(range.clone()) else {
+            return Err("Некорректное выделение".into());
+        };
+        if !merge {
+            if fragment.trim().is_empty() {
+                return Err("Выделите текст".into());
+            }
+            templates::check_body_position(&source.text, range.start)?;
+        }
+        let mut next = self.clone();
+        if merge {
+            next.paths.remove(&req.from);
+        }
+        next.paths.insert(req.to.clone());
+        let mut rw = Rewriter {
+            old: self,
+            next: &next,
+            req: &req,
+            source: &source,
+            details: vec![],
+        };
+        let moved = rw.rewrite(&source, range.clone(), &req.to)?;
+        let moved = if new && !req.template.is_empty() {
+            if req.template == req.from {
+                return Err("Выберите отдельный шаблон".into());
+            }
+            let template = self.read(&req.template)?;
+            let raw = rw.rewrite(&template, 0..template.text.len(), &req.to)?;
+            render_template(&req, &raw, &moved, &stamp)?
+        } else {
+            moved
+        };
+        let base = if let Some(d) = &dest {
+            rw.rewrite(d, 0..d.text.len(), &d.path)?
+        } else {
+            String::new()
+        };
+        let result = destination_text(&base, &moved, req.mode, merge)?;
+        let mut changes = vec![Delta {
+            path: req.to.clone(),
+            before: dest.as_ref().map(|d| d.encoded(&d.text)).transpose()?,
+            after: Some(dest.as_ref().unwrap_or(&source).encoded(&result)?),
+        }];
+        for p in &self.paths {
+            if p == &req.from || p == &req.to {
+                continue;
+            }
+            let n = self.read(p).map_err(|e| format!("{p} · {e}"))?;
+            let after = rw.rewrite(&n, 0..n.text.len(), p)?;
+            if after != n.text {
+                changes.push(Delta {
+                    path: p.clone(),
+                    before: Some(n.encoded(&n.text)?),
+                    after: Some(n.encoded(&after)?),
+                })
+            }
+        }
+        for p in &self.canvases {
+            let raw = fs::read_to_string(self.checked_entry(p)?).map_err(err)?;
+            if raw.contains(&req.from) {
+                rw.details
+                    .push(format!("{p} · ссылки Canvas останутся без изменений"))
+            }
+        }
+        let after = if merge {
+            None
+        } else {
+            let mut out = rw.rewrite(&source, 0..range.start, &req.from)?;
+            if req.replacement != Replacement::Empty {
+                let target = next.new_link(&req.from, &req.to, "", None, format)?;
+                if req.replacement == Replacement::Embed {
+                    out.push('!')
+                }
+                out.push_str(&target);
+                if fragment.ends_with('\n') {
+                    out.push('\n')
+                }
+            }
+            out.push_str(&rw.rewrite(&source, range.end..source.text.len(), &req.from)?);
+            Some(source.encoded(&out)?)
+        };
+        changes.push(Delta {
+            path: req.from.clone(),
+            before: Some(source.encoded(&source.text)?),
+            after,
+        });
+        let details = rw.details;
+        Ok(Composition {
+            format,
+            request: req,
+            stamp,
+            changes,
+            details,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+enum State {
+    Prepared,
+    Applying,
+    Done,
+    Reverting,
+    Undone,
+}
+#[derive(Serialize, Deserialize)]
+struct Operation {
+    plan: Composition,
+    state: State,
+}
+impl Vault {
+    fn record_composition(&self, j: &Operation) -> Result<()> {
+        let text = serde_json::to_string(j).map_err(err)?;
+        let digest = self.revision("compose", text.as_bytes());
+        self.write_state(
+            "compose.json",
+            &serde_json::to_vec(&(digest, text)).map_err(err)?,
+        )
+    }
+    fn last_composition(&self) -> Result<Option<Operation>> {
+        let path = self.rename_dir()?.join("compose.json");
+        if !path.try_exists().map_err(err)? {
+            return Ok(None);
+        }
+        if !path.symlink_metadata().map_err(err)?.is_file() {
+            return Err("Недоступен журнал компоновки".into());
+        }
+        let (digest, text): (String, String) =
+            serde_json::from_slice(&fs::read(path).map_err(err)?).map_err(err)?;
+        if self.revision("compose", text.as_bytes()) != digest {
+            return Err("Повреждён журнал компоновки".into());
+        }
+        let j: Operation = serde_json::from_str(&text).map_err(err)?;
+        if j.plan.changes.len() < 2 {
+            return Err("Пустой журнал компоновки".into());
+        }
+        Ok(Some(j))
+    }
+    pub fn pending_composition(&self) -> Result<bool> {
+        Ok(self
+            .last_composition()?
+            .is_some_and(|j| !matches!(j.state, State::Done | State::Undone)))
+    }
+    fn matches_delta(&self, d: &Delta, raw: &Option<String>) -> Result<bool> {
+        let file = self.destination(&d.path)?;
+        match raw {
+            Some(data) => Ok(!self.changed(&d.path, &self.revision(&d.path, data.as_bytes()))),
+            None => Ok(
+                matches!(file.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            ),
+        }
+    }
+    fn verify_composition(&self, changes: &[Delta], after: bool) -> Result<()> {
+        for d in changes {
+            if !self.matches_delta(d, if after { &d.after } else { &d.before })? {
+                return Err(format!("Заметка изменилась · {}", d.path));
+            }
+        }
+        Ok(())
+    }
+    pub fn apply_composition(&mut self, plan: Composition) -> Result<()> {
+        let _lock = Self::writer(&self.rename_dir()?)?;
+        if self.pending_rename()? || self.pending_composition()? {
+            return Err("Сначала отмените незавершённую операцию".into());
+        }
+        if self.rescan(&[])?.is_some_and(|v| !self.same_files(&v))
+            || self.plan_at(plan.request.clone(), plan.stamp.clone(), plan.format)? != plan
+        {
+            return Err("План компоновки устарел".into());
+        }
+        let mut claims = Claims::new();
+        self.claim_notes(
+            plan.changes
+                .iter()
+                .filter(|d| d.before.is_some())
+                .map(|d| &d.path)
+                .collect(),
+            &mut claims,
+        )?;
+        let src = self.checked(&plan.request.from)?;
+        // Undo recreates a merged source using the destination as its permission model.
+        if plan.request.mode != PlacementMode::New {
+            let from = access::writable(&src)?;
+            let to = access::writable(&self.checked(&plan.request.to)?)?;
+            access::compatible(&from, &to)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let identity = |file: &fs::File| -> Result<_> {
+                    let info = file.metadata().map_err(err)?;
+                    Ok((info.uid(), info.gid(), info.mode()))
+                };
+                if identity(&from)? != identity(&to)? {
+                    return Err("Разные права доступа у заметок".into());
+                }
+            }
+        }
+        for d in &plan.changes {
+            let path = self.destination(&d.path)?;
+            access::preflight(if d.before.is_none() { &src } else { &path }, &path)?;
+        }
+        self.verify_composition(&plan.changes, false)?;
+        let mut j = Operation {
+            plan,
+            state: State::Prepared,
+        };
+        self.record_composition(&j)?;
+        let result = self.finish_composition(&mut j, &src, &mut claims);
+        if let Err(e) = result {
+            return match self.revert_composition(&mut j, &mut claims) {
+                Ok(_) => Err(format!("{e} · изменения отменены")),
+                Err(reason) => Err(format!("{e} · проверьте файлы · {reason}")),
+            };
+        }
+        Ok(())
+    }
+    fn finish_composition(
+        &mut self,
+        j: &mut Operation,
+        src: &Path,
+        claims: &mut Claims,
+    ) -> Result<()> {
+        let changes = &j.plan.changes;
+        let first = &changes[0];
+        if first.before.is_none() {
+            let lock = self.create_guarded(
+                &first.path,
+                first.after.as_deref().ok_or("Нет назначения")?,
+                Some(src),
+                NoteLock::acquire,
+            )?;
+            claims.insert(first.path.clone(), lock);
+        }
+        j.state = State::Applying;
+        self.record_composition(j)?;
+        for (i, d) in changes.iter().enumerate() {
+            if i + 1 == changes.len() {
+                self.verify_composition(&changes[..i], true)?;
+                #[cfg(test)]
+                trash::interrupt("compose-target");
+            }
+            if let Some(old) = &d.before {
+                let rev = self.revision(&d.path, old.as_bytes());
+                if let Some(after) = &d.after {
+                    self.write_note(
+                        &d.path,
+                        &rev,
+                        Some(claims.get_mut(&d.path).ok_or("Нет блокировки заметки")?),
+                        |_| Ok(after.clone()),
+                    )?;
+                } else {
+                    self.trash_claimed(&d.path, &rev, take_claim(claims, &d.path)?)?;
+                }
+            }
+        }
+        #[cfg(test)]
+        trash::interrupt("compose-source");
+        self.verify_composition(changes, true)?;
+        j.state = State::Done;
+        self.record_composition(j)
+    }
+    pub fn undo_composition(&mut self) -> Result<ComposeRequest> {
+        let _lock = Self::writer(&self.rename_dir()?)?;
+        if self.pending_rename()? {
+            return Err("Сначала отмените незавершённое переименование".into());
+        }
+        let mut j = self.last_composition()?.ok_or("Нет компоновок")?;
+        self.revert_composition(&mut j, &mut Claims::new())?;
+        Ok(j.plan.request)
+    }
+    fn revert_composition(&mut self, j: &mut Operation, claims: &mut Claims) -> Result<()> {
+        if j.state == State::Undone {
+            return Err("Компоновка уже отменена".into());
+        }
+        if j.state == State::Prepared {
+            // The new path might belong to a competing writer. Never unlink it here.
+            j.state = State::Undone;
+            self.record_composition(j)?;
+            if j.plan.changes[0].before.is_none()
+                && self
+                    .destination(&j.plan.request.to)?
+                    .try_exists()
+                    .map_err(err)?
+            {
+                return Err("Проверьте новый файл. Его создание не подтверждено".into());
+            }
+            return Ok(());
+        }
+        let changes = &j.plan.changes;
+        // An interrupted operation can contain both original and published
+        // versions. Claim every existing note before validating that mix.
+        let mut paths = BTreeSet::new();
+        for d in changes {
+            if !self.matches_delta(d, &None)? {
+                paths.insert(&d.path);
+            }
+        }
+        self.claim_notes(paths, claims)?;
+        let mut revert = vec![];
+        for (i, d) in changes.iter().enumerate().rev() {
+            if j.state != State::Done && self.matches_delta(d, &d.before)? {
+                continue;
+            }
+            if !self.matches_delta(d, &d.after)? {
+                return Err(format!("Откат остановлен · файл изменился · {}", d.path));
+            }
+            let path = self.destination(&d.path)?;
+            if d.after.is_some() {
+                access::preflight(&path, &path)?
+            }
+            revert.push(i);
+        }
+        j.state = State::Reverting;
+        self.record_composition(j)?;
+        for i in revert {
+            let d = &changes[i];
+            if i == 0 {
+                self.verify_composition(&changes[1..], false)?
+            }
+            match (&d.before, &d.after) {
+                (Some(old), Some(after)) => {
+                    let rev = self.revision(&d.path, after.as_bytes());
+                    self.write_note(
+                        &d.path,
+                        &rev,
+                        Some(claims.get_mut(&d.path).ok_or("Нет блокировки заметки")?),
+                        |_| Ok(old.clone()),
+                    )?;
+                }
+                (Some(old), None) => {
+                    let lock = self.create_guarded(
+                        &d.path,
+                        old,
+                        Some(&self.checked(&j.plan.request.to)?),
+                        NoteLock::acquire,
+                    )?;
+                    claims.insert(d.path.clone(), lock);
+                }
+                (None, Some(after)) => {
+                    let rev = self.revision(&d.path, after.as_bytes());
+                    let _guard = Self::writer(&self.history_dir(&d.path)?)?;
+                    self.detach_locked(&d.path, &rev, take_claim(claims, &d.path)?)?;
+                }
+                _ => return Err("Повреждён журнал компоновки".into()),
+            }
+            #[cfg(test)]
+            if i + 1 == changes.len() {
+                trash::interrupt("compose-reverting");
+            }
+        }
+        self.verify_composition(changes, false)?;
+        j.state = State::Undone;
+        self.record_composition(j)
+    }
+}
+
+#[cfg(test)]
+mod tests;

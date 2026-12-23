@@ -1,0 +1,453 @@
+//! JSON Canvas 1.0. Never serialize this projection over the source.
+mod edit;
+pub use edit::{
+    BackgroundDraft, BackgroundMode, CanvasHistory, CanvasRestore, CanvasSnapshot, CardDraft,
+    CardPlan, Connection, EdgeDraft, Geometry, NewCard, ObjectDraft, StyleDraft,
+};
+mod card;
+use super::{Result, Vault, err};
+use serde::Deserialize;
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+};
+
+#[derive(Deserialize, Debug, Default)]
+pub struct Board {
+    #[serde(skip)]
+    revision: String,
+    #[serde(default)]
+    pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub edges: Vec<Edge>,
+    #[serde(skip)]
+    pub index: HashMap<String, usize>,
+}
+#[derive(Deserialize, Debug)]
+pub struct Node {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub color: Option<String>,
+    #[serde(flatten)]
+    pub kind: Kind,
+}
+#[derive(Deserialize, Debug)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Kind {
+    File {
+        file: String,
+        subpath: Option<String>,
+    },
+    Text {
+        text: String,
+    },
+    Link {
+        url: String,
+    },
+    Group {
+        label: Option<String>,
+        background: Option<String>,
+        #[serde(rename = "backgroundStyle")]
+        background_style: Option<String>,
+    },
+}
+#[derive(serde::Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum End {
+    None,
+    Arrow,
+}
+fn arrow() -> End {
+    End::Arrow
+}
+fn none() -> End {
+    End::None
+}
+#[derive(Deserialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Edge {
+    pub id: String,
+    pub from_node: String,
+    pub to_node: String,
+    pub from_side: Option<Side>,
+    pub to_side: Option<Side>,
+    #[serde(default = "none")]
+    pub from_end: End,
+    #[serde(default = "arrow")]
+    pub to_end: End,
+    pub color: Option<String>,
+    pub label: Option<String>,
+}
+
+impl Node {
+    /// Canvas stores vault-relative paths, not Markdown links or URLs.
+    pub fn image_path(&self) -> Option<&str> {
+        let path = match &self.kind {
+            Kind::File {
+                file,
+                subpath: None,
+            } => file,
+            Kind::Group {
+                background: Some(path),
+                ..
+            } => path,
+            _ => return None,
+        };
+        super::pictures::is_image(path).then_some(path)
+    }
+}
+impl Vault {
+    pub fn board_images(&self, board: &Board) -> Vec<String> {
+        let mut seen = HashSet::new();
+        board
+            .nodes
+            .iter()
+            .filter_map(Node::image_path)
+            .filter(|p| self.assets.contains(*p) && seen.insert(*p))
+            .take(32)
+            .map(str::to_owned)
+            .collect()
+    }
+    /// Bounded previews for a single view. Only indexed Markdown may be read.
+    pub fn board_previews(&self, board: &Board) -> HashMap<String, String> {
+        self.board_snippets(board, |_, raw| {
+            raw.lines()
+                .map(super::markup::plain_title)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    pub fn board_cards(&self, path: &str, board: &Board) -> HashMap<String, crate::ReadingLine> {
+        self.board_snippets(board, |kind, raw| {
+            // Resolve only a complete standalone embed, never a clipped prefix.
+            if let Kind::Text { text } = kind
+                && raw == text
+                && !text.trim().contains(['\n', '\r'])
+                && let Some(Ok(picture)) = self.picture(path, text.trim())
+            {
+                return crate::ReadingLine {
+                    picture: Some(picture),
+                    ..Default::default()
+                };
+            }
+            if let Kind::File { file, subpath } = kind {
+                if subpath.as_deref().is_none_or(str::is_empty) {
+                    let clean = raw.replace("\r\n", "\n");
+                    return card::render(file, crate::properties::body(&clean));
+                }
+                return card::render(file, raw);
+            }
+            card::render(path, raw)
+        })
+    }
+
+    fn board_snippets<T>(
+        &self,
+        board: &Board,
+        render: impl Fn(&Kind, &str) -> T,
+    ) -> HashMap<String, T> {
+        let mut files = 0;
+        let mut fragment_budget = 2 * 1024 * 1024usize;
+        let mut output = HashMap::new();
+        for n in &board.nodes {
+            let raw = match &n.kind {
+                Kind::Text { text } => text.chars().take(1024).collect(),
+                Kind::File { file, subpath } if files < 64 => {
+                    let Ok(path) = self.checked(file) else {
+                        continue;
+                    };
+                    files += 1;
+                    let Ok(f) = fs::File::open(path) else {
+                        continue;
+                    };
+                    let mut buf = Vec::new();
+                    if let Some(fragment) = subpath.as_deref().filter(|s| !s.is_empty()) {
+                        // Require a complete note so a truncated section cannot
+                        // resolve to the wrong heading or hide a closing fence.
+                        if !fragment.starts_with('#') || fragment_budget == 0 {
+                            continue;
+                        }
+                        let limit = fragment_budget.min(256 * 1024);
+                        let read = f.take((limit + 1) as u64).read_to_end(&mut buf);
+                        fragment_budget = fragment_budget.saturating_sub(buf.len());
+                        if read.is_err() || buf.len() > limit {
+                            continue;
+                        }
+                        let Ok(raw) = std::str::from_utf8(&buf) else {
+                            continue;
+                        };
+                        let Ok(note) = Self::decode_note(file, raw, String::new()) else {
+                            continue;
+                        };
+                        let Some(rows) = super::references::fragment_range(&note.text, fragment)
+                        else {
+                            continue;
+                        };
+                        let lines = note.text.lines().skip(rows.start).take(rows.len());
+                        let marker = fragment
+                            .strip_prefix('#')
+                            .and_then(|part| {
+                                percent_encoding::percent_decode_str(part)
+                                    .decode_utf8()
+                                    .ok()
+                            })
+                            .filter(|part| part.starts_with('^'));
+                        let snippet: String = lines
+                            .enumerate()
+                            .flat_map(|(i, line)| {
+                                let text = if i + 1 == rows.len()
+                                    && let Some(id) = marker.as_deref()
+                                    && super::references::block_id(line) == Some(id)
+                                {
+                                    line.trim_end().strip_suffix(id).unwrap_or(line).trim_end()
+                                } else {
+                                    line
+                                };
+                                (i > 0).then_some('\n').into_iter().chain(text.chars())
+                            })
+                            .take(1024)
+                            .collect();
+                        snippet
+                    } else {
+                        if f.take(4096).read_to_end(&mut buf).is_err() || buf.contains(&0) {
+                            continue;
+                        }
+                        String::from_utf8_lossy(&buf)
+                            .trim_start_matches('\u{feff}')
+                            .chars()
+                            .take(1024)
+                            .collect::<String>()
+                    }
+                }
+                _ => continue,
+            };
+            output.insert(n.id.clone(), render(&n.kind, &raw));
+        }
+        output
+    }
+    pub fn is_board(&self, path: &str) -> bool {
+        self.canvases.contains(path)
+    }
+    pub fn board_target(&self, from: &str, link: &str) -> Option<Result<String>> {
+        let name = link.split(['|', '#']).next()?.trim();
+        if !percent_encoding::percent_decode_str(name)
+            .decode_utf8()
+            .ok()?
+            .to_ascii_lowercase()
+            .ends_with(".canvas")
+        {
+            return None;
+        }
+        self.attachment_target(from, name)
+    }
+    pub fn board(&self, path: &str) -> Result<Board> {
+        if !self.is_board(path) {
+            return Err("Холст не найден".into());
+        }
+        const LIMIT: u64 = 8 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        fs::File::open(self.checked_entry(path)?)
+            .map_err(err)?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("Холст больше 8 МиБ".into());
+        }
+        self.decode_board(path, &bytes)
+    }
+    fn decode_board(&self, path: &str, bytes: &[u8]) -> Result<Board> {
+        let mut board: Board =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+                .map_err(|e| format!("{path} · {e}"))?;
+        board.revision = self.revision(path, bytes);
+        let mut ids = HashSet::new();
+        for (i, n) in board.nodes.iter().enumerate() {
+            if n.width == 0 || n.height == 0 || board.index.insert(n.id.clone(), i).is_some() {
+                return Err(format!("Проверьте размер или ID карточки · {}", n.id));
+            }
+        }
+        for e in &board.edges {
+            if !ids.insert(&e.id)
+                || !board.index.contains_key(&e.from_node)
+                || !board.index.contains_key(&e.to_node)
+            {
+                return Err(format!("Проверьте связь · {}", e.id));
+            }
+        }
+        Ok(board)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn board_order_optional_fields_and_untouched_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = r##"{"custom":123,"nodes":[
+        {"id":"g","type":"group","x":-500,"y":0,"width":940,"height":120,"background":"img.svg","backgroundStyle":"ratio"},
+        {"id":"a","type":"text","x":-450,"y":0,"width":110,"height":50,"text":"**А**","extra":false},
+        {"id":"b","type":"file","file":"Б.md","subpath":"#^б","x":0,"y":0,"width":110,"height":50},
+        {"id":"c","type":"link","url":"https://example.org","x":240,"y":0,"width":110,"height":50}],
+        "edges":[{"id":"e","fromNode":"a","toNode":"b"},{"id":"f","fromNode":"b","fromEnd":"arrow","toNode":"c","toEnd":"none","toSide":"left","color":"#12AB34","label":"подпись"}]}"##;
+        let path = dir.path().join("A B.CANVAS");
+        fs::write(&path, format!("\u{feff}{data}")).unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        assert_eq!(
+            v.board_target("A.md", "A%20B.CANVAS|text")
+                .unwrap()
+                .unwrap(),
+            "A B.CANVAS"
+        );
+        let board = v.board("A B.CANVAS").unwrap();
+        assert_eq!(board.nodes[0].x, -500);
+        assert!(matches!(board.nodes[0].kind, Kind::Group { .. }));
+        assert_eq!(board.index["b"], 2);
+        let [a, b] = board.edges.as_slice() else {
+            panic!()
+        };
+        assert_eq!((a.from_end, a.to_end), (End::None, End::Arrow));
+        assert_eq!(
+            (b.from_end, b.to_end, b.to_side),
+            (End::Arrow, End::None, Some(Side::Left))
+        );
+        assert_eq!(b.label.as_deref(), Some("подпись"));
+        assert_eq!(fs::read_to_string(path).unwrap(), format!("\u{feff}{data}"));
+    }
+    #[test]
+    fn board_images_are_exact_indexed_paths_only() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("media")).unwrap();
+        fs::write(d.path().join("media/a#b.svg"), "test").unwrap();
+        fs::write(d.path().join("A.canvas"),r#"{"nodes":[
+            {"id":"a","type":"group","background":"media/a#b.svg","x":0,"y":0,"width":200,"height":120},
+            {"id":"b","type":"file","file":"media/a#b.svg","x":0,"y":0,"width":200,"height":120},
+            {"id":"c","type":"file","file":"../media/a#b.svg","x":0,"y":0,"width":200,"height":120},
+            {"id":"d","type":"file","file":"a#b.svg","x":0,"y":0,"width":200,"height":120},
+            {"id":"e","type":"file","file":"https://example.org/a.png","x":0,"y":0,"width":200,"height":120},
+            {"id":"f","type":"link","url":"https://example.org/image.jpg","x":0,"y":0,"width":200,"height":120}
+        ]}"#).unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        let board = v.board("A.canvas").unwrap();
+        assert_eq!(v.board_images(&board), ["media/a#b.svg"]);
+        assert!(v.image_bytes("../media/a#b.svg").is_err());
+        assert!(v.image_bytes("https://example.org/a.png").is_err());
+        assert!(v.image_bytes("a#b.svg").is_err());
+    }
+    #[test]
+    fn tree_pages_collapse_and_restricted_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::create_dir(d.join("B")).unwrap();
+        fs::create_dir(d.join(".hidden")).unwrap();
+        fs::write(d.join(".hidden/private.md"), "hidden").unwrap();
+        fs::write(d.join("A.md"), "**preview**").unwrap();
+        fs::write(d.join("C.md"), "").unwrap();
+        fs::write(d.join("B/Z.canvas"),r#"{"nodes":[
+            {"id":"a","type":"file","file":"A.md","x":0,"y":0,"width":20,"height":10},
+            {"id":"b","type":"file","file":".hidden/private.md","x":20,"y":0,"width":20,"height":10},
+            {"id":"c","type":"file","file":"B/../A.md","x":40,"y":0,"width":20,"height":10}]}"#).unwrap();
+        let v = Vault::open(d).unwrap();
+        assert_eq!(
+            v.tree(&Default::default(), 0),
+            ["A.md", "B/", "B/Z.canvas", "C.md"]
+        );
+        assert_eq!(v.tree(&Default::default(), 2), ["B/Z.canvas", "C.md"]);
+        assert_eq!(v.tree(&["B/".into()].into(), 0), ["A.md", "B/", "C.md"]);
+        let previews = v.board_previews(&v.board("B/Z.canvas").unwrap());
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews["a"], "preview");
+    }
+    #[test]
+    fn markdown_cards_only_embed_complete_local_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::create_dir(d.join("Boards")).unwrap();
+        fs::write(d.join("Map A.png"), [1, 2, 3]).unwrap();
+        fs::write(
+            d.join("File.md"),
+            "\u{feff}---\r\nkey: [[Hidden]]\r\n---\r\n**Body**",
+        )
+        .unwrap();
+        let canvas = r#"{"nodes":[
+            {"id":"a","type":"text","text":"![[../Map A.png|120]]","x":0,"y":0,"width":200,"height":120},
+            {"id":"b","type":"text","text":"![80x60](../Map%20A.png)","x":0,"y":0,"width":200,"height":120},
+            {"id":"c","type":"text","text":"![](https://example.org/a.png)","x":0,"y":0,"width":20,"height":20},
+            {"id":"d","type":"text","text":"![[../../Map A.png]]","x":0,"y":0,"width":20,"height":20},
+            {"id":"e","type":"text","text":"`![[../Map A.png]]`","x":0,"y":0,"width":20,"height":20},
+            {"id":"f","type":"file","file":"File.md","x":0,"y":0,"width":20,"height":20}
+        ]}"#;
+        let path = "Boards/Map.canvas";
+        fs::write(d.join(path), canvas).unwrap();
+        let vault = Vault::open(d).unwrap();
+        let cards = vault.board_cards(path, &vault.board(path).unwrap());
+        for (id, size) in [("a", (120, None)), ("b", (80, Some(60)))] {
+            let pic = cards[id].picture.as_ref().unwrap();
+            assert_eq!(pic.path, "Map A.png");
+            assert_eq!(pic.size, Some(size));
+        }
+        for id in ["c", "d", "e", "f"] {
+            assert!(cards[id].picture.is_none() && cards[id].spans.is_empty());
+        }
+        assert_eq!(cards["f"].text, "Body");
+        assert_eq!(fs::read(d.join(path)).unwrap(), canvas.as_bytes());
+    }
+    #[test]
+    fn markdown_fragment_cards_respect_sections_and_file_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let text = "\u{feff}---\r\nkey: metadata\r\n---\r\n# Начало\r\nЧужой\r\n## Первый раздел\r\n**Верфь**\r\n## Другой\r\nЗалив ^bay\r\n\r\nКонец\r\n";
+        fs::write(d.join("Карта.md"), text).unwrap();
+        fs::write(
+            d.join("Huge.md"),
+            format!("# Huge\n{}", "a".repeat(256 * 1024)),
+        )
+        .unwrap();
+        let canvas = r##"{"nodes":[
+            {"id":"h","type":"file","file":"Карта.md","subpath":"#Начало#Первый%20раздел","x":0,"y":0,"width":20,"height":10},
+            {"id":"b","type":"file","file":"Карта.md","subpath":"#^bay","x":0,"y":0,"width":20,"height":10},
+            {"id":"m","type":"file","file":"Карта.md","subpath":"#Missing","x":0,"y":0,"width":20,"height":10},
+            {"id":"t","type":"file","file":"../Карта.md","subpath":"#Начало","x":0,"y":0,"width":20,"height":10},
+            {"id":"l","type":"file","file":"Huge.md","subpath":"#Huge","x":0,"y":0,"width":20,"height":10}]}"##;
+        fs::write(d.join("Board.canvas"), canvas).unwrap();
+        let v = Vault::open(d).unwrap();
+        let previews = v.board_previews(&v.board("Board.canvas").unwrap());
+        assert_eq!(previews.len(), 2, "{previews:?}");
+        assert_eq!(previews["h"], "## Первый раздел\nВерфь");
+        assert_eq!(previews["b"], "Залив");
+        assert_eq!(fs::read(d.join("Карта.md")).unwrap(), text.as_bytes());
+        assert_eq!(fs::read(d.join("Board.canvas")).unwrap(), canvas.as_bytes());
+    }
+    #[test]
+    fn rejects_dangling_and_duplicate_ids_and_unindexed_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A.canvas");
+        fs::write(&path, "{}").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        assert!(v.board("A.canvas").unwrap().nodes.is_empty());
+        assert!(v.board("../A.canvas").is_err());
+        let node = r#"{"id":"a","type":"text","x":0,"y":0,"width":1,"height":1,"text":"X"}"#;
+        for data in [
+            format!(r#"{{"nodes":[{node},{node}]}}"#),
+            r#"{"edges":[{"id":"e","fromNode":"a","toNode":"b"}]}"#.into(),
+        ] {
+            fs::write(&path, &data).unwrap();
+            assert!(v.board("A.canvas").is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        }
+    }
+}

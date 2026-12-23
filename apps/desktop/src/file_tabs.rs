@@ -1,0 +1,419 @@
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn file_title(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap();
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let prefix = match ext.to_ascii_lowercase().as_str() {
+        "canvas" => "▦",
+        "base" => "▤",
+        _ => "PDF",
+    };
+    format!("{prefix}  {stem}")
+}
+
+#[derive(Clone)]
+pub(super) struct Drag {
+    epoch: Arc<()>,
+    other: bool,
+    side: Option<bool>,
+    path: String,
+    index: usize,
+    order: Arc<Vec<usize>>,
+}
+impl Drag {
+    pub(super) fn grid_origin(&self, s: &Desk) -> Option<(bool, String)> {
+        let side = s.split.as_ref().map(|p| p.state.second_active);
+        if self.other && side.is_none() {
+            return None;
+        }
+        let row = s.pane_row(s.strip_tabs(self.other).len(), self.other);
+        let k = row.file(self.index)?;
+        (self.side == side
+            && Arc::ptr_eq(&s.window_epoch, &self.epoch)
+            && self.order == row.order
+            && row.order.contains(&self.index)
+            && row.files[k].0 == self.path)
+            .then(|| (self.other, self.path.clone()))
+    }
+}
+impl Render for Drag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .py_1()
+            .px_3()
+            .bg(rgb(0x513b74))
+            .text_color(rgb(0xffffff))
+            .child(self.path.rsplit('/').next().unwrap().to_owned())
+    }
+}
+
+// Logical indices are notes, the drop spacer, files, web tabs, then blanks.
+// Only paths and the number of preceding notes/blanks go into the profile.
+pub(super) struct Row<'a> {
+    pub order: Arc<Vec<usize>>,
+    pub notes: usize,
+    pub files: Vec<(&'a str, bool)>,
+    web: usize,
+    other: bool,
+}
+
+impl Row<'_> {
+    pub fn file(&self, index: usize) -> Option<usize> {
+        index
+            .checked_sub(self.notes + 1)
+            .filter(|&i| i < self.files.len())
+    }
+    pub fn blank_start(&self) -> usize {
+        self.notes + 1 + self.files.len() + self.web
+    }
+    pub fn document(&self, index: usize) -> bool {
+        index < self.notes || index >= self.blank_start()
+    }
+    pub fn keys(&self) -> Vec<usize> {
+        self.order
+            .iter()
+            .copied()
+            .filter(|&i| i != self.notes)
+            .map(|i| i - usize::from(i > self.notes))
+            .collect()
+    }
+    pub fn slots(&self, order: &[usize]) -> Vec<(String, usize)> {
+        let mut rank = 0;
+        let mut result = vec![];
+        for &i in order {
+            if let Some(k) = self.file(i) {
+                result.push((self.files[k].0.to_owned(), rank));
+            } else if self.document(i) {
+                rank += 1;
+            }
+        }
+        result
+    }
+    pub fn header(
+        &self,
+        s: &Desk,
+        index: usize,
+        enabled: bool,
+        cx: &Context<Desk>,
+    ) -> Stateful<Div> {
+        let k = self.file(index).unwrap();
+        let (path, active) = self.files[k];
+        let hover = s.selected();
+        let title = path.to_owned();
+        let tip = title.clone();
+        let other = self.other;
+        let d = div()
+            .id(("file-tab", k))
+            .flex_none()
+            .max_w(px(210.))
+            .truncate()
+            .px_2()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .when(active, |d| d.bg(hover))
+            .hover(move |d| d.bg(hover))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .child(file_title(path))
+            .on_click(cx.listener(move |s, _, w, cx| s.activate_file(title.clone(), other, w, cx)));
+        if !enabled {
+            return d;
+        }
+        self.draggable(d, s, index, path, cx)
+    }
+    pub fn draggable(
+        &self,
+        d: Stateful<Div>,
+        s: &Desk,
+        index: usize,
+        path: &str,
+        cx: &Context<Desk>,
+    ) -> Stateful<Div> {
+        let desk = cx.weak_entity();
+        d.on_drag(
+            Drag {
+                epoch: s.window_epoch.clone(),
+                other: self.other,
+                side: s.split.as_ref().map(|p| p.state.second_active),
+                index,
+                path: path.into(),
+                order: self.order.clone(),
+            },
+            move |drag, _, w, cx| tabs::begin_drag(drag, desk.clone(), w.window_handle(), w, cx),
+        )
+    }
+}
+impl Desk {
+    pub(super) fn file_items(&self) -> Vec<(&str, bool)> {
+        self.boards
+            .iter()
+            .map(|b| (b.path.as_str(), b.active))
+            .chain(self.bases.iter().map(|b| (b.path.as_str(), b.active)))
+            .chain(self.pdf.tabs.iter().map(|b| (b.path.as_str(), b.active)))
+            .collect()
+    }
+    pub(super) fn saved_file_slots(&self) -> Vec<(String, usize)> {
+        if self.file_slots.is_empty() {
+            return vec![];
+        }
+        let mut paths: HashSet<_> = self.file_items().into_iter().map(|(p, _)| p).collect();
+        let limit = self.group_tabs().len() + self.empty_tabs.len();
+        self.file_slots
+            .iter()
+            .filter(|(p, _)| paths.remove(p.as_str()))
+            .map(|(p, n)| (p.clone(), (*n).min(limit)))
+            .collect()
+    }
+    pub(super) fn file_row(&self, notes: usize) -> Row<'_> {
+        let files = self.file_items();
+        self.make_file_row(notes, false, files)
+    }
+    pub(super) fn pane_row(&self, notes: usize, other: bool) -> Row<'_> {
+        self.make_file_row(notes, other, self.file_items())
+    }
+    pub(super) fn group_file_slots(&self, other: bool) -> Vec<(String, usize)> {
+        let row = self.pane_row(self.strip_tabs(other).len(), other);
+        row.slots(&row.order)
+    }
+    fn make_file_row<'a>(
+        &'a self,
+        notes: usize,
+        other: bool,
+        mut files: Vec<(&'a str, bool)>,
+    ) -> Row<'a> {
+        if other {
+            let selected = self.other_file_path();
+            for (p, active) in &mut files {
+                *active = Some(*p) == selected;
+            }
+        }
+        let web = if other { 0 } else { self.web.items.len() };
+        let (blanks, slots) = self.blank_order(other);
+        let total = notes + blanks.len();
+        let tail = notes + slots.tail(notes);
+        let opposite = self
+            .split
+            .as_ref()
+            .map(|p| p.state.file_slots.as_slice())
+            .unwrap_or_default();
+        let assigned: HashSet<_> = opposite.iter().map(|(p, _)| p.as_str()).collect();
+        let ranks = if other { opposite } else { &self.file_slots };
+        let stored: HashMap<_, _> = ranks
+            .iter()
+            .enumerate()
+            .map(|(i, (p, rank))| (p.as_str(), ((*rank).min(total), i)))
+            .collect();
+        let mut positions = files
+            .iter()
+            .enumerate()
+            .filter(|(_, (path, _))| {
+                if other {
+                    assigned.contains(path)
+                } else {
+                    self.shared_file(path)
+                        || (!assigned.contains(path)
+                            && (stored.contains_key(path) || self.grid.file(path).is_none()))
+                }
+            })
+            .map(|(i, (path, _))| {
+                let (rank, sequence) = stored.get(path).copied().unwrap_or((tail, ranks.len() + i));
+                (rank, sequence, notes + 1 + i)
+            })
+            .collect::<Vec<_>>();
+        positions.sort_unstable();
+        let mut items = positions.into_iter().peekable();
+        let mut order = Vec::with_capacity(total + 1 + files.len() + web);
+        for rank in 0..=total {
+            if rank == tail {
+                order.push(notes);
+            }
+            while items.peek().is_some_and(|t| t.0 == rank) {
+                order.push(items.next().unwrap().2);
+            }
+            if rank == tail {
+                order.extend((0..web).map(|i| notes + 1 + files.len() + i));
+            }
+            if rank < total {
+                let i = slots.logical(rank, notes, 0);
+                order.push(if i < notes {
+                    i
+                } else {
+                    i + 1 + files.len() + web
+                });
+            }
+        }
+        Row {
+            other,
+            notes,
+            files,
+            web,
+            order: Arc::new(order),
+        }
+    }
+    pub(super) fn web_header(&self, i: usize, cx: &Context<Self>) -> Div {
+        let p = &self.web.items[i];
+        let name = if p.title.is_empty() { &p.url } else { &p.title };
+        div()
+            .flex_none()
+            .rounded_md()
+            .when(self.web.active == Some(i), |d| d.bg(self.selected()))
+            .child(self.btn(
+                145000 + i,
+                format!("↗  {}", name.chars().take(24).collect::<String>()),
+                Cmd::WebTab(i),
+                cx,
+            ))
+    }
+    fn forget_rank(&mut self, rank: usize) {
+        for (_, n) in &mut self.file_slots {
+            if *n > rank {
+                *n -= 1;
+            }
+        }
+    }
+    pub(super) fn forget_blank_rank(&mut self, i: usize) {
+        if !self.file_slots.is_empty() {
+            let n = self.group_tabs().len();
+            self.forget_rank(self.empty_slots.visual(n + i, n, 0));
+        }
+    }
+    pub(super) fn forget_note_rank(&mut self, i: usize) {
+        if !self.file_slots.is_empty() {
+            self.forget_rank(self.empty_slots.visual(i, self.group_tabs().len(), 0));
+        }
+    }
+    pub(super) fn mixed_files(&self) -> bool {
+        !self.boards.is_empty() || !self.bases.is_empty() || !self.pdf.tabs.is_empty()
+    }
+
+    /// Translate the pointer boundary to a document boundary before removing
+    /// the dragged item. Record new file ranks without touching their views.
+    pub(super) fn position_document(
+        &mut self,
+        notes: usize,
+        boundary: usize,
+        from: Option<usize>,
+    ) -> usize {
+        let row = self.file_row(notes);
+        let mut order = (*row.order).clone();
+        let mut at = boundary.min(order.len());
+        let rank = order[..at].iter().filter(|&&id| row.document(id)).count();
+        if let Some(i) = from.and_then(|id| order.iter().position(|&n| n == id)) {
+            order.remove(i);
+            at -= usize::from(i < at);
+        }
+        // Only the distinction between documents and attachments matters here.
+        order.insert(at, usize::MAX);
+        self.file_slots = row.slots(&order);
+        rank
+    }
+
+    pub(super) fn focus_file_group(
+        &mut self,
+        path: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.grid.file(path).is_some()
+            && self
+                .split
+                .as_ref()
+                .is_some_and(|p| !p.state.file_slots.iter().any(|(file, _)| file == path))
+            && !self.file_slots.iter().any(|(file, _)| file == path)
+        {
+            self.file_slots.push((
+                path.to_owned(),
+                self.group_tabs().len() + self.empty_tabs.len(),
+            ));
+        }
+        if !self.shared_file(path)
+            && self
+                .split
+                .as_ref()
+                .is_some_and(|p| p.state.file_slots.iter().any(|(file, _)| file == path))
+        {
+            let side = self.split.as_ref().unwrap().state.second_active;
+            self.switch_group(None, w, cx);
+            return self
+                .split
+                .as_ref()
+                .is_none_or(|p| p.state.second_active != side);
+        }
+        true
+    }
+
+    pub(super) fn drop_file(
+        &mut self,
+        drag: &Drag,
+        other: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !Arc::ptr_eq(&self.window_epoch, &drag.epoch)
+            || drag.side != self.split.as_ref().map(|p| p.state.second_active)
+            || (self.split.is_none() && (drag.other || other))
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
+        {
+            return;
+        }
+        let source = self.pane_row(self.strip_tabs(drag.other).len(), drag.other);
+        let Some(k) = source.file(drag.index) else {
+            return;
+        };
+        if source.order != drag.order
+            || source.files[k].0 != drag.path
+            || !source.order.contains(&drag.index)
+        {
+            return;
+        }
+        let site = if other {
+            self.main_drop(w.mouse_position()).filter(|site| site.other)
+        } else {
+            self.local_drop(w.mouse_position())
+        };
+        let Some(site) = site else { return };
+        let crossing = other != drag.other;
+        if crossing && !self.sync(w, cx) {
+            return;
+        }
+        if crossing && let Some(p) = &mut self.split {
+            p.state.shared.retain(|v| v.path() != drag.path);
+        }
+        self.place_file(&drag.path, k, site);
+        if crossing {
+            self.action(Cmd::Open(drag.path.clone()), w, cx);
+            self.settle_groups(w, cx);
+        }
+        cx.notify();
+    }
+    pub(super) fn place_file(&mut self, path: &str, k: usize, site: tabs::DropSite) {
+        let other = site.other;
+        let row = self.pane_row(site.notes, other);
+        let mut order = (*row.order).clone();
+        let mut pos = site.pos.min(order.len());
+        let index = row.notes + 1 + k;
+        if let Some(from) = order.iter().position(|&id| id == index) {
+            order.remove(from);
+            pos -= usize::from(pos > from);
+        }
+        order.insert(pos, index);
+        let slots = row.slots(&order);
+        if other {
+            if !self.shared_file(path) {
+                self.file_slots.retain(|(p, _)| p != path);
+            }
+            self.split.as_mut().unwrap().state.file_slots = slots;
+        } else {
+            if !self.shared_file(path)
+                && let Some(p) = &mut self.split
+            {
+                p.state.file_slots.retain(|(p, _)| p != path);
+            }
+            self.file_slots = slots;
+        }
+    }
+}

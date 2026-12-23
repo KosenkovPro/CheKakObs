@@ -1,0 +1,13 @@
+[workspace]
+exclude=["vendor/accesskit_windows","vendor/gpui-base"]
+members=["apps/mcp","crates/core","prototypes/*","apps/desktop"]
+default-members=["apps/desktop","apps/mcp"]
+resolver="3"
+[profile.release]
+opt-level=2
+strip="debuginfo"
+
+
+[patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }
+accesskit_windows = { path = "vendor/accesskit_windows" }

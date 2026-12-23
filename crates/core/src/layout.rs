@@ -1,0 +1,1779 @@
+use super::*;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub display: Option<String>,
+    /// Logical pixels relative to the work area on this display.
+    pub offset: [i32; 2],
+    pub size: [u32; 2],
+    pub maximized: bool,
+}
+impl Placement {
+    fn valid(&self) -> bool {
+        self.size.iter().all(|n| (1..=65536).contains(n))
+            && self.display.as_ref().is_none_or(|s| {
+                s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+            })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineFilter {
+    pub query: String,
+    pub scroll_y: u32,
+}
+impl OutlineFilter {
+    pub fn valid(&self) -> bool {
+        self.query.len() <= 4096
+            && !self.query.trim().is_empty()
+            && !self.query.chars().any(char::is_control)
+            && self.scroll_y <= OutlineState::MAX_SCROLL
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<OutlineFilter>,
+    pub folded: Vec<usize>,
+    pub limit: usize,
+    /// Distance from the top in logical pixels.
+    pub scroll_y: u32,
+}
+impl OutlineState {
+    pub const PAGE: usize = 150;
+    pub const MAX_ROWS: usize = 15_000;
+    pub const MAX_FOLDS: usize = 65_536;
+    pub const MAX_SCROLL: u32 = 16_777_216;
+    pub fn valid(&self) -> bool {
+        self.filter.as_ref().is_none_or(OutlineFilter::valid)
+            && (Self::PAGE..=Self::MAX_ROWS).contains(&self.limit)
+            && self.scroll_y <= Self::MAX_SCROLL
+            && self.folded.len() <= Self::MAX_FOLDS
+            && self.folded.windows(2).all(|pair| pair[0] < pair[1])
+            && self.folded.last().is_none_or(|&i| i < u32::MAX as usize)
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct View {
+    /// Shared by every mirror of the canonical editor, keyed by its revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<OutlineState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Placement>,
+    #[serde(default)]
+    pub detached: bool,
+    /// Index of the selected canonical tab in this detached window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_tab: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_order: Option<usize>,
+    pub path: String,
+    pub revision: String,
+    pub pinned: bool,
+    pub selections: Vec<(usize, usize, bool)>,
+    pub scroll: (i32, i32),
+    /// Top display row in source bytes, plus clipped ten-thousandths of a row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_anchor: Option<(usize, u16)>,
+    #[serde(default)]
+    pub reading_y: i32,
+    /// Root note byte offset and clipped pixels in reading mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_anchor: Option<(usize, u32)>,
+    /// Absent in older layouts where mode was shared by the whole group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphState {
+    pub active: bool,
+    pub options: graph::Options,
+    pub sections: [bool; 4],
+    pub colors: String,
+    pub zoom: f32,
+    pub pan: [f32; 2],
+    pub arrows: bool,
+    pub radius: f32,
+    pub thickness: f32,
+    pub fade: f32,
+}
+impl GraphState {
+    pub(crate) fn valid(&self) -> bool {
+        let o = &self.options;
+        o.local.as_deref().is_none_or(note_path)
+            && (1..=10).contains(&o.depth)
+            && (0.0..=2.0).contains(&o.center)
+            && (0.0..=50.0).contains(&o.repel)
+            && (0.0..=3.0).contains(&o.strength)
+            && (25.0..=700.0).contains(&o.distance)
+            && (0.1..=150.).contains(&self.zoom)
+            && self.pan.iter().all(|v| v.is_finite())
+            && (0.4..=3.).contains(&self.radius)
+            && (0.3..=4.).contains(&self.thickness)
+            && (0.0..=3.).contains(&self.fade)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Split {
+    /// Independent viewing state for paths present in both tab groups.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared: Vec<FileView>,
+    /// File displayed in place of the inactive pane's last note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_file: Option<String>,
+    /// File tabs assigned to the inactive group, ranked among its notes and blanks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_slots: Vec<(String, usize)>,
+    /// Pathless tabs in the inactive pane, independent of the focused pane.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty_tabs: Vec<bool>,
+    #[serde(default, skip_serializing_if = "EmptySlots::is_empty")]
+    pub empty_slots: EmptySlots,
+    #[serde(default)]
+    pub stacked: bool,
+    #[serde(default)]
+    pub reading: bool,
+    /// Fraction of the workspace occupied by the left or top pane, in thousandths.
+    #[serde(default = "half")]
+    pub ratio: u16,
+    pub down: bool,
+    pub second_active: bool,
+    pub current: Vec<String>,
+    pub other: Vec<View>,
+    pub selected: String,
+    pub back: Vec<Visit>,
+    pub ahead: Vec<Visit>,
+}
+fn half() -> u16 {
+    500
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FileView {
+    Board(BoardState),
+    Base(BaseState),
+    Pdf(PdfState),
+}
+impl FileView {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Board(t) => &t.path,
+            Self::Base(t) => &t.path,
+            Self::Pdf(t) => &t.path,
+        }
+    }
+    fn valid(&self, layout: &Layout) -> bool {
+        match self {
+            Self::Board(t) => layout.boards.iter().any(|b| b.path == t.path) && t.valid_view(),
+            Self::Base(t) => layout.bases.iter().any(|b| b.path == t.path) && t.valid_view(),
+            Self::Pdf(t) => layout.pdfs.iter().any(|b| b.path == t.path) && t.valid_view(),
+        }
+    }
+}
+impl BoardState {
+    fn valid_view(&self) -> bool {
+        (0.1..=128.).contains(&self.zoom)
+            && self.pan.iter().all(|v| v.is_finite() && v.abs() <= 1e10)
+    }
+}
+impl BaseState {
+    fn valid_view(&self) -> bool {
+        self.view < 128 && self.position.as_ref().is_none_or(bases::Position::valid)
+    }
+}
+impl PdfState {
+    fn valid_view(&self) -> bool {
+        (0..=5).contains(&self.zoom)
+            && self.page > 0
+            && self
+                .scroll
+                .iter()
+                .all(|&v| v <= 3584 && (self.zoom != 0 || v == 0))
+    }
+}
+/// Each branch divides a previously created physical slot. The two
+/// regular pane IDs (0, 1) move between slots without moving the dividers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupGrid {
+    pub order: Vec<usize>,
+    pub branches: Vec<(usize, Split)>,
+}
+impl GroupGrid {
+    fn valid(&self, l: &Layout) -> bool {
+        let n = self.branches.len() + 2;
+        if l.split.is_none()
+            || n < 3
+            || self.order.len() != n
+            || self
+                .order
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .ne(0..n)
+        {
+            return false;
+        }
+        self.branches.iter().enumerate().all(|(i, (slot, s))| {
+            let paths = s.other.iter().map(|v| &v.path).collect::<BTreeSet<_>>();
+            let files = s
+                .file_slots
+                .iter()
+                .map(|(p, _)| p.as_str())
+                .collect::<BTreeSet<_>>();
+            let views = s.shared.iter().map(FileView::path).collect::<BTreeSet<_>>();
+            *slot < i + 2
+                && (150..=850).contains(&s.ratio)
+                && s.current.is_empty()
+                && paths.len() == s.other.len()
+                && s.empty_slots.valid(s.empty_tabs.len(), s.other.len())
+                && s.empty_tabs.iter().filter(|&&b| b).count() <= 1
+                && (if s.other.is_empty() {
+                    s.selected.is_empty()
+                        && (s.empty_tabs.contains(&true) || s.selected_file.is_some())
+                } else {
+                    paths.contains(&s.selected)
+                })
+                && s.other.iter().all(|v| {
+                    !v.detached
+                        && v.outline.is_none()
+                        && v.window.is_none()
+                        && v.window_order.is_none()
+                        && v.window_tab.is_none()
+                        && v.scroll_anchor.is_none_or(|(_, part)| part < 10_000)
+                        && v.selections.iter().all(|(a, b, _)| a <= b)
+                })
+                && s.back.iter().chain(&s.ahead).all(Visit::valid)
+                && files == views
+                && files.len() == s.file_slots.len()
+                && views.len() == s.shared.len()
+                && s.file_slots.is_sorted_by_key(|(_, pos)| *pos)
+                && s.file_slots
+                    .iter()
+                    .all(|(_, pos)| *pos <= s.other.len() + s.empty_tabs.len())
+                && s.shared.iter().all(|v| v.valid(l))
+                && s.selected_file
+                    .as_ref()
+                    .is_none_or(|p| !s.empty_tabs.contains(&true) && files.contains(p.as_str()))
+        })
+    }
+}
+impl Split {
+    pub fn shared_view(&self, path: &str) -> Option<&FileView> {
+        self.shared.iter().find(|t| t.path() == path)
+    }
+    fn valid(&self, layout: &Layout) -> bool {
+        let all: BTreeSet<_> = layout.tabs.iter().map(|t| &t.path).collect();
+        let current: BTreeSet<_> = self.current.iter().collect();
+        let other: BTreeSet<_> = self.other.iter().map(|t| &t.path).collect();
+        (150..=850).contains(&self.ratio)
+            && self
+                .empty_slots
+                .valid(self.empty_tabs.len(), self.other.len())
+            && self.empty_tabs.iter().filter(|&&b| b).count() <= 1
+            && current.len() == self.current.len()
+            && other.len() == self.other.len()
+            && if current.is_empty() {
+                layout.empty_tabs.contains(&true)
+                    || layout.boards.iter().any(|b| b.active)
+                    || layout.bases.iter().any(|b| b.active)
+                    || layout.pdfs.iter().any(|p| p.active)
+                    || ((!layout.empty_tabs.is_empty() || !layout.file_slots.is_empty())
+                        && layout.graph.as_ref().is_some_and(|g| g.active))
+            } else {
+                layout
+                    .tabs
+                    .get(layout.active)
+                    .is_some_and(|t| current.contains(&t.path))
+            }
+            && if other.is_empty() {
+                self.selected.is_empty()
+                    && (self.empty_tabs.contains(&true) || self.selected_file.is_some())
+                    && !self.reading
+            } else {
+                other.contains(&self.selected)
+            }
+            && current
+                .union(&other)
+                .copied()
+                .chain(layout.grid.iter().flat_map(|grid| {
+                    grid.branches
+                        .iter()
+                        .flat_map(|(_, p)| p.other.iter().map(|v| &v.path))
+                }))
+                .collect::<BTreeSet<_>>()
+                == all
+            && self.other.iter().all(|v| {
+                !v.detached
+                    && v.outline.is_none()
+                    && v.window_tab.is_none()
+                    && v.window_order.is_none()
+                    && v.window.is_none()
+                    && v.scroll_anchor.is_none_or(|(_, part)| part < 10_000)
+                    && v.selections.iter().all(|(a, b, _)| a <= b)
+            })
+            && self.back.iter().chain(&self.ahead).all(Visit::valid)
+    }
+
+    /// A copy takes over open views, but history still points to the original.
+    pub fn retarget_copy(&mut self, old: &str, copy: &Note) {
+        for path in self
+            .current
+            .iter_mut()
+            .chain(std::iter::once(&mut self.selected))
+        {
+            if path == old {
+                path.clone_from(&copy.path);
+            }
+        }
+        for view in self.other.iter_mut().filter(|v| v.path == old) {
+            view.path.clone_from(&copy.path);
+            view.revision.clone_from(&copy.rev);
+        }
+    }
+
+    pub fn rename(&mut self, old: &str, new: &str) {
+        for path in self
+            .current
+            .iter_mut()
+            .chain(
+                self.back
+                    .iter_mut()
+                    .chain(&mut self.ahead)
+                    .map(Visit::path_mut),
+            )
+            .chain(std::iter::once(&mut self.selected))
+            .chain(self.other.iter_mut().map(|v| &mut v.path))
+        {
+            if let Some(next) = crate::relocated(path, old, new) {
+                *path = next;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<bases::Position>,
+    pub path: String,
+    pub view: usize,
+    pub active: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardState {
+    pub path: String,
+    pub zoom: f32,
+    pub pan: [f32; 2],
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PdfState {
+    pub path: String,
+    pub page: u32,
+    pub zoom: i32,
+    #[serde(default, skip_serializing_if = "zero_scroll")]
+    pub scroll: [u16; 2],
+    pub active: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlankWindow {
+    pub window: Option<Placement>,
+    pub tabs: Vec<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<GroupGrid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_windows: BTreeMap<String, Placement>,
+    /// File paths in strip order, paired with the number of preceding Markdown and pathless tabs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_slots: Vec<(String, usize)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blank_windows: Vec<BlankWindow>,
+    /// Pathless tabs keyed by the selected note's index for each detached window.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_blanks: BTreeMap<usize, Vec<bool>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_slots: BTreeMap<usize, EmptySlots>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_tab: Option<RightTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_pin: Option<String>,
+    /// Backlink tabs in activation order. The last target is visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_backlinks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub property_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pdfs: Vec<PdfState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<BaseState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Placement>,
+    #[serde(default)]
+    pub stacked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Split>,
+    pub graph: Option<GraphState>,
+    /// One active flag per pathless tab. These are never note paths.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty_tabs: Vec<bool>,
+    #[serde(default, skip_serializing_if = "EmptySlots::is_empty")]
+    pub empty_slots: EmptySlots,
+    pub tabs: Vec<View>,
+    pub active: usize,
+    pub reading: bool,
+    pub left: bool,
+    pub right: bool,
+    pub widths: [u16; 2],
+    pub bookmarks: bool,
+    pub history: bool,
+    pub backlinks: bool,
+    pub query: String,
+    // Legacy layouts inferred the pane from the query and keyboard focus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_open: Option<bool>,
+    pub case_sensitive: bool,
+    pub search_focus: bool,
+    pub collapsed: BTreeSet<String>,
+    pub back: Vec<Visit>,
+    pub ahead: Vec<Visit>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RightTab {
+    Properties,
+    Outline,
+    Backlinks,
+    Outgoing,
+    Mentions,
+    Tags,
+    Footnotes,
+    History,
+}
+
+impl Layout {
+    pub fn shows_search(&self) -> bool {
+        self.search_open
+            .unwrap_or(self.search_focus || !self.query.is_empty())
+    }
+}
+fn zero_scroll(value: &[u16; 2]) -> bool {
+    *value == [0; 2]
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            grid: None,
+            window: None,
+            right_tab: None,
+            link_pin: None,
+            linked_backlinks: Vec::new(),
+            outline_pin: None,
+            property_pin: None,
+            stacked: false,
+            split: None,
+            boards: vec![],
+            pdfs: vec![],
+            bases: vec![],
+            graph: None,
+            empty_tabs: vec![],
+            empty_slots: Default::default(),
+            file_slots: Vec::new(),
+            file_windows: BTreeMap::new(),
+            blank_windows: Vec::new(),
+            window_blanks: Default::default(),
+            window_slots: Default::default(),
+            tabs: vec![],
+            active: 0,
+            reading: false,
+            left: true,
+            right: true,
+            widths: [235, 224],
+            bookmarks: false,
+            history: false,
+            backlinks: false,
+            query: String::new(),
+            search_open: None,
+            case_sensitive: false,
+            search_focus: false,
+            collapsed: Default::default(),
+            back: vec![],
+            ahead: vec![],
+        }
+    }
+}
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Layouts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<String>,
+    pub last: Option<Layout>,
+    pub named: BTreeMap<String, Layout>,
+}
+/// Older profiles contain plain paths. A position is only meaningful for
+/// the exact note revision that was visible when leaving it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Visit {
+    Path(String),
+    At(Box<View>),
+}
+
+impl From<&str> for Visit {
+    fn from(path: &str) -> Self {
+        Self::Path(path.into())
+    }
+}
+
+impl Visit {
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Path(p) => p,
+            Self::At(v) => &v.path,
+        }
+    }
+    pub fn path_mut(&mut self) -> &mut String {
+        match self {
+            Self::Path(p) => p,
+            Self::At(v) => &mut v.path,
+        }
+    }
+    fn valid(&self) -> bool {
+        note_path(self.path())
+            && match self {
+                Self::Path(_) => true,
+                Self::At(v) => {
+                    !v.revision.is_empty()
+                        && v.outline.is_none()
+                        && v.window.is_none()
+                        && !v.detached
+                        && v.window_tab.is_none()
+                        && v.window_order.is_none()
+                        && v.selections.iter().all(|(a, b, _)| a <= b)
+                        && v.scroll_anchor.is_none_or(|(_, part)| part < 10_000)
+                }
+            }
+    }
+}
+
+fn note_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".md")
+        && !path.contains(['\\', ':', '\0'])
+        && path
+            .split('/')
+            .all(|c| !c.is_empty() && !c.starts_with('.'))
+}
+impl Layouts {
+    pub fn validate(&self) -> Result<()> {
+        if self.recent.len() > 50
+            || self.recent.iter().any(|s| {
+                s.contains(['\\', ':', '\0'])
+                    || s.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+            })
+        {
+            return Err("Недопустимый путь в недавних документах".into());
+        }
+        for name in self.named.keys() {
+            if name.trim().is_empty()
+                || name.chars().count() > 80
+                || name.chars().any(char::is_control)
+            {
+                return Err("Название должно содержать от 1 до 80 символов".into());
+            }
+        }
+        for layout in self.last.iter().chain(self.named.values()) {
+            let mut paths = BTreeSet::new();
+            let mut positions = BTreeSet::new();
+            let mut active = layout.graph.as_ref().is_some_and(|g| g.active);
+            let notes = layout
+                .split
+                .as_ref()
+                .map_or(layout.tabs.len(), |s| s.current.len());
+            if !layout.empty_slots.valid(layout.empty_tabs.len(), notes) {
+                return Err("Недопустимый порядок пустых вкладок".into());
+            }
+            for &selected in &layout.empty_tabs {
+                if active && selected {
+                    return Err("Несколько активных вкладок".into());
+                }
+                active |= selected;
+            }
+            let mut boards = BTreeSet::new();
+            for state in &layout.boards {
+                let p = &state.path;
+                if !p.to_ascii_lowercase().ends_with(".canvas")
+                    || p.contains(['\\', ':', '\0'])
+                    || p.split('/').any(|c| c.is_empty() || c.starts_with('.'))
+                    || !boards.insert(p)
+                    || !state.valid_view()
+                    || (active && state.active)
+                {
+                    return Err("Недопустимая вкладка холста".into());
+                }
+                active |= state.active;
+            }
+            for state in &layout.bases {
+                let p = &state.path;
+                if !p.to_ascii_lowercase().ends_with(".base")
+                    || p.contains(['\\', ':', '\0'])
+                    || p.split('/').any(|c| c.is_empty() || c.starts_with('.'))
+                    || !boards.insert(p)
+                    || !state.valid_view()
+                    || (active && state.active)
+                {
+                    return Err("Недопустимая вкладка базы".into());
+                }
+                active |= state.active;
+            }
+            for state in &layout.pdfs {
+                let p = &state.path;
+                if !p.to_ascii_lowercase().ends_with(".pdf")
+                    || p.contains(['\\', ':', '\0'])
+                    || p.split('/').any(|c| c.is_empty() || c.starts_with('.'))
+                    || !boards.insert(p)
+                    || !state.valid_view()
+                    || (active && state.active)
+                {
+                    return Err("Недопустимая вкладка PDF".into());
+                }
+                active |= state.active;
+            }
+            if layout
+                .file_windows
+                .iter()
+                .any(|(path, pos)| !boards.contains(path) || !pos.valid())
+            {
+                return Err("Недопустимое окно вложения".into());
+            }
+            if !layout.file_slots.is_sorted_by_key(|(_, pos)| *pos)
+                || layout.file_slots.iter().any(|(path, pos)| {
+                    *pos > notes + layout.empty_tabs.len() || !boards.remove(path)
+                })
+            {
+                return Err("Недопустимый порядок вкладок файлов".into());
+            }
+            if let Some(split) = &layout.split {
+                let inactive = split
+                    .file_slots
+                    .iter()
+                    .map(|(p, _)| p)
+                    .collect::<BTreeSet<_>>();
+                let mut shared = BTreeSet::new();
+                for view in &split.shared {
+                    let path = view.path();
+                    if !shared.insert(path)
+                        || !inactive.contains(&path.to_owned())
+                        || !layout.file_slots.iter().any(|(p, _)| p == path)
+                        || !view.valid(layout)
+                    {
+                        return Err("Недопустимый второй вид вложения".into());
+                    }
+                }
+                if inactive.len() != split.file_slots.len()
+                    || split
+                        .selected_file
+                        .as_ref()
+                        .is_some_and(|p| !inactive.contains(p) || split.empty_tabs.contains(&true))
+                    || !split.file_slots.is_sorted_by_key(|(_, pos)| *pos)
+                    || split.file_slots.iter().any(|(path, pos)| {
+                        *pos > split.other.len() + split.empty_tabs.len()
+                            || (!shared.contains(path.as_str()) && !boards.remove(path))
+                    })
+                    || layout.boards.iter().any(|t| {
+                        t.active && inactive.contains(&t.path) && !shared.contains(t.path.as_str())
+                    })
+                    || layout.bases.iter().any(|t| {
+                        t.active && inactive.contains(&t.path) && !shared.contains(t.path.as_str())
+                    })
+                    || layout.pdfs.iter().any(|t| {
+                        t.active && inactive.contains(&t.path) && !shared.contains(t.path.as_str())
+                    })
+                {
+                    return Err("Недопустимые вкладки файлов соседней группы".into());
+                }
+            }
+            if layout.window_slots.iter().any(|(&leader, slots)| {
+                let notes = layout
+                    .tabs
+                    .iter()
+                    .filter(|t| t.window_tab == Some(leader))
+                    .count();
+                layout
+                    .window_blanks
+                    .get(&leader)
+                    .is_none_or(|b| !slots.valid(b.len(), notes))
+            }) || layout.blank_windows.iter().any(|w| {
+                w.window.as_ref().is_some_and(|p| !p.valid())
+                    || w.tabs.iter().filter(|&&b| b).count() != 1
+            }) || layout.window_blanks.iter().any(|(&leader, blanks)| {
+                blanks.is_empty()
+                    || blanks.iter().filter(|&&b| b).count() > 1
+                    || layout
+                        .tabs
+                        .get(leader)
+                        .is_none_or(|t| !t.detached || t.window_tab != Some(leader))
+            }) {
+                return Err("Недопустимые пустые вкладки отдельного окна".into());
+            }
+            if layout.grid.as_ref().is_some_and(|g| !g.valid(layout)) {
+                return Err("Недопустимая структура групп вкладок".into());
+            }
+            let mut linked = std::collections::HashSet::new();
+            if layout.linked_backlinks.len() > layout.tabs.len()
+                || layout.linked_backlinks.iter().any(|path| {
+                    !linked.insert(path) || !layout.tabs.iter().any(|t| t.path == *path)
+                })
+                || (layout.search_focus && !layout.shows_search())
+                || [&layout.link_pin, &layout.outline_pin, &layout.property_pin]
+                    .into_iter()
+                    .flatten()
+                    .any(|path| !layout.tabs.iter().any(|t| t.path == *path))
+                || layout.window.as_ref().is_some_and(|p| !p.valid())
+                || layout.active >= layout.tabs.len().max(1)
+                || layout.split.as_ref().is_some_and(|s| !s.valid(layout))
+                || layout.graph.as_ref().is_some_and(|g| !g.valid())
+                || layout.widths.iter().any(|w| !(160..=600).contains(w))
+                || layout.tabs.iter().any(|t| {
+                    t.outline
+                        .as_ref()
+                        .is_some_and(|o| !o.valid() || t.revision.is_empty())
+                        || t.window.as_ref().is_some_and(|p| !t.detached || !p.valid())
+                        || t.window_order.is_some_and(|rank| {
+                            t.window_tab.is_none()
+                                || rank >= layout.tabs.len()
+                                || !positions.insert((t.window_tab, rank))
+                        })
+                        || t.window_tab.is_some_and(|i| {
+                            !t.detached
+                                || layout.tabs.get(i).is_none_or(|leader| {
+                                    !leader.detached
+                                        || leader.window_tab != Some(i)
+                                        || leader.window_order.is_some() != t.window_order.is_some()
+                                        || leader.window != t.window
+                                })
+                        })
+                        || !note_path(&t.path)
+                        || !paths.insert(&t.path)
+                        || t.scroll_anchor.is_some_and(|(_, part)| part >= 10_000)
+                        || t.selections.iter().any(|(start, end, _)| start > end)
+                })
+                || layout.back.iter().chain(&layout.ahead).any(|s| !s.valid())
+            {
+                return Err("Недопустимая раскладка рабочего пространства".into());
+            }
+        }
+        Ok(())
+    }
+}
+impl Vault {
+    pub fn layouts(&self) -> Result<Layouts> {
+        let layouts: Layouts = preferences::read(&self.state_dir("layouts", &self.root)?)?;
+        layouts.validate()?;
+        Ok(layouts)
+    }
+    pub fn save_layouts(&self, old: &Layouts, next: &Layouts) -> Result<()> {
+        next.validate()?;
+        preferences::store(&self.state_dir("layouts", &self.root)?, old, next)
+    }
+    pub fn contains_note(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_reads_paths_and_validates_revision_bound_positions() {
+        let path: Visit = serde_json::from_str(r#""Путь.md""#).unwrap();
+        assert_eq!(path.path(), "Путь.md");
+        let visit:Visit=serde_json::from_str(r#"{"path":"Путь.md","revision":"rev","selections":[[1,3,true]],"scroll":[0,-50],"pinned":false,"reading":true,"reading_anchor":[8,4]}"#).unwrap();
+        let mut layout = Layout::default();
+        layout.back.push(path);
+        layout.back.push(visit);
+        let mut layouts = Layouts {
+            last: Some(layout),
+            ..Default::default()
+        };
+        layouts.validate().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Layouts>(&serde_json::to_string(&layouts).unwrap()).unwrap(),
+            layouts
+        );
+        for case in 0..5 {
+            let mut bad = layouts.clone();
+            let Visit::At(v) = &mut bad.last.as_mut().unwrap().back[1] else {
+                unreachable!()
+            };
+            match case {
+                0 => v.revision.clear(),
+                1 => v.path = "../x.md".into(),
+                2 => v.selections.push((7, 3, false)),
+                3 => v.detached = true,
+                _ => v.scroll_anchor = Some((0, 10000)),
+            }
+            assert!(bad.validate().is_err());
+        }
+        layouts.last.as_mut().unwrap().back.clear();
+        layouts.validate().unwrap();
+    }
+    #[test]
+    fn unsaved_visit_matches_only_its_exact_saved_bytes_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("А.md"), "\u{feff}текст\r\n").unwrap();
+        std::fs::write(dir.path().join("Б.md"), "\u{feff}текст\r\n").unwrap();
+        let v = Vault::open(dir.path()).unwrap();
+        let n = v.read("А.md").unwrap();
+        let next = "текст\nновый 🧭\n";
+        let rev = v.buffer_revision(&n, next).unwrap();
+        assert_ne!(rev, n.rev);
+        assert_ne!(
+            rev,
+            v.buffer_revision(&v.read("Б.md").unwrap(), next).unwrap()
+        );
+        assert_eq!(v.read("А.md").unwrap().rev, n.rev);
+        assert_eq!(v.save("А.md", &n.rev, next).unwrap(), rev);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("А.md")).unwrap(),
+            "\u{feff}текст\r\nновый 🧭\r\n"
+        );
+    }
+    #[test]
+    fn split_groups_allow_shared_notes_but_no_unknown_or_duplicate_tabs() {
+        let d = tempfile::tempdir().unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        let view = |name: &str| View {
+            outline: None,
+            window: None,
+            detached: false,
+            window_tab: None,
+            window_order: None,
+            path: name.into(),
+            revision: "revision".into(),
+            pinned: false,
+            selections: vec![(0, 1, false)],
+            scroll: (0, -21),
+            scroll_anchor: None,
+            reading_y: 0,
+            reading_anchor: None,
+            reading: None,
+        };
+        let mut state = Layouts::default();
+        let mut layout = Layout {
+            tabs: vec![view("А.md"), view("D/А.md")],
+            ..Layout::default()
+        };
+        let old_json = serde_json::to_string(&layout).unwrap();
+        assert!(!old_json.contains("split"));
+        assert_eq!(serde_json::from_str::<Layout>(&old_json).unwrap(), layout);
+        layout.split = Some(Split {
+            shared: vec![],
+            selected_file: None,
+            file_slots: vec![],
+            empty_tabs: vec![false, true],
+            empty_slots: EmptySlots(vec![0, 1]),
+            stacked: true,
+            reading: true,
+            ratio: 623,
+            down: true,
+            second_active: true,
+            current: vec!["А.md".into()],
+            other: vec![view("А.md"), view("D/А.md")],
+            selected: "D/А.md".into(),
+            back: vec!["А.md".into()],
+            ahead: vec![],
+        });
+        let mut many = layout.clone();
+        let mut pane = layout.split.clone().unwrap();
+        pane.current.clear();
+        many.grid = Some(GroupGrid {
+            order: vec![0, 2, 1],
+            branches: vec![(0, pane)],
+        });
+        state.last = Some(many.clone());
+        state.validate().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Layout>(&serde_json::to_string(&many).unwrap()).unwrap(),
+            many
+        );
+        for case in 0..6 {
+            let mut bad = many.clone();
+            let g = bad.grid.as_mut().unwrap();
+            match case {
+                0 => g.order[0] = 1,
+                1 => g.branches[0].0 = 2,
+                2 => g.branches[0].1.ratio = 0,
+                3 => g.branches[0].1.other[0].path = "Missing.md".into(),
+                4 => g.branches[0].1.other[0].detached = true,
+                _ => bad.split = None,
+            }
+            state.last = Some(bad);
+            assert!(state.validate().is_err());
+        }
+        let mut legacy = serde_json::to_value(&layout).unwrap();
+        legacy.as_object_mut().unwrap().remove("stacked");
+        legacy["split"].as_object_mut().unwrap().remove("stacked");
+        legacy["split"]
+            .as_object_mut()
+            .unwrap()
+            .remove("empty_tabs");
+        legacy["split"]
+            .as_object_mut()
+            .unwrap()
+            .remove("empty_slots");
+        let plain = serde_json::from_value::<Layout>(legacy.clone()).unwrap();
+        assert!(plain.split.as_ref().unwrap().empty_tabs.is_empty());
+        assert!(!plain.stacked && !plain.split.unwrap().stacked);
+        legacy["split"].as_object_mut().unwrap().remove("ratio");
+        legacy["split"].as_object_mut().unwrap().remove("reading");
+        assert!(
+            !serde_json::from_value::<Layout>(legacy.clone())
+                .unwrap()
+                .split
+                .unwrap()
+                .reading
+        );
+        assert_eq!(
+            serde_json::from_value::<Layout>(legacy)
+                .unwrap()
+                .split
+                .unwrap()
+                .ratio,
+            500
+        );
+        let mut pathless = layout.clone();
+        pathless.tabs.clear();
+        pathless.empty_tabs = vec![true];
+        let split = pathless.split.as_mut().unwrap();
+        split.current.clear();
+        split.other.clear();
+        split.empty_slots = EmptySlots::default();
+        split.selected.clear();
+        split.reading = false;
+        state.last = Some(pathless.clone());
+        state.validate().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Layouts>(&serde_json::to_vec(&state).unwrap()).unwrap(),
+            state
+        );
+        for case in 0..5 {
+            let mut bad = pathless.clone();
+            let split = bad.split.as_mut().unwrap();
+            match case {
+                0 => bad.empty_tabs.clear(),
+                1 => bad.empty_tabs.fill(false),
+                2 => split.empty_tabs.fill(false),
+                3 => split.selected = "Missing.md".into(),
+                _ => split.reading = true,
+            }
+            state.last = Some(bad);
+            assert!(state.validate().is_err());
+        }
+        let mut files = layout.clone();
+        files.bases.push(BaseState {
+            position: None,
+            path: "A.base".into(),
+            view: 0,
+            active: false,
+        });
+        files
+            .split
+            .as_mut()
+            .unwrap()
+            .file_slots
+            .push(("A.base".into(), 1));
+        files.split.as_mut().unwrap().selected_file = Some("A.base".into());
+        state.last = Some(files.clone());
+        assert!(state.validate().is_err());
+        files.split.as_mut().unwrap().empty_tabs.fill(false);
+        state.last = Some(files.clone());
+        state.validate().unwrap();
+        let mut dual = files.clone();
+        dual.file_slots.push(("A.base".into(), 0));
+        dual.split
+            .as_mut()
+            .unwrap()
+            .shared
+            .push(FileView::Base(dual.bases[0].clone()));
+        state.last = Some(dual.clone());
+        state.validate().unwrap();
+        for case in 0..5 {
+            let mut bad = dual.clone();
+            let split = bad.split.as_mut().unwrap();
+            match case {
+                0 => bad.file_slots.clear(),
+                1 => split.shared.push(split.shared[0].clone()),
+                2 => split.file_slots.push(split.file_slots[0].clone()),
+                3 => {
+                    split.shared[0] = FileView::Board(BoardState {
+                        path: "A.base".into(),
+                        zoom: 1.,
+                        pan: [0.; 2],
+                        active: false,
+                    })
+                }
+                _ => {
+                    split.shared[0] = FileView::Base(BaseState {
+                        view: 128,
+                        ..bad.bases[0].clone()
+                    })
+                }
+            }
+            state.last = Some(bad);
+            assert!(state.validate().is_err());
+        }
+        for case in 0..6 {
+            let mut bad = files.clone();
+            let slots = &mut bad.split.as_mut().unwrap().file_slots;
+            match case {
+                0 => slots[0].0 = "Missing.base".into(),
+                1 => slots[0].1 = 5,
+                2 => slots.push(slots[0].clone()),
+                3 => bad.file_slots.push(slots[0].clone()),
+                4 => bad.split.as_mut().unwrap().selected_file = Some("Missing.base".into()),
+                _ => bad.bases[0].active = true,
+            }
+            state.last = Some(bad);
+            assert!(state.validate().is_err());
+        }
+        let mut pair = pathless.clone();
+        pair.empty_tabs.clear();
+        pair.bases = vec![
+            BaseState {
+                position: None,
+                path: "A.base".into(),
+                view: 0,
+                active: true,
+            },
+            BaseState {
+                position: None,
+                path: "B.base".into(),
+                view: 0,
+                active: false,
+            },
+        ];
+        let split = pair.split.as_mut().unwrap();
+        split.empty_tabs.clear();
+        split.file_slots = vec![("B.base".into(), 0)];
+        split.selected_file = Some("B.base".into());
+        state.last = Some(pair.clone());
+        state.validate().unwrap();
+        for active in [true, false] {
+            let mut bad = pair.clone();
+            if active {
+                bad.bases[0].active = false;
+            } else {
+                bad.split.as_mut().unwrap().selected_file = None;
+            }
+            state.last = Some(bad);
+            assert!(state.validate().is_err());
+        }
+        layout.right_tab = Some(RightTab::Mentions);
+        layout.link_pin = Some("unknown.md".into());
+        state.last = Some(layout.clone());
+        assert!(state.validate().is_err());
+        layout.link_pin = Some("А.md".into());
+        for paths in [vec!["unknown.md"], vec!["А.md", "А.md"]] {
+            layout.linked_backlinks = paths.into_iter().map(String::from).collect();
+            state.last = Some(layout.clone());
+            assert!(state.validate().is_err());
+        }
+        layout.linked_backlinks = vec!["А.md".into()];
+        for outline in [true, false] {
+            let slot = if outline {
+                &mut layout.outline_pin
+            } else {
+                &mut layout.property_pin
+            };
+            *slot = Some("unknown.md".into());
+            state.last = Some(layout.clone());
+            assert!(state.validate().is_err());
+            let slot = if outline {
+                &mut layout.outline_pin
+            } else {
+                &mut layout.property_pin
+            };
+            *slot = Some("А.md".into());
+        }
+        state.last = Some(layout);
+        v.save_layouts(&Layouts::default(), &state).unwrap();
+        assert_eq!(v.layouts().unwrap(), state);
+        for case in 0..13 {
+            let mut bad = state.clone();
+            let split = bad.last.as_mut().unwrap().split.as_mut().unwrap();
+            match case {
+                0 => split.current.clear(),
+                1 => split.selected = "Missing.md".into(),
+                2 => split.other.push(view("А.md")),
+                3 => split.other.push(view("Unknown.md")),
+                4 => split.back.push("../outside.md".into()),
+                5 => split.ratio = 149,
+                6 => split.ratio = 851,
+                7 => split.empty_tabs.push(true),
+                8 => split.empty_slots = EmptySlots(vec![1, 0]),
+                9 => split.empty_slots = EmptySlots(vec![2]),
+                10 => split.empty_slots = EmptySlots(vec![0, 0, 1]),
+                11 => split.other[0].scroll_anchor = Some((0, 10_000)),
+                _ => split.other[0].selections.push((7, 3, false)),
+            }
+            assert!(v.save_layouts(&state, &bad).is_err());
+        }
+        assert_eq!(v.layouts().unwrap(), state);
+    }
+    #[test]
+    fn pdf_tabs_validate_positions_and_exclusive_selection() {
+        let old = serde_json::to_value(Layout::default()).unwrap();
+        assert!(old.get("pdfs").is_none());
+        let mut layout: Layout = serde_json::from_value(old).unwrap();
+        let a = PdfState {
+            path: "Книги/A.PDF".into(),
+            page: 24,
+            zoom: 5,
+            scroll: [72, 651],
+            active: true,
+        };
+        let b = PdfState {
+            path: "B.pdf".into(),
+            page: 1,
+            zoom: 0,
+            scroll: [0, 0],
+            active: false,
+        };
+        layout.pdfs = vec![a.clone(), b];
+        layout.file_slots = vec![("B.pdf".into(), 0), (a.path.clone(), 0)];
+        let placement = Placement {
+            size: [700, 590],
+            offset: [24, 30],
+            maximized: false,
+            display: None,
+        };
+        layout
+            .file_windows
+            .insert(a.path.clone(), placement.clone());
+        for (path, width) in [("missing.pdf", 700), ("B.pdf", 0)] {
+            let mut bad = layout.clone();
+            bad.file_windows.insert(
+                path.into(),
+                Placement {
+                    size: [width, 590],
+                    ..placement.clone()
+                },
+            );
+            assert!(
+                Layouts {
+                    last: Some(bad),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for slots in [
+            vec![("C.pdf".into(), 0)],
+            vec![("B.pdf".into(), 0), ("B.pdf".into(), 0)],
+            vec![(a.path.clone(), 1)],
+        ] {
+            let mut bad = layout.clone();
+            bad.file_slots = slots;
+            assert!(
+                Layouts {
+                    last: Some(bad),
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        let good = Layouts {
+            last: Some(layout),
+            ..Default::default()
+        };
+        good.validate().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Layouts>(&serde_json::to_vec(&good).unwrap()).unwrap(),
+            good
+        );
+        assert!(
+            serde_json::to_value(&good).unwrap()["last"]["pdfs"][1]
+                .get("scroll")
+                .is_none()
+        );
+        for case in 0..12 {
+            let mut bad = good.clone();
+            let l = bad.last.as_mut().unwrap();
+            let b = &mut l.pdfs[1];
+            match case {
+                0 => b.page = 0,
+                1 => b.zoom = -1,
+                2 => b.zoom = 6,
+                3 => b.active = true,
+                4 => b.path = a.path.clone(),
+                5 => b.path = "../B.pdf".into(),
+                6 => b.path = "B.md".into(),
+                7 => b.path = ".obsidian/B.pdf".into(),
+                8 => b.path = r"C:\B.pdf".into(),
+                9 => b.scroll = [0, 5],
+                10 => {
+                    b.zoom = 5;
+                    b.scroll = [u16::MAX, 0]
+                }
+                _ => l.boards.push(BoardState {
+                    path: "A.canvas".into(),
+                    zoom: 1.,
+                    pan: [0.; 2],
+                    active: true,
+                }),
+            }
+            assert!(bad.validate().is_err(), "{case}");
+        }
+    }
+    #[test]
+    fn board_tabs_have_unique_paths_and_one_active_view() {
+        let a = BoardState {
+            path: "Доска.canvas".into(),
+            zoom: 1.5,
+            pan: [-150., 45.],
+            active: true,
+        };
+        let b = BoardState {
+            path: "Архив/Доска.canvas".into(),
+            active: false,
+            ..a.clone()
+        };
+        let mut layout = Layout::default();
+        assert!(
+            serde_json::to_value(&layout)
+                .unwrap()
+                .get("boards")
+                .is_none()
+        );
+        layout.boards = vec![a.clone(), b.clone()];
+        let validate = |l: &Layout| {
+            Layouts {
+                last: Some(l.clone()),
+                ..Default::default()
+            }
+            .validate()
+        };
+        validate(&layout).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Layout>(&serde_json::to_vec(&layout).unwrap()).unwrap(),
+            layout
+        );
+        for invalid in [
+            BoardState {
+                active: true,
+                ..b.clone()
+            },
+            BoardState {
+                path: a.path.clone(),
+                ..b.clone()
+            },
+            BoardState {
+                path: "../Доска.canvas".into(),
+                ..b.clone()
+            },
+            BoardState {
+                path: "README.md".into(),
+                ..b.clone()
+            },
+            BoardState {
+                pan: [f32::NAN, 0.],
+                ..b.clone()
+            },
+            BoardState { zoom: 0., ..b },
+        ] {
+            layout.boards[1] = invalid;
+            assert!(validate(&layout).is_err())
+        }
+    }
+    #[test]
+    fn window_placement_is_optional_and_validated() {
+        let placement = Placement {
+            display: Some("1234-abcd".into()),
+            offset: [-120, 32],
+            size: [1024, 680],
+            maximized: true,
+        };
+        let mut layout = Layout::default();
+        let old = serde_json::to_value(&layout).unwrap();
+        assert!(old.get("window").is_none());
+        assert_eq!(serde_json::from_value::<Layout>(old).unwrap(), layout);
+        layout.window = Some(placement);
+        let mut layouts = Layouts {
+            last: Some(layout),
+            ..Default::default()
+        };
+        assert!(layouts.validate().is_ok());
+        let json = serde_json::to_string(&layouts).unwrap();
+        assert_eq!(serde_json::from_str::<Layouts>(&json).unwrap(), layouts);
+        layouts.last.as_mut().unwrap().window.as_mut().unwrap().size = [0, 800];
+        assert!(layouts.validate().is_err());
+    }
+    #[test]
+    fn layout_isolation_stale_writer_and_failure() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let v = Vault::open(a.path()).unwrap();
+        let old = v.layouts().unwrap();
+        let mut data = old.clone();
+        let layout = Layout {
+            tabs: vec![View {
+                outline: None,
+                window: None,
+                detached: true,
+                window_tab: None,
+                window_order: None,
+                path: "Папка/А.md".into(),
+                pinned: true,
+                revision: "123".into(),
+                selections: vec![(0, 2, true)],
+                scroll: (0, -21),
+                scroll_anchor: None,
+                reading_y: -92,
+                reading_anchor: Some((1, 5)),
+                reading: Some(true),
+            }],
+            ..Layout::default()
+        };
+        let legacy = serde_json::to_string(&layout).unwrap();
+        assert!(!legacy.contains("\"outline\""));
+        assert_eq!(serde_json::from_str::<Layout>(&legacy).unwrap(), layout);
+        let mut with_outline = layout.clone();
+        let outline = OutlineState {
+            filter: Some(OutlineFilter {
+                query: "Задача".into(),
+                scroll_y: 45,
+            }),
+            folded: vec![0, 12, 120],
+            limit: 300,
+            scroll_y: 456,
+        };
+        with_outline.tabs[0].outline = Some(outline.clone());
+        data.last = Some(with_outline.clone());
+        data.validate().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Layouts>(&serde_json::to_vec(&data).unwrap()).unwrap(),
+            data
+        );
+        let mut legacy_outline = serde_json::to_value(&outline).unwrap();
+        legacy_outline.as_object_mut().unwrap().remove("filter");
+        assert!(
+            serde_json::from_value::<OutlineState>(legacy_outline)
+                .unwrap()
+                .filter
+                .is_none()
+        );
+        for case in 0..11 {
+            let mut bad = with_outline.clone();
+            let state = bad.tabs[0].outline.as_mut().unwrap();
+            match case {
+                0 => state.folded = vec![2, 2],
+                1 => state.folded = vec![7, 1],
+                2 => state.folded = vec![usize::MAX],
+                3 => state.scroll_y = u32::MAX,
+                4 => state.limit = 149,
+                5 => state.limit = OutlineState::MAX_ROWS + 1,
+                6 => state.filter.as_mut().unwrap().query = " ".into(),
+                7 => state.filter.as_mut().unwrap().query = "x\ny".into(),
+                8 => state.filter.as_mut().unwrap().query = "Я".repeat(2049),
+                9 => state.filter.as_mut().unwrap().scroll_y = u32::MAX,
+                _ => state.folded = (0..=OutlineState::MAX_FOLDS).collect(),
+            }
+            data.last = Some(bad);
+            assert!(data.validate().is_err());
+        }
+        let mut group = layout.clone();
+        let mut second = group.tabs[0].clone();
+        second.path = "Б.md".into();
+        group.tabs.push(second);
+        for tab in &mut group.tabs {
+            tab.window_tab = Some(1);
+        }
+        group.window_blanks.insert(1, vec![false, true]);
+        for (leader, slots) in [
+            (0, vec![0]),
+            (1, vec![2]),
+            (1, vec![1, 0]),
+            (1, vec![0, 0, 0]),
+        ] {
+            let mut bad = group.clone();
+            bad.window_slots.insert(leader, EmptySlots(slots));
+            data.last = Some(bad);
+            assert!(data.validate().is_err());
+        }
+        group.window_slots.insert(1, EmptySlots(vec![0, 1]));
+        for tabs in [vec![], vec![false], vec![true, true]] {
+            let mut invalid = group.clone();
+            invalid
+                .blank_windows
+                .push(BlankWindow { window: None, tabs });
+            data.last = Some(invalid);
+            assert!(data.validate().is_err());
+        }
+        group.blank_windows.push(BlankWindow {
+            window: None,
+            tabs: vec![true, false],
+        });
+        assert_eq!(
+            serde_json::from_str::<Layout>(&serde_json::to_string(&group).unwrap()).unwrap(),
+            group
+        );
+        for (i, tabs) in [
+            (0, vec![true]),
+            (2, vec![true]),
+            (1, vec![true, true]),
+            (1, vec![]),
+        ] {
+            let mut invalid = group.clone();
+            invalid.window_blanks.insert(i, tabs);
+            data.last = Some(invalid);
+            assert!(data.validate().is_err());
+        }
+        data.last = Some(group);
+        assert!(data.validate().is_ok());
+        let tabs = &mut data.last.as_mut().unwrap().tabs;
+        tabs[0].window_order = Some(1);
+        tabs[1].window_order = Some(1);
+        assert!(data.validate().is_err());
+        data.last.as_mut().unwrap().tabs[1].window_order = Some(0);
+        assert!(data.validate().is_ok());
+        for index in [Some(0), Some(2), None] {
+            data.last.as_mut().unwrap().tabs[1].window_tab = index;
+            assert!(data.validate().is_err());
+        }
+        data.named.insert("Разбор".into(), layout.clone());
+        data.last = Some(layout);
+        v.save_layouts(&old, &data).unwrap();
+        assert_eq!(Vault::open(a.path()).unwrap().layouts().unwrap(), data);
+        assert_eq!(Vault::open(b.path()).unwrap().layouts().unwrap(), old);
+        assert!(v.save_layouts(&old, &old).is_err());
+        FAIL_SYNC.set(Some(0));
+        assert!(v.save_layouts(&data, &old).is_err());
+        assert_eq!(v.layouts().unwrap(), data);
+        let mut bad = data.clone();
+        bad.last.as_mut().unwrap().tabs[0].path = "../outside.md".into();
+        assert!(v.save_layouts(&data, &bad).is_err());
+        assert_eq!(v.layouts().unwrap(), data);
+        assert_eq!(a.path().read_dir().unwrap().count(), 0);
+    }
+    #[test]
+    fn pathless_tabs_allow_only_one_selection() {
+        let mut data = Layouts {
+            last: Some(Layout {
+                empty_tabs: vec![false, true],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        data.validate().unwrap();
+        let raw = serde_json::to_string(&data).unwrap();
+        assert_eq!(data, serde_json::from_str(&raw).unwrap());
+        data.last.as_mut().unwrap().empty_tabs[0] = true;
+        assert!(data.validate().is_err());
+    }
+    #[test]
+    fn search_layout_legacy_and_explicit_panes() {
+        let mut old = Layout::default();
+        assert!(!old.shows_search());
+        old.search_focus = true;
+        assert!(old.shows_search());
+        old.search_focus = false;
+        old.query = "маяк".into();
+        let data = serde_json::to_string(&old).unwrap();
+        assert!(!data.contains("search_open"));
+        assert!(
+            serde_json::from_str::<Layout>(&data)
+                .unwrap()
+                .shows_search()
+        );
+        let mut layouts = Layouts::default();
+        old.search_open = Some(false);
+        layouts.named.insert("Файлы".into(), old.clone());
+        old.bookmarks = true;
+        layouts.last = Some(old);
+        layouts.validate().unwrap();
+        let bytes = serde_json::to_vec(&layouts).unwrap();
+        let mut saved: Layouts = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved, layouts);
+        assert!(!saved.named["Файлы"].shows_search());
+        assert_eq!(saved.named["Файлы"].query, "маяк");
+        saved.last.as_mut().unwrap().search_focus = true;
+        assert!(saved.validate().is_err());
+    }
+    #[test]
+    fn layout_does_not_replace_unknown_fields() {
+        let a = tempfile::tempdir().unwrap();
+        let v = Vault::open(a.path()).unwrap();
+        let dir = v.state_dir("layouts", &v.root).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        let raw = r#"{"named":{},"last":null,"future":true}"#;
+        fs::write(&file, raw).unwrap();
+        assert!(v.layouts().is_err());
+        assert!(
+            v.save_layouts(&Layouts::default(), &Layouts::default())
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), raw);
+    }
+}
+/// Sorted note indices before which the first pathless tabs appear.
+/// Remaining pathless tabs follow attachments, as in older layouts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EmptySlots(Vec<usize>);
+
+impl EmptySlots {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn valid(&self, count: usize, notes: usize) -> bool {
+        self.0.len() <= count && self.0.is_sorted() && self.0.last().is_none_or(|&n| n < notes)
+    }
+    pub fn retain_notes(&mut self, notes: usize) {
+        self.0.truncate(self.tail(notes));
+    }
+    pub fn tail(&self, notes: usize) -> usize {
+        self.0.partition_point(|&n| n < notes)
+    }
+    pub fn before(&self, note: usize) -> std::ops::Range<usize> {
+        self.tail(note)..self.0.partition_point(|&n| n <= note)
+    }
+    pub fn insert(&mut self, before: usize) -> usize {
+        let i = self.before(before).end;
+        self.0.insert(i, before);
+        i
+    }
+    /// Return the destination Markdown index and keep the order of every
+    /// other item. A single auxiliary item is the main strip's drop spacer.
+    pub fn place_note(
+        &mut self,
+        from: Option<usize>,
+        position: usize,
+        notes: usize,
+        extra: usize,
+        blanks: usize,
+    ) -> usize {
+        self.retain_notes(notes);
+        let from = from.filter(|&i| i < notes);
+        let end = notes + self.0.len();
+        let mut boundary = if extra > 1 {
+            position.min(end)
+        } else {
+            position - position.saturating_sub(end).min(extra)
+        };
+        boundary = boundary.min(notes + blanks);
+        if let Some(i) = from {
+            if self.visual(i, notes, extra) < boundary {
+                boundary -= 1;
+            }
+            self.close_note(i);
+        }
+        let remaining = notes - usize::from(from.is_some());
+        // Keep trailing blanks implicit unless the new note follows them.
+        let mut preceding = 0;
+        while preceding < blanks
+            && self.0.get(preceding).copied().unwrap_or(remaining) + preceding < boundary
+        {
+            preceding += 1;
+        }
+        if preceding > self.0.len() {
+            self.0.resize(preceding, remaining);
+        }
+        for slot in self.0.iter_mut().skip(preceding) {
+            *slot += 1;
+        }
+        self.retain_notes(remaining + 1);
+        boundary - preceding
+    }
+
+    /// Insert at a visible boundary. Auxiliary tabs remain a single block.
+    pub fn insert_visual(
+        &mut self,
+        position: usize,
+        notes: usize,
+        extra: usize,
+        count: usize,
+    ) -> usize {
+        self.retain_notes(notes);
+        let logical = self.logical(position, notes, extra);
+        if logical < notes {
+            return self.insert(logical);
+        }
+        if logical < notes + extra {
+            return self.0.len();
+        }
+        let i = (logical - notes - extra).min(count);
+        if let Some(&slot) = self.0.get(i) {
+            self.0.insert(i, slot);
+        }
+        i
+    }
+    pub fn remove(&mut self, index: usize) -> Option<usize> {
+        (index < self.0.len()).then(|| self.0.remove(index))
+    }
+    pub fn replace_with_note(&mut self, index: usize) -> Option<usize> {
+        let at = self.remove(index)?;
+        for slot in &mut self.0[index..] {
+            *slot += 1;
+        }
+        Some(at)
+    }
+    pub fn close_note(&mut self, index: usize) {
+        for slot in &mut self.0 {
+            if *slot > index {
+                *slot -= 1;
+            }
+        }
+    }
+    // Logical indices enumerate Markdown, then auxiliary items, then pathless tabs.
+    pub fn visual(&self, index: usize, notes: usize, extra: usize) -> usize {
+        if index < notes {
+            return index + self.before(index).end;
+        }
+        if index < notes + extra {
+            return index + self.tail(notes);
+        }
+        let i = index - notes - extra;
+        self.0
+            .get(i)
+            .filter(|&&slot| slot < notes)
+            .map_or(index, |slot| slot + i)
+    }
+    pub fn logical(&self, position: usize, notes: usize, extra: usize) -> usize {
+        let mut lo = 0;
+        let mut hi = self.tail(notes);
+        while lo < hi {
+            let i = (lo + hi) / 2;
+            match (self.0[i] + i).cmp(&position) {
+                std::cmp::Ordering::Equal => return notes + extra + i,
+                std::cmp::Ordering::Less => lo = i + 1,
+                std::cmp::Ordering::Greater => hi = i,
+            }
+        }
+        if position < notes + extra + lo {
+            position - lo
+        } else {
+            position
+        }
+    }
+}
+
+#[test]
+fn placing_a_note_preserves_visual_order_across_empty_tabs() {
+    for mask in 0..128usize {
+        let mut old = Vec::new();
+        let mut slots = EmptySlots::default();
+        let (mut notes, mut blanks) = (0, 0);
+        for bit in 0..7 {
+            if mask & (1 << bit) == 0 {
+                old.push(Some(notes));
+                notes += 1;
+            } else {
+                old.push(None);
+                slots.insert(notes);
+                blanks += 1;
+            }
+        }
+        slots.retain_notes(notes);
+        for pos in 0..=old.len() {
+            for id in 0..=notes {
+                let mut expected = old.clone();
+                expected.insert(pos, Some(notes + 1));
+                expected.retain(|v| *v != Some(id));
+                let mut updated = slots.clone();
+                let index = updated.place_note((id < notes).then_some(id), pos, notes, 0, blanks);
+                let mut order = (0..notes).filter(|&n| n != id).collect::<Vec<_>>();
+                order.insert(index, notes + 1);
+                assert!(updated.valid(blanks, order.len()));
+                let actual = (0..expected.len())
+                    .map(|i| order.get(updated.logical(i, order.len(), 0)).copied())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "mask {mask}, pos {pos}, id {id}");
+            }
+        }
+    }
+    let mut slots = EmptySlots(vec![0]);
+    assert_eq!(slots.place_note(None, 4, 1, 1, 2), 1);
+    assert_eq!(slots, EmptySlots(vec![0, 1]));
+    let mut slots = EmptySlots(vec![0]);
+    assert_eq!(slots.place_note(None, 5, 1, 2, 2), 1);
+    assert_eq!(slots, EmptySlots(vec![0]));
+}
+
+#[test]
+fn inserting_between_blanks_preserves_every_other_position() {
+    for notes in 0..=4 {
+        for count in 0..=5 {
+            let mut initial = EmptySlots::default();
+            for i in 0..count.min(notes) {
+                initial.insert(i);
+            }
+            for pos in 0..=notes + count {
+                let mut slots = initial.clone();
+                let i = slots.insert_visual(pos, notes, 0, count);
+                assert_eq!(slots.visual(notes + i, notes, 0), pos);
+                for old in 0..notes + count {
+                    let before = initial.visual(old, notes, 0);
+                    assert_eq!(
+                        slots.visual(old + usize::from(old >= notes + i), notes, 0),
+                        before + usize::from(before >= pos)
+                    );
+                }
+                slots.remove(i);
+                assert_eq!(slots, initial);
+            }
+        }
+    }
+}
+#[test]
+fn empty_tab_order_roundtrips_with_attachments_and_replacement() {
+    let mut slots = EmptySlots(vec![0, 1, 1, 3]);
+    for notes in 0..=5 {
+        for extra in 0..=3 {
+            let mut expected = Vec::new();
+            for i in 0..notes {
+                expected.extend(slots.before(i).map(|k| notes + extra + k));
+                expected.push(i);
+            }
+            expected.extend(notes..notes + extra);
+            expected.extend(notes + extra + slots.tail(notes)..notes + extra + 6);
+            for (p, &index) in expected.iter().enumerate() {
+                assert_eq!(slots.visual(index, notes, extra), p);
+                assert_eq!(slots.logical(p, notes, extra), index);
+            }
+        }
+    }
+    assert_eq!(slots.replace_with_note(1), Some(1));
+    assert_eq!(slots.0, [0, 2, 4]);
+    slots.close_note(1);
+    assert_eq!(slots.0, [0, 1, 3]);
+    assert_eq!(slots.insert(1), 2);
+    slots.retain_notes(2);
+    assert_eq!(slots.0, [0, 1, 1]);
+}
