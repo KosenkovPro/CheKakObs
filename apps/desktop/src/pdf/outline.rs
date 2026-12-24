@@ -65,22 +65,18 @@ impl Outline {
         }
     }
 }
-fn load(v: &Vault, path: &str) -> vault::Result<(Vec<PdfSection>, Stamp, u32)> {
-    #[cfg(windows)]
-    {
-        let stamp = v.pdf_stamp(path);
-        let (body, count) = isolated(&v.pdf_bytes(path)?, 0, "--pdf-outline-stdio")?;
-        if stamp.is_none() || stamp != v.pdf_stamp(path) {
-            return Err("Документ изменился".into());
-        }
-        let entries = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-        Ok((entries, stamp, count))
+fn load(
+    v: &Vault,
+    path: &str,
+    cancel: impl Fn() -> bool,
+) -> vault::Result<(Vec<PdfSection>, Stamp, u32)> {
+    let stamp = v.pdf_stamp(path);
+    let (body, count) = isolated_until(&v.pdf_bytes(path)?, 0, &["--pdf-outline-stdio"], cancel)?;
+    if stamp.is_none() || stamp != v.pdf_stamp(path) {
+        return Err("Документ изменился".into());
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (v, path);
-        Err("Оглавление доступно в Windows".into())
-    }
+    let entries = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    Ok((entries, stamp, count))
 }
 impl Desk {
     #[cfg(all(test, windows))]
@@ -104,12 +100,13 @@ impl Desk {
             message: "Загрузка…".into(),
             ..Default::default()
         };
-        let request = outline.request.clone();
+        let request = Arc::downgrade(&outline.request);
+        let work = request.clone();
         side.outline = Some(outline);
         let vault = self.v.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { load(&vault, &path) });
+            .spawn(async move { load(&vault, &path, || work.strong_count() == 0) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -117,7 +114,7 @@ impl Desk {
                     return;
                 };
                 let Some(o) = &mut side.outline else { return };
-                if !Arc::ptr_eq(&o.request, &request) {
+                if !request.ptr_eq(&Arc::downgrade(&o.request)) {
                     return;
                 }
                 match result {

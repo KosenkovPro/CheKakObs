@@ -1,7 +1,12 @@
 use super::{Board, HashSet, Kind, Read, Result, Vault, err, fs};
 use serde_json::Value;
+mod arrange;
+pub use arrange::{Arrangement, ArrangementDraft};
 mod background;
+mod fields;
+use fields::Field;
 mod connection;
+mod duplicate;
 mod objects;
 mod style;
 pub use background::{BackgroundDraft, BackgroundMode};
@@ -9,7 +14,7 @@ pub use objects::{NewCard, ObjectDraft};
 pub use style::StyleDraft;
 mod history;
 pub use connection::Connection;
-pub use history::{CanvasHistory, CanvasRestore, CanvasSnapshot};
+pub use history::{CanvasHistory, CanvasRestore, CanvasSnapshot, CanvasStep};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,14 +81,22 @@ pub struct CardDraft<G = Geometry> {
     text: String,
 }
 pub struct CardPlan {
+    duplicates: std::collections::HashMap<String, String>,
     image: Option<(String, String)>,
     path: String,
     rev: String,
     replacement: String,
     extra: Vec<String>,
+    removed_fields: usize,
     token: String,
 }
 impl CardPlan {
+    pub fn duplicate_id(&self, id: &str) -> Option<&str> {
+        self.duplicates.get(id).map(String::as_str)
+    }
+    pub fn removed_fields(&self) -> usize {
+        self.removed_fields
+    }
     pub fn fields(&self) -> &[String] {
         &self.extra
     }
@@ -178,9 +191,10 @@ impl<G> CardDraft<G> {
 struct Cursor<'a> {
     raw: &'a str,
     pos: usize,
-    extra: Vec<String>,
+    extra: Vec<Field<'a>>,
     collection: &'static str,
     objects: [Vec<std::ops::Range<usize>>; 2],
+    copies: std::collections::HashMap<(usize, usize), usize>,
     root_end: Option<usize>,
     nodes_end: Option<usize>,
     edges_end: Option<usize>,
@@ -224,6 +238,7 @@ impl Cursor<'_> {
             b'{' => {
                 self.pos += 1;
                 let mut keys = HashSet::new();
+                let mut owner_id: Option<std::sync::Arc<str>> = None;
                 while self.peek()? != b'}' {
                     let key_start = self.pos;
                     let key = self.scalar::<String>()?;
@@ -257,6 +272,12 @@ impl Cursor<'_> {
                                     matches!(k, "background" | "backgroundStyle"),
                                     key_start..self.pos,
                                 ));
+                            }
+                            if self.collection == "duplicate"
+                                && matches!(k, "id" | "x" | "y" | "fromNode" | "toNode")
+                            {
+                                let key_index = i * 2 + usize::from(group == "edges");
+                                self.spans.insert((key_index, key.clone()), start..self.pos);
                             }
                             if group == self.collection
                                 && self.targets.contains(&i)
@@ -319,8 +340,22 @@ impl Cursor<'_> {
                         if self.extra.len() >= 1024 {
                             return Err("Слишком много дополнительных полей для проверки".into());
                         }
-                        self.extra
-                            .push(format!("{label} = {}", &self.raw[start..self.pos]))
+                        let owner = if let Scope::Item(group, i) = scope {
+                            if owner_id.is_none() {
+                                owner_id =
+                                    Some(v["id"].as_str().ok_or("Не найден ID объекта")?.into());
+                            }
+                            Some((usize::from(group == "edges"), i))
+                        } else {
+                            None
+                        };
+                        self.extra.push(Field {
+                            label,
+                            owner,
+                            id: owner_id.clone(),
+                            key,
+                            member: &self.raw[key_start..self.pos],
+                        });
                     }
                     if self.peek()? == b',' {
                         self.pos += 1
@@ -348,7 +383,7 @@ impl Cursor<'_> {
                     };
                     let start = self.pos;
                     self.value(child, &v[i], depth + 1)?;
-                    if matches!(self.collection, "history" | "objects")
+                    if matches!(self.collection, "history" | "objects" | "duplicate")
                         && let Scope::Array(group) = scope
                     {
                         self.objects[usize::from(group == "edges")].push(start..self.pos)
@@ -508,39 +543,17 @@ impl Vault {
         }
         if delta != (0, 0) && !draft.members.is_empty() {
             use std::fmt::Write;
-            let _ = write!(token, "\nУзлов внутри группы · {}", draft.members.len());
+            let _ = write!(
+                token,
+                "\nДополнительно перемещаются · {}",
+                draft.members.len()
+            );
             for member in &draft.members {
-                let node = expected["nodes"]
-                    .get_mut(member.index)
-                    .ok_or("Нет узла группы")?;
                 let old = member.original;
                 let next = old
                     .translated(delta.0, delta.1)
                     .ok_or("Узел группы выходит за границы холста")?;
-                if node["id"] != member.id
-                    || node["width"] != old.width
-                    || node["height"] != old.height
-                {
-                    return Err("Состав группы изменился".into());
-                }
-                let _ = write!(
-                    token,
-                    "\n{:?} · ({}, {}) → ({}, {})",
-                    member.id, old.x, old.y, next.x, next.y
-                );
-                for (key, before, after) in [("x", old.x, next.x), ("y", old.y, next.y)] {
-                    if node[key] != before {
-                        return Err("Узел группы изменился".into());
-                    }
-                    if before != after {
-                        let span = cursor
-                            .spans
-                            .remove(&(member.index, key.into()))
-                            .ok_or("Нет координаты узла")?;
-                        edits.push((span, after.to_string()));
-                        node[key] = after.into();
-                    }
-                }
+                cursor.move_member(member, next, &mut expected, &mut edits, &mut token)?;
             }
         }
         cursor.finish(&draft.path, &draft.rev, edits, expected, token)
@@ -575,6 +588,7 @@ impl<'a> Cursor<'a> {
             collection,
             targets,
             objects: Default::default(),
+            copies: Default::default(),
             root_end: None,
             nodes_end: None,
             edges_end: None,
@@ -598,7 +612,7 @@ impl<'a> Cursor<'a> {
         if edits.is_empty() {
             return Err("Нет изменений".into());
         }
-        let extra = self.extra;
+        let removed = self.removed_owners(&edits);
         let raw = self.raw;
         // Splice in source order so a large group only copies untouched bytes once.
         edits.sort_unstable_by_key(|(span, _)| span.start);
@@ -611,19 +625,22 @@ impl<'a> Cursor<'a> {
         }
         replacement.push_str(&raw[offset..]);
         let raw = replacement;
-        if raw.len() > LIMIT
-            || serde_json::from_str::<Value>(raw.strip_prefix('\u{feff}').unwrap_or(&raw))
-                .map_err(err)?
-                != expected
-        {
+        if raw.len() > LIMIT {
+            return Err("Холст больше 8 МиБ".into());
+        }
+        let (after, actual) = Cursor::parse(&raw, "verify", HashSet::new())?;
+        if actual != expected {
             return Err("Нельзя записать правку холста".into());
         }
+        let (extra, removed_fields) = self.check_fields(&after, &removed)?;
         Ok(CardPlan {
+            duplicates: Default::default(),
             image: None,
             path: path.into(),
             rev: rev.into(),
             replacement: raw,
             extra,
+            removed_fields,
             token,
         })
     }
@@ -633,6 +650,13 @@ impl Vault {
         self.apply_card(plan, reviewed)
     }
     pub fn apply_card(&self, plan: &CardPlan, reviewed: bool) -> Result<()> {
+        self.apply_card_with_undo(plan, reviewed).map(drop)
+    }
+    pub fn apply_card_with_undo(
+        &self,
+        plan: &CardPlan,
+        reviewed: bool,
+    ) -> Result<Option<CanvasStep>> {
         if !reviewed {
             return Err("Проверьте изменения и дополнительные поля JSON".into());
         }
@@ -641,14 +665,7 @@ impl Vault {
         {
             return Err("Изображение изменилось. Проверьте фон заново".into());
         }
-        self.write_document(
-            &plan.path,
-            &plan.rev,
-            None,
-            crate::DocumentKind::Canvas,
-            |_| Ok(plan.replacement.clone()),
-        )
-        .map(|_| ())
+        self.write_canvas_step(&plan.path, &plan.rev, &plan.replacement, None)
     }
 }
 
@@ -694,4 +711,43 @@ fn canvas_write_failures_and_snapshot_bytes() {
         raw.replace("old", "new")
     );
     assert!(v.save(path, "", "bad").is_err());
+}
+
+impl Cursor<'_> {
+    fn move_member(
+        &mut self,
+        member: &Member,
+        next: Geometry,
+        expected: &mut Value,
+        edits: &mut Vec<(std::ops::Range<usize>, String)>,
+        token: &mut String,
+    ) -> Result<()> {
+        use std::fmt::Write;
+        let node = expected["nodes"]
+            .get_mut(member.index)
+            .ok_or("Нет узла группы")?;
+        let old = member.original;
+        if node["id"] != member.id || node["width"] != old.width || node["height"] != old.height {
+            return Err("Состав группы изменился".into());
+        }
+        let _ = write!(
+            token,
+            "\n{:?} · ({}, {}) → ({}, {})",
+            member.id, old.x, old.y, next.x, next.y
+        );
+        for (key, before, after) in [("x", old.x, next.x), ("y", old.y, next.y)] {
+            if node[key] != before {
+                return Err("Узел группы изменился".into());
+            }
+            if before != after {
+                let span = self
+                    .spans
+                    .remove(&(member.index, key.into()))
+                    .ok_or("Нет координаты узла")?;
+                edits.push((span, after.to_string()));
+                node[key] = after.into();
+            }
+        }
+        Ok(())
+    }
 }

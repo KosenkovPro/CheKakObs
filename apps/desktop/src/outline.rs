@@ -1,14 +1,20 @@
 use super::*;
 use std::collections::BTreeSet;
 use vault::OutlineState;
+mod follow;
+mod live;
+pub(crate) use follow::reveal_row;
+pub(crate) use live::Live;
 
 #[derive(Clone)]
 pub(super) struct DragHeading {
-    owner: EntityId,
-    revision: String,
-    title: String,
-    level: usize,
-    row: usize,
+    pub(crate) main: Option<Arc<()>>,
+    pub(super) owner: EntityId,
+    pub(super) revision: String,
+    pub(super) title: String,
+    pub(super) level: usize,
+    pub(super) row: usize,
+    pub(super) window: Option<(WindowId, Arc<()>, bool)>,
 }
 struct Session(AnyWindowHandle, WeakEntity<DragHeading>);
 impl Global for Session {}
@@ -21,8 +27,24 @@ pub(super) fn dragging(owner: EntityId, w: &Window, cx: &App) -> bool {
     })
 }
 impl DragHeading {
+    pub(super) fn preview(&self, w: &Window, cx: &mut App) -> Entity<Self> {
+        let preview = cx.new(|_| self.clone());
+        cx.set_global(Session(w.window_handle(), preview.downgrade()));
+        preview
+    }
+    pub(super) fn accepts_window(&self, dest: &Self) -> bool {
+        self.owner == dest.owner
+            && self.revision == dest.revision
+            && self.row != dest.row
+            && self.level == dest.level
+            && matches!((&self.window,&dest.window),(Some((a,x,m)),Some((b,y,n))) if a==b && m==n && Arc::ptr_eq(x,y))
+    }
     fn accepts(&self, owner: EntityId, revision: &str, row: usize, level: usize) -> bool {
-        self.owner == owner && self.revision == revision && self.row != row && self.level == level
+        self.window.is_none()
+            && self.owner == owner
+            && self.revision == revision
+            && self.row != row
+            && self.level == level
     }
 }
 impl Render for DragHeading {
@@ -39,12 +61,13 @@ impl Render for DragHeading {
     }
 }
 
-struct Restore {
-    revision: String,
+pub(super) struct Restore {
+    pub(super) revision: String,
     previous: Note,
     row: usize,
-    destination: usize,
-    redo: bool,
+    pub(super) destination: usize,
+    pub(super) redo: bool,
+    pub(super) order: vault::SectionOrder,
 }
 
 struct Transition {
@@ -54,6 +77,8 @@ struct Transition {
 }
 #[derive(Default)]
 pub(super) struct Tree {
+    follow: follow::Follow,
+    epoch: Arc<()>,
     pending: Option<(String, OutlineState)>,
     input: Option<Entity<InputState>>,
     filter_text: String,
@@ -68,7 +93,7 @@ pub(super) struct Tree {
     restore: Option<Restore>,
     revision: String,
     headings: Vec<vault::Heading>,
-    folded: BTreeSet<usize>,
+    pub(super) folded: BTreeSet<usize>,
     limit: usize,
 }
 impl Tree {
@@ -130,20 +155,31 @@ impl Tree {
             .filter(vault::OutlineFilter::valid);
         if filter.is_none()
             && self.folded.is_empty()
+            && self.page_start() == 0
             && scroll_y == 0
             && self.limit <= OutlineState::PAGE
         {
             return None;
         }
-        self.update(n);
+        // A layout references the disk revision. Project unsaved folds onto
+        // that revision without replacing the visible editor outline.
+        let mapped;
+        let (folded, len) = if self.revision.is_empty() {
+            let saved = vault::outline(&n.text);
+            mapped = self.mapped_folds(&saved);
+            (&mapped, saved.len())
+        } else {
+            self.update(n);
+            (&self.folded, self.headings.len())
+        };
         let limit = self
             .limit
-            .min(self.headings.len().max(OutlineState::PAGE))
+            .min(len.max(OutlineState::PAGE))
             .min(OutlineState::MAX_ROWS);
         Some(OutlineState {
+            start: self.page_start(),
             filter,
-            folded: self
-                .folded
+            folded: folded
                 .iter()
                 .copied()
                 .take(OutlineState::MAX_FOLDS)
@@ -159,6 +195,7 @@ impl Tree {
         self.install(n, vault::outline(&n.text));
     }
     pub(super) fn install(&mut self, n: &Note, headings: Vec<vault::Heading>) {
+        self.epoch = Arc::new(());
         let order = self.moves.iter().rev().find_map(|m| {
             if m.before == self.revision && m.after == n.rev {
                 Some(m.order)
@@ -190,17 +227,39 @@ impl Tree {
                     .set_offset(point(px(0.), -px(filter.scroll_y as f32)));
             }
             self.folded = state.folded.into_iter().collect();
+            self.restore_start(state.start);
             self.limit = state.limit.min(self.headings.len().max(OutlineState::PAGE));
             self.scroll
                 .set_offset(point(px(0.), -px(state.scroll_y as f32)));
         }
-        if let Some(index) = self.current {
-            self.limit = self.limit.max(index + 1);
-        }
+        self.clamp_page();
         if self.restore.as_ref().is_some_and(|r| r.revision != n.rev) {
             self.restore = None
         }
         self.revision = n.rev.clone();
+    }
+    // A view of an unsaved buffer carries no disk revision.
+    pub(super) fn install_reordered(
+        &mut self,
+        headings: Vec<vault::Heading>,
+        order: vault::SectionOrder,
+    ) {
+        self.folded = self.folded.iter().map(|&i| order.remap(i)).collect();
+        self.headings = headings;
+        self.reveal.set(Some(order.destination()));
+        self.clamp_page();
+    }
+    pub(super) fn install_buffer(&mut self, headings: Vec<vault::Heading>) {
+        self.epoch = Arc::new(());
+        self.revision.clear();
+        self.current = None;
+        self.reveal.set(None);
+        self.limit = self.limit.max(OutlineState::PAGE);
+        if !self.folded.is_empty() {
+            self.retain_folds(&headings);
+        }
+        self.headings = headings;
+        self.clamp_page();
     }
     fn remember_move(&mut self, previous: &Note, next: &Note, order: vault::SectionOrder) {
         self.update(previous);
@@ -216,6 +275,9 @@ impl Tree {
         self.update(next);
     }
     fn retain_folds(&mut self, next: &[vault::Heading]) {
+        self.folded = self.mapped_folds(next);
+    }
+    fn mapped_folds(&self, next: &[vault::Heading]) -> BTreeSet<usize> {
         // Body edits preserve indices. If headings changed, only transfer
         // folds whose level and source title are unique on both sides.
         fn key(h: &vault::Heading) -> (usize, &str) {
@@ -228,7 +290,7 @@ impl Tree {
                 .zip(next)
                 .all(|(a, b)| a.level == b.level && a.source_title == b.source_title)
         {
-            return;
+            return self.folded.clone();
         }
         fn unique(
             items: &[vault::Heading],
@@ -244,8 +306,7 @@ impl Tree {
         }
         let old = unique(&self.headings);
         let new = unique(next);
-        self.folded = self
-            .folded
+        self.folded
             .iter()
             .filter_map(|&i| {
                 let title = key(&self.headings[i]);
@@ -257,15 +318,18 @@ impl Tree {
                     .is_some_and(|h| h.depth > next[j].depth)
                     .then_some(j)
             })
-            .collect();
+            .collect()
     }
     pub(super) fn extend_drag(&mut self, owner: EntityId, w: &Window, cx: &App) {
-        if self.headings.len() > self.limit
+        if self.headings.len() > self.limit + self.page_start()
             && cx.has_active_drag()
             && dragging(owner, w, cx)
             && self.scroll.max_offset().y > px(0.)
             && self.scroll.max_offset().y + self.scroll.offset().y < px(120.)
-            && self.visible("").nth(self.limit).is_some()
+            && self
+                .visible("")
+                .nth(self.limit + self.page_start())
+                .is_some()
         {
             self.limit += OutlineState::PAGE;
         }
@@ -295,7 +359,7 @@ impl Tree {
     pub(super) fn clear_restore(&mut self) {
         self.restore = None
     }
-    fn at_row(&self, row: usize) -> Option<usize> {
+    pub(super) fn at_row(&self, row: usize) -> Option<usize> {
         let i = self
             .headings
             .partition_point(|h| h.row <= row)
@@ -308,27 +372,55 @@ impl Tree {
                 .unwrap_or(i),
         )
     }
-    fn parent(&self, i: usize) -> bool {
+    pub(super) fn parent(&self, i: usize) -> bool {
         self.headings
             .get(i + 1)
             .is_some_and(|h| h.depth > self.headings[i].depth)
     }
-    fn visible<'a>(&'a self, query: &'a str) -> impl Iterator<Item = (usize, &'a vault::Heading)> {
-        let mut hidden_until = 0;
-        self.headings.iter().enumerate().filter(move |(i, h)| {
-            if !query.is_empty() {
-                return h.title.to_lowercase().contains(query);
-            }
-            if h.row < hidden_until {
-                return false;
-            }
-            if self.folded.contains(i) {
-                hidden_until = h.end
-            }
-            true
-        })
+    pub(super) fn visible<'a>(
+        &'a self,
+        query: &'a str,
+    ) -> impl Iterator<Item = (usize, &'a vault::Heading)> {
+        self.visible_from(query, 0)
     }
-    fn toggle(&mut self, index: Option<usize>) {
+    pub(super) fn visible_from<'a>(
+        &'a self,
+        query: &'a str,
+        start: usize,
+    ) -> impl Iterator<Item = (usize, &'a vault::Heading)> {
+        let direct = if self.folded.is_empty() && query.is_empty() {
+            start
+        } else {
+            0
+        };
+        let mut hidden_until = 0;
+        self.headings
+            .iter()
+            .enumerate()
+            .skip(direct)
+            .filter(move |(i, h)| {
+                if !query.is_empty() {
+                    return h.title.to_lowercase().contains(query);
+                }
+                if h.row < hidden_until {
+                    return false;
+                }
+                if self.folded.contains(i) {
+                    hidden_until = h.end
+                }
+                true
+            })
+            .skip(start - direct)
+    }
+    pub(super) fn first_on_page<'a>(&'a self, query: &'a str) -> Option<&'a vault::Heading> {
+        let start = if query.is_empty() {
+            self.page_start()
+        } else {
+            0
+        };
+        self.visible_from(query, start).next().map(|(_, h)| h)
+    }
+    pub(super) fn toggle(&mut self, index: Option<usize>) {
         if let Some(i) = index {
             if !self.folded.remove(&i) {
                 self.folded.insert(i);
@@ -340,36 +432,64 @@ impl Tree {
         } else {
             self.folded.clear()
         }
+        self.clamp_page();
     }
+}
+
+pub(super) fn reading_heading_row(
+    scroll: &reading::Viewport,
+    rows: &[vault::ReadingLine],
+) -> Option<usize> {
+    let (mut index, dy) = scroll.logical_scroll_top();
+    if scroll
+        .bounds_for_item(index)
+        .is_some_and(|b| dy + b.size.height <= px(0.5))
+    {
+        index += 1;
+    }
+    rows.get(..=index.min(rows.len().saturating_sub(1)))?
+        .iter()
+        .rev()
+        .find(|line| line.depth == 0)
+        .map(|line| line.source_row as usize)
 }
 
 impl Desk {
     pub(super) fn poll_heading(&mut self, cx: &mut Context<Self>) {
         if !self.workspace.outline
             || self.outline_panel.is_none()
-            || self.panel_index(RightTab::Outline) != Some(self.active)
             || !self.right
             || self.graph.is_some()
-            || self.tags.is_some()
+            || self.main_tags().is_some()
         {
+            return;
+        }
+        if let Some(link) = self.selected_link(false) {
+            let Some(editor) = link.editor() else {
+                return;
+            };
+            let id = link.source;
+            let row = editor.read(cx).cursor_position().line as usize;
+            if let Some(t) = self
+                .panel_note_mut(RightTab::Outline)
+                .filter(|t| t.e.entity_id() == id)
+            {
+                let current = t.outline.at_row(row);
+                if current != t.outline.current {
+                    t.outline.current = current;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.panel_index(RightTab::Outline) != Some(self.active) {
             return;
         }
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
         let row = if t.reading || t.popout.is_some() {
-            let scroll = &t.reading_scroll;
-            let (mut index, dy) = scroll.logical_scroll_top();
-            if scroll
-                .bounds_for_item(index)
-                .is_some_and(|b| dy + b.size.height <= px(0.5))
-            {
-                index += 1
-            }
-            self.page
-                .get(..=index)
-                .and_then(|lines| lines.iter().rev().find(|l| l.depth == 0))
-                .map(|l| l.source_row as usize)
+            reading_heading_row(&t.reading_scroll, &self.page)
         } else {
             Some(t.e.read(cx).cursor_position().line as usize)
         };
@@ -393,6 +513,16 @@ impl Desk {
         };
         let t = &self.tabs[i];
         let valid = t.e.entity_id() == owner
+            && source
+                .main
+                .as_ref()
+                .is_some_and(|token| self.outline_valid(owner, token, cx))
+            && self.linked_editor(owner).is_none()
+            && t.conflict.is_none()
+            && self
+                .outline_panel
+                .as_ref()
+                .is_some_and(|q| q.read(cx).value().trim().is_empty())
             && t.outline.revision == t.n.rev
             && t.outline
                 .headings
@@ -418,22 +548,77 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(t) = self.tabs.get(self.active) else {
-            return;
-        };
         if from == onto || !self.workspace.outline {
             return;
         }
+        let Some(id) = self.tabs.get(self.active).map(|t| t.e.entity_id()) else {
+            return;
+        };
+        match self.move_section_for(id, revision, from, onto, w, cx) {
+            Ok(step) => {
+                let row = step.destination;
+                let t = &mut self.tabs[self.active];
+                if t.reading || t.popout.is_some() {
+                    t.outline.restore = Some(step);
+                }
+                self.status = "Раздел перемещён · Ctrl+Z для отмены".into();
+                self.jump_outline(row as u32, w, cx);
+            }
+            Err(error) => self.status = error,
+        }
+        cx.notify();
+    }
+
+    fn section_tab(
+        &mut self,
+        id: EntityId,
+        revision: &str,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<usize> {
+        if self.review.is_some()
+            || self.move_progress.is_some()
+            || self.rename.is_some()
+            || self.deleting.is_some()
+        {
+            return Err("Завершите текущую операцию с заметкой".into());
+        }
+        if !self.finish_periodic(cx) {
+            return Err(self.status.clone());
+        }
+        let index = self
+            .tabs
+            .iter()
+            .position(|t| t.e.entity_id() == id)
+            .ok_or("Вкладка закрыта")?;
+        let t = &self.tabs[index];
+        let editor = t.e.read(cx);
         if t.n.rev != revision
             || t.conflict.is_some()
-            || t.e.read(cx).is_composing()
-            || t.e.read(cx).value().as_ref() != t.n.text
+            || t.opening
+            || editor.is_composing()
+            || !editor.is_editable()
+            || editor.value().as_ref() != t.n.text
         {
-            self.status = "Перенос отменён · проверьте изменения заметки".into();
-            cx.notify();
-            return;
+            return Err("Заметка изменилась или недоступна для редактирования".into());
         }
-        let result = self.in_note_window(t, w, cx, |w, cx| {
+        Ok(index)
+    }
+
+    pub(super) fn move_section_for(
+        &mut self,
+        id: EntityId,
+        revision: &str,
+        from: usize,
+        onto: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<Restore> {
+        if !self.workspace.outline {
+            return Err("Структура отключена".into());
+        }
+        let index = self.section_tab(id, revision, cx)?;
+        let t = &self.tabs[index];
+        let (next, row, order) = self.in_note_window(t, w, cx, |w, cx| {
             let change = self.v.move_section(&t.n.path, revision, from, onto)?;
             let next = change.note;
             let range = change.range;
@@ -441,98 +626,126 @@ impl Desk {
                 e.set_selected_range(range.clone(), cx);
                 e.replace(next.text[range].to_owned(), w, cx);
                 if e.value().as_ref() != next.text {
-                    e.set_value(next.text.clone(), w, cx)
+                    e.set_value(next.text.clone(), w, cx);
                 }
             });
             Ok((next, change.row, change.order))
-        });
-        match result {
-            Ok((next, row, order)) => {
-                let t = &mut self.tabs[self.active];
-                let previous = std::mem::replace(&mut t.n, next);
-                t.outline.remember_move(&previous, &t.n, order);
-                t.outline.restore = (t.reading || t.popout.is_some()).then(|| Restore {
-                    revision: t.n.rev.clone(),
-                    previous,
-                    row: from,
-                    destination: row,
-                    redo: false,
-                });
-                self.status = "Раздел перемещён · Ctrl+Z для отмены".into();
-                self.after_section_move(row, w, cx)
-            }
-            Err(error) => {
-                self.status = error;
-                cx.notify()
-            }
-        }
+        })?;
+        let t = &mut self.tabs[index];
+        let previous = std::mem::replace(&mut t.n, next);
+        t.outline.clear_restore();
+        t.outline.remember_move(&previous, &t.n, order);
+        let step = Restore {
+            revision: t.n.rev.clone(),
+            previous,
+            row: from,
+            destination: row,
+            redo: false,
+            order,
+        };
+        self.after_saved_edit(index, cx);
+        Ok(step)
     }
-    fn after_section_move(&mut self, row: usize, w: &mut Window, cx: &mut Context<Self>) {
-        self.undo_task = None;
-        self.redo_task = None;
-        self.tabs[self.active].counts = None;
-        self.reload_page(cx);
-        if !self.term.is_empty() {
-            self.refresh(cx)
+
+    pub(super) fn after_saved_edit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let t = &mut self.tabs[index];
+        self.task_trail.invalidate_note(t.e.entity_id(), &t.n.path);
+        t.counts = None;
+        if let Some(draft) = t.draft.take() {
+            let _ = draft.clear();
         }
-        self.jump_outline(row as u32, w, cx);
-        cx.notify()
+        if let Some(tags) = &mut self.tags {
+            tags.update_note(&t.n);
+        }
+        let path = t.n.path.clone();
+        self.after_notes_changed(cx);
+        self.invalidate_live_source(&path);
+        self.poll_live_notes(false, cx);
+        self.poll_window_readers(cx);
+        cx.notify();
     }
+
+    pub(super) fn replay_section_for(
+        &mut self,
+        id: EntityId,
+        r: &mut Restore,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let index = self.section_tab(id, &r.revision, cx)?;
+        let t = &self.tabs[index];
+        if t.n.path != r.previous.path {
+            return Err("Путь заметки изменился".into());
+        }
+        let rev = self.in_note_window(t, w, cx, |w, cx| {
+            let rev = self.v.save(&t.n.path, &r.revision, &r.previous.text)?;
+            t.e.update(cx, |e, cx| {
+                reload::replace(e, &t.n.text, &r.previous.text, w, cx)
+            });
+            Ok(rev)
+        })?;
+        let t = &mut self.tabs[index];
+        std::mem::swap(&mut r.previous, &mut t.n);
+        t.n.rev = rev.clone();
+        r.revision = rev;
+        r.redo = !r.redo;
+        std::mem::swap(&mut r.row, &mut r.destination);
+        r.order = r.order.inverse();
+        t.outline.update(&t.n);
+        self.after_saved_edit(index, cx);
+        Ok(())
+    }
+
     pub(super) fn restore_section(
         &mut self,
         redo: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(t) = self.tabs.get(self.active) else {
+        let Some(t) = self.tabs.get_mut(self.active) else {
             return false;
         };
-        let Some(r) = &t.outline.restore else {
-            return false;
-        };
-        if (!t.reading && t.popout.is_none()) || redo != r.redo {
-            return false;
-        }
-        if t.n.rev != r.revision
-            || t.conflict.is_some()
-            || t.e.read(cx).value().as_ref() != t.n.text
+        if (!t.reading && t.popout.is_none())
+            || !t.outline.restore.as_ref().is_some_and(|r| r.redo == redo)
         {
-            self.status = "Заметка изменилась · отмена недоступна".into();
-            cx.notify();
-            return true;
+            return false;
         }
-        let result = self.in_note_window(t, w, cx, |w, cx| {
-            let rev = self.v.save(&t.n.path, &r.revision, &r.previous.text)?;
-            t.e.update(cx, |e, cx| {
-                reload::replace(e, &t.n.text, &r.previous.text, w, cx)
-            });
-            Ok(rev)
-        });
+        let id = t.e.entity_id();
+        let mut step = t.outline.restore.take().unwrap();
+        let result = self.replay_section_for(id, &mut step, w, cx);
+        let row = step.destination;
+        let t = &mut self.tabs[self.active];
+        if t.n.rev == step.revision {
+            t.outline.restore = Some(step);
+        }
         match result {
-            Ok(rev) => {
-                let t = &mut self.tabs[self.active];
-                let r = t.outline.restore.as_mut().unwrap();
-                std::mem::swap(&mut r.previous, &mut t.n);
-                t.n.rev = rev.clone();
-                r.revision = rev;
-                r.redo = !redo;
-                let row = r.row;
-                std::mem::swap(&mut r.row, &mut r.destination);
-                t.outline.update(&t.n);
+            Ok(()) => {
                 self.status = if redo {
                     "Перенос повторён"
                 } else {
                     "Перенос отменён"
                 }
                 .into();
-                self.after_section_move(row, w, cx)
+                self.jump_outline(row as u32, w, cx);
             }
-            Err(error) => {
-                self.status = error;
-                cx.notify()
+            Err(e) => self.status = e,
+        }
+        cx.notify();
+        true
+    }
+    pub(super) fn reveal_reading_row(rows: &mut [vault::ReadingLine], i: usize) {
+        for ancestor in &mut rows[..i] {
+            if ancestor.layout.fold_end.is_some_and(|end| i < end) {
+                ancestor.layout.folded = false;
             }
         }
-        true
+        let mut parent = rows[i].parent_callout;
+        while let Some(p) = parent {
+            if let Some(fold) = rows[p].callout.as_mut().and_then(|c| c.fold.as_mut()) {
+                *fold = false
+            }
+            parent = rows[p].parent_callout;
+        }
     }
     pub(super) fn jump_in_mode(&mut self, row: u32, w: &mut Window, cx: &mut Context<Self>) {
         if self.preview()
@@ -547,13 +760,7 @@ impl Desk {
                             .is_some_and(|h| h.source_row == row))
             })
         {
-            let mut parent = self.page[i].parent_callout;
-            while let Some(p) = parent {
-                if let Some(fold) = self.page[p].callout.as_mut().and_then(|c| c.fold.as_mut()) {
-                    *fold = false
-                }
-                parent = self.page[p].parent_callout;
-            }
+            Self::reveal_reading_row(&mut self.page, i);
             t.reading_scroll.scroll_to_top_of_item(i);
             self.view_focus.focus(w, cx);
             cx.notify()
@@ -572,49 +779,77 @@ impl Desk {
             return;
         }
         self.leave_graph();
-        self.tags = None;
+        self.close_tags();
         self.drafts = None;
         self.trash = None;
         self.history = None;
         self.right = true;
         // A keyboard command can arrive before GPUI draws the newly opened tab.
-        let index = self.panel_index(RightTab::Outline);
-        if let Some(t) = index.and_then(|i| self.tabs.get_mut(i)) {
-            t.outline.update(&t.n);
-        }
-        let input = if let Some(i) = index {
-            let input = self.tabs[i].outline.bind_filter(w, cx);
+        let input = if let Some(t) = self.panel_note_mut(RightTab::Outline) {
+            if t.outline.pending.is_some() {
+                t.outline.update(&t.n);
+            }
+            let input = t.outline.bind_filter(w, cx);
             input.update(cx, |q, cx| q.focus(w, cx));
             input
         } else {
             cx.new(|cx| InputState::new(w, cx))
         };
         self.outline_panel = Some(input);
+        self.sync_outline(w, cx);
     }
     fn go_heading(
         &mut self,
         owner: EntityId,
         row: usize,
-        revision: &str,
+        token: &Arc<()>,
+        duplicate: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.outline_valid(owner, token, cx) || self.jump_busy(cx) {
+            return;
+        }
+        let Some(t) = self
+            .panel_note(RightTab::Outline)
+            .filter(|t| t.outline.headings.iter().any(|h| h.row == row))
+        else {
+            return;
+        };
+        let dirty = t.outline.revision != t.n.rev;
+        let text = self.sidebar.outline.as_ref().unwrap().text.clone();
+        let at = text.line_to_byte_idx(row, ropey::LineType::LF);
+        if duplicate {
+            return self.duplicate_range(owner, text, at..at, w, cx);
+        }
+        if self.linked_editor(owner).is_some() {
+            self.reveal_link_range(owner, at..at, w, cx);
+            return;
+        }
         let local = self
             .tabs
             .get(self.active)
             .is_some_and(|t| t.e.entity_id() == owner && self.at_note(&t.n.path));
-        if !self.focus_sidebar_note(RightTab::Outline, owner, w, cx) || !self.sync(w, cx) {
+        if !self.focus_sidebar_note(RightTab::Outline, owner, w, cx) {
             return;
         }
-        if self.tabs[self.active].n.rev != revision {
+        let t = &self.tabs[self.active];
+        if t.e.entity_id() != owner
+            || !ropey::extra::esoterica::ropes_are_instances(&text, t.e.read(cx).committed_text())
+        {
             self.status = "Структура обновлена · выберите заголовок ещё раз".into();
             cx.notify();
             return;
         }
+        let edit = dirty && t.reading && t.popout.is_none();
         if local {
             self.remember_jump(row as u32, false, cx);
         }
-        self.jump_outline(row as u32, w, cx)
+        if edit {
+            self.action(Cmd::Jump(row as u32), w, cx)
+        } else {
+            self.jump_outline(row as u32, w, cx)
+        }
     }
     fn jump_outline(&mut self, row: u32, w: &mut Window, cx: &mut Context<Self>) {
         let t = &self.tabs[self.active];
@@ -637,15 +872,33 @@ impl Desk {
         self.select_window(h, id, cx);
     }
     pub(super) fn outline_enter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.outline_open(false, w, cx)
+    }
+    pub(super) fn outline_open(&mut self, duplicate: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.sync_outline(w, cx);
+        if let Some(live) = self
+            .sidebar
+            .outline
+            .as_mut()
+            .filter(|s| s.pending.is_some())
+        {
+            if let Some(input) = &self.outline_panel {
+                live.enter = Some(sidebar::Enter::new(input, duplicate, w, cx));
+            }
+            return;
+        }
+        self.open_first_heading(duplicate, w, cx)
+    }
+    fn open_first_heading(&mut self, duplicate: bool, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(q) = &self.outline_panel
-            && let Some(t) = self
-                .panel_index(RightTab::Outline)
-                .and_then(|i| self.tabs.get(i))
+            && let Some(t) = self.panel_note(RightTab::Outline)
         {
             let needle = q.read(cx).value().trim().to_lowercase();
-            let row = t.outline.visible(&needle).next().map(|(_, h)| h.row);
-            if let Some(row) = row {
-                self.go_heading(t.e.entity_id(), row, &t.outline.revision.clone(), w, cx)
+            let row = t.outline.first_on_page(&needle).map(|h| h.row);
+            if let Some(row) = row
+                && let Some(live) = self.live_outline(t.e.entity_id(), cx)
+            {
+                self.go_heading(t.e.entity_id(), row, &live.token.clone(), duplicate, w, cx)
             }
         }
     }
@@ -659,6 +912,7 @@ impl Desk {
         let owner = t.e.entity_id();
         let tree = &t.outline;
         let query = input.read(cx).value();
+        let stamp = self.live_outline(owner, cx).map(|s| s.token.clone());
         div()
             .flex_none()
             .px_2()
@@ -677,7 +931,9 @@ impl Desk {
                             .child("СТРУКТУРА"),
                     )
                     .when(
-                        query.trim().is_empty() && tree.headings.iter().any(|h| h.depth > 0),
+                        stamp.is_some()
+                            && query.trim().is_empty()
+                            && tree.headings.iter().any(|h| h.depth > 0),
                         |d| {
                             d.child(
                                 div()
@@ -692,8 +948,15 @@ impl Desk {
                                         "Раскрыть"
                                     })
                                     .on_click(cx.listener(move |s, _, _, cx| {
-                                        if let Some(t) =
-                                            s.tabs.iter_mut().find(|t| t.e.entity_id() == owner)
+                                        if !stamp
+                                            .as_ref()
+                                            .is_some_and(|token| s.outline_valid(owner, token, cx))
+                                        {
+                                            return;
+                                        }
+                                        if let Some(t) = s
+                                            .panel_note_mut(RightTab::Outline)
+                                            .filter(|t| t.e.entity_id() == owner)
                                         {
                                             t.outline.toggle(None);
                                         }
@@ -705,13 +968,34 @@ impl Desk {
                     .child(self.btn(80082, "×".into(), Cmd::Outline, cx)),
             )
             .child(Input::new(input))
+            .when(query.trim().is_empty(), |d| {
+                d.child(tree.follow_controls(
+                    move |desk, action, cx| {
+                        if let Some(t) = desk
+                            .panel_note_mut(RightTab::Outline)
+                            .filter(|t| t.e.entity_id() == owner)
+                        {
+                            t.outline
+                                .follow_action(action, t.outline.limit, &t.outline.scroll);
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ))
+            })
     }
     pub(super) fn outline_view(&self, t: &Tab, cx: &Context<Self>) -> impl IntoElement {
         let hover = self.selected();
         let owner = t.e.entity_id();
         let tree = &t.outline;
-        let reveal = tree.reveal.take();
+        let Some(live) = self.live_outline(owner, cx) else {
+            return div().child("Обновление…");
+        };
+        let saved =
+            tree.revision == t.n.rev && t.conflict.is_none() && self.linked_editor(owner).is_none();
         let query = tree.filter_text.trim().to_lowercase();
+        let (start, reveal) =
+            tree.follow_page(tree.current, &query, tree.limit, cx.has_active_drag());
         let mut view = div().flex().flex_col().gap_1();
         if tree.visible(&query).next().is_none() {
             return view.child(div().text_xs().py_2().child(if query.is_empty() {
@@ -720,8 +1004,9 @@ impl Desk {
                 "Нет совпадений"
             }));
         }
-        for (count, (i, h)) in tree.visible(&query).enumerate() {
+        for (count, (i, h)) in tree.visible_from(&query, start).enumerate() {
             if count == tree.limit {
+                let more = live.token.clone();
                 view = view.child(
                     div()
                         .id("outline-more")
@@ -729,7 +1014,13 @@ impl Desk {
                         .cursor_pointer()
                         .child("Показать ещё")
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(t) = s.tabs.iter_mut().find(|t| t.e.entity_id() == owner) {
+                            if !s.outline_valid(owner, &more, cx) {
+                                return;
+                            }
+                            if let Some(t) = s
+                                .panel_note_mut(RightTab::Outline)
+                                .filter(|t| t.e.entity_id() == owner)
+                            {
                                 t.outline.limit += OutlineState::PAGE;
                             }
                             cx.notify()
@@ -739,6 +1030,7 @@ impl Desk {
             }
             let row = h.row;
             let arrow = div().w(px(18.)).flex_shrink_0().text_color(self.accent());
+            let fold = live.token.clone();
             let arrow = if tree.parent(i) && query.is_empty() {
                 arrow
                     .id(("branch", i))
@@ -754,7 +1046,13 @@ impl Desk {
                         "▾"
                     })
                     .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(t) = s.tabs.iter_mut().find(|t| t.e.entity_id() == owner) {
+                        if !s.outline_valid(owner, &fold, cx) {
+                            return;
+                        }
+                        if let Some(t) = s
+                            .panel_note_mut(RightTab::Outline)
+                            .filter(|t| t.e.entity_id() == owner)
+                        {
                             t.outline.toggle(Some(i));
                         }
                         cx.notify()
@@ -764,18 +1062,23 @@ impl Desk {
                 arrow.into_any_element()
             };
             let title = h.title.clone();
-            let tip = format!(
-                "{} · строка {} · перетащите на заголовок того же уровня",
-                title,
-                row + 1
-            );
+            let tip = if !saved || !query.is_empty() {
+                format!("{} · строка {}", title, row + 1)
+            } else {
+                format!(
+                    "{} · строка {} · перетащите на заголовок того же уровня",
+                    title,
+                    row + 1
+                )
+            };
             let desk = cx.weak_entity();
-            let note = t.n.path.clone();
-            let revision = t.n.rev.clone();
             let level = h.level;
-            let heading_revision = tree.revision.clone();
+            let heading_token = live.token.clone();
+            let origin = mark_edit::Heading::Main(owner, live.token.clone());
             let hover_revision = tree.revision.clone();
             let drag = DragHeading {
+                main: Some(live.token.clone()),
+                window: None,
                 owner,
                 revision: tree.revision.clone(),
                 row,
@@ -788,26 +1091,7 @@ impl Desk {
                     .flex()
                     .items_center()
                     .ml(px(10. * h.depth as f32))
-                    .when(reveal == Some(i) && query.is_empty(), |d| {
-                        let scroll = tree.scroll.clone();
-                        d.on_children_prepainted(move |children, w, _| {
-                            let Some(target) = children.last().copied() else {
-                                return;
-                            };
-                            let bounds = scroll.bounds();
-                            let delta = if target.top() < bounds.top() {
-                                bounds.top() - target.top()
-                            } else if target.bottom() > bounds.bottom() {
-                                bounds.bottom() - target.bottom()
-                            } else {
-                                return;
-                            };
-                            let mut offset = scroll.offset();
-                            offset.y += delta;
-                            scroll.set_offset(offset);
-                            w.request_animation_frame();
-                        })
-                    })
+                    .when(reveal == Some(i), |d| reveal_row(d, &tree.scroll))
                     .child(arrow)
                     .child(
                         div()
@@ -832,50 +1116,39 @@ impl Desk {
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                             })
-                            .when(query.is_empty(), |d| {
-                                d.on_drag(drag, |drag, _, w, cx| {
-                                    let preview = cx.new(|_| drag.clone());
-                                    cx.set_global(Session(w.window_handle(), preview.downgrade()));
-                                    preview
-                                })
-                                .drag_over::<DragHeading>(move |d, source, _, _| {
-                                    if source.row == row {
-                                        d
-                                    } else if !source.accepts(owner, &hover_revision, row, level) {
-                                        d.text_color(rgb(0xe07080))
-                                    } else if source.row < row {
-                                        d.border_b_2().border_color(accent)
-                                    } else {
-                                        d.border_t_2().border_color(accent)
-                                    }
-                                })
-                                .on_drop(cx.listener(
-                                    move |s, source: &DragHeading, w, cx| {
+                            .when(query.is_empty() && saved, |d| {
+                                d.on_drag(drag, |drag, _, w, cx| drag.preview(w, cx))
+                                    .drag_over::<DragHeading>(move |d, source, _, _| {
+                                        if source.row == row {
+                                            d
+                                        } else if !source.accepts(
+                                            owner,
+                                            &hover_revision,
+                                            row,
+                                            level,
+                                        ) {
+                                            d.text_color(rgb(0xe07080))
+                                        } else if source.row < row {
+                                            d.border_b_2().border_color(accent)
+                                        } else {
+                                            d.border_t_2().border_color(accent)
+                                        }
+                                    })
+                                    .on_drop(cx.listener(move |s, source: &DragHeading, w, cx| {
                                         s.drop_outline_row(source, owner, row, w, cx)
-                                    },
-                                ))
+                                    }))
                             })
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.go_heading(owner, row, &heading_revision, w, cx)
+                            .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                s.go_heading(
+                                    owner,
+                                    row,
+                                    &heading_token,
+                                    e.modifiers().control || e.modifiers().platform,
+                                    w,
+                                    cx,
+                                )
                             }))
-                            .context_menu(move |menu, _, cx| {
-                                let Some(desk_entity) = desk.upgrade() else {
-                                    return menu;
-                                };
-                                let s = desk_entity.read(cx);
-                                let Some(t) = s.tabs.iter().find(|t| {
-                                    t.e.entity_id() == owner
-                                        && t.n.path == note
-                                        && t.n.rev == revision
-                                }) else {
-                                    return menu;
-                                };
-                                let Ok(mark) = vault::Bookmark::heading(&note, &t.n.text, row)
-                                else {
-                                    return menu;
-                                };
-                                bookmarks::menu_item(menu, &desk, Cmd::ToggleMark(mark), cx)
-                            }),
+                            .context_menu(move |menu, _, cx| origin.menu(menu, &desk, row, cx)),
                     ),
             );
         }

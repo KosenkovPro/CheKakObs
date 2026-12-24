@@ -39,9 +39,12 @@ enum Revision {
 }
 pub(super) struct Rename {
     pub source: String,
+    pub inline: Option<PaneTarget>,
     rev: Revision,
     note: bool,
     group: Option<BTreeSet<String>>,
+    review_destination: bool,
+    review_page: usize,
     pub input: Entity<InputState>,
     pub plan: Option<vault::RenamePlan>,
 }
@@ -66,7 +69,7 @@ impl Desk {
         if !self.sync(w, cx) {
             return;
         }
-        let Some(t) = self.tabs.get(self.active) else {
+        let Some(t) = self.visible_note() else {
             return;
         };
         self.rename_input(t.n.path.clone(), Revision::Ready(t.n.rev.clone()), w, cx);
@@ -92,6 +95,9 @@ impl Desk {
             rev,
             note,
             group: None,
+            review_destination: false,
+            review_page: 0,
+            inline: None,
             input,
             plan: None,
         });
@@ -105,7 +111,7 @@ impl Desk {
         if self.selection.files.contains(&path) && self.selection.files.len() > 1 {
             let files = self.selection.files.clone();
             self.rename_input(
-                format!("Файлов · {}", files.len()),
+                format!("Выбрано объектов · {}", files.len()),
                 Revision::Ready(String::new()),
                 w,
                 cx,
@@ -119,6 +125,50 @@ impl Desk {
             self.status = "Введите папку назначения или / для корня".into();
             return;
         }
+        self.begin_single_entry(path, w, cx)
+    }
+    // The title always addresses one note, regardless of the file tree selection.
+    pub(super) fn rename_title(
+        &mut self,
+        path: String,
+        inline: Option<PaneTarget>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync(w, cx) && self.v.contains_note(&path) {
+            self.move_log = None;
+            self.begin_single_entry(path, w, cx);
+            if let Some(target) = inline
+                && let Some(r) = &mut self.rename
+            {
+                r.inline = Some(target);
+                self.status =
+                    "Введите имя без расширения · Enter — продолжить · Esc — отменить".into();
+            }
+        }
+    }
+    pub(super) fn title_target(&self, r: &Rename) -> Option<PaneTarget> {
+        if r.plan.is_some() || !self.workspace.show_title() || self.graph.is_some() {
+            return None;
+        }
+        let target = r.inline?;
+        let visible = match target {
+            PaneTarget::Active => {
+                !self.special_view()
+                    && self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|t| t.n.path == r.source)
+            }
+            _ => target.pane(self).is_some_and(|p| {
+                p.state.selected == r.source
+                    && p.file.is_none()
+                    && !p.state.empty_tabs.contains(&true)
+            }),
+        };
+        visible.then_some(target)
+    }
+    fn begin_single_entry(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.iter().find(|t| t.n.path == path) {
             self.rename_input(path, Revision::Ready(t.n.rev.clone()), w, cx);
             return;
@@ -134,6 +184,100 @@ impl Desk {
         });
         self.rename_input(path, Revision::Loading(job), w, cx);
     }
+    pub(super) fn browse_destination(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = &self.rename else { return };
+        if r.inline.is_some()
+            || r.plan.is_some()
+            || matches!(r.rev, Revision::Planning)
+            || r.input.read(cx).is_composing()
+            || self.picker.is_some()
+        {
+            return;
+        }
+        let input = r.input.clone();
+        let source = r.source.clone();
+        input.update(cx, |q, cx| q.focus(w, cx));
+        self.start_picker(picker::Mode::Destination { input, source }, w, cx);
+    }
+
+    pub(super) fn choose_destination(
+        &mut self,
+        input: Entity<InputState>,
+        folder: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.rename.as_mut().filter(|r| {
+            r.input == input && r.plan.is_none() && !matches!(r.rev, Revision::Planning)
+        }) else {
+            self.dismiss_picker(w, cx);
+            return;
+        };
+        if !folder.is_empty()
+            && (!self.v.all_folder_paths().contains(&folder)
+                || (r.source.ends_with('/') && folder.starts_with(&r.source))
+                || r.group
+                    .as_ref()
+                    .is_some_and(|g| g.iter().any(|p| p.ends_with('/') && folder.starts_with(p))))
+        {
+            if let Some(p) = &mut self.picker {
+                p.error = "Папка недоступна. Выберите другую папку".into();
+            }
+            cx.notify();
+            return;
+        }
+        let value = if r.group.is_some() {
+            if folder.is_empty() {
+                "/".to_owned()
+            } else {
+                folder
+            }
+        } else {
+            let original = r.source.trim_end_matches('/').rsplit('/').next().unwrap();
+            let typed = input.read(cx).value().trim().replace('\\', "/");
+            let leaf = typed
+                .rsplit('/')
+                .next()
+                .filter(|s| !matches!(*s, "" | "." | ".."))
+                .unwrap_or(original);
+            // Preserve the original extension, including notes such as "name.md.md".
+            let name = if r.note && leaf == &original[..original.len() - 3] {
+                original
+            } else {
+                leaf
+            };
+            format!("./{folder}{name}")
+        };
+        r.review_destination = true;
+        self.dismiss_picker(w, cx);
+        input.update(cx, |q, cx| {
+            q.set_value(value.clone(), w, cx);
+            q.focus(w, cx);
+            q.set_selected_range(value.len()..value.len(), cx);
+        });
+        self.status = "Проверьте путь. Enter — показать изменения ссылок".into();
+        cx.notify();
+    }
+
+    pub(super) fn edit_move(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = &mut self.rename
+            && r.plan.take().is_some()
+        {
+            r.review_destination = true;
+            if r.inline.take().is_some() && r.note {
+                let name = r.input.read(cx).value().trim().to_owned();
+                if name.to_ascii_lowercase().ends_with(".md") {
+                    let ext = &r.source[r.source.len() - 3..];
+                    r.input
+                        .update(cx, |q, cx| q.set_value(format!("{name}{ext}"), w, cx));
+                }
+            }
+            r.input.update(cx, |q, cx| q.focus(w, cx));
+            self.status = "Измените путь или выберите другую папку".into();
+            cx.notify()
+        }
+    }
+
     pub(super) fn plan_move(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.sync(w, cx) {
             return;
@@ -152,12 +296,28 @@ impl Desk {
             self.status = "Введите имя".into();
             return;
         }
+        if r.inline.is_some() {
+            if name.contains('/') || matches!(name.as_str(), "." | "..") {
+                self.status = "Введите только имя. Для переноса используйте меню заголовка".into();
+                return;
+            }
+            if r.source
+                .rsplit('/')
+                .next()
+                .is_some_and(|base| base.get(..base.len().saturating_sub(3)) == Some(name.as_str()))
+            {
+                self.rename = None;
+                self.status = "Имя не изменилось".into();
+                self.focus_document(w, cx);
+                return;
+            }
+        }
         if !name.contains('/')
             && let Some((folder, _)) = r.source.trim_end_matches('/').rsplit_once('/')
         {
             name = format!("{folder}/{name}")
         }
-        if note && !name.to_lowercase().ends_with(".md") {
+        if note && (r.inline.is_some() || !name.to_lowercase().ends_with(".md")) {
             name.push_str(&r.source[r.source.len() - 3..])
         }
         let dest = name.strip_prefix("./").unwrap_or(&name);
@@ -234,7 +394,10 @@ impl Desk {
         let Some(r) = &mut self.rename else { return };
         match result {
             Ok(plan) => {
-                let auto = self.v.auto_links().unwrap_or(false) && plan.warnings().is_empty();
+                let auto = !r.review_destination
+                    && self.v.auto_links().unwrap_or(false)
+                    && plan.warnings().is_empty();
+                r.review_page = 0;
                 r.plan = Some(plan);
                 self.status = "Проверьте изменения ссылок".into();
                 if auto {
@@ -250,7 +413,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.sync(w, cx) {
+        if self.wait_for_recovery(cx) || !self.sync(w, cx) {
             return;
         }
         let Some(p) = self.rename.take().and_then(|r| r.plan) else {
@@ -259,7 +422,7 @@ impl Desk {
         let moves = p.moves();
         let message = if moves.len() > 1 {
             format!(
-                "Перемещение файлов · {} · Ссылок {}",
+                "Перемещение объектов · {} · Ссылок {}",
                 moves.len(),
                 p.count()
             )
@@ -275,7 +438,7 @@ impl Desk {
             message,
             move |v| {
                 let new = if moves.len() > 1 {
-                    format!("Перемещено файлов · {}", moves.len())
+                    format!("Перемещено объектов · {}", moves.len())
                 } else {
                     p.to().to_owned()
                 };
@@ -307,7 +470,7 @@ impl Desk {
         )
     }
     pub(super) fn undo_move(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.sync(w, cx) {
+        if self.wait_for_recovery(cx) || !self.sync(w, cx) {
             return;
         }
         self.write_move(
@@ -315,7 +478,7 @@ impl Desk {
             |v| {
                 let moves = v.undo_moves()?;
                 let status = if moves.len() > 1 {
-                    format!("Перемещение отменено · Файлов {}", moves.len())
+                    format!("Перемещение отменено · Объектов {}", moves.len())
                 } else {
                     format!("Переименование отменено · {}", moves[0].1)
                 };
@@ -336,6 +499,36 @@ impl Desk {
             self.status = "Сначала разрешите конфликт заметки".into();
             return;
         }
+        self.write_vault(
+            message,
+            operation,
+            |s, result, w, cx| match result {
+                Ok((moves, status)) => {
+                    let warning = s.moved_many(&moves, true, w, cx);
+                    s.status = format!("{status}{warning}");
+                }
+                Err(e) => {
+                    s.status = e;
+                    s.refresh(cx);
+                    s.focus_document(w, cx);
+                }
+            },
+            w,
+            cx,
+        )
+    }
+
+    pub(super) fn write_vault<T: Send + 'static>(
+        &mut self,
+        message: String,
+        operation: impl FnOnce(&mut Vault) -> T + Send + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.move_progress.is_some() {
+            return;
+        }
         self.move_progress = Some(message);
         self.view_focus.focus(w, cx);
         cx.notify();
@@ -353,17 +546,7 @@ impl Desk {
                 let _ = this.update(cx, |s, cx| {
                     s.move_progress = None;
                     s.v = Arc::new(next);
-                    match result {
-                        Ok((moves, status)) => {
-                            let warning = s.moved_many(&moves, w, cx);
-                            s.status = format!("{status}{warning}");
-                        }
-                        Err(e) => {
-                            s.status = e;
-                            s.refresh(cx);
-                            s.focus_document(w, cx);
-                        }
-                    }
+                    finish(s, result, w, cx);
                     cx.notify()
                 });
             });
@@ -377,22 +560,48 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        self.moved_many(&[(old.into(), new.into())], w, cx)
+        self.moved_many(&[(old.into(), new.into())], false, w, cx)
     }
     fn moved_many(
         &mut self,
         moves: &[(String, String)],
+        relocate_settings: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
         let mut next = self.workspace.clone();
-        let mut changed = false;
+        let mut changed = relocate_settings && next.journal.relocate_paths(moves);
         self.selection = Default::default();
+        self.relocate_window_history(moves, cx);
+        self.relocate_media_windows(moves, cx);
+        self.file_openings.retain(|path, _| {
+            !moves
+                .iter()
+                .any(|(old, new)| relocated(path, old, new).is_some())
+        });
         for (old, new) in moves {
+            for row in self
+                .main_links
+                .iter()
+                .chain(self.grid.branches.iter().map(|(_, p)| &p.branch_links))
+            {
+                for q in row.quick_tabs.values() {
+                    q.borrow_mut().relocate(old, new);
+                }
+            }
+            for entry in &mut self.closed {
+                entry.relocate(old, new);
+            }
             let (old, new) = (old.as_str(), new.as_str());
             for p in self
                 .recent_documents
                 .iter_mut()
+                .chain(self.file_slots.iter_mut().map(|(p, _)| p))
+                .chain(self.boards.iter_mut().map(|t| &mut t.path))
+                .chain(self.bases.iter_mut().map(|t| &mut t.path))
+                .chain(self.board.iter_mut().map(|t| &mut t.path))
+                .chain(self.base.iter_mut().map(|t| &mut t.path))
+                .chain(self.pdf.active.iter_mut().map(|t| &mut t.path))
                 .chain(self.pdf.tabs.iter_mut().map(|t| &mut t.path))
                 .chain(self.zoom.iter_mut())
             {
@@ -426,14 +635,8 @@ impl Desk {
                     self.active -= 1
                 }
             }
-            if let Some(tab) = &mut self.graph_tab
-                && let Some(next) = tab
-                    .options
-                    .local
-                    .as_ref()
-                    .and_then(|p| relocated(p, old, new))
-            {
-                tab.options.local = Some(next)
+            for tab in self.graph.iter_mut().chain(&mut self.graph_tab) {
+                tab.options.relocate(old, new);
             }
             for entry in self.back.iter_mut().chain(&mut self.ahead) {
                 let path = entry.path_mut();
@@ -446,7 +649,7 @@ impl Desk {
         if changed {
             match self.v.save_workspace(&self.workspace, &next) {
                 Ok(()) => self.workspace = next,
-                Err(e) => warning = format!(" · Закладки не обновлены · {e}"),
+                Err(e) => warning = format!(" · Настройки путей или закладки не обновлены · {e}"),
             }
         }
         self.reload_after_move(moves, w, cx);
@@ -458,43 +661,69 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for t in &mut self.tabs {
+        for t in self.tabs.iter_mut().chain(self.linked_sources.values_mut()) {
             let path = renamed
                 .iter()
                 .find_map(|(old, new)| relocated(&t.n.path, old, new));
-            if let Ok(n) = self.v.read(path.as_deref().unwrap_or(&t.n.path)) {
-                // A delayed editor callback or a detached window may have changed
-                // the buffer while the writer was active. Never replace those edits.
-                let editor = t.e.read(cx);
-                let dirty = editor.is_composing() || editor.value().as_ref() != t.n.text;
-                if dirty && n.text != t.n.text {
-                    t.n.path = n.path;
-                    t.conflict = Some("Заметка изменилась во время переноса".into());
+            let next = match self.v.read(path.as_deref().unwrap_or(&t.n.path)) {
+                Ok(n) => n,
+                Err(e) => {
+                    if let Some(path) = path {
+                        t.n.path = path;
+                    }
+                    t.conflict = Some(e);
                     continue;
                 }
-                if n.text != t.n.text {
-                    let reload = |window: &mut Window, app: &mut App| {
-                        t.e.update(app, |e, cx| {
-                            reload::replace(e, &t.n.text, &n.text, window, cx)
-                        })
-                    };
-                    if let Some(handle) = t.popout {
-                        if handle.update(cx, |_, other, cx| reload(other, cx)).is_err() {
-                            reload(w, cx);
-                        }
-                    } else {
-                        reload(w, cx)
-                    }
+            };
+            // A detached editor may have received input while the writer ran.
+            // Rebase a local edit only when the on-disk text is unchanged.
+            if next.text == t.n.text {
+                t.n = next;
+            } else {
+                let target = next.path.clone();
+                if let Err(e) = t.install_external(next, w, cx) {
+                    t.n.path = target;
+                    t.conflict = Some(format!("Не удалось обновить редактор после переноса · {e}"));
+                    continue;
                 }
-                t.n = n;
+            }
+            if let Some(tags) = &mut self.tags {
+                tags.update_note(&t.n);
             }
         }
         self.history = None;
 
-        self.undo_task = None;
-        self.redo_task = None;
+        self.task_trail = Default::default();
         self.offset = 0;
-        self.refresh(cx);
+        // Only reveal the destination when the explorer is already visible.
+        // Keep a moved folder's own fold state and leave searches untouched.
+        let mut target = None;
+        if self.left
+            && self.workspace.files_enabled
+            && !self.bookmarks
+            && !self.search_open
+            && self.term.is_empty()
+        {
+            let active = self.active_tree_path();
+            let moved = renamed.iter().map(|(_, to)| to);
+            if let Some(path) = moved
+                .clone()
+                .find(|to| Some(to.as_str()) == active)
+                .or_else(|| moved.into_iter().next())
+            {
+                let folded = self.collapsed.contains(path);
+                if self.v.expand_tree_path(path, &mut self.collapsed).is_ok() {
+                    if path.ends_with('/') {
+                        if folded {
+                            self.collapsed.insert(path.clone());
+                        }
+                        self.selection.revealed_folder = Some(path.clone());
+                    }
+                    target = Some(path.clone());
+                }
+            }
+        }
+        self.refresh_at(self.v.clone(), target, cx);
         self.reload_page(cx);
         self.focus_document(w, cx);
     }
@@ -506,11 +735,12 @@ impl Desk {
             .p_3()
             .gap_1()
             .bg(self.panel());
-        let mut actions = div().flex().gap_1();
+        let mut actions = div().flex().flex_wrap().gap_1();
         if let Some(p) = &r.plan {
             panel = panel
-                .child(if r.group.is_some() {
-                    r.source.clone()
+                .child(if let Some(group)=&r.group {
+                    let roots=p.batch_moves().len();
+                    format!("Выбрано · {}   Переместить · {}   Папок · {}   Вложенные объекты переносятся вместе с папками", group.len(),roots,p.batch_moves().filter(|(from,_)|from.ends_with('/')).count())
                 } else {
                     format!("{}  →  {}", p.from(), p.to())
                 })
@@ -519,27 +749,82 @@ impl Desk {
                     p.count(),
                     p.files().count()
                 ));
-            let mut rows = div().id("changes").max_h(px(124.)).overflow_y_scroll();
-            if r.group.is_some() {
-                for (from, to) in p.moves() {
-                    rows = rows.child(div().child(format!("{from} → {to}")))
-                }
+            const PAGE: usize = 48;
+            let warnings = p.warnings();
+            let total = warnings.len() + p.batch_moves().len() + p.details().len();
+            let start = (r.review_page * PAGE).min(total.saturating_sub(1) / PAGE * PAGE);
+            let end = (start + PAGE).min(total);
+            let alert = rgb(if self.appearance.light {
+                0x924617
+            } else {
+                0xffcc88
+            });
+            let mut rows = div()
+                .id(("changes", r.review_page))
+                .max_h(px(144.))
+                .overflow_y_scroll();
+            // The first page always starts with warnings. Build only visible page rows.
+            for message in warnings.iter().skip(start).take(PAGE) {
+                rows = rows.child(div().text_color(alert).child(message.clone()));
             }
-            for detail in p.details() {
-                rows = rows.child(div().child(detail.clone()))
+            let first_move = start.saturating_sub(warnings.len());
+            let last_move = end.saturating_sub(warnings.len());
+            for (from, to) in p
+                .batch_moves()
+                .skip(first_move)
+                .take(last_move - first_move)
+            {
+                rows = rows.child(div().child(format!("{from} → {to}")));
             }
-            for warning in p.warnings() {
-                rows = rows.child(
+            let details_at = warnings.len() + p.batch_moves().len();
+            for detail in
+                &p.details()[start.saturating_sub(details_at)..end.saturating_sub(details_at)]
+            {
+                rows = rows.child(div().child(detail.clone()));
+            }
+            if total > PAGE || !warnings.is_empty() {
+                let turn = |label: &'static str, page: usize| {
+                    let input = r.input.clone();
                     div()
-                        .text_color(rgb(if self.appearance.light {
-                            0x924617
-                        } else {
-                            0xffcc88
+                        .id(label)
+                        .cursor_pointer()
+                        .rounded_md()
+                        .px_2()
+                        .bg(self.selected())
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(r) = s
+                                .rename
+                                .as_mut()
+                                .filter(|r| r.input == input && r.plan.is_some())
+                            {
+                                r.review_page = page;
+                                cx.notify()
+                            }
                         }))
-                        .child(warning.clone()),
-                )
+                };
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .text_sm()
+                        .when(!warnings.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_color(alert)
+                                    .child(format!("Предупреждения · {}", warnings.len())),
+                            )
+                        })
+                        .when(start > 0, |d| {
+                            d.child(turn("← Назад", r.review_page.saturating_sub(1)))
+                        })
+                        .child(format!("{}–{end} из {total}", start + 1))
+                        .when(end < total, |d| d.child(turn("Далее →", r.review_page + 1))),
+                );
             }
             panel = panel.child(rows);
+            actions = actions.child(self.btn(80084, "Изменить путь".into(), Cmd::EditMove, cx));
             for (id, label, policy) in [
                 (31, "Только сейчас", LinkPolicy::Once),
                 (32, "Всегда обновлять", LinkPolicy::Always),
@@ -558,7 +843,14 @@ impl Desk {
             actions = if matches!(r.rev, Revision::Planning) {
                 actions.child("Проверяю файлы и ссылки…")
             } else {
-                actions.child(self.btn(34, "Продолжить   Enter".into(), Cmd::PlanMove, cx))
+                actions
+                    .child(self.btn(
+                        80085,
+                        "Выбрать папку   Ctrl+Enter".into(),
+                        Cmd::BrowseDestination,
+                        cx,
+                    ))
+                    .child(self.btn(34, "Продолжить   Enter".into(), Cmd::PlanMove, cx))
             };
         }
         panel.child(actions.child(self.btn(35, "Отмена".into(), Cmd::Cancel, cx)))

@@ -2,10 +2,14 @@ use super::*;
 use jiff::{
     Timestamp,
     civil::{Date, DateTime},
-    fmt::strtime,
     tz::TimeZone,
 };
 use serde::Deserialize;
+mod calendar;
+mod insertion;
+pub use calendar::DateLocale;
+use calendar::{Daily, Pattern};
+pub use insertion::TemplateInsertion;
 
 pub fn check_insertion(target: &str, start: usize, text: &str) -> Result<()> {
     if text.is_empty() {
@@ -37,6 +41,12 @@ pub(super) fn check_body_position(target: &str, start: usize) -> Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Journal {
+    #[serde(skip_serializing_if = "DateLocale::english")]
+    pub daily_locale: DateLocale,
+    #[serde(skip_serializing_if = "DateLocale::english")]
+    pub template_locale: DateLocale,
+    #[serde(skip_serializing_if = "DateLocale::english")]
+    pub unique_locale: DateLocale,
     pub random: bool,
     pub excluded: String,
     pub unique: bool,
@@ -56,6 +66,9 @@ pub struct Journal {
 impl Default for Journal {
     fn default() -> Self {
         Self {
+            daily_locale: DateLocale::En,
+            template_locale: DateLocale::En,
+            unique_locale: DateLocale::En,
             random: true,
             excluded: String::new(),
             unique: true,
@@ -80,79 +93,10 @@ pub(super) fn now() -> Result<DateTime> {
         .to_datetime(Timestamp::now()))
 }
 
-// Map the supported date tokens explicitly. Never pass user directives to strftime.
-fn pattern(mut input: &str, daily: bool) -> Result<String> {
-    if input.trim().is_empty() || input.len() > 256 {
-        return Err("Проверьте длину формата".into());
-    }
-    let mut result = String::new();
-    let mut parts = [false; 3];
-    let tokens = [
-        ("YYYY", "%Y"),
-        ("YY", "%y"),
-        ("MMMM", "%B"),
-        ("MMM", "%b"),
-        ("MM", "%m"),
-        ("M", "%-m"),
-        ("DD", "%d"),
-        ("D", "%-d"),
-        ("dddd", "%A"),
-        ("ddd", "%a"),
-        ("HH", "%H"),
-        ("H", "%-H"),
-        ("hh", "%I"),
-        ("h", "%-I"),
-        ("mm", "%M"),
-        ("m", "%-M"),
-        ("ss", "%S"),
-        ("s", "%-S"),
-        ("A", "%p"),
-        ("a", "%P"),
-    ];
-    while !input.is_empty() {
-        if let Some(literal) = input.strip_prefix('[') {
-            let (literal, tail) = literal
-                .split_once(']')
-                .ok_or("Не закрыта скобка в формате даты")?;
-            result.push_str(&literal.replace('%', "%%"));
-            input = tail;
-        } else if let Some(&(token, directive)) = tokens.iter().find(|(t, _)| input.starts_with(t))
-        {
-            match token.as_bytes()[0] {
-                b'Y' => parts[0] = true,
-                b'M' => parts[1] = true,
-                b'D' => parts[2] = true,
-                b'd' => (),
-                _ if daily => {
-                    return Err("Имя ежедневной заметки не должно зависеть от времени".into());
-                }
-                _ => (),
-            }
-            result.push_str(directive);
-            input = &input[token.len()..]
-        } else {
-            let ch = input.chars().next().unwrap();
-            if ch.is_ascii_alphabetic() || ch == ']' || ch.is_control() {
-                return Err(format!(
-                    "Неизвестный формат · {input}. Текст заключайте в [скобки]"
-                ));
-            }
-            if ch == '%' {
-                result.push('%')
-            }
-            result.push(ch);
-            input = &input[ch.len_utf8()..]
-        }
-    }
-    if daily && !parts.into_iter().all(|v| v) {
-        return Err("Укажите год, месяц и день".into());
-    }
-    Ok(result)
-}
 pub(super) fn format_at(at: DateTime, fmt: &str) -> Result<String> {
-    strtime::format(pattern(fmt, false)?, at).map_err(err)
+    Ok(Pattern::parse(fmt, DateLocale::En, false)?.format(at))
 }
-fn prefix(dir: &str) -> String {
+pub(super) fn prefix(dir: &str) -> String {
     if dir.is_empty() || dir == "/" {
         String::new()
     } else {
@@ -164,6 +108,55 @@ pub(super) fn title(path: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(s, _)| s)
 }
 impl Journal {
+    /// Apply each relocation to the original path, including a directory
+    /// named without the trailing slash used by the tree.
+    pub fn relocate_paths(&mut self, moves: &[(String, String)]) -> bool {
+        let map = |path: &str| -> Option<String> {
+            if path.is_empty() || path == "/" {
+                return None;
+            }
+            moves.iter().find_map(|(old, new)| {
+                if old.strip_suffix('/') == Some(path) {
+                    Some(new.trim_end_matches('/').to_owned())
+                } else {
+                    crate::relocated(path, old, new)
+                }
+            })
+        };
+        let mut changed = false;
+        for path in [
+            &mut self.folder,
+            &mut self.template,
+            &mut self.library,
+            &mut self.unique_folder,
+            &mut self.unique_template,
+            &mut self.composer_template,
+        ] {
+            if let Some(next) = map(path) {
+                *path = next;
+                changed = true;
+            }
+        }
+        let mut updated = false;
+        let rules = self
+            .excluded
+            .split('|')
+            .map(|raw| {
+                let path = raw.trim();
+                let Some(next) = map(path) else {
+                    return raw.to_owned();
+                };
+                updated = true;
+                let start = raw.len() - raw.trim_start().len();
+                format!("{}{}{}", &raw[..start], next, &raw[start + path.len()..])
+            })
+            .collect::<Vec<_>>();
+        if updated {
+            self.excluded = rules.join("|");
+        }
+        changed || updated
+    }
+
     fn exclusions(&self) -> Result<BTreeSet<&str>> {
         let mut excluded = BTreeSet::new();
         for path in self
@@ -183,51 +176,43 @@ impl Journal {
     pub fn exclusion_count(&self) -> Result<usize> {
         Ok(self.exclusions()?.len())
     }
-    fn unique_pattern(&self) -> Result<(String, i64)> {
-        let fmt = pattern(&self.unique_format, false)?;
-        let mut step = None;
-        let mut chars = fmt.chars();
-        while let Some(c) = chars.next() {
-            if c != '%' {
-                continue;
-            }
-            let mut token = chars.next();
-            if token == Some('-') {
-                token = chars.next()
-            }
-            let seconds = match token {
-                Some('S') => 1,
-                Some('M') => 60,
-                Some('H' | 'I') => 3600,
-                Some('d' | 'a' | 'A') => 86400,
-                _ => continue,
-            };
-            step = Some(step.unwrap_or(seconds).min(seconds));
-        }
-        Ok((
-            fmt,
-            step.ok_or("Включите день, часы, минуты или секунды в формат имени")?,
-        ))
+    fn unique_pattern(&self) -> Result<(Pattern, i64)> {
+        let pattern = Pattern::parse(&self.unique_format, self.unique_locale, false)?;
+        let step = pattern
+            .step_millis()
+            .ok_or("Включите день, часы, минуты или секунды в формат имени")?;
+        Ok((pattern, step))
+    }
+    fn format(&self, at: DateTime, fmt: &str) -> Result<String> {
+        Ok(Pattern::parse(fmt, self.template_locale, false)?.format(at))
     }
     pub fn unique_example(&self) -> Result<String> {
         let (fmt, _) = self.unique_pattern()?;
-        let name = strtime::format(fmt, now()?).map_err(err)?;
+        let name = fmt.format(now()?);
         Ok(format!("{}{name}.md", prefix(&self.unique_folder)))
     }
     fn daily_path(&self, at: DateTime) -> Result<String> {
-        let file = strtime::format(pattern(&self.format, true)?, at).map_err(err)?;
+        let file = Pattern::parse(&self.format, self.daily_locale, true)?.format(at);
         Ok(format!("{}{file}.md", prefix(&self.folder)))
+    }
+    fn checked_daily_path(&self, at: DateTime) -> Result<String> {
+        let path = self.daily_path(at)?;
+        let name = &path[prefix(&self.folder).len()..path.len() - 3];
+        if Daily::new(&self.format, self.daily_locale)?.date(name) != Some(at.date()) {
+            return Err("Не удалось однозначно восстановить дату из имени. Используйте MM и DD или разделители".into());
+        }
+        Ok(path)
     }
     pub fn examples(&self) -> Result<[String; 3]> {
         let at = now()?;
         Ok([
             self.daily_path(at)?,
-            format_at(at, &self.date)?,
-            format_at(at, &self.time)?,
+            self.format(at, &self.date)?,
+            self.format(at, &self.time)?,
         ])
     }
     pub fn clock_text(&self, time: bool) -> Result<String> {
-        format_at(now()?, if time { &self.time } else { &self.date })
+        self.format(now()?, if time { &self.time } else { &self.date })
     }
     fn expand(&self, source: &str, target: &str, at: DateTime) -> Result<String> {
         static VAR: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -247,7 +232,7 @@ impl Journal {
                     } else {
                         &self.date
                     });
-                    out.push_str(&format_at(at, fmt)?);
+                    out.push_str(&self.format(at, fmt)?);
                 }
             }
             offset = m.end();
@@ -275,7 +260,8 @@ impl Vault {
         Ok(())
     }
     pub fn validate_journal(&self, j: &Journal) -> Result<()> {
-        let [file, _, _] = j.examples()?;
+        j.examples()?;
+        let file = j.checked_daily_path(now()?)?;
         self.validate_note_path(&file)?;
         self.journal_folder(&j.folder, false)?;
         if !j.library.is_empty() {
@@ -309,13 +295,71 @@ impl Vault {
         }
         Ok(paths)
     }
-    pub fn template_text(&self, j: &Journal, path: &str, target: &str) -> Result<String> {
+    fn template_note(&self, j: &Journal, path: &str, target: &str) -> Result<Note> {
         if !path.starts_with(&self.library(j)?) || target == path {
             return Err("Проверьте источник и назначение шаблона".into());
         }
         self.checked(target)?;
-        j.expand(&self.read(path)?.text, target, now()?)
+        self.read(path)
     }
+    pub(super) fn web_template(
+        &self,
+        j: &Journal,
+        path: &str,
+        target: &str,
+    ) -> Result<(String, String)> {
+        if !path.starts_with(&self.library(j)?) || !self.contains_note(path) || path == target {
+            return Err("Выберите Markdown из папки шаблонов".into());
+        }
+        let note = self.read(path)?;
+        if note.text.len() > 65_536 || note.text.matches("{{").count() > 256 {
+            return Err("Для вырезки нужен шаблон до 64 КиБ и до 256 подстановок".into());
+        }
+        Ok((j.expand(&note.text, target, now()?)?, note.rev))
+    }
+    pub fn template_text(&self, j: &Journal, path: &str, target: &str) -> Result<String> {
+        j.expand(&self.template_note(j, path, target)?.text, target, now()?)
+    }
+    pub fn random_exclusion_choices(&self, input: &str) -> Vec<(String, String)> {
+        let tail = input.rsplit('|').next().unwrap_or("").trim();
+        let complete = self.paths.contains(tail)
+            || self
+                .folders
+                .contains(&format!("{}/", tail.trim_end_matches('/')));
+        let (prefix, query) = if complete {
+            (input, String::new())
+        } else {
+            (
+                input.rsplit_once('|').map_or("", |(s, _)| s),
+                tail.to_lowercase(),
+            )
+        };
+        let used: BTreeSet<_> = prefix
+            .split('|')
+            .map(|p| p.trim().trim_end_matches('/'))
+            .collect();
+        let mut result = Vec::new();
+        for entries in [&self.folders, &self.paths] {
+            for path in entries
+                .iter()
+                .filter(|p| {
+                    !used.contains(p.trim_end_matches('/'))
+                        && !p.contains('|')
+                        && (query.is_empty() || p.to_lowercase().contains(&query))
+                })
+                .take(8)
+            {
+                let value = if prefix.trim().is_empty() {
+                    path.clone()
+                } else {
+                    format!("{} | {path}", prefix.trim_end())
+                };
+                result.push((path.clone(), value));
+            }
+        }
+        result
+    }
+
     pub fn random_note(&self, j: &Journal) -> Result<String> {
         if !j.random {
             return Err("Случайная заметка выключена".into());
@@ -375,9 +419,9 @@ impl Vault {
         let mut seen = BTreeSet::new();
         for offset in 0..10000 {
             let stamp = at
-                .checked_add(jiff::SignedDuration::from_secs(offset * step))
+                .checked_add(jiff::SignedDuration::from_millis(offset * step))
                 .map_err(err)?;
-            let name = strtime::format(&fmt, stamp).map_err(err)?;
+            let name = fmt.format(stamp);
             let path = format!("{}{name}.md", prefix(&j.unique_folder));
             self.validate_note_path(&path)?;
             if !seen.insert(path.clone()) {
@@ -414,7 +458,7 @@ impl Vault {
         if !j.daily {
             return Err("Ежедневные заметки выключены".into());
         }
-        let path = j.daily_path(at)?;
+        let path = j.checked_daily_path(at)?;
         self.validate_note_path(&path)?;
         self.journal_folder(&j.folder, false)?;
         if self.paths.contains(&path) || self.missing.contains(&path) {
@@ -448,11 +492,10 @@ impl Vault {
             return Err("Ежедневные заметки выключены".into());
         }
         let base = prefix(&j.folder);
-        let fmt = pattern(&j.format, true)?;
+        let fmt = Daily::new(&j.format, j.daily_locale)?;
         let date = |p: &str| {
             let file = p.strip_prefix(&base)?.strip_suffix(".md")?;
-            let d = Date::strptime(&fmt, file).ok()?;
-            (strtime::format(&fmt, d).ok()? == file).then_some(d)
+            fmt.date(file)
         };
         let anchor = date(current).unwrap_or(now()?.date());
         let mut best = None;

@@ -9,6 +9,16 @@ pub struct GraphBookmark {
     key: String,
 }
 impl GraphBookmark {
+    pub(super) fn relocate(&mut self, old: &str, new: &str) -> bool {
+        let mut state = (*self.state).clone();
+        if state.options.relocate(old, new)
+            && let Ok(next) = Self::try_from(state)
+        {
+            *self = next;
+            return true;
+        }
+        false
+    }
     pub fn state(&self) -> &GraphState {
         &self.state
     }
@@ -93,7 +103,67 @@ fn trails(text: &str) -> impl Iterator<Item = (usize, Vec<String>)> {
     })
 }
 
+// Older bookmarks may contain the literal Markdown of a displayed caption.
+// Prefer a full display trail. Do not mix occurrence counts between spellings.
+fn heading_row(text: &str, trail: &[String], occurrence: usize) -> Option<u32> {
+    let mut ancestors = Vec::new();
+    let mut exact = 0;
+    let mut alternate = 0;
+    let mut fallback = None;
+    for h in outline(text) {
+        ancestors.truncate(h.depth);
+        ancestors.push((h.title, h.source_title));
+        if ancestors.len() != trail.len() {
+            continue;
+        }
+        if ancestors
+            .iter()
+            .zip(trail)
+            .all(|((title, _), key)| title == key)
+        {
+            if exact == occurrence {
+                return Some(h.row as u32);
+            }
+            exact += 1;
+        } else if ancestors
+            .iter()
+            .zip(trail)
+            .all(|((title, raw), key)| title == key || raw == key)
+        {
+            if alternate == occurrence {
+                fallback = Some(h.row as u32);
+            }
+            alternate += 1;
+        }
+    }
+    if exact == 0 { fallback } else { None }
+}
+
 impl Bookmark {
+    /// Reuse an existing block identifier without editing the note. A marker
+    /// on a separate line must resolve back to the clicked source range.
+    pub fn reading_target(path: &str, text: &str, row: u32) -> Result<Self> {
+        let range = block_links::source_block(text, row).ok_or("Строка не найдена")?;
+        let body = properties::body(text);
+        let offset = text.len() - body.len();
+        if range.start < offset {
+            return Err("Строка находится в свойствах".into());
+        }
+        let line = row as usize;
+        // An item marker wins over a separate marker for the enclosing list.
+        if let Some(target) = references::block_targets(text, None)
+            .into_iter()
+            .filter(|t| t.marker == line || t.rows.contains(&line))
+            .min_by_key(|t| (t.marker != line, t.rows.len()))
+        {
+            return Ok(Self::Block {
+                path: path.to_owned(),
+                id: target.id.to_owned(),
+            });
+        }
+        Self::heading(path, text, row as usize)
+            .map_err(|_| "У блока нет идентификатора и выше нет заголовка".to_owned())
+    }
     pub fn heading(path: &str, text: &str, row: usize) -> Result<Self> {
         let mut counts = std::collections::BTreeMap::new();
         let mut found = None;
@@ -110,42 +180,31 @@ impl Bookmark {
         })
     }
     pub fn block(path: &str, text: &str, row: usize) -> Result<Self> {
-        let body = properties::body(text);
-        let offset = text[..text.len() - body.len()].lines().count();
-        let visible = references::mask_code(body);
-        let id = row
-            .checked_sub(offset)
-            .and_then(|r| visible.lines().nth(r))
+        let id = text
+            .lines()
+            .nth(row)
             .and_then(references::block_id)
             .ok_or("Поставьте курсор на строку с идентификатором блока ^id")?;
-        let mark = Self::Block {
+        if !references::block_targets(text, Some(id))
+            .iter()
+            .any(|t| t.marker == row)
+        {
+            return Err("Идентификатор блока отсутствует или повторяется".into());
+        }
+        Ok(Self::Block {
             path: path.into(),
             id: id.into(),
-        };
-        mark.row(text)?;
-        Ok(mark)
+        })
     }
     pub fn row(&self, text: &str) -> Result<u32> {
         match self {
             Self::Heading {
                 trail, occurrence, ..
-            } => trails(text)
-                .filter(|(_, titles)| titles == trail)
-                .nth(*occurrence)
-                .map(|(row, _)| row as u32)
-                .ok_or("Раздел закладки не найден".into()),
-            Self::Block { id, .. } => {
-                let visible = references::mask_code(properties::body(text));
-                if visible
-                    .lines()
-                    .filter(|l| references::block_id(l) == Some(id.as_str()))
-                    .count()
-                    != 1
-                {
-                    return Err("Идентификатор блока отсутствует или повторяется".into());
-                }
-                fragment_row(text, &format!("#{id}")).ok_or("Блок закладки не найден".into())
-            }
+            } => heading_row(text, trail, *occurrence).ok_or("Раздел закладки не найден".into()),
+            Self::Block { id, .. } => references::block_targets(text, Some(id))
+                .first()
+                .map(|t| t.rows.start as u32)
+                .ok_or("Идентификатор блока отсутствует или повторяется".into()),
             _ => Err("Закладка не относится к тексту".into()),
         }
     }
@@ -168,6 +227,9 @@ impl Workspace {
         self.targets = std::mem::take(&mut self.targets)
             .into_iter()
             .map(|mut mark| {
+                if let Bookmark::Graph(graph) = &mut mark {
+                    changed |= graph.relocate(old, new);
+                }
                 if let Bookmark::Folder(path)
                 | Bookmark::Heading { path, .. }
                 | Bookmark::Block { path, .. } = &mut mark
@@ -229,6 +291,7 @@ mod tests {
             },
             sections: [true, false, true, false],
             colors: "Книга,Глава".into(),
+            groups: vec![],
             zoom: 1.75,
             pan: [-14.5, 50.],
             arrows: true,

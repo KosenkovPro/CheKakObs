@@ -440,7 +440,10 @@ fn backlinks_include_canvas_but_not_code_or_self() {
     for r in &rows {
         let group = report.linked.iter().find(|g| g.path == r.path).unwrap();
         assert_eq!(group.count, r.count);
-        assert_eq!(group.hits.len(), if r.canvas { 0 } else { r.count });
+        assert_eq!(group.hits.len(), r.count);
+        if r.canvas {
+            assert_eq!(group.hits[0].card_position(), Some((1, 1)));
+        }
     }
     assert!(v.backlinks("Цикл.md").unwrap().is_empty());
     assert!(v.read("Доска.canvas").is_err());

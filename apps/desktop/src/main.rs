@@ -21,20 +21,30 @@ mod formatting;
 mod graph;
 mod grid;
 mod linked_backlinks;
+mod linked_window;
+mod main_links;
 mod note_header;
+mod note_path;
+mod recovery_panel;
 use grid::PaneTarget;
 mod groups;
 mod hotkeys;
 mod icons;
 mod mark_edit;
 mod sidebar;
+mod suggestions;
+mod sync_scroll;
 use vault::RightTab;
+mod external;
+mod folding;
 mod journal;
+mod launch;
 mod layout;
 mod live;
 mod live_cards;
 mod live_media;
 mod live_table;
+mod media_window;
 mod navigation;
 mod outline;
 mod pairing;
@@ -53,21 +63,34 @@ mod reading;
 mod recorder;
 mod reload;
 use icons::Icon;
+mod accent;
+mod clipper;
 mod drag_scroll;
+mod extensions;
 mod file_tabs;
 mod file_window;
+mod mcp_config;
 mod pane_file;
+mod panel_order;
+mod proposal;
 mod rename;
 mod reopen;
+mod ribbon;
 mod search_navigation;
 mod search_panel;
 mod settings;
 mod slash;
 mod slides;
 mod stack;
+mod status;
+mod tab_search;
 mod tabs;
 mod tags;
+mod tree_controls;
+mod tree_menu;
 mod tree_selection;
+mod updates;
+mod vault_menu;
 mod web;
 mod wiki;
 mod words;
@@ -78,14 +101,18 @@ struct Tab {
     popout: Option<AnyWindowHandle>,
     popout_selected: bool,
     popout_order: usize,
+    popout_pin: Option<bool>,
+    main_position: Option<(vault::View, gpui_component::input::Rope)>,
     opening: bool,
     reading: bool,
     outline: outline::Tree,
     reading_scroll: reading::Viewport,
     live: live::Index,
     counts: Option<words::Counter>,
+    window_selection: Option<words::Counter>,
     pinned: bool,
     draft: Option<Draft>,
+    local_saves: autosave::LocalSaves,
     conflict: Option<String>,
     n: Note,
     e: Entity<EditorState>,
@@ -93,8 +120,11 @@ struct Tab {
 struct Desk {
     file_host: Option<file_window::Host>,
     files_out: file_window::Windows,
+    media_out: media_window::Windows,
+    file_openings: std::collections::BTreeMap<String, std::rc::Rc<()>>,
     autosave: autosave::Schedule,
     pending_save: Option<autosave::Pending>,
+    sweep: external::Sweep,
     review: Option<conflict::Review>,
     hover: Option<preview::Hover>,
     footnote_panel: bool,
@@ -103,6 +133,7 @@ struct Desk {
     labels: stack::Labels,
     strips: [tabs::Strip; 2],
     split: Option<groups::Pane>,
+    sync_scroll: sync_scroll::State,
     grid: grid::Grid,
     outline_panel: Option<Entity<InputState>>,
     tags: Option<tags::Panel>,
@@ -112,11 +143,16 @@ struct Desk {
     widths: [u16; 2],
     resize: Option<(usize, Pixels, u16)>,
     view_focus: FocusHandle,
+    tree_focus: FocusHandle,
+    tree_cursor: Option<String>,
     appearance: vault::Appearance,
     workspace: vault::Workspace,
     preferences_window: Option<AnyWindowHandle>,
     tab_menu: bool,
     bookmarks: bool,
+    mark_cache: bookmarks::Cache,
+    mark_transfer: Option<std::rc::Rc<mark_edit::Drag>>,
+    mark_scroll: UniformListScrollHandle,
     mark_edit: Option<mark_edit::Edit>,
     graph: Option<graph::Graph>,
     graph_tab: Option<graph::Graph>,
@@ -126,15 +162,27 @@ struct Desk {
     v: std::sync::Arc<Vault>,
     tabs: Vec<Tab>,
     closed: Vec<reopen::Closed>,
+    tab_visits: tab_search::Visits,
     recent_documents: Vec<String>,
     quick_index: vault::quick::Index,
+    quick_alias_epoch: Arc<vault::quick::AliasWatch>,
     active: usize,
     q: Entity<InputState>,
     term: String,
     empty_tabs: Vec<bool>,
     popouts: Vec<AnyWindowHandle>,
+    window_blocks: std::collections::HashMap<EntityId, bases::WindowBlocks>,
     window_epoch: Arc<()>,
+    // Each pending editor or file window holds one weak lease until its row
+    // has joined this layout. A replacement layout starts a fresh count.
+    window_openings: std::rc::Rc<()>,
+    // Layout changes replace window_epoch but keep the same vault open.
+    vault_session: Arc<()>,
+    pending_recoveries: Vec<Arc<Vault>>,
     window_rows: std::collections::HashMap<WindowId, tabs::WindowRow>,
+    main_links: [tabs::WindowRow; 2],
+    linked_sources: std::collections::HashMap<EntityId, Tab>,
+    window_slides: std::collections::HashMap<WindowId, slides::Show>,
     window_blanks: std::collections::HashMap<WindowId, Vec<bool>>,
     file_slots: Vec<(String, usize)>,
     empty_slots: vault::EmptySlots,
@@ -149,6 +197,7 @@ struct Desk {
     status: String,
 
     page: Vec<vault::ReadingLine>,
+    reader_find: Option<reading::find::Find>,
     embeds: reading::Embeds,
     pictures: pictures::Cache,
     figures: figures::Cache,
@@ -156,30 +205,36 @@ struct Desk {
     base: Option<bases::View>,
     boards: Vec<vault::BoardState>,
     board: Option<board::View>,
+    canvas_cache: board::Cache,
     audio: recorder::Audio,
     publish: Option<publish::Panel>,
+    proposal: Option<proposal::Review>,
+    clip: Option<clipper::Panel>,
     pairing: Option<pairing::Panel>,
     web: web::Tabs,
     slides: Option<slides::Show>,
     pdf: pdf::Pdf,
     zoom: Option<String>,
     live_task_origin: Option<(EntityId, gpui_component::input::Rope)>,
-    undo_task: Option<vault::Task>,
-    redo_task: Option<vault::Task>,
+    history_press: hotkeys::HistoryPress,
+    task_trail: reading::TaskTrail,
     results: Option<vault::Results>,
     partial_results: Option<vault::Results>,
     search_index: vault::SearchIndex,
+    window_search_epoch: Arc<()>,
+    search_history_epoch: Arc<()>,
     search_panel: search_panel::Panel,
     case_sensitive: bool,
     cancel_search: Arc<std::sync::atomic::AtomicBool>,
     sidebar: sidebar::State,
     backlinks: Option<backlinks::Panel>,
     linked_backlinks: Vec<linked_backlinks::Linked>,
+    window_mentions: std::collections::HashMap<WindowId, popout::mentions::Rail>,
     left: bool,
     right: bool,
     deleting: Option<(String, String)>,
-    trash: Option<Vec<vault::Deleted>>,
-    drafts: Option<Vec<Snapshot>>,
+    trash: Option<recovery_panel::List<vault::Deleted>>,
+    drafts: Option<recovery_panel::List<Snapshot>>,
     history: Option<Vec<Snapshot>>,
     picker: Option<picker::Picker>,
     wiki: wiki::Wiki,
@@ -191,6 +246,7 @@ struct Desk {
 }
 enum PreparedOpen {
     Note(Note),
+    NewTab(Note),
     Canvas(Box<board::View>),
 }
 #[derive(Clone)]
@@ -203,11 +259,19 @@ enum Cmd {
     Split(bool),
     Spread(bool),
     RotateGroups,
+    SyncScroll,
+    FindTabs,
+    RecentTabs,
+    TabHit(Box<tab_search::Hit>),
     NextGroup,
+    PreviousGroup,
+    FocusGroup(grid::Direction),
     SwitchGroup,
     GroupTab(String),
     MergeGroups,
     Popout,
+    LinkedPopout,
+    LinkedTab,
     ToWindow(AnyWindowHandle),
     Stack,
     Cycle(bool),
@@ -217,7 +281,10 @@ enum Cmd {
     Tags,
     Outline,
     Footnotes,
+    InsertFootnote(bool),
+    VisitFootnote,
     Properties,
+    AllProperties,
     AddProperty,
     AddInlineProperty,
     Property(String, vault::properties::Action, String, String),
@@ -231,6 +298,21 @@ enum Cmd {
     Nearby(bool),
     Templates,
     InsertCallout,
+    ToggleComment,
+    ToggleFence,
+    RenumberList,
+    ReorderLines(vault::LineAction),
+    CopyBlockLink(bool),
+    EditLink,
+    CursorLink(bool),
+    LinkBeside(String, String),
+    WindowLink(String, String),
+    FollowWindow(String, String),
+    FollowBeside(String, String),
+    FollowSplit(String, String),
+    RemoveLink,
+    CodeLanguage,
+    Callout(&'static str),
     Format(vault::Format),
     Lines(vault::LineStyle),
     Table(vault::TableAction),
@@ -250,6 +332,10 @@ enum Cmd {
     MarkTabs,
     MarkSelection,
     ClearSelection,
+    SelectTreeFiles,
+    CopyTreePaths,
+    CopyTreeLinks,
+    MoveTreeFiles,
     NewMarkGroup,
     ManageMark(mark_edit::Action),
     MarkFile(String),
@@ -259,6 +345,14 @@ enum Cmd {
     VisitMark(vault::Bookmark),
     Bookmarks,
     CopyPath,
+    OpenExternal,
+    FindInNote(bool),
+    CopyVaultPath,
+    CopyUri,
+    CopyNoteLink,
+    ToggleTitle,
+    ToggleHeader,
+    ToggleWidth,
     Reveal,
     RevealTree,
     Pin,
@@ -271,19 +365,28 @@ enum Cmd {
     MoveLog,
     Rename,
     RenameEntry(String),
+    BrowseDestination,
+    MoveDestination(String),
+    EditMove,
+    MoveCurrent,
     PlanMove,
     ApplyMove(vault::LinkPolicy),
     UndoMove,
     Compose(bool),
     Web,
+    ReviewProposal,
+    ImportClip,
+    Extension(String, Box<vault::extensions::Command>),
     WebTab(usize),
     WebOp(web::Op),
     Pair,
     Publish,
+    ExportNote,
     RecoverRecording,
     StartRecording,
     StopRecording,
     CancelRecording,
+    CopyAudioTime,
     StopPlayback,
     PausePlayback,
     SeekPlayback(u32),
@@ -301,8 +404,6 @@ enum Cmd {
     Cancel,
     Trash,
     Drafts,
-    RecoverDraft(Snapshot),
-    Undelete(vault::Deleted),
     New,
     Close,
     History,
@@ -313,10 +414,15 @@ enum Cmd {
     PinPanel(RightTab),
     AddPanelProperty(EntityId),
     LinkPage(usize),
+    LinkDetails(usize, Option<usize>),
+    Suggest(suggestions::Op),
+    LinkSource(String, Arc<vault::SearchHit>),
     Mention(backlinks::Op),
     DocumentBacklinks,
     LinkedBacklinks,
     SelectLinked(EntityId),
+    DockLinked(EntityId, Option<usize>),
+    WindowLinked(EntityId, EntityId),
     CloseLinked(EntityId),
     DocumentMention(EntityId, backlinks::Op),
     Inspect(Snapshot),
@@ -331,6 +437,8 @@ enum Cmd {
     Review(conflict::Action),
     ToggleLeft,
     ToggleRight,
+    CycleLeft(bool),
+    CycleRight(bool),
     Palette,
     Quick,
     ClearRecent,
@@ -341,14 +449,32 @@ enum Cmd {
     Store,
     Collapse(String),
     Folder,
+    RecentVault(std::path::PathBuf),
     Open(String),
     Link(String, String),
     Follow(String, String),
+    OpenFragment(String, String),
     Read,
+    FoldAll(bool),
+    ToggleFold,
+    FoldLevel(usize),
     Save,
     Page(usize),
 }
 impl Desk {
+    fn recovery_in_progress(&self) -> bool {
+        self.pending_recoveries
+            .iter()
+            .any(|base| base.same_root(&self.v))
+    }
+    fn wait_for_recovery(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.recovery_in_progress() {
+            return false;
+        }
+        self.status = "Дождитесь завершения восстановления файла".into();
+        cx.notify();
+        true
+    }
     fn focus_document(&self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.special_view()
             && !self.preview()
@@ -374,6 +500,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         self.pending_hit = None;
         // Resolve an unopened note before tearing down the current view.
         let existing = self.tabs.iter().position(|t| t.n.path == path);
@@ -391,7 +520,9 @@ impl Desk {
         } else {
             None
         };
-        let blank = self.empty_index();
+        let blank = self
+            .empty_index()
+            .filter(|i| !self.main_links[0].links.contains_key(i));
         let mut replace_at = None;
         let resume_history = self.history.is_some();
         self.zoom = None;
@@ -414,6 +545,7 @@ impl Desk {
                     .as_ref()
                     .is_some_and(|p| !p.state.current.contains(&path))
             {
+                self.main_links[0].remove_link(k);
                 self.empty_tabs.remove(k);
                 replace_at = self.empty_slots.replace_with_note(k);
             }
@@ -421,6 +553,7 @@ impl Desk {
         } else {
             let n = incoming.expect("unopened note was read above");
             if let Some(i) = blank {
+                self.main_links[0].remove_link(i);
                 self.empty_tabs.remove(i);
                 replace_at = self.empty_slots.replace_with_note(i);
             }
@@ -428,7 +561,8 @@ impl Desk {
                 .filter(|_| self.split.is_none())
                 .unwrap_or(self.tabs.len())
                 .min(self.tabs.len());
-            self.tabs.insert(at, self.tab(n, w, cx));
+            let tab = self.resume_note_tab(n, w, cx);
+            self.tabs.insert(at, tab);
             at
         };
         if let Some(p) = &mut self.split
@@ -446,8 +580,7 @@ impl Desk {
         self.visit_document(&path);
         self.status = path;
         self.live_task_origin = None;
-        self.undo_task = None;
-        self.redo_task = None;
+        self.task_trail = Default::default();
         self.reload_page(cx);
         self.load_history(resume_history, cx);
     }
@@ -465,11 +598,15 @@ impl Desk {
                 continue;
             }
             let editor = t.e.read(cx);
-            if editor.is_composing() {
-                continue;
-            }
-            let text = editor.value();
-            if text.as_ref() != t.n.text.as_str() {
+            // Keep edits made before preedit recoverable without recording IME candidates.
+            let text = if editor.is_composing() {
+                SharedString::new(editor.committed_text().to_string())
+            } else {
+                editor.value()
+            };
+            // Undo can return to the old base after an external edit. Until
+            // the disk revision is confirmed, that base is not a safe copy.
+            if text.as_ref() != t.n.text.as_str() || (t.conflict.is_some() && t.draft.is_some()) {
                 if let Err(e) =
                     t.n.encoded(&text)
                         .and_then(|raw| self.v.checkpoint(&t.n.path, &raw, &mut t.draft))
@@ -499,6 +636,7 @@ impl Desk {
         }
         let mut error = None;
         let mut changed = false;
+        let mut deferred = false;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             if skip.contains(&t.e.entity_id()) {
                 continue;
@@ -511,13 +649,15 @@ impl Desk {
                 continue;
             }
             if t.e.read(cx).is_composing() {
-                return false;
+                deferred = true;
+                continue;
             }
             let text = t.e.read(cx).value();
             let n = &mut t.n;
             if text.as_ref() != n.text.as_str() {
                 if t.draft.is_none() {
-                    return false;
+                    deferred = true;
+                    continue;
                 }
                 match self.v.save(&n.path, &n.rev, &text) {
                     Ok(rev) => {
@@ -526,6 +666,7 @@ impl Desk {
                         if let Some(d) = t.draft.take() {
                             let _ = d.clear();
                         }
+                        t.local_saves.record(&n.rev, &rev);
                         n.rev = rev;
                         n.text = text.to_string();
                         n.links = vault::links(&text);
@@ -541,7 +682,9 @@ impl Desk {
                     }
                 }
             } else {
+                let external = self.sweep.pending.remove(&t.e.entity_id());
                 if i != self.active
+                    && !external
                     && t.conflict.is_none()
                     && t.popout.is_none()
                     && !self
@@ -556,22 +699,41 @@ impl Desk {
                 {
                     continue;
                 }
-                if !self.v.changed(&n.path, &n.rev) {
-                    if t.conflict.take().is_some() {
-                        cx.notify()
-                    }
+                if t.opening {
                     continue;
                 }
-                match self.v.read(&n.path) {
-                    Ok(next) => {
-                        t.conflict = None;
-                        changed = true;
-                        t.e.update(cx, |e, cx| reload::replace(e, &n.text, &next.text, w, cx));
-                        *n = next;
-                        if let Some(tags) = &mut self.tags {
-                            tags.update_note(n);
+                let result = self.v.read_if_changed(&n.path, &n.rev).and_then(|next| {
+                    if let Some(note) = next {
+                        let preserve = t.conflict.is_some() && t.draft.is_some();
+                        if preserve {
+                            self.v.preserve_buffer(&t.n, &text, &mut t.draft)?;
                         }
-                        self.status = format!("{} · обновлено извне", n.path);
+                        t.install_external(note, w, cx)?;
+                        if preserve {
+                            // Keep the verified old base in recovery, no longer
+                            // owned by the editor displaying the external file.
+                            t.draft = None;
+                        }
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                });
+                match result {
+                    Ok(false) => {
+                        if t.conflict.take().is_some() {
+                            if let Some(d) = t.draft.take() {
+                                let _ = d.clear();
+                            }
+                            cx.notify()
+                        }
+                    }
+                    Ok(true) => {
+                        changed = true;
+                        if let Some(tags) = &mut self.tags {
+                            tags.update_note(&t.n);
+                        }
+                        self.status = format!("{} · обновлено извне", t.n.path);
                         cx.notify()
                     }
                     Err(e) => {
@@ -589,11 +751,27 @@ impl Desk {
             cx.notify();
             return false;
         }
-        self.review.is_none()
+        !deferred && self.review.is_none()
     }
     fn after_notes_changed(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.catalog.invalidate();
+        if Arc::weak_count(&self.quick_alias_epoch) != 0 {
+            self.quick_alias_epoch = Arc::default();
+            cx.notify();
+        }
+        if Arc::weak_count(&self.window_search_epoch) != 0 {
+            self.window_search_epoch = Arc::new(());
+            cx.notify();
+        }
         self.build_graph(true, cx);
         self.reload_page(cx);
+        let dated = !matches!(
+            self.workspace.tree_order.unwrap_or_default(),
+            vault::TreeOrder::Name | vault::TreeOrder::Reverse
+        );
+        if dated {
+            self.invalidate_dates(cx);
+        }
         if !self.term.is_empty() {
             self.refresh(cx)
         }
@@ -613,13 +791,71 @@ impl Desk {
             cx.notify();
             return;
         }
+        // Reject navigation before it can modify tab order, selection or history.
+        // Saving notes and handling conflicts remain independent of file forms.
+        if matches!(
+            &c,
+            Cmd::Open(_)
+                | Cmd::Follow(..)
+                | Cmd::OpenFragment(..)
+                | Cmd::Link(..)
+                | Cmd::LinkBeside(..)
+                | Cmd::FollowBeside(..)
+                | Cmd::FollowSplit(..)
+                | Cmd::VisitMark(_)
+                | Cmd::GoBack
+                | Cmd::GoForward
+                | Cmd::Jump(_)
+                | Cmd::Cycle(_)
+                | Cmd::TabNumber(_)
+                | Cmd::New
+                | Cmd::NewTab
+                | Cmd::NewOtherTab
+                | Cmd::SelectEmpty(_)
+                | Cmd::LinkedTab
+                | Cmd::SelectLinked(_)
+                | Cmd::DockLinked(..)
+                | Cmd::Split(_)
+                | Cmd::Spread(_)
+                | Cmd::RotateGroups
+                | Cmd::NextGroup
+                | Cmd::PreviousGroup
+                | Cmd::FocusGroup(_)
+                | Cmd::SwitchGroup
+                | Cmd::GroupTab(_)
+                | Cmd::MergeGroups
+                | Cmd::CloseOtherTab
+                | Cmd::Reopen
+                | Cmd::RandomNote
+                | Cmd::UniqueNote
+                | Cmd::Today
+                | Cmd::Nearby(_)
+                | Cmd::NewCanvas
+                | Cmd::NewBase
+                | Cmd::Quick
+                | Cmd::Palette
+                | Cmd::FindTabs
+                | Cmd::RecentTabs
+                | Cmd::TabHit(_)
+        ) && !self.guard_file_edit(cx)
+        {
+            return;
+        }
         self.pending_hit = None;
         if let Some(host) = &self.file_host
             && !matches!(&c,Cmd::Open(path) if path==&host.path)
         {
             match c {
-                Cmd::Close | Cmd::Popout => w.remove_window(),
-                Cmd::Open(_) | Cmd::Follow(_, _) => host.route(c, cx),
+                Cmd::Close | Cmd::CloseWindow | Cmd::Popout => {
+                    if self.guard_file_edit(cx) {
+                        w.remove_window();
+                    }
+                }
+                Cmd::Open(_)
+                | Cmd::Follow(_, _)
+                | Cmd::OpenFragment(..)
+                | Cmd::FindTabs
+                | Cmd::RecentTabs => host.route(c, cx),
                 _ => {}
             }
             return;
@@ -658,8 +894,10 @@ impl Desk {
         if !self.term.is_empty() && matches!(&c,Cmd::Open(path) if self.paths.contains(path)) {
             self.remember_search()
         }
-        if matches!(c, Cmd::CloseWindow | Cmd::CloseWithoutLayout | Cmd::Folder)
-            && !self.can_leave_recording(cx)
+        if matches!(
+            c,
+            Cmd::CloseWindow | Cmd::CloseWithoutLayout | Cmd::Folder | Cmd::RecentVault(_)
+        ) && !self.can_leave_recording(cx)
         {
             return;
         }
@@ -668,13 +906,14 @@ impl Desk {
             c,
             Cmd::Outline
                 | Cmd::Properties
+                | Cmd::AllProperties
                 | Cmd::Tags
                 | Cmd::Footnotes
                 | Cmd::History
                 | Cmd::Outgoing
                 | Cmd::AddProperty
         ) {
-            self.backlinks = None;
+            self.park_backlinks(cx);
             self.trash = None;
             self.drafts = None;
         }
@@ -683,6 +922,7 @@ impl Desk {
             Cmd::Outline
                 | Cmd::Tags
                 | Cmd::Properties
+                | Cmd::AllProperties
                 | Cmd::Backlinks
                 | Cmd::Unlinked
                 | Cmd::Outgoing
@@ -695,6 +935,7 @@ impl Desk {
         if matches!(
             c,
             Cmd::Properties
+                | Cmd::AllProperties
                 | Cmd::AddProperty
                 | Cmd::Backlinks
                 | Cmd::Unlinked
@@ -703,7 +944,7 @@ impl Desk {
                 | Cmd::Trash
                 | Cmd::Drafts
         ) {
-            self.tags = None;
+            self.close_tags();
             self.outline_panel = None;
         }
         if !matches!(c, Cmd::Menu | Cmd::Page(_)) {
@@ -712,9 +953,18 @@ impl Desk {
         if !matches!(c, Cmd::ConfirmDelete) {
             self.deleting = None
         }
-        if !matches!(c, Cmd::PlanMove | Cmd::ApplyMove(_) | Cmd::Page(_)) {
+        if !matches!(
+            c,
+            Cmd::BrowseDestination
+                | Cmd::EditMove
+                | Cmd::PlanMove
+                | Cmd::ApplyMove(_)
+                | Cmd::Page(_)
+        ) {
             self.rename = None
         }
+        let beside = matches!(c, Cmd::LinkBeside(..));
+        let detached = matches!(c, Cmd::WindowLink(..));
         if !self.supports_view_command(&c) {
             self.status = "Команда доступна во вкладке заметки".into();
             cx.notify();
@@ -743,12 +993,13 @@ impl Desk {
             }
             Cmd::Footnotes => self.toggle_footnotes(cx),
             Cmd::Outline => self.toggle_outline(w, cx),
-            Cmd::Properties | Cmd::Outgoing => {
+            Cmd::Properties | Cmd::AllProperties | Cmd::Outgoing => {
+                self.sidebar.catalog.active = matches!(c, Cmd::AllProperties);
                 self.sidebar.outgoing = matches!(c, Cmd::Outgoing);
                 self.leave_graph();
                 self.right = true;
                 self.history = None;
-                self.backlinks = None;
+                self.park_backlinks(cx);
             }
             Cmd::AddProperty | Cmd::AddInlineProperty => {
                 if let Err(e) = self.add_property(matches!(c, Cmd::AddInlineProperty), w, cx) {
@@ -760,7 +1011,37 @@ impl Desk {
                     self.status = e;
                 }
             }
-            Cmd::Format(_) | Cmd::Lines(_) | Cmd::Table(_) | Cmd::Cells(_) => {
+            Cmd::CursorLink(beside) if self.selected_link(false).is_some() => {
+                self.follow_linked_cursor(PaneTarget::Active, beside, None, w, cx);
+            }
+            Cmd::CursorLink(beside) => {
+                if !self.preview()
+                    && !self.special_view()
+                    && self.graph.is_none()
+                    && let Some(t) = self.tabs.get(self.active)
+                {
+                    match self.cursor_command(t, beside, cx) {
+                        Ok(cmd) => self.action(cmd, w, cx),
+                        Err(error) => self.status = error,
+                    }
+                }
+            }
+            Cmd::VisitFootnote
+            | Cmd::InsertCallout
+            | Cmd::Callout(_)
+            | Cmd::ToggleComment
+            | Cmd::ToggleFence
+            | Cmd::CopyBlockLink(_)
+            | Cmd::EditLink
+            | Cmd::RemoveLink
+            | Cmd::ReorderLines(_)
+            | Cmd::RenumberList
+            | Cmd::CodeLanguage
+            | Cmd::InsertFootnote(_)
+            | Cmd::Format(_)
+            | Cmd::Lines(_)
+            | Cmd::Table(_)
+            | Cmd::Cells(_) => {
                 if !self.preview()
                     && self.graph.is_none()
                     && !self.special_view()
@@ -780,7 +1061,6 @@ impl Desk {
             | Cmd::Today
             | Cmd::Nearby(_)
             | Cmd::Templates
-            | Cmd::InsertCallout
             | Cmd::Clock(_)
             | Cmd::InsertTemplate(..) => {
                 if let Err(e) = self.journal_action(c, w, cx) {
@@ -793,13 +1073,31 @@ impl Desk {
             }
             Cmd::DismissLayoutError => self.layout_error = None,
             Cmd::CloseWithoutLayout => {
-                if self.sync(w, cx) {
+                if self.guard_window_fields(cx) && self.sync(w, cx) {
                     w.remove_window()
                 }
             }
             Cmd::Settings => self.settings_window(w, cx),
             Cmd::ToWindow(h) if self.empty_index().is_some() => self.send_blank(h, w, cx),
             Cmd::ToWindow(h) => self.send_tab(h, w, cx),
+            Cmd::LinkedTab => {
+                if self.enabled(&Cmd::LinkedTab)
+                    && let Some(link) = self.duplicate_main_link(cx)
+                {
+                    self.main_links[0].insert_link(self.empty_tabs.len(), Some(link));
+                    self.show_empty(None, w, cx);
+                }
+            }
+            Cmd::LinkedPopout => {
+                if let Some(link) = self.selected_link(false).cloned() {
+                    self.open_linked_window(link.source, Some(&link), w, cx);
+                } else if self.enabled(&Cmd::LinkedPopout)
+                    && let Some(t) = self.tabs.get(self.active)
+                {
+                    self.open_linked_window(t.e.entity_id(), None, w, cx);
+                }
+            }
+            Cmd::Popout if self.web.active.is_some() => self.detach_web(w, cx),
             Cmd::Popout if self.empty_index().is_some() => {
                 self.detach_group(vec![], None, Default::default(), w, cx)
             }
@@ -819,6 +1117,10 @@ impl Desk {
             Cmd::Cycle(_) | Cmd::TabNumber(_) => self.select_tab(c, w, cx),
             Cmd::Menu => self.tab_menu = !self.tab_menu,
             Cmd::Split(down) => self.split_group(down, w, cx),
+            Cmd::SyncScroll => self.toggle_sync_scroll(cx),
+            Cmd::FindTabs => self.start_picker(picker::Mode::OpenTabs(false), w, cx),
+            Cmd::RecentTabs => self.start_picker(picker::Mode::OpenTabs(true), w, cx),
+            Cmd::TabHit(hit) => self.jump_open_tab(*hit, w, cx),
             Cmd::RotateGroups => {
                 if let Some(p) = &mut self.split {
                     p.state.down = !p.state.down;
@@ -826,9 +1128,16 @@ impl Desk {
                 }
             }
             Cmd::NextGroup => self.next_group(w, cx),
+            Cmd::PreviousGroup => self.cycle_group(false, w, cx),
+            Cmd::FocusGroup(direction) => self.focus_direction(direction, w, cx),
             Cmd::Spread(down) => self.split_distinct(down, w, cx),
             Cmd::SwitchGroup => {
-                if let Some(path) = self.other_file_path().map(str::to_owned) {
+                if let Some(i) = self.peer_web() {
+                    self.switch_group(None, w, cx);
+                    if self.peer_web() != Some(i) {
+                        self.select_web(i, w, cx);
+                    }
+                } else if let Some(path) = self.other_file_path().map(str::to_owned) {
                     self.activate_file(path, true, w, cx)
                 } else {
                     self.switch_group(None, w, cx)
@@ -840,7 +1149,15 @@ impl Desk {
             Cmd::GroupTab(path) => self.switch_group(Some(path), w, cx),
             Cmd::MergeGroups => {
                 self.merge_groups(cx);
-                self.focus_document(w, cx);
+                if self.split.is_none() {
+                    self.focus_document(w, cx);
+                }
+            }
+            Cmd::Pin if self.selected_link(false).is_some() => {
+                if let Some(link) = self.selected_link(false) {
+                    link.pinned.set(!link.pinned.get());
+                    cx.notify();
+                }
             }
             Cmd::Pin => {
                 if let Some(t) = self.tabs.get_mut(self.active) {
@@ -850,6 +1167,9 @@ impl Desk {
             Cmd::Bookmark => self.mark_tab(w, cx),
             Cmd::MarkTabs => self.mark_tabs(w, cx),
             Cmd::MarkSelection => self.mark_selection(w, cx),
+            Cmd::SelectTreeFiles | Cmd::CopyTreePaths | Cmd::CopyTreeLinks | Cmd::MoveTreeFiles => {
+                self.tree_command(c, w, cx)
+            }
             Cmd::ClearSelection => {
                 self.selection = Default::default();
                 self.status.clear();
@@ -865,19 +1185,11 @@ impl Desk {
                 if self.q.read(cx).is_composing() {
                     return;
                 }
-                let query = self.q.read(cx).value();
-                if !query.is_empty() {
-                    self.parked_query = Some(query.to_string());
-                    self.remember_search();
-                }
+                self.park_main_search(w, cx);
                 self.mark_edit = None;
                 self.bookmarks = false;
                 self.left = true;
-                self.search_open = false;
-                self.term.clear();
-                self.offset = 0;
-                self.q.update(cx, |q, cx| q.set_value("", w, cx));
-                self.focus_document(w, cx);
+                self.tree_focus.focus(w, cx);
                 self.refresh(cx);
             }
             Cmd::SearchPane => self.mode(c, w, cx),
@@ -888,8 +1200,47 @@ impl Desk {
                     || (!self.workspace.files_enabled && !self.workspace.search_enabled)
             }
             Cmd::RevealTree => self.reveal_current(w, cx),
+            Cmd::CopyUri => {
+                if let Some(t) = self.visible_note() {
+                    self.copy_uri(&t.n.path.clone(), cx);
+                }
+            }
+            Cmd::CopyVaultPath | Cmd::CopyNoteLink => {
+                if let Some(t) = self.visible_note() {
+                    let path = t.n.path.clone();
+                    self.copy_note_reference(&path, matches!(c, Cmd::CopyNoteLink), cx);
+                }
+            }
+            Cmd::ToggleTitle | Cmd::ToggleHeader | Cmd::ToggleWidth => {
+                let setting = match c {
+                    Cmd::ToggleTitle => settings::Setting::InlineTitle,
+                    Cmd::ToggleHeader => settings::Setting::Header,
+                    _ => settings::Setting::Readable,
+                };
+                if let Err(e) = self.change_setting(setting, w, cx) {
+                    self.status = e
+                }
+            }
+            Cmd::OpenExternal => {
+                if let Some(path) = self.visible_note().map(|t| t.n.path.clone()) {
+                    self.open_note_external(&path, cx);
+                }
+            }
+            Cmd::FindInNote(false) if self.selected_link(false).is_some() => {
+                if let Some(link) = self.selected_link(false) {
+                    self.find_linked_note(link, w, cx);
+                }
+            }
+            Cmd::FindInNote(false) if self.preview() => self.start_reader_find(w, cx),
+            Cmd::FindInNote(replace) => {
+                if self.enabled(&c)
+                    && let Some(t) = self.visible_note()
+                {
+                    t.find_in_editor(replace, w, cx);
+                }
+            }
             Cmd::CopyPath | Cmd::Reveal => {
-                if let Some(t) = self.tabs.get(self.active) {
+                if let Some(t) = self.visible_note() {
                     match self.v.document_path(&t.n.path) {
                         Ok(path) => {
                             if matches!(c, Cmd::Reveal) {
@@ -908,27 +1259,41 @@ impl Desk {
             }
             Cmd::Reopen => self.reopen_tab(w, cx),
             Cmd::CloseOthers => {
-                if self.sync(w, cx)
+                if self.guard_file_edit(cx)
+                    && self.guard_file_windows(
+                        |d, path| {
+                            d.grid.file(path).is_none()
+                                && !d.split.as_ref().is_some_and(|p| {
+                                    p.state.file_slots.iter().any(|(file, _)| file == path)
+                                })
+                        },
+                        cx,
+                    )
+                    && self.sync(w, cx)
                     && let Some(t) = self.tabs.get(self.active)
                 {
                     let keep = t.n.path.clone();
                     self.remember_others(cx);
-                    self.empty_tabs.clear();
-                    self.empty_slots = Default::default();
+                    self.keep_pinned_links(cx);
                     if let Some(p) = &mut self.split {
                         p.state.current.retain(|path| {
                             *path == keep || self.tabs.iter().any(|t| t.n.path == *path && t.pinned)
                         });
                     }
-                    self.tabs.retain(|t| {
-                        t.pinned
+                    for t in std::mem::take(&mut self.tabs) {
+                        if t.pinned
                             || self.grid.contains(&t.n.path)
                             || t.n.path == keep
                             || self
                                 .split
                                 .as_ref()
                                 .is_some_and(|p| p.state.other.iter().any(|v| v.path == t.n.path))
-                    });
+                        {
+                            self.tabs.push(t);
+                        } else {
+                            self.retain_linked_source(t, cx);
+                        }
+                    }
                     self.active = self.tabs.iter().position(|t| t.n.path == keep).unwrap();
                     self.graph_tab = None;
                     self.close_group_files(cx);
@@ -942,7 +1307,7 @@ impl Desk {
             }
             Cmd::Graph(local) => self.show_graph(local, w, cx),
             Cmd::ResumeGraph => self.resume_graph(w, cx),
-            Cmd::GraphControl(action) => self.graph_control(action, cx),
+            Cmd::GraphControl(action) => self.graph_control(action, w, cx),
             Cmd::MoveLog => match self.v.rename_report() {
                 Ok(rows) => self.move_log = Some(rows),
                 Err(e) => self.status = e,
@@ -952,22 +1317,42 @@ impl Desk {
                 self.begin_rename(w, cx)
             }
             Cmd::RenameEntry(path) => self.begin_entry(path, w, cx),
+            Cmd::MoveCurrent => {
+                if self.enabled(&Cmd::MoveCurrent) {
+                    self.move_log = None;
+                    self.begin_rename(w, cx);
+                    self.browse_destination(w, cx);
+                }
+            }
+            Cmd::BrowseDestination => self.browse_destination(w, cx),
+            // Destination rows are bound to their picker input, never global commands.
+            Cmd::MoveDestination(_) => return,
+            Cmd::EditMove => self.edit_move(w, cx),
             Cmd::PlanMove => self.plan_move(w, cx),
             Cmd::ApplyMove(policy) => self.commit_move(policy, w, cx),
             Cmd::Compose(extract) => self.begin_composition(extract, w, cx),
+            Cmd::Extension(id, command) => match self.extension_action(&id, &command) {
+                Some(Cmd::VisitMark(mark)) => self.visit_mark(mark, w, cx),
+                Some(action) => self.action(action, w, cx),
+                None => self.status = "Команда расширения недоступна".into(),
+            },
+            Cmd::ReviewProposal => self.review_proposal(w, cx),
+            Cmd::ImportClip => self.import_clip(w, cx),
             Cmd::Web => {
                 if self.workspace.web {
                     self.start_picker(picker::Mode::Web, w, cx)
                 }
             }
-            Cmd::WebTab(i) => self.select_web(i, w, cx),
+            Cmd::WebTab(i) => self.focus_web_tab(i, w, cx),
             Cmd::WebOp(op) => self.web_op(op, w, cx),
             Cmd::Pair => self.begin_pair(w, cx),
             Cmd::Publish => self.begin_publish(w, cx),
+            Cmd::ExportNote => self.begin_note_export(w, cx),
             Cmd::RecoverRecording
             | Cmd::StartRecording
             | Cmd::StopRecording
             | Cmd::CancelRecording
+            | Cmd::CopyAudioTime
             | Cmd::PausePlayback
             | Cmd::SeekPlayback(_)
             | Cmd::StopPlayback => {
@@ -1026,7 +1411,7 @@ impl Desk {
                             Ok(()) => {
                                 self.back.retain(|p| p.path() != path);
                                 self.ahead.retain(|p| p.path() != path);
-                                self.close_active(w, cx);
+                                self.remove_active(None, w, cx);
                                 self.offset = 0;
                                 self.refresh(cx);
                                 self.status = format!("В корзине · {path}");
@@ -1038,42 +1423,30 @@ impl Desk {
                     }
                 }
             }
-            Cmd::Drafts => match self.v.drafts() {
-                Ok(rows) => {
-                    self.drafts = Some(rows);
-                    self.trash = None;
-                    self.history = None;
-                    self.right = true;
-                }
-                Err(e) => self.status = e,
-            },
-            Cmd::RecoverDraft(item) => match Arc::make_mut(&mut self.v).recover_draft(&item) {
-                Ok(p) => {
-                    self.offset = 0;
-                    self.refresh(cx);
-                    self.navigate(p.clone(), w, cx);
-                    self.status = format!("Черновик сохранён в копии · {p}");
-                }
-                Err(e) => self.status = e,
-            },
-            Cmd::Trash => match self.v.deleted() {
-                Ok(rows) => {
-                    self.drafts = None;
-                    self.trash = Some(rows);
-                    self.history = None;
-                    self.right = true;
-                }
-                Err(e) => self.status = e,
-            },
-            Cmd::Undelete(item) => match Arc::make_mut(&mut self.v).undelete(&item) {
-                Ok(p) => {
-                    self.offset = 0;
-                    self.refresh(cx);
-                    self.navigate(p.clone(), w, cx);
-                    self.status = format!("Восстановлено · {p}");
-                }
-                Err(e) => self.status = e,
-            },
+            Cmd::Drafts => {
+                self.trash = None;
+                self.history = None;
+                self.sidebar.history_request = None;
+                self.right = true;
+                self.drafts = Some(recovery_panel::List::load(
+                    self.drafts.take(),
+                    self.v.clone(),
+                    w,
+                    cx,
+                ));
+            }
+            Cmd::Trash => {
+                self.drafts = None;
+                self.history = None;
+                self.sidebar.history_request = None;
+                self.right = true;
+                self.trash = Some(recovery_panel::List::load(
+                    self.trash.take(),
+                    self.v.clone(),
+                    w,
+                    cx,
+                ));
+            }
             Cmd::Open(p) if matches!(prepared, Some(PreparedOpen::Canvas(_))) => {
                 if let Some(PreparedOpen::Canvas(view)) = prepared
                     && view.path == p
@@ -1087,8 +1460,9 @@ impl Desk {
             Cmd::Open(p) if !self.v.contains_note(&p) => match self.v.local_media(&p) {
                 Some(vault::LocalMedia::Pdf) => self.select_pdf(p, w, cx),
                 Some(vault::LocalMedia::Picture) => self.show_picture(Some(p), w, cx),
+                Some(vault::LocalMedia::Video) => self.open_video(p, Default::default(), w, cx),
                 Some(vault::LocalMedia::Audio) => {
-                    if let Err(e) = self.play_audio(Ok(p), cx) {
+                    if let Err(e) = self.play_audio(Ok(p), Default::default(), None, w, cx) {
                         self.status = e
                     }
                 }
@@ -1102,15 +1476,25 @@ impl Desk {
             },
             Cmd::Open(p) => self.navigate_prepared(
                 p,
+                matches!(&prepared, Some(PreparedOpen::NewTab(_))),
                 match prepared {
-                    Some(PreparedOpen::Note(n)) => Some(n),
+                    Some(PreparedOpen::Note(n) | PreparedOpen::NewTab(n)) => Some(n),
                     _ => None,
                 },
                 w,
                 cx,
             ),
-            Cmd::Link(_, l) if vault::web::address(&l).is_ok() => self.open_web(&l, w, cx),
-            Cmd::Link(from, l) => {
+            Cmd::Link(_, l) | Cmd::LinkBeside(_, l) | Cmd::WindowLink(_, l)
+                if vault::launch::is_uri(&l) =>
+            {
+                self.launch(vault::launch::Request::uri(&l), w, cx)
+            }
+            Cmd::Link(_, l) | Cmd::LinkBeside(_, l) | Cmd::WindowLink(_, l)
+                if vault::web::address(&l).is_ok() =>
+            {
+                self.open_web(&l, w, cx)
+            }
+            Cmd::Link(from, l) | Cmd::LinkBeside(from, l) | Cmd::WindowLink(from, l) => {
                 if let Some(target) = self.v.pdf_target(&from, &l) {
                     match target {
                         Ok(t) => self.open_pdf(t, w, cx),
@@ -1119,8 +1503,18 @@ impl Desk {
                     cx.notify();
                     return;
                 }
+                if let Some(result) = self.v.video_target(&from, &l) {
+                    match result.and_then(|path| Ok((path, vault::MediaTime::parse(&l)?))) {
+                        Ok((path, time)) => self.open_video(path, time, w, cx),
+                        Err(e) => self.status = e,
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some(path) = self.v.audio_target(&from, &l) {
-                    if let Err(e) = self.play_audio(path, cx) {
+                    if let Err(e) = vault::MediaTime::parse(&l)
+                        .and_then(|time| self.play_audio(path, time, None, w, cx))
+                    {
                         self.status = e
                     }
                     cx.notify();
@@ -1152,18 +1546,86 @@ impl Desk {
                 }
                 let paths = self.v.link_targets(&from, &l);
                 match paths.as_slice() {
-                    [] => self.status = "Ссылка не найдена".into(),
+                    [] => {
+                        if let Some(path) = self.v.missing_note_path(&from, &l) {
+                            self.start_picker(picker::Mode::NewNote, w, cx);
+                            if let Some(p) = &self.picker {
+                                p.input.update(cx, |input, cx| input.set_value(path, w, cx));
+                            }
+                        } else {
+                            self.status = "Ссылка не найдена".into()
+                        }
+                    }
+                    [path] if detached => self.action(Cmd::FollowWindow(path.clone(), l), w, cx),
+                    [path] if beside => self.action(Cmd::FollowBeside(path.clone(), l), w, cx),
                     [path] => self.action(Cmd::Follow(path.clone(), l), w, cx),
-                    _ => self.start_picker(picker::Mode::Links { paths, link: l }, w, cx),
+                    _ => self.start_picker(
+                        picker::Mode::Links {
+                            from,
+                            paths,
+                            link: l,
+                            detached,
+                            beside,
+                        },
+                        w,
+                        cx,
+                    ),
                 }
             }
+            Cmd::FollowWindow(path, link) => self.open_window_link(path, Some(link), w, cx),
+            Cmd::FollowBeside(p, l) => match self.new_note_tab(p.clone(), w, cx) {
+                Err(message) => self.status = message,
+                Ok(())
+                    if l.split('|').next().is_some_and(|s| s.contains('#'))
+                        && (self.at_note(&p)
+                            || self
+                                .selected_link(false)
+                                .is_some_and(|link| link.path(self) == p)) =>
+                {
+                    self.follow_note_position(p, l, false, w, cx);
+                }
+                Ok(()) => {}
+            },
+            Cmd::FollowSplit(p, l) => {
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.n.path == p && t.popout.is_none())
+                    && self
+                        .split
+                        .as_ref()
+                        .is_none_or(|pane| pane.state.current.contains(&p))
+                {
+                    self.open_beside(p.clone(), w, cx);
+                    if self.at_note(&p) && l.split('|').next().is_some_and(|s| s.contains('#')) {
+                        self.follow_note(p, l, w, cx);
+                    }
+                } else {
+                    self.follow_note(p, l, w, cx)
+                }
+            }
+            Cmd::OpenFragment(path, part) => self.open_local_fragment(path, part, w, cx),
             Cmd::Follow(p, l) => self.follow_note(p, l, w, cx),
+            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldLevel(_) => self.fold_document(c, w, cx),
+            Cmd::Read if self.selected_link(false).is_some() => {
+                self.edit_main_link(PaneTarget::Active, w, cx)
+            }
             Cmd::Read => {
                 if self.sync(w, cx) {
-                    if let Some(t) = self.tabs.get_mut(self.active) {
+                    if self
+                        .tabs
+                        .get(self.active)
+                        .is_some_and(|t| t.main_position.is_some() && t.popout.is_some())
+                    {
+                        if let Err(message) = self.resume_linked_in_main(cx) {
+                            self.status = message;
+                            cx.notify();
+                            return;
+                        }
+                    } else if let Some(t) = self.tabs.get_mut(self.active) {
                         t.outline.clear_restore();
-                        if t.popout.take().is_some() {
-                            t.popout_selected = false;
+                        if t.popout.is_some() {
+                            t.clear_popout();
                             t.reading = false;
                         } else {
                             t.reading = !t.reading;
@@ -1175,15 +1637,15 @@ impl Desk {
             }
             Cmd::ToggleTask(task) => self.change_task(task, None, w, cx),
             Cmd::TaskHistory(redo) => {
-                if self.restore_section(redo, w, cx) {
-                    return;
-                }
-                if let Some(task) = if redo {
-                    self.redo_task.clone()
-                } else {
-                    self.undo_task.clone()
-                } {
+                if let Some(task) = self
+                    .tabs
+                    .get(self.active)
+                    .and_then(|t| self.task_trail.next(t.e.entity_id(), redo))
+                    .cloned()
+                {
                     self.change_task(task, Some(redo), w, cx)
+                } else {
+                    self.restore_section(redo, w, cx);
                 }
             }
             Cmd::SearchPanel(a) => self.panel_action(a, w, cx),
@@ -1250,7 +1712,22 @@ impl Desk {
                 }
                 self.sidebar.plain = plain;
             }
-            Cmd::LinkPage(page) => self.sidebar.page = page,
+            Cmd::LinkPage(page) => self.outgoing_page(page, cx),
+            Cmd::Suggest(op) => self.suggest(op, w, cx),
+            Cmd::LinkDetails(i, offset) => self.link_details(i, offset, cx),
+            Cmd::LinkSource(path, hit) => {
+                if let Some(t) = self.link_tab().filter(|t| t.n.path == path)
+                    && let Some(editor) = self.linked_editor(t.e.entity_id())
+                {
+                    if let Some(range) = hit.selection_in(&editor.read(cx).value()) {
+                        self.reveal_link_range(t.e.entity_id(), range, w, cx);
+                    } else {
+                        self.status = "Текст изменился · обновите список ссылок".into();
+                    }
+                } else {
+                    self.open_hit(path, (*hit).clone(), w, cx);
+                }
+            }
             Cmd::PinLinks => self.toggle_panel_pin(RightTab::Backlinks),
             Cmd::PinPanel(kind) => self.toggle_panel_pin(kind),
             Cmd::AddPanelProperty(id) => {
@@ -1262,7 +1739,44 @@ impl Desk {
             Cmd::DocumentMention(owner, op) => self.mention_op(Some(owner), op, w, cx),
             Cmd::LinkedBacklinks => {
                 if self.enabled(&Cmd::LinkedBacklinks) {
-                    self.show_linked(self.tabs[self.active].e.entity_id(), w, cx);
+                    let Some(note) = self.visible_note().map(|t| t.e.entity_id()) else {
+                        return;
+                    };
+                    self.show_linked(note, w, cx);
+                    if let Some(window) = self
+                        .linked_backlinks
+                        .last()
+                        .and_then(|l| self.linked_window(l))
+                        && let Some(h) = self.popouts.iter().find(|h| h.window_id() == window)
+                    {
+                        let _ = h.update(cx, |_, other, _| other.activate_window());
+                    }
+                }
+            }
+            Cmd::WindowLinked(id, anchor) => {
+                if let Some(h) = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.e.entity_id() == anchor)
+                    .and_then(|t| t.popout)
+                {
+                    self.show_linked(id, w, cx);
+                    if let Some(l) = self.linked_backlinks.last_mut().filter(|l| l.note == id) {
+                        l.slot = None;
+                        l.anchor = Some(anchor);
+                        let _ = h.update(cx, |_, other, _| other.activate_window());
+                    }
+                }
+            }
+            Cmd::DockLinked(id, slot) => {
+                if slot.is_none_or(|s| s < self.linked_slot_count())
+                    && let Some(i) = self.linked_backlinks.iter().position(|l| l.note == id)
+                {
+                    let mut tab = self.linked_backlinks.remove(i);
+                    tab.slot = slot;
+                    tab.anchor = None;
+                    self.linked_backlinks.push(tab);
+                    cx.notify();
                 }
             }
             Cmd::SelectLinked(id) => self.show_linked(id, w, cx),
@@ -1318,9 +1832,33 @@ impl Desk {
                 self.sidebar.history_scroll = Default::default();
             }
             Cmd::ApplyExpiry(plan) => self.apply_expiry(plan, cx),
-            Cmd::Inspect(snapshot) => self.inspect_snapshot(snapshot, false, w, cx),
+            Cmd::Inspect(snapshot) => {
+                if self.selected_link(false).is_some() {
+                    let Some(owner) = self
+                        .visible_note()
+                        .filter(|t| t.n.path == snapshot.path)
+                        .map(|t| t.e.entity_id())
+                    else {
+                        return;
+                    };
+                    if !self.focus_sidebar_note(RightTab::History, owner, w, cx) {
+                        return;
+                    }
+                }
+                self.inspect_snapshot(snapshot, false, w, cx)
+            }
+            Cmd::CycleLeft(forward) => self.cycle_left(forward, w, cx),
+            Cmd::CycleRight(forward) => self.cycle_right(forward, w, cx),
             Cmd::ToggleLeft => self.left = !self.left,
-            Cmd::ToggleRight => self.right = !self.right,
+            Cmd::ToggleRight => {
+                self.right = !self.right;
+                if !self.right
+                    && (self.drafts.as_ref().is_some_and(|l| l.focused(w, cx))
+                        || self.trash.as_ref().is_some_and(|l| l.focused(w, cx)))
+                {
+                    self.focus_document(w, cx);
+                }
+            }
             Cmd::ClearRecent => self.forget_documents(None, cx),
             Cmd::Palette | Cmd::Quick | Cmd::Search => self.mode(c, w, cx),
             Cmd::GoBack | Cmd::GoForward if self.web.active.is_some() => self.web_op(
@@ -1346,20 +1884,19 @@ impl Desk {
             }
             Cmd::Store => cx.open_url("https://chekak.store/"),
             Cmd::Collapse(p) => {
+                self.selection.revealed_folder = None;
                 if !self.collapsed.remove(&p) {
                     self.collapsed.insert(p);
                 }
                 self.refresh(cx)
             }
-            Cmd::Folder => {
-                if self.save_session(w, cx)
-                    && let Some(p) = rfd::FileDialog::new().pick_folder()
-                {
-                    match Vault::open(&p) {
-                        Ok(v) => self.enter_vault(v, w, cx),
-                        Err(e) => self.status = e,
-                    }
-                }
+            Cmd::Folder | Cmd::RecentVault(_) => {
+                let recent = if let Cmd::RecentVault(path) = c {
+                    Some(path)
+                } else {
+                    None
+                };
+                self.switch_vault(recent, w, cx);
             }
         }
         cx.notify()
@@ -1367,6 +1904,9 @@ impl Desk {
     fn enter_vault(&mut self, v: Vault, w: &mut Window, cx: &mut Context<Self>) {
         self.parked_query = None;
         self.search_open = false;
+        self.proposal = None;
+        self.clip = None;
+        self.sync_scroll = Default::default();
         self.workspace = v.workspace().unwrap_or_default();
         self.rename = None;
         self.mark_edit = None;
@@ -1383,6 +1923,7 @@ impl Desk {
         self.zoom = None;
         self.slides = None;
         self.pictures.reset_vault(cx);
+        self.vault_session = Arc::new(());
         self.v = v.into();
         self.tags = None;
         self.outline_panel = None;
@@ -1391,21 +1932,34 @@ impl Desk {
         self.bases.clear();
         self.base = None;
         self.boards.clear();
+        self.canvas_cache = Default::default();
         self.file_slots.clear();
         self.web = Default::default();
         self.board = None;
         self.tabs.clear();
+        self.sweep = Default::default();
         self.linked_backlinks.clear();
+        self.window_mentions.clear();
         self.window_rows.clear();
+        self.main_links = Default::default();
+        self.linked_sources.clear();
+        self.window_slides.clear();
         self.window_blanks.clear();
         self.clear_file_windows(cx);
+        self.window_blocks.clear();
         self.popouts.clear();
         self.window_epoch = Arc::new(());
+        self.mark_transfer = None;
+        self.mark_cache = Default::default();
+        self.mark_scroll = Default::default();
+        self.window_openings = Default::default();
         self.closed.clear();
         self.empty_tabs.clear();
         self.empty_slots = Default::default();
+        self.tab_visits = Default::default();
         self.recent_documents.clear();
         self.quick_index = Default::default();
+        self.quick_alias_epoch = Arc::default();
         self.split = None;
         self.grid = Default::default();
         self.drafts = None;
@@ -1413,6 +1967,7 @@ impl Desk {
         self.backlinks = None;
         self.collapsed.clear();
         self.tree_scroll = Default::default();
+        self.tree_cursor = None;
         self.selection = Default::default();
         self.history = None;
         self.back.clear();
@@ -1424,6 +1979,7 @@ impl Desk {
         self.results = None;
         self.partial_results = None;
         self.search_index = Default::default();
+        self.search_history_epoch = Arc::new(());
         self.search_panel = Default::default();
         self.wiki = Default::default();
         self.cancel_search
@@ -1433,17 +1989,28 @@ impl Desk {
         self.page.clear();
         self.embeds = Default::default();
         self.live_task_origin = None;
-        self.undo_task = None;
-        self.redo_task = None;
+        self.task_trail = Default::default();
         self.startup(w, cx)
     }
     fn close_active(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let visual =
+            self.remember_note(self.tabs[self.active].capture_main(cx), self.active, false);
+        self.remove_active(Some(visual), w, cx)
+    }
+    fn remove_active(&mut self, closed_at: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {
+        self.forget_note_rank(self.active);
         self.split = None;
         self.empty_slots.close_note(self.active);
-        self.tabs.remove(self.active);
+        let tab = self.tabs.remove(self.active);
+        if closed_at.is_some() {
+            self.retain_linked_source(tab, cx);
+        }
         self.empty_slots.retain_notes(self.tabs.len());
         self.history = None;
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if closed_at.is_some_and(|pos| self.select_neighbor(pos, w, cx)) {
+            return;
+        }
         if let Some(t) = self.tabs.get(self.active) {
             self.open(t.n.path.clone(), w, cx)
         } else if !self.empty_tabs.is_empty() {
@@ -1469,6 +2036,9 @@ impl Desk {
             return div()
                 .h(px(30.))
                 .id(("folder-actions", i))
+                .when(self.selection.revealed_folder.as_deref() == Some(p), |d| {
+                    d.rounded_md().bg(self.selected())
+                })
                 .child(self.tree_btn(
                     100 + i,
                     format!("{}{icon}  {name}", "　".repeat(p.matches('/').count() - 1)),
@@ -1476,6 +2046,13 @@ impl Desk {
                     cx,
                 ))
                 .context_menu(move |menu, _, cx| {
+                    if desk.upgrade().is_some_and(|d| {
+                        let selected = &d.read(cx).selection.files;
+                        selected.len() > 1 && selected.contains(&folder)
+                    }) {
+                        return tree_menu::file_items(menu, &desk, &folder, cx);
+                    }
+                    let menu = tree_menu::folder_items(menu, &desk, &folder, cx);
                     let menu = rename::menu_item(menu, &desk, &folder, cx);
                     bookmarks::menu_item(menu, &desk, Cmd::ToggleMark(mark.clone()), cx)
                 })
@@ -1505,10 +2082,7 @@ impl Desk {
                     Cmd::Open(p.to_owned()),
                     cx,
                 ))
-                .context_menu(move |menu, _, cx| {
-                    let menu = bookmarks::menu_item(menu, &desk, Cmd::MarkFile(file.clone()), cx);
-                    rename::menu_item(menu, &desk, &file, cx)
-                })
+                .context_menu(move |menu, _, cx| tree_menu::file_items(menu, &desk, &file, cx))
                 .into_any_element();
         }
         let name = p.rsplit('/').next().unwrap();
@@ -1532,54 +2106,14 @@ impl Desk {
                 Cmd::Open(p.to_owned()),
                 cx,
             ))
-            .context_menu(move |menu, _, cx| {
-                let menu = bookmarks::menu_item(menu, &desk, Cmd::MarkFile(target.clone()), cx);
-                if desk.upgrade().is_some_and(|s| {
-                    let s = s.read(cx);
-                    s.selection.files.contains(&target) && s.selection.files.len() > 1
-                }) {
-                    return rename::menu_item(menu, &desk, &target, cx);
-                }
-                let menu = rename::menu_item(menu, &desk, &target, cx);
-                let merge_target = target.clone();
-                let owner = desk.clone();
-                let menu = if desk
-                    .upgrade()
-                    .is_some_and(|s| s.read(cx).workspace.composer)
-                {
-                    menu.item(
-                        PopupMenuItem::new("Объединить с другой заметкой…").on_click(
-                            move |_, w, cx| {
-                                let _ = owner.update(cx, |s, cx| {
-                                    s.action(Cmd::Open(merge_target.clone()), w, cx);
-                                    if s.tabs
-                                        .get(s.active)
-                                        .is_some_and(|t| t.n.path == merge_target)
-                                    {
-                                        s.action(Cmd::Compose(false), w, cx)
-                                    }
-                                });
-                            },
-                        ),
-                    )
-                } else {
-                    menu
-                };
-                let target = target.clone();
-                let desk = desk.clone();
-                menu.item(
-                    PopupMenuItem::new("Открыть в новом окне").on_click(move |_, w, cx| {
-                        let _ = desk.update(cx, |s, cx| s.open_in_window(target.clone(), w, cx));
-                    }),
-                )
-            })
+            .context_menu(move |menu, _, cx| tree_menu::file_items(menu, &desk, &target, cx))
             .into_any_element()
     }
     fn tree_btn(&self, id: usize, label: String, c: Cmd, cx: &Context<Self>) -> impl IntoElement {
-        self.button(id, label, c, true, cx)
+        self.button(id, label, c, true, None, cx)
     }
     fn btn(&self, id: usize, label: String, c: Cmd, cx: &Context<Self>) -> impl IntoElement {
-        self.button(id, label, c, false, cx)
+        self.button(id, label, c, false, None, cx)
     }
     fn button(
         &self,
@@ -1587,9 +2121,31 @@ impl Desk {
         label: String,
         c: Cmd,
         tree: bool,
+        guard: Option<sidebar::Guard>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let hover = self.selected();
+        let menu_note = if self.tab_menu
+            && matches!(c, Cmd::OpenExternal | Cmd::FindInNote(_) | Cmd::AddProperty)
+        {
+            self.visible_note()
+                .map(|t| (t.e.entity_id(), t.n.path.clone()))
+        } else {
+            None
+        };
+        let web_key = match &c {
+            Cmd::WebTab(i) => self.web.key(*i).map(|key| (key, None)),
+            Cmd::WebOp(_) | Cmd::Popout => self
+                .web
+                .active
+                .and_then(|i| Some((self.web.key(i)?, self.web.items[i].host))),
+            _ => None,
+        };
+        let review_token = if matches!(c, Cmd::Review(_) | Cmd::KeepBoth) {
+            self.review.as_ref().map(|r| Arc::downgrade(&r.request))
+        } else {
+            None
+        };
         let target = if self.workspace.page_preview {
             match &c {
                 Cmd::Open(p) | Cmd::GroupTab(p) if self.v.can_preview(p) => {
@@ -1609,19 +2165,29 @@ impl Desk {
                 item.path
             )),
             Cmd::Open(path) | Cmd::GroupTab(path) => Some(path.clone()),
+            Cmd::LinkSource(..) => Some(label.clone()),
             Cmd::ToWindow(_) => Some(label.clone()),
             Cmd::CloseOtherTab => Some("Закрыть вкладку в соседней группе".into()),
             Cmd::OtherRead => Some("Сменить режим соседней группы".into()),
             _ => hotkeys::Command::lookup(&c).map(|cmd| cmd.label(&self.workspace)),
         };
         let tree_file = tree && matches!(c, Cmd::Open(_));
-        let chosen = matches!(&c,Cmd::Open(p) if tree_file && self.selection.files.contains(p));
+        let chosen = (tree
+            && matches!(&c,Cmd::Open(p)|Cmd::Collapse(p) if self.tree_cursor.as_ref()==Some(p)))
+            || matches!(&c,Cmd::Open(p)|Cmd::Collapse(p) if tree && self.selection.files.contains(p));
         let drag = match &c {
             Cmd::Open(p) | Cmd::Collapse(p)
                 if tree
                     && self.term.is_empty()
-                    && !self.special_view()
-                    && (self.v.contains_note(p) || self.v.movable_entry(p)) =>
+                    && ((!self.special_view()
+                        && (self.v.contains_note(p) || self.v.movable_entry(p)))
+                        || (tree_file
+                            && self.board.is_some()
+                            && self.workspace.canvas
+                            && (self.v.contains_note(p)
+                                || self.v.movable_entry(p)
+                                || self.v.is_base(p)
+                                || self.v.is_board(p)))) =>
             {
                 Some(self.tree_drag(p))
             }
@@ -1749,8 +2315,47 @@ impl Desk {
                 ))
             })
             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
-                if tree_file
-                    && let Cmd::Open(path) = &c
+                if let Some((editor, path)) = &menu_note
+                    && (!s.tab_menu
+                        || !s
+                            .visible_note()
+                            .is_some_and(|t| t.e.entity_id() == *editor && t.n.path == *path))
+                {
+                    return;
+                }
+                if let Some((key, host)) = &web_key {
+                    let Some(page) = s.web.locate(key) else {
+                        return;
+                    };
+                    if matches!(c, Cmd::WebTab(_)) {
+                        s.action(Cmd::WebTab(page), w, cx);
+                        return;
+                    }
+                    if s.web.active != Some(page) || s.web.items[page].host != *host {
+                        return;
+                    }
+                }
+                if let Some(token) = &review_token
+                    && !s
+                        .review
+                        .as_ref()
+                        .is_some_and(|r| token.ptr_eq(&Arc::downgrade(&r.request)))
+                {
+                    return;
+                }
+                if let Some(guard) = &guard {
+                    s.outgoing_click(guard, c.clone(), e.modifiers(), w, cx);
+                    return;
+                }
+                if tree
+                    && s.term.is_empty()
+                    && let Cmd::Open(path) | Cmd::Collapse(path) = &c
+                {
+                    s.tree_cursor = Some(path.clone());
+                    s.tree_focus.focus(w, cx);
+                }
+                if tree
+                    && let Cmd::Open(path) | Cmd::Collapse(path) = &c
                     && s.click_tree_file(path, e.modifiers(), cx)
                 {
                     return;
@@ -1769,6 +2374,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_window_activation(w, |s, w, cx| {
+            if w.is_window_active() {
+                cx.notify();
+            }
             if !w.is_window_active() && s.hover.as_ref().is_some_and(|h| h.in_window(None)) {
                 #[cfg(all(test, windows))]
                 smoke::group_preview::interrupted(s, w);
@@ -1779,8 +2387,11 @@ impl Desk {
         Desk {
             file_host: None,
             files_out: Default::default(),
+            media_out: Default::default(),
+            file_openings: Default::default(),
             autosave: Default::default(),
             pending_save: None,
+            sweep: Default::default(),
             tags: None,
             hover: None,
             footnote_panel: false,
@@ -1792,6 +2403,8 @@ impl Desk {
             resize: None,
             widths: vault::Layout::default().widths,
             view_focus: cx.focus_handle(),
+            tree_focus: cx.focus_handle(),
+            tree_cursor: None,
             appearance,
             workspace,
             preferences_window: None,
@@ -1800,8 +2413,12 @@ impl Desk {
             labels: Default::default(),
             strips: Default::default(),
             split: None,
+            sync_scroll: Default::default(),
             grid: Default::default(),
             bookmarks: false,
+            mark_cache: Default::default(),
+            mark_transfer: None,
+            mark_scroll: Default::default(),
             mark_edit: None,
             review: None,
             graph: None,
@@ -1818,13 +2435,22 @@ impl Desk {
             active: 0,
             tabs: vec![],
             closed: vec![],
+            tab_visits: Default::default(),
             recent_documents: vec![],
             quick_index: Default::default(),
+            quick_alias_epoch: Arc::default(),
             term: String::new(),
             empty_tabs: vec![],
             popouts: Vec::new(),
+            window_blocks: Default::default(),
             window_epoch: Arc::new(()),
+            window_openings: Default::default(),
+            vault_session: Arc::new(()),
+            pending_recoveries: Vec::new(),
             window_rows: Default::default(),
+            main_links: Default::default(),
+            linked_sources: Default::default(),
+            window_slides: Default::default(),
             window_blanks: Default::default(),
             file_slots: vec![],
             empty_slots: Default::default(),
@@ -1833,6 +2459,7 @@ impl Desk {
             offset: 0,
 
             page: vec![],
+            reader_find: None,
             embeds: Default::default(),
             pictures: Default::default(),
             figures: Default::default(),
@@ -1840,25 +2467,31 @@ impl Desk {
             base: None,
             boards: Vec::new(),
             board: None,
+            canvas_cache: Default::default(),
             audio: Default::default(),
             publish: None,
+            proposal: None,
+            clip: None,
             pairing: None,
             web: Default::default(),
             slides: None,
             pdf: Default::default(),
             zoom: None,
             live_task_origin: None,
-            undo_task: None,
-            redo_task: None,
+            history_press: Default::default(),
+            task_trail: Default::default(),
             results: None,
             partial_results: None,
             search_index: Default::default(),
+            window_search_epoch: Arc::new(()),
+            search_history_epoch: Arc::new(()),
             search_panel: Default::default(),
             case_sensitive: false,
             cancel_search: Arc::default(),
             sidebar: Default::default(),
             backlinks: None,
             linked_backlinks: Vec::new(),
+            window_mentions: Default::default(),
             left: true,
             right: true,
             picker: None,
@@ -1879,6 +2512,9 @@ impl Desk {
 }
 impl Render for Desk {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_web_visibility();
+        #[cfg(windows)]
+        self.sync_web_shortcuts(w, cx);
         #[cfg(all(windows, test))]
         crate::smoke::synthetic_input::isolate(w);
         #[cfg(all(windows, test))]
@@ -1886,14 +2522,32 @@ impl Render for Desk {
         if self.file_host.is_some() {
             return self.file_window_view(w, cx).into_any_element();
         }
+        self.sync_quick_picker(cx);
+        self.sync_main_links(w, cx);
+        if self.reader_find.as_ref().is_some_and(|f| {
+            !self.preview()
+                || self.special_view()
+                || self
+                    .visible_note()
+                    .is_none_or(|t| t.e.entity_id() != f.owner)
+        }) {
+            self.reader_find = None;
+        }
+        if w.is_window_active() && self.picker.is_none() {
+            self.remember_main_tab();
+        }
+        self.update_linked_status(cx);
+        self.sync_history_owner(cx);
+        self.sync_footnotes(w, cx);
+        self.sync_properties(w, cx);
         self.sync_mirror(w, cx);
+        self.validate_inline_video(cx);
         self.validate_hover(cx);
         self.images(false, cx);
         self.sync_figures(cx);
 
-        self.pdf_pages(false, cx);
         self.sync_wiki(w, cx);
-        self.update_outgoing();
+        self.update_outgoing(w, cx);
         self.sync_document_links(w, cx);
         self.watch_backlinks(cx);
         self.start_queries(PaneTarget::Active, cx);
@@ -1905,13 +2559,9 @@ impl Render for Desk {
             );
         }
         self.sync_live_media(cx);
-        if self
-            .tags
-            .as_ref()
-            .is_some_and(|p| !p.source.ptr_eq(&Arc::downgrade(&self.v)))
-        {
-            self.scan_tags(cx);
-        }
+        self.sync_pdf_editors(w.window_handle(), cx);
+        self.pdf_pages(false, cx);
+        self.sync_tag_views(cx);
         let visible = usize::from(self.left) + usize::from(self.sidebar_visible());
         let limit = ((f32::from(w.viewport_size().width) - 380.) / visible.max(1) as f32).max(160.);
         let widths = self.widths.map(|v| px((v as f32).min(limit)));
@@ -1924,28 +2574,21 @@ impl Render for Desk {
             t.update_counts(t.reading || t.popout.is_some(), cx);
         }
         let panel = self.panel();
-        if self.workspace.outline
-            && self.outline_panel.is_some()
-            && self.sidebar_visible()
-            && let Some(index) = self.panel_index(RightTab::Outline)
-            && let Some(t) = self.tabs.get_mut(index)
-        {
-            t.outline.update(&t.n);
-            self.outline_panel = Some(t.outline.bind_filter(w, cx));
-            t.outline.extend_drag(t.e.entity_id(), w, cx);
-        }
+        self.sync_outline(w, cx);
         let lilac = self.accent();
         let selected = self.selected();
         let scroll = self.tree_scroll.0.borrow().base_handle.clone();
         let motion = self.tree_motion.clone();
-        let search_visible = self.workspace.search_enabled
-            && (!self.workspace.files_enabled
-                || self.search_open
-                || !self.term.is_empty()
-                || !self.q.read(cx).value().is_empty()
-                || self.q.read(cx).focus_handle(cx).is_focused(w));
+        if !self.tree_focus.is_focused(w) {
+            self.tree_cursor = None;
+        }
+        let search_visible = self.main_search_visible(w, cx);
         let mut left = div()
             .id("files")
+            .when(
+                self.workspace.files_enabled && !search_visible && !self.bookmarks,
+                |d| d.track_focus(&self.tree_focus).tab_index(0),
+            )
             .on_drag_move::<tree_selection::FileDrag>(move |event, w, _| {
                 if event.bounds.contains(&event.event.position) {
                     motion.start(&scroll, drag_scroll::Axis::Tree, w)
@@ -1957,10 +2600,9 @@ impl Render for Desk {
             .w(widths[0])
             .flex_1()
             .min_h_0()
-            .when(self.term.is_empty(), |d| {
-                d.flex().flex_col().overflow_hidden()
-            })
-            .when(!self.term.is_empty(), |d| d.overflow_y_scroll())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
             .bg(panel)
             .px_2()
             .py_1()
@@ -2043,6 +2685,10 @@ impl Render for Desk {
             .w(widths[0])
             .bg(panel)
             .child(self.left_toolbar(search_visible, cx))
+            .when(
+                self.workspace.files_enabled && !search_visible && !self.bookmarks,
+                |d| d.child(self.tree_controls(cx)),
+            )
             .child(left)
             .child(
                 div()
@@ -2056,6 +2702,7 @@ impl Render for Desk {
                         Cmd::Folder,
                         cx,
                     )))
+                    .child(self.vault_menu(cx))
                     .child(self.tool(39, Icon::Settings, Cmd::Settings, cx)),
             );
         let area_width = f32::from(w.viewport_size().width)
@@ -2070,7 +2717,7 @@ impl Render for Desk {
             } else {
                 0.
             };
-        let linked_width = if self.linked_backlinks.is_empty() {
+        let linked_width = if self.linked_selected(None).is_none() {
             0.
         } else {
             (area_width * 0.42).clamp(185., 480.)
@@ -2137,7 +2784,10 @@ impl Render for Desk {
                 d.child(self.tool(
                     15,
                     Icon::More,
-                    if self.empty_index().is_some() || self.active_file_path().is_some() {
+                    if self.web.active.is_some()
+                        || self.empty_index().is_some()
+                        || self.active_file_path().is_some()
+                    {
                         Cmd::Menu
                     } else {
                         Cmd::Palette
@@ -2160,8 +2810,10 @@ impl Render for Desk {
             .when(!show_header && self.split.is_none(), nav_tools)
             .child(nav)
             .when(
-                self.active_file_path()
-                    .is_some_and(|p| !self.shared_file(&p) && self.grid.file(&p).is_none()),
+                self.web.active.is_some()
+                    || self
+                        .active_file_path()
+                        .is_some_and(|p| !self.shared_file(&p) && self.grid.file(&p).is_none()),
                 |d| d.child(self.tool(187000, Icon::Detach, Cmd::Popout, cx)),
             )
             .when(
@@ -2172,6 +2824,7 @@ impl Render for Desk {
             )
             .when(!show_header, actions)
             .child(self.tool(6, Icon::Add, Cmd::NewTab, cx))
+            .child(self.tool(187001, Icon::TabList, Cmd::FindTabs, cx))
             .child(self.tool(16, Icon::Right, Cmd::ToggleRight, cx));
         let mut area = div()
             .flex_1()
@@ -2194,13 +2847,19 @@ impl Render for Desk {
                 area =
                     area.child(self.note_header(PaneTarget::Active, &t.n.path, self.preview(), cx));
             }
+            if note_view && self.workspace.show_title() {
+                let path = note_path::NotePath::group(self, PaneTarget::Active, &t.n.path, cx);
+                area = area.child(path.title(self, Some(cx)));
+            }
             let body = div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .font_family(font)
                 .text_size(size)
-                .when(self.workspace.readable, |s| s.max_w(px(760.)));
+                .when(self.workspace.readable, |s| {
+                    s.max_w(px(self.workspace.readable_width() as f32))
+                });
             area = area.child(if self.preview() {
                 body.id("reader-body")
                     .child(self.reading_view(PaneTarget::Active, cx))
@@ -2313,66 +2972,21 @@ impl Render for Desk {
         }
         let mut right = self.sidebar_view(widths[1], cx);
         if let Some(rows) = &self.drafts {
-            right = div()
-                .id("drafts")
-                .w(px(288.))
-                .h_full()
-                .overflow_y_scroll()
-                .flex_none()
-                .bg(panel)
-                .p_3()
-                .text_color(lilac)
-                .child(self.btn(24, "← Закрыть черновики".into(), Cmd::Cancel, cx));
-            if rows.is_empty() {
-                right = right.child("Нет черновиков")
-            } else {
-                right = right.child(div().py_2().child("Восстановить в отдельную копию"))
-            }
-            for (i, item) in rows.iter().enumerate() {
-                let age = item.modified.elapsed().unwrap_or_default().as_secs();
-                right = right.child(self.btn(
-                    60000 + i,
-                    format!("{} · {} Б · {} с", item.path, item.bytes, age),
-                    Cmd::RecoverDraft(item.clone()),
-                    cx,
-                ))
-            }
+            right = rows.view(self, widths[1], cx);
         }
         if let Some(rows) = &self.trash {
-            right = div()
-                .id("trash")
-                .w(px(272.))
-                .h_full()
-                .overflow_y_scroll()
-                .flex_none()
-                .bg(panel)
-                .p_3()
-                .text_color(lilac)
-                .child(self.btn(21, "← Закрыть корзину".into(), Cmd::Cancel, cx));
-            if rows.is_empty() {
-                right = right.child("Корзина пуста")
-            } else {
-                right = right.child(div().py_2().child("Восстановить заметку"))
-            }
-            for (i, item) in rows.iter().enumerate() {
-                let age = item.modified.elapsed().unwrap_or_default().as_secs() / 60;
-                right = right.child(self.btn(
-                    50000 + i,
-                    format!("{} · {age} мин", item.path),
-                    Cmd::Undelete(item.clone()),
-                    cx,
-                ))
-            }
+            right = rows.view(self, widths[1], cx);
         }
         let area = self.stack_area(false, area, cx);
         let center = div().flex().flex_1().min_w_0().min_h_0();
         let with_right = |d: Div| {
-            d.children(self.linked_view(linked_width, cx))
+            d.children(self.linked_view(None, linked_width, cx))
                 .when(self.sidebar_visible(), |d| {
                     d.child(self.divider(1, cx)).child(right)
                 })
         };
-        let center = if self.split.is_some() && self.graph.is_none() && self.web.active.is_none() {
+        let center = self.observe_scrolling(center, cx);
+        let center = if self.split.is_some() && self.graph.is_none() {
             with_right(center.child(self.groups(top, area, cx)))
         } else {
             with_right(
@@ -2406,11 +3020,19 @@ impl Render for Desk {
             }))
             .track_focus(&self.view_focus)
             .on_modifiers_changed(cx.listener(Self::hover_modifiers))
-            .on_scroll(cx.listener(|s, _, _, cx| s.dismiss_hover(cx)))
+            .on_scroll(cx.listener(|s, _, w, cx| {
+                if !s
+                    .hover
+                    .as_ref()
+                    .is_some_and(|h| h.in_window(None) && h.over_card(w.mouse_position()))
+                {
+                    s.dismiss_hover(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if s.hover
                     .as_ref()
-                    .is_some_and(|h| !h.in_window(None) || h.position != e.position)
+                    .is_some_and(|h| !h.in_window(None) || !h.keep_at(e.position))
                 {
                     s.dismiss_hover(cx)
                 }
@@ -2427,7 +3049,13 @@ impl Render for Desk {
                 }
             }))
             .capture_any_mouse_down(cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                s.dismiss_hover(cx);
+                if !s
+                    .hover
+                    .as_ref()
+                    .is_some_and(|h| h.in_window(None) && h.over_card(e.position))
+                {
+                    s.dismiss_hover(cx);
+                }
                 if e.button == MouseButton::Left {
                     s.end_resize();
                 }
@@ -2450,22 +3078,30 @@ impl Render for Desk {
             .when(self.wiki.popup.is_none(), |d| {
                 use gpui_component::input::Paste;
                 d.capture_action(cx.listener(|s, _: &Paste, w, cx| {
-                    if s.note_paste(w, cx) {
+                    if s.note_paste(false, w, cx) {
                         cx.stop_propagation();
                         w.prevent_default();
                     }
                 }))
             })
-            .when(self.workspace.live && self.wiki.popup.is_none(), |d| {
-                use gpui_component::input::{IndentInline, OutdentInline};
-                d.capture_action(cx.listener(|s, _: &IndentInline, w, cx| {
-                    if s.table_tab(false, w, cx) {
+            .when(self.wiki.popup.is_none(), |d| {
+                use gpui_component::input::{Enter, IndentInline, OutdentInline};
+                d.capture_action(cx.listener(|s, e: &Enter, w, cx| {
+                    if !e.shift && !e.secondary && s.list_key(vault::ListKey::Enter, false, w, cx) {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                    }
+                }))
+                .capture_action(cx.listener(|s, _: &IndentInline, w, cx| {
+                    if s.table_tab(false, w, cx) || s.list_key(vault::ListKey::Indent, false, w, cx)
+                    {
                         cx.stop_propagation();
                         w.prevent_default();
                     }
                 }))
                 .capture_action(cx.listener(|s, _: &OutdentInline, w, cx| {
-                    if s.table_tab(true, w, cx) {
+                    if s.table_tab(true, w, cx) || s.list_key(vault::ListKey::Outdent, false, w, cx)
+                    {
                         cx.stop_propagation();
                         w.prevent_default();
                     }
@@ -2531,9 +3167,12 @@ impl Render for Desk {
                         .children(rows.iter().map(|line| div().child(line.clone()))),
                 )
             })
-            .when_some(self.rename.as_ref(), |d, r| {
-                d.child(self.rename_view(r, cx))
-            })
+            .when_some(
+                self.rename
+                    .as_ref()
+                    .filter(|r| self.title_target(r).is_none()),
+                |d, r| d.child(self.rename_view(r, cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -2573,20 +3212,24 @@ impl Render for Desk {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .id("status-message")
+                            .tooltip({
+                                let message = self.status.clone();
+                                move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(message.clone())
+                                        .build(w, cx)
+                                }
+                            })
                             .child(self.status.clone()),
                     )
                     .when(
-                        self.appearance.status && self.graph.is_none() && !self.special_view(),
+                        self.appearance.status
+                            && self.graph.is_none()
+                            && (!self.special_view() || self.selected_link(false).is_some()),
                         |d| {
-                            d.when_some(self.tabs.get(self.active), |d, t| {
-                                let mode = if self.preview() {
-                                    "Чтение"
-                                } else if self.workspace.live {
-                                    "Live Preview"
-                                } else {
-                                    "Исходник"
-                                };
-                                if self.workspace.live
+                            d.when_some(self.visible_note(), |d, t| {
+                                if self.selected_link(false).is_none()
+                                    && self.workspace.live
                                     && !self.preview()
                                     && let Some((height, width)) = t.live.dimensions(t.e.read(cx))
                                 {
@@ -2607,7 +3250,7 @@ impl Render for Desk {
                                             })),
                                     );
                                 }
-                                d.child(t.status_counts(mode, self.workspace.words))
+                                d.child(self.note_status(t, w, cx))
                             })
                         },
                     ),
@@ -2628,11 +3271,15 @@ impl Render for Desk {
                 |d, p| d.child(self.picker_view(p, cx)),
             )
             .when_some(self.pairing.as_ref(), |d, p| d.child(self.pair_view(p, cx)))
+            .when_some(self.proposal.as_ref(), |d, p| {
+                d.child(self.proposal_view(p, cx))
+            })
+            .when_some(self.clip.as_ref(), |d, p| d.child(self.clip_view(p, cx)))
             .when_some(self.publish.as_ref(), |d, p| {
                 d.child(self.publish_view(p, cx))
             })
             .when_some(self.slides.as_ref(), |d, show| {
-                d.child(self.slide_view(show, w, cx))
+                d.child(self.slide_view(show, w, cx, Self::slide_to))
             })
             .when_some(self.zoom.as_ref(), |d, path| {
                 d.child(self.picture_overlay(path, cx))
@@ -2666,6 +3313,7 @@ impl Render for Desk {
                         ),
                 )
             })
+            .children(self.present_inline_video())
             .map(|d| {
                 #[cfg(all(test, windows))]
                 smoke::hit_latency::stage(4);
@@ -2694,7 +3342,6 @@ fn main() -> std::process::ExitCode {
     if first.as_deref() == Some(std::ffi::OsStr::new("--figure-stdio")) {
         return figures::worker();
     }
-    #[cfg(windows)]
     if let Some(mode @ ("--pdf-render-stdio" | "--pdf-thumbnail-stdio" | "--pdf-outline-stdio")) =
         first.as_ref().and_then(|arg| arg.to_str())
     {
@@ -2703,10 +3350,22 @@ fn main() -> std::process::ExitCode {
             Err(_) => std::process::ExitCode::FAILURE,
         };
     }
-    run(first.map(Into::into));
-    std::process::ExitCode::SUCCESS
+    match launch::start() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            rfd::MessageDialog::new()
+                .set_title("CheKakObs")
+                .set_description(e)
+                .show();
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
+#[cfg(test)]
 fn run(folder: Option<std::path::PathBuf>) {
+    run_with(folder, None)
+}
+fn run_with(folder: Option<std::path::PathBuf>, request: Option<vault::launch::Request>) {
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
@@ -2765,24 +3424,67 @@ fn run(folder: Option<std::path::PathBuf>) {
                         cx.background_executor()
                             .timer(std::time::Duration::from_secs(4))
                             .await;
-                        let Ok((before, paths, watch, query)) = this.update(cx, |s, _| {
-                            (
-                                s.v.clone(),
-                                s.tabs.iter().map(|t| t.n.path.clone()).collect::<Vec<_>>(),
-                                s.results.as_ref().map(|_| s.search_index.clone()),
-                                s.query_id,
-                            )
-                        }) else {
+                        let Ok((before, paths, watch, query, dates, probes, graph, aliases)) = this
+                            .update(cx, |s, cx| {
+                                (
+                                    s.v.clone(),
+                                    s.tabs.iter().map(|t| t.n.path.clone()).collect::<Vec<_>>(),
+                                    (s.results.is_some()
+                                        || Arc::weak_count(&s.window_search_epoch) != 0)
+                                        .then(|| s.search_index.clone()),
+                                    s.query_id,
+                                    s.tree_cache
+                                        .as_ref()
+                                        .filter(|cache| cache.matches(&s.v, &s.collapsed))
+                                        .and_then(|cache| cache.dates.clone()),
+                                    s.idle_probes(cx),
+                                    s.graph_watch(),
+                                    (Arc::weak_count(&s.quick_alias_epoch) != 0)
+                                        .then(|| s.quick_alias_epoch.clone()),
+                                )
+                            })
+                        else {
                             break;
                         };
                         let source = before.clone();
-                        let (scan, paths, changed) = cx
+                        let (
+                            scan,
+                            paths,
+                            changed,
+                            stale_dates,
+                            external,
+                            stale_graph,
+                            stale_aliases,
+                        ) = cx
                             .background_executor()
                             .spawn(async move {
                                 let scan = source.rescan(&paths);
                                 let changed = matches!(scan, Ok(None))
                                     && watch.is_some_and(|index| index.changed(&source));
-                                (scan, paths, changed)
+                                let stale_dates = dates
+                                    .filter(|d| matches!(scan, Ok(None)) && d.changed(&source));
+                                let external = match &scan {
+                                    Ok(next) => {
+                                        external::detect(next.as_ref().unwrap_or(&source), probes)
+                                    }
+                                    Err(_) => Vec::new(),
+                                };
+                                let stale_graph = graph
+                                    .filter(|g| matches!(scan, Ok(None)) && g.changed(&source));
+                                let stale_aliases = aliases.filter(|baseline| {
+                                    matches!(scan, Ok(None))
+                                        && Arc::weak_count(baseline) != 0
+                                        && baseline.changed(&source)
+                                });
+                                (
+                                    scan,
+                                    paths,
+                                    changed,
+                                    stale_dates,
+                                    external,
+                                    stale_graph,
+                                    stale_aliases,
+                                )
                             })
                             .await;
                         if this
@@ -2793,18 +3495,61 @@ fn run(folder: Option<std::path::PathBuf>) {
                                 {
                                     return;
                                 }
+                                s.schedule_external(external);
+                                if stale_aliases
+                                    .is_some_and(|old| Arc::ptr_eq(&old, &s.quick_alias_epoch))
+                                {
+                                    s.quick_alias_epoch = Arc::default();
+                                    cx.notify();
+                                }
+                                if stale_graph.is_some_and(|previous| {
+                                    s.graph_watch()
+                                        .is_some_and(|active| Arc::ptr_eq(&previous, &active))
+                                }) {
+                                    s.build_graph(true, cx);
+                                }
+                                if matches!(scan, Ok(None)) {
+                                    s.poll_boards(cx);
+                                }
+                                if matches!(scan, Ok(None)) {
+                                    s.poll_tag_changes(cx);
+                                    s.poll_property_catalog(cx);
+                                }
+                                let reorder = stale_dates.as_ref().is_some_and(|watch| {
+                                    s.tree_cache
+                                        .as_ref()
+                                        .and_then(|c| c.dates.as_ref())
+                                        .is_some_and(|current| Arc::ptr_eq(watch, current))
+                                });
+                                if reorder {
+                                    s.invalidate_dates(cx)
+                                }
                                 match scan {
                                     Ok(Some(next)) => {
                                         s.v = Arc::new(next);
+                                        s.quick_alias_epoch = Arc::default();
+                                        s.poll_boards(cx);
+                                        for t in &s.tabs {
+                                            if !s.v.contains_note(&t.n.path) {
+                                                s.sweep.pending.insert(t.e.entity_id());
+                                            }
+                                        }
                                         s.build_graph(true, cx);
-                                        s.offset = 0;
                                         s.refresh(cx)
                                     }
                                     Err(e) => {
                                         s.status = format!("Обновление дерева · {e}");
                                         cx.notify()
                                     }
-                                    Ok(None) if changed && s.query_id == query => s.refresh(cx),
+                                    Ok(None) if changed => {
+                                        if Arc::weak_count(&s.window_search_epoch) != 0 {
+                                            s.window_search_epoch = Arc::new(());
+                                            cx.notify();
+                                        }
+                                        if s.query_id == query && s.results.is_some() {
+                                            s.refresh(cx);
+                                        }
+                                    }
                                     Ok(None) => (),
                                 }
                             })
@@ -2884,9 +3629,24 @@ fn run(folder: Option<std::path::PathBuf>) {
                     w.on_next_frame(move |w, cx| sample_tabs(test, vec![], w, cx));
                 }
             });
+            if let Some(request) = request {
+                let target = desk.clone();
+                w.on_next_frame(move |w, cx| {
+                    target.update(cx, |s, cx| {
+                        if s.v.name().is_some() {
+                            s.launch(Ok(request), w, cx);
+                        }
+                    })
+                });
+            }
             let handle = desk.clone();
             w.on_window_should_close(cx, move |w, cx| {
                 handle.update(cx, |s, cx| {
+                    if !s.pending_recoveries.is_empty() {
+                        s.status = "Дождитесь завершения восстановления файлов".into();
+                        cx.notify();
+                        return false;
+                    }
                     s.can_leave_recording(cx) && s.save_session(w, cx)
                 })
             });

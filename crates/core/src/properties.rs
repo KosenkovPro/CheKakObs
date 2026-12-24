@@ -2,8 +2,19 @@
 use crate::Result;
 use jiff::civil::Date;
 use std::ops::Range;
+mod batch;
+mod catalog;
+mod usage;
+pub use batch::PropertyRename;
 mod changes;
+mod located;
+mod read;
+pub use catalog::{Catalog, CatalogKey, preview_fields};
 pub use changes::{Action, Format, change};
+pub(crate) use changes::{fill_blank, removal};
+pub(crate) use located::located_fields;
+pub use read::property_values;
+pub(crate) use read::{MAX_HEADER, alias_header, aliases, nested};
 
 pub(crate) fn body(text: &str) -> &str {
     let mut lines = text.split_inclusive('\n');
@@ -21,6 +32,7 @@ pub(crate) fn body(text: &str) -> &str {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
+    pub read_only: bool,
     pub key: String,
     pub row: usize,
     pub values: Vec<Value>,
@@ -39,6 +51,7 @@ pub enum Kind {
     Number,
     Boolean,
     Date,
+    DateTime,
 }
 
 fn kind(s: &str) -> Kind {
@@ -46,6 +59,13 @@ fn kind(s: &str) -> Kind {
         Kind::Boolean
     } else if s.len() == 10 && s.parse::<Date>().is_ok() {
         Kind::Date
+    } else if matches!(s.len(), 16 | 19)
+        && s.as_bytes()[10] == b'T'
+        && s.as_bytes()[13] == b':'
+        && (s.len() == 16 || (s.as_bytes()[16] == b':' && s.as_bytes()[17] < b'6'))
+        && s.parse::<jiff::civil::DateTime>().is_ok()
+    {
+        Kind::DateTime
     } else if s.parse::<f64>().is_ok_and(f64::is_finite) {
         Kind::Number
     } else {
@@ -177,6 +197,7 @@ fn parse(src: &str) -> Option<Vec<Field>> {
             values.push(atom(src, s)?);
         }
         fields.push(Field {
+            read_only: false,
             key: key.into(),
             row: row + 1,
             values,
@@ -197,6 +218,10 @@ pub fn edit(src: &str, key: &str, index: usize, input: &str) -> Result<(Range<us
         .find(|f| f.key == key)
         .and_then(|f| f.values.get(index))
         .ok_or("Свойство не найдено")?;
+    edit_value(src, v, input)
+}
+
+pub(crate) fn edit_value(src: &str, v: &Value, input: &str) -> Result<(Range<usize>, String)> {
     if input.chars().any(char::is_control) {
         return Err("Введите одну строку".into());
     }
@@ -216,6 +241,7 @@ pub fn edit(src: &str, key: &str, index: usize, input: &str) -> Result<(Range<us
         None if v.kind == kind(input) => input.into(),
         _ => {
             return Err(match v.kind {
+                Kind::DateTime => "Нужны дата и время ГГГГ-ММ-ДДTчч:мм или ГГГГ-ММ-ДДTчч:мм:сс",
                 Kind::Date => "Нужна дата ГГГГ-ММ-ДД",
                 Kind::Boolean => "Введите true или false",
                 _ => "Введите число",
@@ -231,6 +257,29 @@ pub struct Month {
     pub offset: usize,
     pub days: u8,
 }
+/// Change civil time without applying a time zone or losing seconds.
+pub fn step_time(value: &str, minutes: i32) -> Result<String> {
+    let datetime = if value.is_empty() {
+        crate::templates::now()?
+    } else if kind(value) == Kind::DateTime {
+        value.parse::<jiff::civil::DateTime>().map_err(crate::err)?
+    } else {
+        return Err("Введите дату и время в формате ГГГГ-ММ-ДДTчч:мм".into());
+    };
+    let next = datetime
+        .checked_add(jiff::Span::new().minutes(minutes))
+        .map_err(crate::err)?;
+    if next.year() < 0 {
+        return Err("Дата за пределами календаря".into());
+    }
+    let pattern = if value.len() == 19 {
+        "%Y-%m-%dT%H:%M:%S"
+    } else {
+        "%Y-%m-%dT%H:%M"
+    };
+    Ok(next.strftime(pattern).to_string())
+}
+
 pub fn month(value: &str, step: i32) -> Option<Month> {
     let date = value
         .parse::<Date>()

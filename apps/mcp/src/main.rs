@@ -212,6 +212,10 @@ fn run(mut v: VaultReader) -> io::Result<()> {
 }
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 1 && args[0] == "--version" {
+        println!("chekakobs-mcp {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
     if args.len() == 1 && args[0] == "--help" {
         eprintln!("chekakobs-mcp --vault <absolute directory>  ·  read-only Markdown via stdio");
         return std::process::ExitCode::SUCCESS;

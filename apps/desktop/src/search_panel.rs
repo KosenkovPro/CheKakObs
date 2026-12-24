@@ -1,9 +1,12 @@
 use super::*;
+mod cursor;
+pub(crate) use cursor::Anchor;
 use std::time::{Duration, Instant};
 use vault::{SearchOrder, SearchPreferences};
 
 #[derive(Default)]
 pub(super) struct Panel {
+    cursor: cursor::Cursor,
     menu: Option<Menu>,
     due: Option<Instant>,
 }
@@ -13,7 +16,7 @@ pub(super) enum Menu {
     Options,
     Copy,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Action {
     Toggle(Menu),
     Order(SearchOrder),
@@ -23,7 +26,7 @@ pub(super) enum Action {
     History,
     Forget,
     Bookmark,
-    Recent(usize),
+    Recent(String),
     Copy(bool),
 }
 impl Desk {
@@ -48,10 +51,13 @@ impl Desk {
         if self.search_panel.due.take().is_some()
             && self.results.as_ref().is_some_and(|r| r.error.is_none())
         {
-            let mut settings = self.workspace.search.clone();
-            settings.remember(&self.term);
-            self.save_search(settings);
+            self.record_search(&self.term.clone());
         }
+    }
+    pub(crate) fn record_search(&mut self, term: &str) -> bool {
+        let mut settings = self.workspace.search.clone();
+        settings.remember(term);
+        self.save_search(settings)
     }
     pub(super) fn poll_recent(&mut self, term: &str, cx: &mut Context<Self>) {
         if term != self.term {
@@ -68,32 +74,27 @@ impl Desk {
     pub(super) fn panel_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         use self::Action::*;
         let menu = self.search_panel.menu.take();
-        let mut p = self.workspace.search.clone();
+        let p = &self.workspace.search;
         match action {
             Toggle(m) => {
                 self.search_panel.menu = (menu != Some(m)).then_some(m);
                 return;
             }
-            Order(order) => p.order = order,
-            Explain => p.explain = !p.explain,
-            Collapse => p.collapsed = !p.collapsed,
-            More => p.extended = !p.extended,
+            Order(_) | Explain | Collapse | More => {
+                self.search_display(action, cx);
+                return;
+            }
             Bookmark => {
                 if self.workspace.bookmarks_enabled {
                     self.mark_search(w, cx);
                 }
                 return;
             }
-            Forget => {
-                p.recent.clear();
-                self.search_panel.due = None
+            Forget | History => {
+                self.change_search_history(action);
             }
-            History => {
-                p.history_off = !p.history_off;
-                self.search_panel.due = None
-            }
-            Recent(i) => {
-                if let Some(text) = p.recent.get(i) {
+            Recent(text) => {
+                if !p.history_off && p.recent.contains(&text) && !self.q.read(cx).is_composing() {
                     self.q.update(cx, |q, cx| {
                         q.set_value(text.clone(), w, cx);
                         q.focus(w, cx);
@@ -112,11 +113,40 @@ impl Desk {
                 return;
             }
         }
+    }
+    pub(crate) fn change_search_history(&mut self, action: Action) -> bool {
+        let mut p = self.workspace.search.clone();
+        match action {
+            Action::Forget => p.recent.clear(),
+            Action::History => p.history_off = !p.history_off,
+            _ => return false,
+        }
+        // Invalidate delayed writes in every window, even when the list was empty.
+        self.search_panel.due = None;
+        self.search_history_epoch = Arc::new(());
+        self.save_search(p)
+    }
+    pub(crate) fn search_display(&mut self, action: Action, cx: &mut Context<Self>) -> bool {
+        use self::Action::*;
+        let mut p = self.workspace.search.clone();
+        match action {
+            Order(order) => p.order = order,
+            Explain => p.explain = !p.explain,
+            Collapse => p.collapsed = !p.collapsed,
+            More => p.extended = !p.extended,
+            _ => return false,
+        }
         let reload =
             p.extended != self.workspace.search.extended || p.order != self.workspace.search.order;
-        if self.save_search(p) && reload {
-            self.offset = 0;
-            self.refresh(cx)
+        if self.save_search(p) {
+            if reload {
+                self.refresh(cx)
+            } else if matches!(action, Collapse) {
+                self.fold_all_results(cx);
+            }
+            true
+        } else {
+            false
         }
     }
     pub(super) fn recent_view(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -139,7 +169,7 @@ impl Desk {
                 list = list.child(self.btn(
                     94500 + i,
                     text.clone(),
-                    Cmd::SearchPanel(Action::Recent(i)),
+                    Cmd::SearchPanel(Action::Recent(text.clone())),
                     cx,
                 ))
             }
@@ -149,6 +179,42 @@ impl Desk {
                 Cmd::SearchPanel(Action::Forget),
                 cx,
             ))
+        }
+        if self.workspace.bookmarks_enabled
+            && self
+                .workspace
+                .targets
+                .iter()
+                .any(|b| matches!(b, vault::Bookmark::Search { .. }))
+        {
+            list = list.child(
+                div()
+                    .py_2()
+                    .text_color(self.accent())
+                    .child("Запросы в закладках"),
+            );
+            for (i, row) in self.workspace.mark_rows().into_iter().enumerate() {
+                if let vault::MarkItem::Target(mark @ vault::Bookmark::Search { .. }) = row.item {
+                    let vault::Bookmark::Search {
+                        term,
+                        case_sensitive,
+                    } = &mark
+                    else {
+                        continue;
+                    };
+                    let label = if row.title.is_empty() {
+                        term.clone()
+                    } else {
+                        row.title
+                    };
+                    let label = if *case_sensitive {
+                        format!("Aa · {label}")
+                    } else {
+                        label
+                    };
+                    list = list.child(self.btn(94531 + i, label, Cmd::VisitMark(mark), cx));
+                }
+            }
         }
         list
     }
@@ -230,4 +296,89 @@ impl Desk {
         }
         controls
     }
+}
+
+/// A filename filter may explicitly match the extension normally hidden in
+/// the result list. Keep it visible whenever a highlight would be clipped.
+pub(crate) fn path_label(
+    path: &str,
+    matches: &[std::ops::Range<usize>],
+    count: Option<usize>,
+    marker: Rgba,
+) -> StyledText {
+    let stem = path.strip_suffix(".md").unwrap_or(path);
+    let shown = if matches.iter().any(|r| r.end > stem.len()) {
+        path
+    } else {
+        stem
+    };
+    let label = match count {
+        Some(n) => format!("{shown}  ·  {n}"),
+        None => shown.to_owned(),
+    };
+    StyledText::new(label).with_highlights(matches.iter().cloned().map(|range| {
+        (
+            range,
+            HighlightStyle {
+                background_color: Some(marker.into()),
+                ..Default::default()
+            },
+        )
+    }))
+}
+
+pub(crate) fn excerpt_controls<T: 'static>(
+    group: &vault::SearchGroup,
+    id: usize,
+    loading: bool,
+    cx: &Context<T>,
+    turn: impl Fn(&mut T, bool, &mut Context<T>) + Clone + 'static,
+) -> Div {
+    let mut bar = div().flex().flex_none().items_center().text_xs();
+    if loading {
+        return bar.px_1().child("Загрузка…");
+    }
+    for forward in [false, true] {
+        let enabled = if forward {
+            group.more_lines
+        } else {
+            group.line_offset > 0
+        };
+        if !enabled {
+            continue;
+        }
+        let hint = if forward {
+            "Следующие совпадения в файле · Ctrl+Shift+PageDown"
+        } else {
+            "Предыдущие совпадения в файле · Ctrl+Shift+PageUp"
+        };
+        let turn = turn.clone();
+        let label = if forward { "›" } else { "‹" };
+        let start = group.line_offset + 1;
+        let end = group.line_offset + group.lines.len();
+        bar = bar.child(
+            div()
+                .id(("search-excerpts", id * 2 + usize::from(forward)))
+                .role(Role::Button)
+                .aria_label(hint)
+                .cursor_pointer()
+                .rounded_sm()
+                .px_1()
+                .py_1()
+                .hover(|d| d.bg(rgba(0x88888848)))
+                .child(label)
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(format!(
+                        "{hint} · показаны {start}–{end}"
+                    ))
+                    .build(w, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    cx.stop_propagation();
+                    turn(s, forward, cx);
+                })),
+        );
+    }
+    bar
 }

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>CheKakObs · Веб-вырезка</title>
+<link rel="stylesheet" href="popup.css">
+<script src="popup.js" defer></script>
+</head>
+<body>
+<header><svg viewBox="0 0 32 32" width="32" height="32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#7954d9"/><path d="M22 10a9 9 0 1 0 0 13M12 16l4 4 9-11" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>CheKakObs <span>Веб-вырезка</span></header>
+<fieldset disabled>
+<label>Что сохранить
+<select id="kind">
+<option value="selection">Выделенный фрагмент</option>
+<option value="structured">Статья с разметкой Markdown</option>
+<option value="article">Статья без разметки</option>
+<option value="bookmark">Закладка с описанием</option>
+<option value="page">Вся страница</option>
+</select></label>
+<label>Название<input id="title" maxlength="240" required></label>
+<label>Источник<input type="url" id="url" required spellcheck="false"></label>
+<label class="check"><input type="checkbox" id="clean"> Убрать параметры и фрагмент адреса</label>
+<label id="choose" hidden>Блок статьи<select id="block"></select></label>
+<label>Текст <output id="size"></output><textarea id="body" rows="9"></textarea></label>
+<button type="button" id="restore" hidden>Вернуть исходный блок</button>
+<div id="links" hidden></div>
+<button id="copy">Скопировать для CheKakObs</button>
+</fieldset>
+<p role="status" aria-live="polite">Подготовка вырезки…</p>
+</body></html>

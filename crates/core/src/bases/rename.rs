@@ -1,5 +1,20 @@
 use super::{Document, Result, Value, Vault, err};
 use serde::Deserialize;
+mod appearance;
+pub use appearance::Appearance;
+mod columns;
+mod filters;
+mod formulas;
+mod grouping;
+mod titles;
+pub use grouping::Grouping;
+mod patch;
+mod reorder;
+mod sorting;
+mod summaries;
+pub(super) mod width;
+pub use columns::Columns;
+pub use filters::{FilterPreview, Filters};
 
 #[derive(Deserialize)]
 struct Names {
@@ -10,7 +25,22 @@ struct Named {
     name: serde_saphyr::Spanned<String>,
 }
 
+enum PositionChange {
+    Columns(usize, Vec<Option<usize>>),
+    Sort(usize),
+    FirstPage(usize),
+    Views {
+        from: usize,
+        to: usize,
+    },
+    Remove {
+        index: usize,
+        fallback: usize,
+        bytes: std::ops::Range<usize>,
+    },
+}
 pub struct RenamePlan {
+    remap: Option<PositionChange>,
     path: String,
     rev: String,
     original: String,
@@ -20,13 +50,67 @@ pub struct RenamePlan {
     extra: Vec<String>,
 }
 impl RenamePlan {
-    /// The reviewed patch changes only a title, so column indices, sort and
-    /// offsets still describe the same view. Unrelated revisions stay stale.
+    pub fn removed_view(&self) -> Option<&str> {
+        match &self.remap {
+            Some(PositionChange::Remove { bytes, .. }) => self.original.get(bytes.clone()),
+            _ => None,
+        }
+    }
+
+    /// Column edits follow the property key even when headings coincide.
     pub fn migrate_position(&self, state: &mut crate::BaseState) {
-        if state.path == self.path
-            && let Some(pos) = &mut state.position
-            && pos.revision == super::position_revision(&self.original, state.view)
+        if state.path != self.path {
+            return;
+        }
+        let old_index = state.view;
+        if let Some(PositionChange::Views { from, to }) = &self.remap {
+            state.view = reorder::new_index(old_index, *from, *to);
+        }
+        if let Some(PositionChange::Remove {
+            index, fallback, ..
+        }) = &self.remap
         {
+            if old_index == *index {
+                state.view = *fallback;
+                state.position = None;
+                return;
+            }
+            if old_index > *index {
+                state.view -= 1;
+            }
+        }
+        if let Some(pos) = &mut state.position
+            && pos.revision == super::position_revision(&self.original, old_index)
+        {
+            if let Some(PositionChange::FirstPage(index)) = &self.remap
+                && *index == state.view
+            {
+                pos.page = 0;
+                pos.scroll = [0; 2];
+            }
+            if let Some(PositionChange::Sort(index)) = &self.remap
+                && *index == state.view
+            {
+                pos.sort = None;
+                pos.page = 0;
+                pos.scroll = [0; 2];
+            }
+            if let Some(PositionChange::Columns(index, mapping)) = &self.remap
+                && *index == state.view
+            {
+                pos.scroll[0] = 0;
+                if let Some((column, descending)) = pos.sort {
+                    pos.sort = mapping
+                        .get(column)
+                        .copied()
+                        .flatten()
+                        .map(|i| (i, descending));
+                    if pos.sort.is_none() {
+                        pos.page = 0;
+                        pos.scroll = [0; 2];
+                    }
+                }
+            }
             pos.revision = super::position_revision(&self.replacement, state.view);
         }
     }
@@ -44,14 +128,14 @@ impl RenamePlan {
         &self.replacement
     }
 }
-fn parse<T: serde::de::DeserializeOwned>(yaml: &str) -> Result<T> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(yaml: &str) -> Result<T> {
     let mut options = serde_saphyr::Options::default();
     options.merge_keys = serde_saphyr::MergeKeyPolicy::Error;
     options.alias_limits.max_alias_expansions_per_anchor = 0;
     options.reject_unsupported_tags = true;
     serde_saphyr::from_str_with_options(yaml, options).map_err(err)
 }
-fn fields(root: &Value) -> Vec<String> {
+pub(super) fn fields(root: &Value) -> Vec<String> {
     let mut out = vec![];
     let mut check = |v: &Value, prefix: &str, keys: &[&str]| {
         if let Some(obj) = v.as_object() {
@@ -104,6 +188,173 @@ fn fields(root: &Value) -> Vec<String> {
     }
     out
 }
+#[derive(Clone, Copy)]
+enum CreateView<'a> {
+    Empty(&'a str),
+    Duplicate(usize),
+}
+
+enum ViewLayout {
+    Flow {
+        begin: usize,
+        end: usize,
+    },
+    Block {
+        items: Vec<usize>,
+        end: usize,
+        indent: usize,
+    },
+}
+fn view_layout(raw: &str) -> Result<ViewLayout> {
+    let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let unsupported = "Не удалось определить границы списка views в YAML";
+    let mut offset = 0;
+    let mut start = None;
+    for line in source.split_inclusive('\n') {
+        if let Some((key, rest)) = line.split_once(':')
+            && matches!(key.trim_end(), "views" | "\"views\"" | "'views'")
+        {
+            let rest = rest.trim();
+            let tail = if rest.starts_with('[') && rest.contains('#') {
+                patch::comment(rest)
+                    .ok()
+                    .and_then(|comment| rest.strip_suffix(comment))
+                    .unwrap_or(rest)
+                    .trim_end()
+            } else {
+                rest
+            };
+            if tail.starts_with('[') && tail.ends_with(']') {
+                let pos = raw.len() - source.len()
+                    + offset
+                    + line.find(tail).ok_or(unsupported)?
+                    + tail.len()
+                    - 1;
+                return Ok(ViewLayout::Flow {
+                    begin: pos + 1 - tail.len(),
+                    end: pos,
+                });
+            }
+            if tail.is_empty() || tail.starts_with('#') {
+                start = Some(offset + line.len());
+                break;
+            }
+        }
+        offset += line.len();
+    }
+    let start = start.ok_or(unsupported)?;
+    let mut end = start;
+    let mut indent = None;
+    let mut items = Vec::new();
+    for line in source[start..].split_inclusive('\n') {
+        let body = line.trim_start_matches(' ');
+        if body.trim().is_empty() || body.starts_with('#') {
+            end += line.len();
+            continue;
+        }
+        let spaces = line.len() - body.len();
+        let item = body.starts_with("- ") || body.trim_end() == "-";
+        if indent.is_none() {
+            if !item {
+                return Err(unsupported.into());
+            }
+            indent = Some(spaces);
+        }
+        if spaces < indent.unwrap() || (spaces == indent.unwrap() && !item) {
+            break;
+        }
+        if item && Some(spaces) == indent {
+            items.push(end);
+        }
+        end += line.len();
+    }
+    Ok(ViewLayout::Block {
+        items,
+        end,
+        indent: indent.ok_or(unsupported)?,
+    })
+}
+
+fn block_item(
+    source: &str,
+    items: &[usize],
+    end: usize,
+    index: usize,
+) -> Result<std::ops::Range<usize>> {
+    let unsupported = "Нет границ представления";
+    let from = *items.get(index).ok_or(unsupported)?;
+    let to = items.get(index + 1).copied().unwrap_or(end);
+    // Keep comments inside the view, leave separators and comments for
+    // the following sibling in their original location.
+    let mut boundary = from;
+    let mut offset = from;
+    for line in source[from..to].split_inclusive('\n') {
+        offset += line.len();
+        if !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            boundary = offset;
+        }
+    }
+    let item = source[from..boundary].trim_end_matches(['\r', '\n']);
+    Ok(from..from + item.len())
+}
+
+// Insert at the end of the views sequence, leaving all existing bytes intact.
+// The caller reparses the entire result and checks the exact semantic delta.
+fn append_view(raw: &str, create: CreateView<'_>, name: &str, added: &Value) -> Result<String> {
+    let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let nl = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let unsupported = "Не удалось определить границы представления";
+    let (items, end, indent) = match view_layout(raw)? {
+        ViewLayout::Flow { begin, end } => {
+            let comma = if raw[begin..end].trim_end().ends_with(',') {
+                " "
+            } else {
+                ", "
+            };
+            let mut out = raw.to_owned();
+            out.insert_str(end, &format!("{comma}{added}"));
+            return Ok(out);
+        }
+        ViewLayout::Block { items, end, indent } => (items, end, indent),
+    };
+    let pad = " ".repeat(indent);
+    let quoted = serde_json::to_string(name).map_err(err)?;
+    let mut row = match create {
+        CreateView::Empty(kind) => format!(
+            "{pad}- type: {kind}{nl}{pad}  name: {quoted}{nl}{pad}  order:{nl}{pad}    - file.name"
+        ),
+        CreateView::Duplicate(index) => {
+            let range = block_item(source, &items, end, index)?;
+            let from = range.start;
+            let item = &source[range];
+            let (prefix, _, suffix) = title_parts(source, index).ok_or(unsupported)?;
+            let first = prefix.len().checked_sub(from).ok_or(unsupported)?;
+            let last = (source.len() - suffix.len())
+                .checked_sub(from)
+                .ok_or(unsupported)?;
+            let token = item.get(first..last).ok_or(unsupported)?;
+            if token.contains(['\n', '\r']) || token.starts_with(['&', '*', '!', '|', '>']) {
+                return Err(unsupported.into());
+            }
+            let mut row = item.to_owned();
+            row.replace_range(first..last, &quoted);
+            row
+        }
+    };
+    if source[..end].ends_with('\n') {
+        row.push_str(nl)
+    } else {
+        row.insert_str(0, nl)
+    }
+    let mut out = raw.to_owned();
+    out.insert_str(raw.len() - source.len() + end, &row);
+    Ok(out)
+}
+
 fn title_parts(raw: &str, index: usize) -> Option<(&str, String, &str)> {
     let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let names: Names = parse(source).ok()?;
@@ -188,6 +439,39 @@ impl Vault {
     }
 
     pub fn plan_base_rename(&self, path: &str, doc: &Document, name: &str) -> Result<RenamePlan> {
+        self.plan_view_change(path, doc, name, None)
+    }
+
+    pub fn plan_base_add_view(
+        &self,
+        path: &str,
+        doc: &Document,
+        name: &str,
+        kind: &str,
+    ) -> Result<RenamePlan> {
+        if !matches!(kind, "table" | "list" | "cards") {
+            return Err("Неизвестный тип представления".into());
+        }
+        self.plan_view_change(path, doc, name, Some(CreateView::Empty(kind)))
+    }
+
+    pub fn plan_base_duplicate_view(
+        &self,
+        path: &str,
+        doc: &Document,
+        name: &str,
+    ) -> Result<RenamePlan> {
+        let (_, index) = doc.origin.as_ref().ok_or("Нужен файл базы")?;
+        self.plan_view_change(path, doc, name, Some(CreateView::Duplicate(*index)))
+    }
+
+    fn plan_view_change(
+        &self,
+        path: &str,
+        doc: &Document,
+        name: &str,
+        create: Option<CreateView<'_>>,
+    ) -> Result<RenamePlan> {
         let (rev, index) = doc.origin.as_ref().ok_or("Нужен файл базы")?;
         if !self.is_base(path)
             || self.revision(path, doc.source.as_bytes()) != *rev
@@ -207,11 +491,59 @@ impl Vault {
         if normalized.contains(['\0', '\r'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
         {
-            return Err("Для переименования нужны UTF-8 и единые окончания строк".into());
+            return Err("Для записи нужны UTF-8 и единые окончания строк".into());
         }
         let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut expected: Value = parse(source)?;
         let names: Names = parse(source)?;
+        if let Some(create) = create {
+            if names.views.len() >= 128 {
+                return Err("В базе уже 128 представлений".into());
+            }
+            if names
+                .views
+                .iter()
+                .any(|v| v.name.value.trim().to_lowercase() == name.to_lowercase())
+            {
+                return Err("Нужно новое уникальное имя".into());
+            }
+            let added = match create {
+                CreateView::Empty(kind) => {
+                    serde_json::json!({"type":kind, "name":name, "order":["file.name"]})
+                }
+                CreateView::Duplicate(i) => {
+                    let mut view = expected["views"][i].clone();
+                    let object = view
+                        .as_object_mut()
+                        .ok_or("Нет представления для копирования")?;
+                    object.insert("name".into(), name.into());
+                    view
+                }
+            };
+            expected["views"]
+                .as_array_mut()
+                .ok_or("Нужен список views")?
+                .push(added.clone());
+            let extra = fields(&expected);
+            let replacement = append_view(raw, create, name, &added)?;
+            if replacement.len() > 1_048_576
+                || parse::<Value>(replacement.trim_start_matches('\u{feff}'))? != expected
+            {
+                return Err(
+                    "Не удалось добавить представление без изменения остальных полей".into(),
+                );
+            }
+            return Ok(RenamePlan {
+                remap: None,
+                path: path.into(),
+                rev: rev.clone(),
+                original: raw.clone(),
+                old: String::new(),
+                new: name.into(),
+                replacement,
+                extra,
+            });
+        }
         let field = &names.views.get(*index).ok_or("Нет представления")?.name;
         if names.views.iter().any(|v| {
             v.name.value.to_lowercase() == name.to_lowercase() && v.name.value != field.value
@@ -253,6 +585,7 @@ impl Vault {
             return Err(unsupported.into());
         }
         Ok(RenamePlan {
+            remap: None,
             path: path.into(),
             rev: rev.clone(),
             original: raw.clone(),

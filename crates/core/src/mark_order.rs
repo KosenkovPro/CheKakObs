@@ -41,6 +41,9 @@ impl MarkItem {
     }
     pub(super) fn relocate(&mut self, old: &str, new: &str) {
         match self {
+            Self::Target(Bookmark::Graph(g)) => {
+                g.relocate(old, new);
+            }
             Self::File(path)
             | Self::Target(
                 Bookmark::Folder(path)

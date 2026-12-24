@@ -20,10 +20,10 @@ pub fn slash_position(text: &str, at: usize) -> bool {
         return false;
     }
     let body_start = text.len() - crate::properties::body(text).len();
-    visible[body_start..at]
-        .matches("%%")
-        .count()
-        .is_multiple_of(2)
+    body_start <= at
+        && crate::delimiters::comment_markers(&visible[..at], body_start)
+            .count()
+            .is_multiple_of(2)
 }
 
 #[cfg(test)]

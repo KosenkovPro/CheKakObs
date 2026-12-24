@@ -2,6 +2,7 @@
 name="vault"
 version="0.1.0"
 edition="2024"
+license="MIT"
 [dependencies]
 image={version="0.25.10",default-features=false,features=["bmp","jpeg","png","gif","webp"]}
 same-file="1.0.6"
@@ -11,8 +12,10 @@ jiff="0.2.46"
 tempfile="3"
 blake3="1"
 regex="1"
+aho-corasick="1.1"
 regex-syntax="0.8.12"
 unicode-segmentation="1.14"
+icu_segmenter={version="2.4.0",default-features=false,features=["compiled_data"]}
 percent-encoding="2"
 walkdir="2"
 serde={version="1",features=["derive"]}

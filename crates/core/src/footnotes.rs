@@ -14,10 +14,14 @@ pub fn footnotes(text: &str) -> Vec<Footnote> {
     if !text.contains('^') {
         return vec![];
     }
-    parse(text, &references::mask_code(text))
+    let (source, _) = crate::delimiters::project(text);
+    parse(&source, &references::mask_code(&source))
 }
 
 pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
+    parse_from(text, visible, text.len() - properties::body(text).len())
+}
+pub(super) fn parse_from(text: &str, visible: &str, start: usize) -> Vec<Footnote> {
     if !text.contains('^') {
         return vec![];
     }
@@ -26,9 +30,11 @@ pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
     let mut defs = BTreeMap::new();
     let mut notes: Vec<Footnote> = vec![];
     let mut references = vec![];
-    let start = text.len() - properties::body(text).len();
+    let mut paragraph_break = false;
     let mut previous: Option<usize> = None;
-    let mut comment = false;
+    // All callers project paired comments at byte-identical offsets before
+    // masking code. Ignore markers inside an actual link, e.g. [[^block]].
+    let mut links = crate::graph::visible_links(text, visible).peekable();
     for (row, line) in visible.lines().enumerate() {
         let base = line.as_ptr() as usize - visible.as_ptr() as usize;
         if base < start {
@@ -36,16 +42,22 @@ pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
         }
         let row = row as u32;
         let raw = &text[base..base + line.len()];
-        if let Some(i) = previous.take()
-            && (raw.starts_with("  ") || raw.starts_with('\t'))
-            && !raw.trim().is_empty()
-        {
-            notes[i].end_row = row;
-            notes[i].body.end = base + raw.len();
-            previous = Some(i);
-            continue;
+        if let Some(i) = previous.take() {
+            // Commit blank lines only if the next paragraph belongs to the definition.
+            if raw.trim().is_empty() {
+                paragraph_break = true;
+                previous = Some(i);
+                continue;
+            }
+            let indent = if paragraph_break { "    " } else { "  " };
+            paragraph_break = false;
+            if raw.starts_with(indent) || raw.starts_with('\t') {
+                notes[i].end_row = row;
+                notes[i].body.end = base + raw.len();
+                previous = Some(i);
+                continue;
+            }
         }
-        let mut comments = line.match_indices("%%").peekable();
         let mut pairs = BTreeMap::new();
         if line.contains("^[") {
             let mut stack = vec![];
@@ -73,10 +85,11 @@ pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
         let mut skip = 0;
         for cap in MARK.captures_iter(line) {
             let m = cap.get(0).unwrap();
-            while comments.next_if(|(i, _)| *i < m.start()).is_some() {
-                comment = !comment
+            let at = base + m.start();
+            while links.peek().is_some_and(|(r, ..)| r.end <= at) {
+                links.next();
             }
-            if comment
+            if links.peek().is_some_and(|(r, ..)| r.contains(&at))
                 || m.start() < skip
                 || line[..m.start()]
                     .bytes()
@@ -89,7 +102,7 @@ pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
                 continue;
             }
             if let Some(label) = cap.get(1) {
-                if line[..m.start()].trim().is_empty() && line[m.end()..].starts_with(':') {
+                if raw[..m.start()].trim().is_empty() && line[m.end()..].starts_with(':') {
                     let rest = &raw[m.end() + 1..];
                     let body = base + raw.len() - rest.trim_start().len()..base + raw.len();
                     if let std::collections::btree_map::Entry::Vacant(slot) =
@@ -119,9 +132,6 @@ pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
                 });
             }
         }
-        if comments.count() % 2 == 1 {
-            comment = !comment
-        }
     }
     for (label, row, r) in references {
         if let Some(&i) = defs.get(label) {
@@ -130,6 +140,115 @@ pub(super) fn parse(text: &str, visible: &str) -> Vec<Footnote> {
     }
     notes.sort_by_key(|n| n.uses.first().map_or(usize::MAX, |(_, r)| r.start));
     notes
+}
+
+mod reading;
+pub(super) use reading::Explanation;
+
+/// Build one undoable Markdown change. A named footnote annotates the end
+/// of the selection. Inline syntax wraps the selected explanation in place.
+pub fn insert_footnote(
+    text: &str,
+    selections: &[(Range<usize>, bool)],
+    inline: bool,
+) -> crate::Result<crate::FormatEdit> {
+    let [(selection, reversed)] = selections else {
+        return Err("Выберите одно место для сноски".into());
+    };
+    let selected = text.get(selection.clone()).ok_or("Выделение изменилось")?;
+    let body = properties::body(text);
+    if selection.start < text.len() - body.len()
+        || (text.starts_with("---\n") && body.len() == text.len())
+    {
+        return Err("Вставьте сноску в текст заметки после свойств".into());
+    }
+    let at = if inline {
+        selection.start
+    } else {
+        selection.end
+    };
+    let invalid = "Здесь нельзя вставить сноску";
+    let (projected, _) = crate::delimiters::project(text);
+    let visible = references::mask_code(&projected);
+    if parse(&projected, &visible).iter().any(|note| {
+        (!note.inline && (note.body.start..=note.body.end).contains(&at))
+            || note.uses.iter().any(|(_, r)| {
+                (r.start < at && at < r.end)
+                    || (inline && selection.start < r.end && selection.end > r.start)
+            })
+    }) {
+        return Err("Вложенные сноски не поддерживаются".into());
+    }
+    if crate::graph::visible_links(text, &visible).any(|(link, _, _)| {
+        (link.start < at && at < link.end)
+            || (link.start < selection.end && selection.end < link.end)
+    }) {
+        return Err(invalid.into());
+    }
+    let (replace, insert, marker, focus) = if inline {
+        if selected.contains(['\n', '\r']) {
+            return Err("Встроенная сноска занимает одну строку".into());
+        }
+        let insert = format!("^[{selected}]");
+        let marker = at..at + insert.len();
+        (
+            selection.clone(),
+            insert,
+            marker,
+            at + 2..at + 2 + selected.len(),
+        )
+    } else {
+        // Reserve even unresolved mentions so a new definition never binds them.
+        let used = text
+            .match_indices("[^")
+            .filter_map(|(i, _)| {
+                let rest = &text[i + 2..];
+                let n = rest
+                    .as_bytes()
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                (rest.as_bytes().get(n) == Some(&b']'))
+                    .then(|| rest[..n].parse::<usize>().ok())
+                    .flatten()
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        let number = (1..).find(|n| !used.contains(n)).unwrap();
+        let label = format!("[^{number}]");
+        let marker = at..at + label.len();
+        let mut insert = label.clone();
+        insert.push_str(&text[at..]);
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        if !insert.ends_with('\n') {
+            insert.push_str(newline);
+        }
+        if !insert.ends_with(&format!("{newline}{newline}")) {
+            insert.push_str(newline);
+        }
+        insert.push_str(&label);
+        insert.push_str(": ");
+        let caret = at + insert.len();
+        if text.ends_with('\n') {
+            insert.push_str(newline);
+        }
+        (at..text.len(), insert, marker, caret..caret)
+    };
+    let mut candidate = text.to_owned();
+    candidate.replace_range(replace.clone(), &insert);
+    // Catch escapes, fenced code, comments and unbalanced inline brackets.
+    if !footnotes(&candidate).iter().any(|note| {
+        note.inline == inline
+            && note.body == focus
+            && note.uses.len() == 1
+            && note.uses[0].1 == marker
+    }) {
+        return Err(invalid.into());
+    }
+    Ok(crate::FormatEdit {
+        range: replace,
+        text: insert,
+        selections: vec![(focus, inline && *reversed)],
+    })
 }
 
 #[cfg(test)]

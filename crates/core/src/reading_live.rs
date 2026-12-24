@@ -50,10 +50,13 @@ impl Vault {
     ) -> LiveNotes {
         let mut anchors = vec![];
         let mut input = String::new();
+        let defined = crate::defined_links::Defined::parse(&text);
         for (line, range, raw) in embeds {
             if text.get(range.clone()) != Some(raw.as_str()) || raw.contains(['\n', '\r']) {
                 continue;
             }
+            let inline = defined.embed(range.start, raw);
+            let raw = inline.as_deref().unwrap_or(raw);
             let Some(source) = raw.strip_prefix('!') else {
                 continue;
             };

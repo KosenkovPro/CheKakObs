@@ -1,7 +1,7 @@
 use super::*;
 use std::time::SystemTime;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Deleted {
     pub path: String,
     pub modified: SystemTime,
@@ -33,29 +33,58 @@ impl Vault {
         Ok(r)
     }
     pub fn deleted(&self) -> Result<Vec<Deleted>> {
+        self.list_deleted(|| false)
+    }
+    pub fn list_deleted(&self, cancelled: impl Fn() -> bool) -> Result<Vec<Deleted>> {
+        Ok(self.trash_listing(cancelled)?.entries)
+    }
+    pub fn trash_listing(&self, cancelled: impl Fn() -> bool) -> Result<RecoveryListing<Deleted>> {
         let dir = self.bin()?;
         if !dir.try_exists().map_err(err)? {
-            return Ok(vec![]);
+            return Ok(RecoveryListing {
+                entries: vec![],
+                skipped: 0,
+            });
         }
         let mut rows = vec![];
+        let mut skipped = 0;
         for item in fs::read_dir(dir).map_err(err)? {
+            if cancelled() {
+                return Err("Поиск отменён".into());
+            }
             let item = item.map_err(err)?;
             let source = item.path();
             if source.extension().is_none_or(|s| s != "json") {
                 continue;
             }
             let Ok(r) = self.record(&source) else {
+                skipped += 1;
                 continue;
+            };
+            let modified = match item.metadata().and_then(|m| m.modified()) {
+                Ok(time) => time,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(err(e)),
             };
             rows.push(Deleted {
                 path: r.path,
                 rev: r.rev,
-                modified: item.metadata().map_err(err)?.modified().map_err(err)?,
+                modified,
                 source,
             });
         }
-        rows.sort_by_key(|r| std::cmp::Reverse(r.modified));
-        Ok(rows)
+        if cancelled() {
+            return Err("Поиск отменён".into());
+        }
+        rows.sort_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.source.cmp(&b.source))
+        });
+        Ok(RecoveryListing {
+            entries: rows,
+            skipped,
+        })
     }
     pub fn trash(&mut self, path: &str, rev: &str) -> Result<()> {
         let lock = NoteLock::acquire(&self.checked(path)?)?;
@@ -129,7 +158,19 @@ impl Vault {
         }
         Ok(())
     }
+    pub(super) fn deleted_bytes(&self, item: &Deleted) -> Result<String> {
+        let r = self.record(&item.source)?;
+        if item.rev != r.rev || item.path != r.path {
+            return Err("Запись изменилась".into());
+        }
+        Ok(r.raw)
+    }
     pub fn undelete(&mut self, item: &Deleted) -> Result<String> {
+        let bin = self.bin()?;
+        if item.source.parent() != Some(&bin) {
+            return Err("Недоступная запись корзины".into());
+        }
+        let _guard = Self::writer(&bin)?;
         let r = self.record(&item.source)?;
         if item.rev != r.rev || item.path != r.path {
             return Err("Запись изменилась".into());
@@ -139,10 +180,34 @@ impl Vault {
             self.free_copy(&r.path, &r.raw)?
         } else {
             self.create(&r.path, &r.raw)?;
-            r.path
+            r.path.clone()
         };
-        if fs::read(self.checked(&name)?).map_err(err)? == r.raw.as_bytes() {
-            let _ = fs::remove_file(&item.source);
+        let restored = self.checked(&name)?;
+        if self.changed(&name, &self.revision(&name, r.raw.as_bytes())) {
+            return Err(format!(
+                "Файл «{name}» изменился при восстановлении. Запись оставлена в корзине."
+            ));
+        }
+        // Never unlink the public record by its old name after publishing the
+        // note. The isolated file remains discoverable if cleanup is interrupted.
+        if self.deleted_bytes(item).is_ok_and(|raw| raw == r.raw)
+            && let Ok(tmp) = tempfile::Builder::new()
+                .prefix("restored-")
+                .suffix(".json")
+                .tempfile_in(&bin)
+            && let Ok((file, stage)) = tmp.keep()
+        {
+            drop(file);
+            if fs::rename(&item.source, &stage).is_ok() {
+                if self.record(&stage).is_ok_and(|moved| {
+                    moved.path == r.path && moved.rev == r.rev && moved.raw == r.raw
+                }) && fs::read(&restored).is_ok_and(|bytes| bytes == r.raw.as_bytes())
+                {
+                    let _ = fs::remove_file(stage);
+                }
+            } else {
+                let _ = fs::remove_file(stage);
+            }
         }
         Ok(name)
     }

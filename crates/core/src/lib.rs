@@ -3,6 +3,11 @@ mod note_lock;
 use note_lock::{Claims, NoteLock, take_claim};
 mod audio;
 pub mod comparison;
+mod media_tracks;
+pub mod proposal;
+pub use media_tracks::mixed_container;
+mod media_time;
+pub use media_time::MediaTime;
 mod playback;
 #[cfg(test)]
 mod profile_race;
@@ -13,7 +18,7 @@ pub mod bases;
 pub mod board;
 mod callouts;
 mod counts;
-pub use callouts::{Callout, callout_icon, wrap_callout};
+pub use callouts::{Callout, callout_icon, edit_callouts, wrap_callout};
 mod trash;
 pub use counts::Counts;
 pub use trash::Deleted;
@@ -23,7 +28,7 @@ mod pdf;
 mod pdf_outline;
 pub use pdf_outline::{PdfSection, pdf_outline};
 mod pdf_text;
-pub use pdf::PdfTarget;
+pub use pdf::{PdfAnnotation, PdfGeometry, PdfTarget};
 pub use pdf_text::{PdfHit, PdfSearch, PdfText, pdf_matches, pdf_text};
 mod paste_picture;
 mod pictures;
@@ -39,12 +44,26 @@ pub mod tags;
 mod templates;
 pub use layout::{
     BaseState, BlankWindow, BoardState, EmptySlots, FileView, GraphState, GroupGrid, Layout,
-    Layouts, OutlineFilter, OutlineState, PdfState, Placement, RightTab, Split, View, Visit,
+    Layouts, MainPanel, MainSearch, MediaWindowState, OutlineFilter, OutlineState, PdfState,
+    Placement, QuickTab, RightTab, Split, View, Visit, WindowBacklinks, WindowOutline, WindowPanel,
+    WindowSearch, WindowTags,
 };
-pub use templates::{Journal, check_insertion};
+pub use templates::{DateLocale, Journal, TemplateInsertion, check_insertion};
+mod defined_links;
 mod formatting;
+mod link_edit;
+mod web_links;
+pub use defined_links::{definition_use_count, reference_embeds};
+pub use link_edit::{LinkEdit, cursor_link, edit_link, web_destination};
+mod delimiters;
+pub use delimiters::{code_language, toggle_code_blocks, toggle_comments};
 mod lines;
+mod list_edit;
+pub use list_edit::{LineAction, ListKey, list_edit, reorder_lines};
+pub mod extensions;
+pub mod launch;
 pub mod pair;
+mod profile;
 pub mod publish;
 mod slash;
 mod slides;
@@ -64,7 +83,8 @@ pub use figures::{Figure, FigureKind, FigureSpan, figures};
 mod markdown_rows;
 mod table_edit;
 pub use table_edit::{
-    CellSelection, TableAction, copy_cells, edit_table, in_cell, replace_cells, selected_cells,
+    CellSelection, TableAction, copy_cells, edit_table, in_cell, paste_cell_text, replace_cells,
+    selected_cells,
 };
 mod preview;
 pub use markdown_rows::{
@@ -72,9 +92,11 @@ pub use markdown_rows::{
     table_spans,
 };
 mod reading;
+mod reading_layout;
 pub use preview::{Excerpt, PreviewTarget};
+pub use reading_layout::{ListMarker, ReadingLayout};
 mod footnotes;
-pub use footnotes::{Footnote, footnotes};
+pub use footnotes::{Footnote, footnotes, insert_footnote};
 mod link_format;
 pub mod mentions;
 mod recovery;
@@ -91,21 +113,28 @@ mod rename;
 pub use composer::{ComposeRequest, Composition, PlacementMode, Replacement};
 mod exclusions;
 mod index;
+mod tree_order;
+pub use tree_order::{TreeDates, TreeOrder};
 mod reader;
 mod search;
 pub use exclusions::Exclusions;
 pub use index::{QueryWatch, SearchIndex, SearchStats};
-pub use preferences::{Appearance, Workspace};
+pub use preferences::{Appearance, CanvasOptions, Workspace};
 pub use reader::VaultReader;
 pub use reading::{
-    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveLink, LiveNotes, LiveRow,
-    ReadingBuffers, ReadingLine, ReadingPage, ReadingSources, Task,
+    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveLink, LiveNotes, LiveRow, MediaEmbed,
+    ReadingBuffers, ReadingLine, ReadingOrigin, ReadingPage, ReadingSeed, ReadingSources, Task,
+    visit_tasks,
 };
-pub use recovery::{Draft, HistoryQuery, Snapshot, SnapshotPreview};
+pub use recovery::{
+    Draft, HistoryQuery, RecoveryCatalog, RecoveryListing, RecoveryPreview, RecoveryVersion,
+    Snapshot, SnapshotPreview,
+};
 pub use references::{Backlink, Heading, Outgoing, fragment_row, link_label, outgoing, outline};
 pub use rename::{LinkPolicy, RenamePlan, relocated};
 pub use search::{
-    CanvasMatch, Hit as SearchHit, Results, SearchOrder, SearchPreferences, SearchRequest,
+    CanvasMatch, Group as SearchGroup, Hit as SearchHit, NoteQuery, Results, SearchOrder,
+    SearchPosition, SearchPreferences, SearchRequest,
 };
 use serde::Serialize;
 use std::{
@@ -243,17 +272,28 @@ impl Vault {
     }
 
     // A delayed editor command must not apply to a different file with identical bytes.
-    fn revision(&self, path: &str, bytes: &[u8]) -> String {
+    fn revision_hasher(&self, path: &str) -> blake3::Hasher {
         let mut h = blake3::Hasher::new();
         h.update(self.root.as_os_str().as_encoded_bytes());
         h.update(&[0]);
         h.update(path.as_bytes());
         h.update(&[0]);
-        h.update(bytes);
-        h.finalize().to_hex().to_string()
+        h
+    }
+
+    fn revision(&self, path: &str, bytes: &[u8]) -> String {
+        self.revision_hasher(path)
+            .update(bytes)
+            .finalize()
+            .to_hex()
+            .to_string()
     }
 
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_interruptible(root, || Ok(()))
+    }
+    fn open_interruptible(root: &Path, check: impl Fn() -> Result<()>) -> Result<Self> {
+        check()?;
         let root = root.canonicalize().map_err(err)?;
         if !root.is_dir()
             || root
@@ -271,6 +311,7 @@ impl Vault {
             e.depth() == 0
                 || (!e.file_name().to_string_lossy().starts_with('.') && !e.path_is_symlink())
         }) {
+            check()?;
             let e = entry.map_err(err)?;
             if e.depth() > 0
                 && e.file_type().is_dir()
@@ -394,7 +435,7 @@ impl Vault {
         let Some(first) = self.resolve(from, link) else {
             return vec![];
         };
-        let raw = link.split(['|', '#']).next().unwrap_or_default();
+        let raw = crate::references::path_part(link);
         let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
         if raw.is_empty() || decoded.contains('/') || raw.contains('/') {
             return vec![first];
@@ -413,7 +454,7 @@ impl Vault {
         if link.starts_with('#') && self.paths.contains(from) {
             return Some(from.into());
         }
-        let target = link.split(['|', '#']).next()?;
+        let target = crate::references::path_part(link);
         if target.is_empty() {
             return None;
         }
@@ -470,6 +511,17 @@ impl Vault {
             .into_iter()
             .map(|g| g.path)
             .collect()
+    }
+    /// Decode exactly the bytes whose revision was compared, including BOM
+    /// and line endings. A metadata match alone never certifies a clean note.
+    pub fn read_if_changed(&self, path: &str, rev: &str) -> Result<Option<Note>> {
+        let bytes = fs::read(self.checked(path)?).map_err(err)?;
+        let current = self.revision(path, &bytes);
+        if current == rev {
+            return Ok(None);
+        }
+        let raw = std::str::from_utf8(&bytes).map_err(err)?;
+        Self::decode_note(path, raw, current).map(Some)
     }
     pub fn changed(&self, path: &str, rev: &str) -> bool {
         self.checked(path)
@@ -539,11 +591,7 @@ impl Vault {
         if self.root.as_os_str().is_empty() && section != "appearance" {
             return Err("Нет хранилища".into());
         }
-        let home = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("HOME"))
-            .ok_or("Нет папки истории")?;
-        let history = PathBuf::from(home)
-            .join("CheKakObs")
+        let history = profile::root()?
             .join(section)
             .join(hash(key.to_string_lossy().as_bytes()));
         // Compare existing canonical paths even before creating the first snapshot.
@@ -557,7 +605,11 @@ impl Vault {
             return Err("История внутри хранилища".into());
         }
         // Keep Windows' extended-length prefix for atomic moves of long draft names.
-        Ok(canonical.join(history.strip_prefix(ancestor).map_err(err)?))
+        let resolved = canonical.join(history.strip_prefix(ancestor).map_err(err)?);
+        if resolved != history {
+            return Err("Папка профиля перенаправлена".into());
+        }
+        Ok(resolved)
     }
     fn writer(history: &Path) -> Result<fs::File> {
         fs::create_dir_all(history).map_err(|e| storage_error(HISTORY, e))?;
@@ -701,6 +753,10 @@ impl Vault {
             let snapshot = copy.path().with_extension(extension);
             copy.persist_noclobber(snapshot)
                 .map_err(|e| storage_error(HISTORY, e.error))?;
+            if !structured {
+                // A missing search hint must never prevent an otherwise safe save.
+                let _ = self.index_history_path(path);
+            }
         }
         let changed = if structured {
             resolve()? != p || read()? != old
@@ -747,6 +803,9 @@ pub fn record(app: &str, samples: &[u128]) {
 }
 
 impl Vault {
+    pub fn same_root(&self, other: &Self) -> bool {
+        self.root == other.root
+    }
     pub fn name(&self) -> Option<String> {
         self.root
             .file_name()
@@ -787,8 +846,20 @@ impl Vault {
         q: &str,
         offset: usize,
         limit: usize,
+        kinds: (bool, bool),
+        excluded: &Exclusions,
+        cancelled: impl Fn() -> bool,
+    ) -> Vec<String> {
+        self.quick_except(q, offset, limit, kinds, excluded, None, cancelled)
+    }
+    pub fn quick_except(
+        &self,
+        q: &str,
+        offset: usize,
+        limit: usize,
         (boards, bases): (bool, bool),
         excluded: &Exclusions,
+        omit: Option<&str>,
         cancelled: impl Fn() -> bool,
     ) -> Vec<String> {
         let needle = q.trim().to_lowercase();
@@ -806,7 +877,7 @@ impl Vault {
                     .iter()
                     .any(|a| a.to_lowercase().contains(&needle))
         });
-        let items = names.chain(aliases);
+        let items = names.chain(aliases).filter(|p| Some(p.as_str()) != omit);
         if excluded.is_empty() {
             return items.skip(offset).take(limit).cloned().collect();
         }

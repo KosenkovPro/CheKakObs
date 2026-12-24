@@ -100,12 +100,22 @@ impl Choice {
         {
             return Err("Файл изменился · обновите подсказки".into());
         }
+        let mut rendered = self.render(v, &source.path, format)?;
+        if rendered.contains('|') && draft.contains('|') {
+            let rows = markdown_rows(draft);
+            if let Some(row) = rows.iter().find(|r| r.source.contains(&q.range.start)) {
+                if !row.contains_span(&q.range) {
+                    return Err("Ссылка должна находиться в одной ячейке".into());
+                }
+                rendered = table_edit::escape_pipes(&rendered);
+            }
+        }
         block_links::Edit::prepare(
             v,
             source,
             draft,
             q.range.clone(),
-            self.render(v, &source.path, format)?,
+            rendered,
             &self.path,
             self.anchor.as_ref(),
         )
@@ -113,10 +123,22 @@ impl Choice {
 
     pub fn render(&self, v: &Vault, from: &str, format: LinkFormat) -> Result<String> {
         let caption = self.link.split_once('|').map(|(_, s)| s);
-        v.new_link(
+        let Some(fragment) = &self.fragment else {
+            return v.new_link(from, &self.path, "", caption, format);
+        };
+        // Completion stores a wiki address. Decode each segment once so the
+        // Markdown label is readable and the destination retains its boundaries.
+        let parts = fragment
+            .split('#')
+            .map(|part| percent_encoding::percent_decode_str(part).decode_utf8())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| "Некорректный адрес раздела")?;
+        let encoded = link_format::encode_trail(parts.iter().map(|s| s.as_ref()), format.markdown);
+        v.link_with_fragment(
             from,
             &self.path,
-            self.fragment.as_deref().unwrap_or(""),
+            &parts.join("#"),
+            &encoded,
             caption,
             format,
         )
@@ -140,9 +162,7 @@ impl Choice {
                     if !a.matches(draft) {
                         return false;
                     }
-                } else if self.fragment.is_some()
-                    && fragment_row(draft, &self.link.replace('%', "%25")).is_none()
-                {
+                } else if self.fragment.is_some() && fragment_row(draft, &self.link).is_none() {
                     return false;
                 }
             } else if self
@@ -166,14 +186,8 @@ fn safe(s: &str) -> bool {
     !s.is_empty() && !s.contains(['#', '|', '[', ']', '\n', '\r', ':']) && !s.contains("%%")
 }
 fn aliases(text: &str) -> Vec<String> {
-    if !text.starts_with("---\n") {
-        return vec![];
-    }
-    properties::fields(text)
-        .unwrap_or_default()
+    properties::aliases(text)
         .into_iter()
-        .filter(|f| matches!(f.key.as_str(), "aliases" | "alias"))
-        .flat_map(|f| f.values.into_iter().map(|v| v.text.trim().to_owned()))
         .filter(|s| safe(s) && s.len() <= 1024)
         .take(100)
         .collect()
@@ -218,22 +232,36 @@ fn address(v: &Vault, from: &str, path: &str, duplicate: bool) -> String {
 fn fragments(text: &str, blocks: bool, needle: &str) -> Vec<(String, String)> {
     let mut list = Vec::new();
     if blocks {
-        let visible = references::mask_code(properties::body(text));
-        let mut last = "";
-        for line in visible.lines() {
-            let line = line.trim();
-            if let Some(id) = references::block_id(line) {
-                let label = if line == id {
-                    format!("{} {id}", last.chars().take(110).collect::<String>())
-                } else {
-                    line.chars().take(160).collect()
-                };
-                if id.to_lowercase().contains(needle) || label.to_lowercase().contains(needle) {
-                    list.push((format!("#{id}"), label))
+        let targets = references::block_targets(text, None);
+        if targets.is_empty() {
+            return list;
+        }
+        let (projected, _) = crate::delimiters::project(text);
+        let visible = references::mask_code(&projected);
+        let lines: Vec<_> = visible.lines().collect();
+        for target in targets {
+            let id = target.id;
+            let mut label = String::new();
+            for line in &lines[target.rows.clone()] {
+                let content = line.trim().strip_suffix(id).unwrap_or(line).trim();
+                if content.is_empty() {
+                    continue;
+                }
+                if !label.is_empty() {
+                    label.push(' ');
+                }
+                label.extend(content.chars().take(140));
+                if label.len() >= 140 {
+                    break;
                 }
             }
-            if !line.is_empty() {
-                last = line
+            let mut label: String = label.chars().take(140).collect();
+            if !label.is_empty() {
+                label.push(' ');
+            }
+            label.push_str(id);
+            if label.to_lowercase().contains(needle) {
+                list.push((format!("#{id}"), label));
             }
         }
     } else {
@@ -247,21 +275,42 @@ fn fragments(text: &str, blocks: bool, needle: &str) -> Vec<(String, String)> {
             ancestors.truncate(h.depth);
             ancestors.push(h.title.as_str());
             let full = ancestors.join("#");
-            if !safe(&h.title) || !full.to_lowercase().contains(needle) {
-                continue;
-            }
-            let title = if counts[&h.title.to_lowercase()] > 1 || needle.contains('#') {
-                full
-            } else {
-                h.title.clone()
-            };
-            let fragment = format!("#{title}");
-            if title.contains('#')
-                && fragment_row(text, &fragment.replace('%', "%25")) != Some(h.row as u32)
+            if !full.to_lowercase().contains(needle)
+                && !link_format::encode_trail(ancestors.iter().copied(), false)
+                    .to_lowercase()
+                    .contains(needle)
             {
                 continue;
             }
-            list.push((fragment, format!("{} {}", "#".repeat(h.level), h.title)))
+            let qualified = counts[&h.title.to_lowercase()] > 1 || needle.contains('#');
+            let parts = if qualified {
+                &ancestors[..]
+            } else {
+                &ancestors[h.depth..]
+            };
+            if parts[0].starts_with('^')
+                || parts
+                    .iter()
+                    .any(|part| part.is_empty() || part.contains(['|', '[', ']', '\n', '\r']))
+            {
+                continue;
+            }
+            let address = link_format::encode_trail(parts.iter().copied(), false);
+            if qualified
+                && references::heading_range(&headings, &address)
+                    .is_none_or(|rows| rows.start != h.row)
+            {
+                continue;
+            }
+            let label = if qualified && parts.len() > 1 {
+                parts.join(" › ")
+            } else {
+                h.title.clone()
+            };
+            list.push((
+                format!("#{address}"),
+                format!("{} {label}", "#".repeat(h.level)),
+            ))
         }
     }
     list
@@ -396,17 +445,29 @@ impl Cache {
                         continue;
                     }
                     let Ok(file) = v.checked(path) else { continue };
-                    let Ok(bytes) = fs::read(file) else { continue };
-                    let Ok(text) = std::str::from_utf8(&bytes) else {
+                    let Ok(file) = fs::File::open(file) else {
                         continue;
                     };
-                    let text = text.trim_start_matches('\u{feff}');
-                    let names = if text.starts_with("---") {
-                        aliases(&text.replace("\r\n", "\n"))
-                    } else {
-                        vec![]
+                    let mut reader = std::io::BufReader::new(file);
+                    let Ok(header) = properties::alias_header(&mut reader) else {
+                        continue;
                     };
-                    let rev = (!names.is_empty()).then(|| v.revision(path, &bytes));
+                    let Ok(text) = std::str::from_utf8(&header) else {
+                        continue;
+                    };
+                    let names = aliases(text);
+                    // Preserve a whole-file revision for stale choice rejection.
+                    // Files without usable aliases require no further reads.
+                    let rev = if names.is_empty() {
+                        None
+                    } else {
+                        let mut hasher = v.revision_hasher(path);
+                        hasher.update(&header);
+                        if std::io::copy(&mut reader, &mut hasher).is_err() {
+                            continue;
+                        }
+                        Some(hasher.finalize().to_hex().to_string())
+                    };
                     add_alias(&names, rev.as_ref());
                     if let Some(stamp) = stamp
                         && (state.items.len() < 200000 || state.items.contains_key(path))

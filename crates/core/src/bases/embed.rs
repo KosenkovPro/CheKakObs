@@ -9,7 +9,7 @@ pub enum Embed {
 }
 impl Embed {
     pub(crate) fn file(from: &str, link: &str) -> Option<Self> {
-        let name = link.split(['|', '#']).next()?.trim();
+        let name = crate::references::path_part(link).trim();
         if name.contains("://")
             || !percent_encoding::percent_decode_str(name)
                 .decode_utf8()
@@ -128,17 +128,31 @@ impl LiveBase {
     }
 }
 
-/// Only collapse complete standalone constructs. Keep partial fences editable.
+pub struct LiveQuery {
+    pub first: usize,
+    pub last: usize,
+    pub header: std::ops::Range<usize>,
+    pub range: std::ops::Range<usize>,
+    pub code: crate::CodeHeader,
+}
+
 pub fn live_bases(text: &str) -> Vec<LiveBase> {
-    if !text.contains("base") && !text.contains('!') {
-        return Vec::new();
+    live_blocks(text).0
+}
+
+/// Parse both projected block kinds in one pass. An incomplete fence always
+/// remains editable, even when the Markdown parser closes it at EOF.
+pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
+    if !text.contains("base") && !text.contains('!') && !text.contains("query") {
+        return Default::default();
     }
+    let mut queries = vec![];
     let body = text.len() - crate::properties::body(text).len();
     let mut blocks = vec![];
     let mask = crate::references::scan_code(text, Some(&mut blocks));
     let mut blocks = blocks
         .into_iter()
-        .filter(|b| b.language == "base")
+        .filter(|b| matches!(b.language.as_str(), "base" | "query"))
         .peekable();
     let mut result = vec![];
     let mut offset = 0;
@@ -175,6 +189,26 @@ pub fn live_bases(text: &str) -> Vec<LiveBase> {
                 + text[start..start + len]
                     .trim_end_matches(['\r', '\n'])
                     .len();
+            if b.language == "query" {
+                if queries.len() < 16 {
+                    queries.push(LiveQuery {
+                        first,
+                        last: b.end - 1,
+                        header,
+                        range: start..end,
+                        code: crate::CodeHeader {
+                            diagram: None,
+                            source_row: first as u32,
+                            language: b.language,
+                            contents: b.text.into(),
+                        },
+                    });
+                }
+                continue;
+            }
+            if result.len() >= 8 {
+                continue;
+            }
             result.push(LiveBase {
                 first,
                 last: b.end - 1,
@@ -185,7 +219,8 @@ pub fn live_bases(text: &str) -> Vec<LiveBase> {
                     source: b.text.into(),
                 },
             });
-        } else if let Some(raw) = line.trim().strip_prefix('!')
+        } else if result.len() < 8
+            && let Some(raw) = line.trim().strip_prefix('!')
             && &mask[header.clone()] == line
             && let Some((span, _, target)) = crate::graph::visible_links(raw, raw).next()
             && span == (0..raw.len())
@@ -199,9 +234,9 @@ pub fn live_bases(text: &str) -> Vec<LiveBase> {
                 definition,
             });
         }
-        if result.len() == 8 {
+        if result.len() == 8 && queries.len() == 16 {
             break;
         }
     }
-    result
+    (result, queries)
 }

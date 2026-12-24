@@ -361,9 +361,10 @@ impl DisplayMap {
     pub(crate) fn set_folded_lines(&mut self, start_lines: impl IntoIterator<Item = usize>) {
         self.pending_initial_folds.clear();
         self.fold_map.clear_folds();
-        for line in start_lines {
-            self.fold_map.set_folded(line, true);
-        }
+        // Resolve candidates in a batch instead of scanning and sorting per line.
+        // Discard unmatched entries here: only initial folds may remain pending.
+        let mut lines: Vec<_> = start_lines.into_iter().collect();
+        self.fold_map.apply_initial_folds(&mut lines);
         self.rebuild_fold_projection();
     }
 

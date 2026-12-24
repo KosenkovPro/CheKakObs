@@ -158,7 +158,7 @@ impl Check {
                     Publish,
                     Pair,
                 ] {
-                    s.change_setting(setting, w, cx).unwrap();
+                    s.change_setting(setting.clone(), w, cx).unwrap();
                     assert_ne!(s.workspace, before);
                     assert_eq!(s.v.workspace().unwrap(), s.workspace);
                     s.change_setting(setting, w, cx).unwrap();

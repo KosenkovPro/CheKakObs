@@ -81,6 +81,11 @@ impl Probe {
                 );
             }
             if n == ids.len() {
+                if s.review.is_some() {
+                    assert!(self.wait < 300, "Restore did not finish: {}", s.status);
+                    self.wait += 1;
+                    return self.step(w);
+                }
                 assert!(s.review.is_none());
                 assert_eq!(s.tabs[s.active].n.text, old());
                 assert_eq!(s.v.read("A.md").unwrap().text, BASE);
@@ -91,6 +96,7 @@ impl Probe {
             // Do not reuse hitboxes from the list before an async reload.
             // Arm the click only after the new model has had a full paint.
             let loaded = s.sidebar.history_request.is_none()
+                && (n != 5 || !s.review.as_ref().unwrap().notice.is_empty())
                 && (n != 6 || s.review.as_ref().unwrap().history_text().is_some());
             if !self.ready || !loaded || MERGE_POINT.with(|p| p.get().1.is_none()) {
                 self.ready = loaded;

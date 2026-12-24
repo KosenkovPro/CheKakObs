@@ -1,5 +1,9 @@
 //! Plan all byte changes before writing. Destination first, source last.
 use super::*;
+mod blocks;
+mod canvas;
+mod frontmatter;
+mod routes;
 use serde::Deserialize;
 use std::ops::Range;
 
@@ -41,16 +45,29 @@ pub struct Composition {
     stamp: String,
     changes: Vec<Delta>,
     details: Vec<String>,
+    #[serde(default)]
+    warnings: Vec<String>,
 }
 impl Composition {
     pub fn request(&self) -> &ComposeRequest {
         &self.request
     }
-    pub fn files(&self) -> impl Iterator<Item = &str> {
+    pub fn files(&self) -> impl ExactSizeIterator<Item = &str> {
         self.changes.iter().map(|d| d.path.as_str())
+    }
+    pub fn link_format(&self) -> LinkFormat {
+        self.format
+    }
+    /// Exact planned revisions, including the original BOM and line endings.
+    pub fn change(&self, index: usize) -> Option<(&str, Option<&str>, Option<&str>)> {
+        let d = self.changes.get(index)?;
+        Some((&d.path, d.before.as_deref(), d.after.as_deref()))
     }
     pub fn details(&self) -> &[String] {
         &self.details
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
     pub fn preview(&self) -> &str {
         self.changes[0].after.as_deref().unwrap_or_default()
@@ -83,7 +100,7 @@ fn render_template(
     template: &str,
     content: &str,
     stamp: &str,
-) -> Result<String> {
+) -> Result<(String, usize)> {
     static VARIABLES: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"\{\{(fromTitle|newTitle|content|date:([^{}\r\n]+))\}\}").unwrap()
     });
@@ -106,16 +123,16 @@ fn render_template(
         result.push('\n')
     }
     let mut offset = 0;
-    let mut inserted = false;
+    let mut inserted = None;
     for cap in VARIABLES.captures_iter(template) {
         let m = cap.get(0).unwrap();
         result.push_str(&template[offset..m.start()]);
         match &cap[1] {
             "content" => {
-                if inserted {
+                if inserted.is_some() {
                     return Err("Используйте {{content}} один раз".into());
                 }
-                inserted = true;
+                inserted = Some(result.len());
                 result.push_str(body)
             }
             "fromTitle" => result.push_str(templates::title(&req.from)),
@@ -125,11 +142,11 @@ fn render_template(
         offset = m.end();
     }
     result.push_str(&template[offset..]);
-    Ok(if inserted {
-        result
-    } else {
-        join(&result, body)
-    })
+    let start = inserted.unwrap_or_else(|| {
+        result = join(&result, body);
+        result.len() - body.len()
+    });
+    Ok((result, start))
 }
 fn destination_text(
     target: &str,
@@ -190,76 +207,134 @@ struct Rewriter<'a> {
     old: &'a Vault,
     next: &'a Vault,
     req: &'a ComposeRequest,
-    source: &'a Note,
+    routes: routes::Routes,
     details: Vec<String>,
 }
 impl Rewriter<'_> {
-    fn redirect(&self, link: &str) -> bool {
-        let Some(selection) = &self.req.selection else {
-            return true;
-        };
-        if !link.split('|').next().is_some_and(|s| s.contains('#')) {
-            return false;
+    fn redirect_address(
+        &mut self,
+        origin: &str,
+        parent: &str,
+        raw: &str,
+        wiki: bool,
+    ) -> Result<Option<(usize, String)>> {
+        let path = references::path_part(raw);
+        if path.contains(':') || path.starts_with("//") {
+            return Ok(None);
         }
-        let Some(row) = fragment_row(&self.source.text, link) else {
-            return false;
+        let original = self.old.resolve(origin, raw);
+        let attachment = self.old.attachment_target(origin, path);
+        let moving = parent != origin;
+        let mut replace_len = path.len();
+        let mut suffix = String::new();
+        let (target, asset) = match (original, attachment) {
+            (Some(t), None) => {
+                let route = if t == self.req.from || t == self.req.to {
+                    self.routes.route(t == self.req.from, raw, wiki)?
+                } else {
+                    None
+                };
+                let change = if let Some((dest, fragment)) = route {
+                    let addr = references::address(raw);
+                    if addr[path.len() + 1..] != fragment {
+                        replace_len = addr.len();
+                        suffix = format!("#{fragment}");
+                    }
+                    t == self.req.from && dest
+                } else {
+                    t == self.req.from && self.req.selection.is_none()
+                };
+                if !moving
+                    && !change
+                    && suffix.is_empty()
+                    && self.next.resolve(parent, raw) == Some(t.clone())
+                {
+                    return Ok(None);
+                }
+                if self.old.link_targets(origin, raw).len() > 1 {
+                    return Err(format!("Уточните путь · {} · {raw}", origin));
+                }
+                (if change { self.req.to.clone() } else { t }, false)
+            }
+            (None, Some(Ok(t))) if moving => (t, true),
+            (_, Some(_)) if moving => return Err(format!("Уточните путь к вложению · {raw}")),
+            _ => return Ok(None),
         };
-        let Some(s) = self.source.text.lines().nth(row as usize) else {
-            return false;
+        let mut replacement = if path.is_empty() && target == parent
+            || !moving && self.next.resolve(parent, raw).as_ref() == Some(&target)
+        {
+            path.to_owned()
+        } else {
+            address_for(self.next, parent, &target, path, wiki, asset)?
         };
-        let pos = s.as_ptr() as usize - self.source.text.as_ptr() as usize;
-        selection.start <= pos && pos + s.len() <= selection.end
+        replacement.push_str(&suffix);
+        let before = &raw[..replace_len];
+        if replacement == before {
+            return Ok(None);
+        }
+        Ok(Some((replace_len, replacement)))
     }
+
     fn rewrite(&mut self, n: &Note, span: Range<usize>, parent: &str) -> Result<String> {
         let mut out = String::new();
         let mut cursor = span.start;
         let yaml = n.text.len() - properties::body(&n.text).len();
-        for (range, pos, raw) in graph::inline_links(&n.text) {
+        if yaml > 0
+            && span.start == 0
+            && span.end >= yaml
+            && let Ok(fields) = properties::fields(&n.text)
+        {
+            out = self.rewrite_fields(&n.path, parent, &n.text[..yaml], fields)?;
+            cursor = yaml;
+        }
+        let defined = crate::defined_links::Defined::parse(&n.text);
+        if parent != n.path {
+            if defined.addresses.len() != defined.definitions.len() {
+                return Err(format!("Проверьте сложные определения ссылок · {}", n.path));
+            }
+            let included = |r: &Range<usize>| -> Result<bool> {
+                if span.start <= r.start && r.end <= span.end {
+                    return Ok(true);
+                }
+                if span.start < r.end && r.start < span.end {
+                    return Err("Выделите ссылку или определение целиком".into());
+                }
+                Ok(false)
+            };
+            for def in &defined.definitions {
+                included(def)?;
+            }
+            for (r, pos, _) in &defined.uses {
+                let start = r.start - usize::from(n.text[..r.start].ends_with('!'));
+                if included(&(start..r.end))? != span.contains(pos) {
+                    return Err("Перенесите определение вместе со всеми ссылками на него".into());
+                }
+            }
+        }
+        let visible = references::mask_code(&n.text);
+        for (range, pos, raw) in defined.merge(&n.text, &visible, true) {
             let start = range.start - usize::from(n.text[..range.start].ends_with('!'));
-            if range.end <= span.start || start >= span.end {
+            if range.end <= cursor || start >= span.end {
                 continue;
             }
-            if start < span.start || range.end > span.end {
+            if start < cursor || range.end > span.end {
                 return Err("Выделите ссылку целиком".into());
             }
             let wiki = n.text[range].starts_with("[[");
-            let path = raw.split(['#', '|']).next().unwrap_or_default();
-            if path.contains(':') || path.starts_with("//") {
+            let Some((replace_len, replacement)) =
+                self.redirect_address(&n.path, parent, raw, wiki)?
+            else {
                 continue;
-            }
-            let original = self.old.resolve(&n.path, raw);
-            let attachment = self.old.attachment_target(&n.path, path);
-            let moving = parent != n.path;
-            let (target, asset) = match (original, attachment) {
-                (Some(t), None) => {
-                    let change = t == self.req.from && self.redirect(raw);
-                    if !moving && !change && self.next.resolve(parent, raw) == Some(t.clone()) {
-                        continue;
-                    }
-                    if self.old.link_targets(&n.path, raw).len() > 1 {
-                        return Err(format!("Уточните путь · {} · {raw}", n.path));
-                    }
-                    (if change { self.req.to.clone() } else { t }, false)
-                }
-                (None, Some(Ok(t))) if moving => (t, true),
-                (_, Some(_)) if moving => return Err(format!("Уточните путь к вложению · {raw}")),
-                _ => continue,
             };
-            if path.is_empty() && target == parent {
-                continue;
-            }
-            let replacement = address_for(self.next, parent, &target, path, wiki, asset)?;
-            if replacement == path {
-                continue;
-            }
+            let before = &raw[..replace_len];
             if pos < yaml {
                 return Err(format!("Ссылка в YAML требует проверки · {}", n.path));
             }
             self.details
-                .push(format!("{} · {path} → {replacement}", n.path));
+                .push(format!("{} · {before} → {replacement}", n.path));
             out.push_str(&n.text[cursor..pos]);
             out.push_str(&replacement);
-            cursor = pos + path.len();
+            cursor = pos + replace_len;
         }
         out.push_str(&n.text[cursor..span.end]);
         Ok(out)
@@ -280,19 +355,39 @@ impl Vault {
         req: ComposeRequest,
         format: LinkFormat,
     ) -> Result<Composition> {
+        self.plan_composition_until(req, format, || false)
+    }
+
+    /// The caller can abandon a read-only preview between files. Once the
+    /// user confirms, revalidation and the journaled write run to completion.
+    pub fn plan_composition_until(
+        &self,
+        req: ComposeRequest,
+        format: LinkFormat,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Composition> {
         let stamp = if req.mode == PlacementMode::New && !req.template.is_empty() {
             templates::now()?.to_string()
         } else {
             String::new()
         };
-        self.plan_at(req, stamp, format)
+        self.plan_at(req, stamp, format, &cancelled)
     }
     fn plan_at(
         &self,
         req: ComposeRequest,
         stamp: String,
         format: LinkFormat,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Composition> {
+        let check = || {
+            if cancelled() {
+                Err("Предпросмотр отменён".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         let source = self.read(&req.from)?;
         if source.rev != req.rev {
             return Err("Исходная заметка изменилась".into());
@@ -326,21 +421,61 @@ impl Vault {
             next.paths.remove(&req.from);
         }
         next.paths.insert(req.to.clone());
+        let template = if new && !req.template.is_empty() {
+            if req.template == req.from {
+                return Err("Выберите отдельный шаблон".into());
+            }
+            Some(self.read(&req.template)?)
+        } else {
+            None
+        };
+        let mut replacement = String::new();
+        if !merge && req.replacement != Replacement::Empty {
+            let target = next.new_link(&req.from, &req.to, "", None, format)?;
+            if req.replacement == Replacement::Embed {
+                replacement.push('!')
+            }
+            replacement.push_str(&target);
+            if fragment.ends_with('\n') {
+                replacement.push('\n')
+            }
+        }
+        let original = dest.as_ref().map_or("", |n| n.text.as_str());
+        let skip = if merge { header(fragment)?.len() } else { 0 };
+        let (layout, moved_at, base_at) = if let Some(t) = &template {
+            let (text, at) = render_template(&req, &t.text, fragment, &stamp)?;
+            (text, at, 0)
+        } else {
+            let text = destination_text(original, fragment, req.mode, merge)?;
+            let front = header(&text)?.len();
+            let (at, base) = match req.mode {
+                PlacementMode::New => (skip, 0),
+                PlacementMode::Append => (text.len() - (fragment.len() - skip), front),
+                PlacementMode::Prepend => (front, text.len() - properties::body(original).len()),
+            };
+            (text, at, base)
+        };
+        let routes = routes::Routes::new(
+            &source.text,
+            original,
+            range.start + skip..range.end,
+            &layout,
+            moved_at,
+            base_at,
+            &replacement,
+            merge,
+        )?;
         let mut rw = Rewriter {
             old: self,
             next: &next,
             req: &req,
-            source: &source,
+            routes,
             details: vec![],
         };
         let moved = rw.rewrite(&source, range.clone(), &req.to)?;
-        let moved = if new && !req.template.is_empty() {
-            if req.template == req.from {
-                return Err("Выберите отдельный шаблон".into());
-            }
-            let template = self.read(&req.template)?;
-            let raw = rw.rewrite(&template, 0..template.text.len(), &req.to)?;
-            render_template(&req, &raw, &moved, &stamp)?
+        let moved = if let Some(template) = &template {
+            let raw = rw.rewrite(template, 0..template.text.len(), &req.to)?;
+            render_template(&req, &raw, &moved, &stamp)?.0
         } else {
             moved
         };
@@ -350,12 +485,24 @@ impl Vault {
             String::new()
         };
         let result = destination_text(&base, &moved, req.mode, merge)?;
+        if result.contains("]:") || moved.contains("]:") || base.contains("]:") {
+            let counts = |s: &str| {
+                let refs = crate::defined_links::Defined::parse(s);
+                (refs.definitions.len(), refs.uses.len())
+            };
+            let (a, b) = counts(&base);
+            let (c, d) = counts(&moved);
+            if counts(&result) != (a + c, b + d) {
+                return Err("После объединения изменятся определения или связи Markdown. Проверьте совпадающие имена ссылок".into());
+            }
+        }
         let mut changes = vec![Delta {
             path: req.to.clone(),
             before: dest.as_ref().map(|d| d.encoded(&d.text)).transpose()?,
             after: Some(dest.as_ref().unwrap_or(&source).encoded(&result)?),
         }];
         for p in &self.paths {
+            check()?;
             if p == &req.from || p == &req.to {
                 continue;
             }
@@ -369,29 +516,21 @@ impl Vault {
                 })
             }
         }
-        for p in &self.canvases {
-            let raw = fs::read_to_string(self.checked_entry(p)?).map_err(err)?;
-            if raw.contains(&req.from) {
-                rw.details
-                    .push(format!("{p} · ссылки Canvas останутся без изменений"))
-            }
-        }
+        let after = if merge {
+            rw.routes.verify(&result, "")?;
+            String::new()
+        } else {
+            let mut out = rw.rewrite(&source, 0..range.start, &req.from)?;
+            out.push_str(&replacement);
+            out.push_str(&rw.rewrite(&source, range.end..source.text.len(), &req.from)?);
+            rw.routes.verify(&result, &out)?;
+            out
+        };
+        let warnings = rw.reference_warnings(&result, &after, check)?;
         let after = if merge {
             None
         } else {
-            let mut out = rw.rewrite(&source, 0..range.start, &req.from)?;
-            if req.replacement != Replacement::Empty {
-                let target = next.new_link(&req.from, &req.to, "", None, format)?;
-                if req.replacement == Replacement::Embed {
-                    out.push('!')
-                }
-                out.push_str(&target);
-                if fragment.ends_with('\n') {
-                    out.push('\n')
-                }
-            }
-            out.push_str(&rw.rewrite(&source, range.end..source.text.len(), &req.from)?);
-            Some(source.encoded(&out)?)
+            Some(source.encoded(&after)?)
         };
         changes.push(Delta {
             path: req.from.clone(),
@@ -404,6 +543,7 @@ impl Vault {
             request: req,
             stamp,
             changes,
+            warnings,
             details,
         })
     }
@@ -478,7 +618,12 @@ impl Vault {
             return Err("Сначала отмените незавершённую операцию".into());
         }
         if self.rescan(&[])?.is_some_and(|v| !self.same_files(&v))
-            || self.plan_at(plan.request.clone(), plan.stamp.clone(), plan.format)? != plan
+            || self.plan_at(
+                plan.request.clone(),
+                plan.stamp.clone(),
+                plan.format,
+                &|| false,
+            )? != plan
         {
             return Err("План компоновки устарел".into());
         }

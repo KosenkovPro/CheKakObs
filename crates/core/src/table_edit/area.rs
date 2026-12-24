@@ -128,7 +128,11 @@ fn field(text: &str) -> Result<String> {
     } else {
         text
     };
-    let mut out = String::from(" ");
+    Ok(format!(" {} ", escape_pipes(text)))
+}
+
+pub(crate) fn escape_pipes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
     let mut escaped = false;
     for c in text.chars() {
         if c == '|' && !escaped {
@@ -137,8 +141,7 @@ fn field(text: &str) -> Result<String> {
         escaped = c == '\\' && !escaped;
         out.push(c);
     }
-    out.push(' ');
-    Ok(out)
+    out
 }
 
 fn parse(text: &str) -> Result<Vec<Vec<String>>> {

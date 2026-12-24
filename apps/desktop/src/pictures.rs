@@ -35,6 +35,8 @@ type Entries = BTreeMap<String, (Stamp, vault::Result<Decoded>)>;
 #[derive(Default)]
 pub(super) struct Cache {
     zoom: Option<String>,
+    pub(super) window_zoom: std::collections::HashMap<WindowId, String>,
+    enlarged: BTreeSet<String>,
     request: u64,
     next_check: usize,
     board: Weak<Vec<String>>,
@@ -46,6 +48,7 @@ pub(super) struct Cache {
     entries: Entries,
     checking: bool,
     paths: Vec<String>,
+    pub(super) window_paths: std::collections::HashMap<WindowId, Vec<String>>,
     live_paths: Vec<Vec<String>>,
     preview: bool,
 }
@@ -75,7 +78,7 @@ fn image_queue<'a>(groups: impl IntoIterator<Item = &'a [String]>) -> Vec<String
     }
 }
 
-fn reading_images(rows: &[vault::ReadingLine]) -> Vec<String> {
+pub(super) fn reading_images(rows: &[vault::ReadingLine]) -> Vec<String> {
     let mut seen = BTreeSet::new();
     rows.iter()
         .flat_map(|line| {
@@ -298,6 +301,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(file) = path.as_deref() {
+            self.visit_document(file);
+        }
         self.zoom = path;
         if self.zoom.is_some() {
             self.view_focus.focus(w, cx)
@@ -308,6 +314,11 @@ impl Desk {
     }
 
     pub(super) fn picture_overlay(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
+        self.picture_layer(path)
+            .on_click(cx.listener(|s, _, w, cx| s.show_picture(None, w, cx)))
+    }
+
+    pub(super) fn picture_layer(&self, path: &str) -> Stateful<Div> {
         let mut label = path.to_owned();
         let content = match self.pictures.entries.get(path) {
             Some((_, Ok(data))) => {
@@ -318,6 +329,13 @@ impl Desk {
                     .into_any_element()
             }
             Some((_, Err(e))) => div().child(e.clone()).into_any_element(),
+            None if self.pictures.enlarged.contains(path)
+                && !self.pictures.paths.iter().any(|p| p == path) =>
+            {
+                div()
+                    .child("Достигнут лимит изображений. Закройте другой просмотр")
+                    .into_any_element()
+            }
             None => div().child("Загрузка…").into_any_element(),
         };
         div()
@@ -331,7 +349,6 @@ impl Desk {
             .gap_3()
             .bg(rgba(0x101018f5))
             .text_color(rgb(0xf5f2ff))
-            .on_click(cx.listener(|s, _, w, cx| s.show_picture(None, w, cx)))
             .child(
                 div()
                     .flex()
@@ -369,23 +386,38 @@ impl Desk {
             .map(|p| Arc::downgrade(&p.embeds.sources))
             .unwrap_or_default();
         let preview = self.preview() && !self.special_view();
-        let live_paths = if self.workspace.live && self.zoom.is_none() && self.slides.is_none() {
-            self.live_views()
-                .filter(|view| !view.reading)
-                .map(|view| view.live_paths(&self.v))
+        let mut live_paths = if self.workspace.live {
+            self.media_views()
+                .filter(|(h, view)| {
+                    !view.reading && (h.is_some() || (self.zoom.is_none() && self.slides.is_none()))
+                })
+                .map(|(_, view)| view.live_paths(&self.v))
                 .collect()
         } else {
             vec![]
         };
+        live_paths.extend(self.pictures.window_paths.values().cloned());
         let images = self
             .other_file_path()
             .and_then(|_| self.split.as_ref()?.file.as_ref()?.images());
         let other_images = images.map(Arc::downgrade).unwrap_or_default();
+        let shows = self
+            .window_slides
+            .values()
+            .map(|show| &show.images)
+            .collect::<Vec<_>>();
         let nested = self
             .grid
             .branches
             .iter()
             .filter_map(|(_, p)| p.file.as_ref()?.images())
+            .chain(shows.iter().copied())
+            .chain(
+                self.window_blocks
+                    .values()
+                    .filter(|v| v.active)
+                    .flat_map(|v| v.blocks.images()),
+            )
             .chain(
                 std::iter::once(&self.embeds)
                     .chain(self.split.iter().map(|p| &p.embeds))
@@ -401,7 +433,9 @@ impl Desk {
             .or_else(|| self.board.as_ref().map(|b| Arc::downgrade(&b.images)))
             .or_else(|| self.base.as_ref().map(|v| Arc::downgrade(&v.images)))
             .unwrap_or_default();
-        let new = preview != cache.preview
+        let enlarged: BTreeSet<_> = cache.window_zoom.values().cloned().collect();
+        let new = enlarged != cache.enlarged
+            || preview != cache.preview
             || live_paths != cache.live_paths
             || !board.ptr_eq(&cache.board)
             || !other_images.ptr_eq(&cache.other_images)
@@ -421,6 +455,7 @@ impl Desk {
         if new {
             cache.request = cache.request.wrapping_add(1);
             cache.zoom = self.zoom.clone();
+            cache.enlarged = enlarged;
             cache.clear(cx);
             cache.board = board;
             cache.other_images = other_images;
@@ -433,9 +468,17 @@ impl Desk {
             cache.live_paths = live_paths;
             cache.preview = preview;
             if let Some(path) = &self.zoom {
-                cache.paths.push(path.clone());
+                cache.paths = image_queue(
+                    std::iter::once(std::slice::from_ref(path))
+                        .chain(shows.iter().map(|v| v.as_slice()))
+                        .chain(cache.live_paths.iter().map(Vec::as_slice)),
+                );
             } else if let Some(show) = &self.slides {
-                cache.paths.clone_from(&show.images);
+                cache.paths = image_queue(
+                    std::iter::once(show.images.as_slice())
+                        .chain(shows.iter().map(|v| v.as_slice()))
+                        .chain(cache.live_paths.iter().map(Vec::as_slice)),
+                );
             } else {
                 let active = self
                     .board
@@ -457,6 +500,25 @@ impl Desk {
                         .chain(cache.live_paths.iter().chain(&pages).map(Vec::as_slice)),
                 );
             }
+            if !cache.enlarged.is_empty() {
+                let mut priority = self.zoom.iter().cloned().collect::<Vec<_>>();
+                priority.extend(
+                    cache
+                        .enlarged
+                        .iter()
+                        .filter(|p| Some(*p) != self.zoom.as_ref())
+                        .cloned(),
+                );
+                priority.extend(
+                    cache
+                        .paths
+                        .iter()
+                        .filter(|p| !cache.enlarged.contains(*p) && Some(*p) != self.zoom.as_ref())
+                        .cloned(),
+                );
+                priority.truncate(32);
+                cache.paths = priority;
+            }
         }
         if (!new && !refresh) || cache.checking || cache.paths.is_empty() {
             return;
@@ -469,13 +531,14 @@ impl Desk {
             .map(|(p, (s, _))| (p.clone(), s.clone()))
             .collect::<BTreeMap<_, _>>();
         let vault = self.v.clone();
-        let zoom = cache.zoom.is_some();
+        let mut zoom = cache.enlarged.clone();
+        zoom.extend(cache.zoom.iter().cloned());
         let check = cache.next_check % paths.len();
         cache.next_check = if new { 0 } else { (check + 1) % paths.len() };
         let job = cx.background_executor().spawn(async move {
             // Check metadata for all files, and verify one file's contents
             // per refresh even when every timestamp and length is unchanged.
-            // For a zoomed image the active set has exactly one member.
+            // Only the zoomed path gets full resolution, even alongside slide shows.
             let stamps = paths
                 .into_iter()
                 .map(|p| {
@@ -504,7 +567,7 @@ impl Desk {
                 let (revision, bytes) = if i == check { verified.take() } else { None }
                     .unwrap_or_else(|| read_image(&vault, &p));
                 let stamp = Stamp { metadata, revision };
-                let value = bytes.and_then(|b| decode(&p, &b, remaining, zoom));
+                let value = bytes.and_then(|b| decode(&p, &b, remaining, zoom.contains(&p)));
                 if let Ok(d) = &value {
                     remaining -= u64::from(d.width) * u64::from(d.height)
                 }

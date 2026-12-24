@@ -5,18 +5,23 @@ use vault::Counts;
 
 pub(super) struct Counter {
     revision: String,
+    source: gpui_component::input::Rope,
     selection: Vec<Range<usize>>,
     pub(super) result: Option<Counts>,
     _job: Task<()>,
 }
 
 fn ranges(editor: &EditorState) -> Vec<Range<usize>> {
-    editor
+    let mut selected: Vec<_> = editor
         .selections()
         .into_iter()
         .map(|(r, _)| r)
         .filter(|r| !r.is_empty())
-        .collect()
+        .collect();
+    // The primary selection is first, even when it is last in the text.
+    // Switching the primary caret must not restart the background job.
+    selected.sort_unstable_by_key(|r| r.start);
+    selected
 }
 
 pub(super) fn observe(editor: &Entity<EditorState>, cx: &mut Context<Desk>) {
@@ -25,6 +30,11 @@ pub(super) fn observe(editor: &Entity<EditorState>, cx: &mut Context<Desk>) {
             && let Some(t) = s.tabs.iter_mut().find(|t| t.e == e)
         {
             t.counts = None;
+            t.window_selection = None;
+            if Arc::weak_count(&s.quick_alias_epoch) != 0 {
+                s.quick_alias_epoch = Arc::default();
+                cx.notify();
+            }
             s.autosave
                 .edited(e.read(cx).text().len(), std::time::Instant::now());
             s.wiki.dirty = Some(e.entity_id());
@@ -39,19 +49,36 @@ pub(super) fn observe(editor: &Entity<EditorState>, cx: &mut Context<Desk>) {
         }
     })
     .detach();
-    cx.observe(editor, |s, e, cx| {
+    let mut previous_cursor = editor.read(cx).cursor();
+    let mut previous_selection = None;
+    cx.observe(editor, move |s, e, cx| {
+        let cursor = e.read(cx).cursor();
+        if cursor != previous_cursor {
+            previous_cursor = cursor;
+            if s.appearance.status && !s.preview() && s.tabs.get(s.active).is_some_and(|t| t.e == e)
+            {
+                cx.notify();
+            }
+        }
         if s.wiki.popup.is_some() {
             cx.notify()
         }
-        if s.workspace.words
-            && !s.preview()
-            && s.graph.is_none()
-            && let Some(t) = s.tabs.get(s.active)
-            && t.e == e
-            && let Some(c) = &t.counts
-            && c.selection != ranges(e.read(cx))
-        {
-            cx.notify();
+        // A hidden editor can retain its selection in reading mode. Compare
+        // changes to the editor itself, not the whole-note counter in that view.
+        if !s.workspace.words || !s.appearance.status {
+            previous_selection = None;
+        } else {
+            let next = ranges(e.read(cx));
+            if previous_selection.as_ref() != Some(&next) {
+                previous_selection = Some(next);
+                if s.tabs.iter().any(|t| t.e == e && t.popout.is_some())
+                    || (!s.preview()
+                        && s.graph.is_none()
+                        && s.tabs.get(s.active).is_some_and(|t| t.e == e))
+                {
+                    cx.notify();
+                }
+            }
         }
     })
     .detach();
@@ -61,81 +88,235 @@ impl Tab {
     pub(super) fn update_counts(&mut self, preview: bool, cx: &mut Context<Desk>) {
         let editor = self.e.read(cx);
         let selection = if preview { vec![] } else { ranges(editor) };
-        if self
-            .counts
-            .as_ref()
-            .is_some_and(|c| c.selection == selection && c.revision == self.n.rev)
-        {
-            return;
+        self.schedule_count(selection, false, cx)
+    }
+
+    // A linked reading view needs the entire note even when the editor in
+    // another window has a selection. Share the total, isolate the selection.
+    pub(super) fn update_window_counts(&mut self, reading: bool, cx: &mut Context<Desk>) {
+        let selection = if reading {
+            Vec::new()
+        } else {
+            ranges(self.e.read(cx))
+        };
+        if selection.is_empty() {
+            self.window_selection = None;
+            self.update_counts(true, cx);
+        } else {
+            self.schedule_count(selection, true, cx);
         }
-        let text = editor.text().clone();
-        let selected = selection.clone();
+    }
+
+    fn schedule_count(
+        &mut self,
+        selection: Vec<Range<usize>>,
+        window: bool,
+        cx: &mut Context<Desk>,
+    ) {
+        let slot = if window {
+            &mut self.window_selection
+        } else {
+            &mut self.counts
+        };
         let id = self.e.entity_id();
-        // Dropping the previous task cancels delivery for an obsolete buffer or selection.
-        let job = cx.spawn(async move |desk, cx| {
-            if selected.is_empty()
-                && let Some(delay) = live::analysis_delay(text.len())
-            {
-                cx.background_executor().timer(delay).await;
-            }
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if selected.is_empty() {
-                        return Counts::note(&text.to_string());
-                    }
-                    let mut total = Counts::default();
-                    for r in selected {
-                        if let Ok(part) = text.try_slice(r) {
-                            let c = Counts::fragment(&part.to_string());
-                            total.words += c.words;
-                            total.utf16 += c.utf16;
-                            total.graphemes += c.graphemes;
-                        }
-                    }
-                    total
-                })
-                .await;
-            let _ = desk.update(cx, |s, cx| {
+        schedule(
+            slot,
+            &self.e,
+            &self.n.rev,
+            selection,
+            cx,
+            move |s, cx, result| {
                 if let Some(t) = s.tabs.iter_mut().find(|t| t.e.entity_id() == id)
-                    && let Some(c) = &mut t.counts
+                    && let Some(c) = (if window {
+                        &mut t.window_selection
+                    } else {
+                        &mut t.counts
+                    })
+                    && ropey::extra::esoterica::ropes_are_instances(t.e.read(cx).text(), &c.source)
                 {
                     c.result = Some(result);
                     cx.notify();
                 }
-            });
-        });
-        self.counts = Some(words::Counter {
-            revision: self.n.rev.clone(),
-            selection,
-            result: None,
-            _job: job,
-        });
+            },
+        );
     }
 
-    pub(super) fn status_counts(&self, mode: &str, enabled: bool) -> impl IntoElement {
-        let mut status = div()
-            .id("word-count")
-            .flex()
-            .flex_none()
-            .gap_3()
-            .child(mode.to_owned());
-        if enabled
-            && let Some(counter) = &self.counts
-            && let Some(c) = counter.result
-        {
-            let label = if counter.selection.is_empty() {
-                ""
-            } else {
-                "Выделено · "
-            };
-            let tip = format!("Графемы {} · Символы UTF-16 {}", c.graphemes, c.utf16);
-            status = status
-                .child(format!("{label}Слов {}    Символов {}", c.words, c.utf16))
-                .tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                });
+    pub(super) fn status_counts(&self) -> impl IntoElement {
+        count_label(self.counts.as_ref())
+    }
+
+    pub(super) fn window_counts(&self) -> impl IntoElement {
+        count_label(self.window_selection.as_ref().or(self.counts.as_ref()))
+    }
+}
+
+fn count_label(counter: Option<&Counter>) -> impl IntoElement + use<> {
+    let mut status = div().id("word-count").flex().flex_none().px_2();
+    if let Some(counter) = counter
+        && let Some(c) = counter.result
+    {
+        let label = if counter.selection.is_empty() {
+            ""
+        } else {
+            "Выделено · "
+        };
+        let mut tip = format!("Графемы {} · Символы UTF-16 {}", c.graphemes, c.utf16);
+        if counter.selection.len() > 1 {
+            tip.push_str(&format!(" · Фрагментов {}", counter.selection.len()));
         }
-        status
+        status = status
+            .child(format!("{label}Слов {}    Символов {}", c.words, c.utf16))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx));
+    }
+    status
+}
+
+fn schedule<V: 'static>(
+    slot: &mut Option<Counter>,
+    entity: &Entity<EditorState>,
+    revision: &str,
+    selection: Vec<Range<usize>>,
+    cx: &mut Context<V>,
+    deliver: impl FnOnce(&mut V, &mut Context<V>, Counts) + 'static,
+) {
+    let editor = entity.read(cx);
+    if slot.as_ref().is_some_and(|c| {
+        c.selection == selection
+            && c.revision == revision
+            && ropey::extra::esoterica::ropes_are_instances(editor.text(), &c.source)
+    }) {
+        return;
+    }
+    let text = editor.text().clone();
+    let source = text.clone();
+    let selected = selection.clone();
+    // Dropping the previous task cancels delivery for an obsolete buffer or selection.
+    let job = cx.spawn(async move |desk, cx| {
+        let size = if selected.is_empty() {
+            text.len()
+        } else {
+            selected.iter().map(Range::len).sum()
+        };
+        if let Some(delay) = live::analysis_delay(size) {
+            cx.background_executor().timer(delay).await;
+        }
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                if selected.is_empty() {
+                    return Counts::note(&text.to_string());
+                }
+                let mut total = Counts::default();
+                for r in selected {
+                    if let Ok(part) = text.try_slice(r) {
+                        let c = Counts::fragment(&part.to_string());
+                        total.words += c.words;
+                        total.utf16 += c.utf16;
+                        total.graphemes += c.graphemes;
+                    }
+                }
+                total
+            })
+            .await;
+        let _ = desk.update(cx, |s, cx| deliver(s, cx, result));
+    });
+    *slot = Some(Counter {
+        source,
+        revision: revision.to_owned(),
+        selection,
+        result: None,
+        _job: job,
+    });
+}
+
+#[derive(Default)]
+pub(super) struct LinkedStatus {
+    watcher: Option<(EntityId, Subscription)>,
+    counter: Option<Counter>,
+}
+
+impl LinkedStatus {
+    pub(super) fn label(&self) -> impl IntoElement + use<> {
+        count_label(self.counter.as_ref())
+    }
+
+    // Mirrors have their own selections, even if they share the same writer.
+    // Bind both the subscription and the pending job to the displaying window.
+    pub(super) fn sync<V: 'static>(
+        &mut self,
+        source: Option<(&Entity<EditorState>, &str)>,
+        words: bool,
+        status: fn(&mut V) -> &mut Self,
+        cx: &mut Context<V>,
+    ) {
+        let Some((editor, revision)) = source else {
+            *self = Self::default();
+            return;
+        };
+        let id = editor.entity_id();
+        if self.watcher.as_ref().is_none_or(|(old, _)| *old != id) {
+            self.counter = None;
+            let mut cursor = editor.read(cx).cursor();
+            let mut selection = ranges(editor.read(cx));
+            let watch = cx.observe(editor, move |_, e, cx| {
+                let now = e.read(cx);
+                let next = ranges(now);
+                if cursor != now.cursor() || selection != next {
+                    cursor = now.cursor();
+                    selection = next;
+                    cx.notify();
+                }
+            });
+            self.watcher = Some((id, watch));
+        }
+        if !words {
+            self.counter = None;
+            return;
+        }
+        let current = editor.downgrade();
+        schedule(
+            &mut self.counter,
+            editor,
+            revision,
+            ranges(editor.read(cx)),
+            cx,
+            move |view, cx, result| {
+                let state = status(view);
+                if state
+                    .watcher
+                    .as_ref()
+                    .is_some_and(|(active, _)| *active == id)
+                    && let Some(c) = &mut state.counter
+                    && let Some(editor) = current.upgrade()
+                    && ropey::extra::esoterica::ropes_are_instances(
+                        editor.read(cx).text(),
+                        &c.source,
+                    )
+                {
+                    c.result = Some(result);
+                    cx.notify();
+                }
+            },
+        );
+    }
+}
+
+impl Desk {
+    pub(super) fn update_linked_status(&mut self, cx: &mut Context<Self>) {
+        let source = self
+            .selected_link(false)
+            .filter(|_| self.appearance.status && self.graph.is_none())
+            .and_then(|l| Some((l.editor()?, self.link_source(l.source)?.n.rev.clone())));
+        self.sidebar.linked_status.sync(
+            source
+                .as_ref()
+                .map(|(editor, revision)| (editor, revision.as_str())),
+            self.workspace.words,
+            |desk| &mut desk.sidebar.linked_status,
+            cx,
+        );
+    }
+    pub(super) fn linked_counts(&self) -> impl IntoElement + use<> {
+        self.sidebar.linked_status.label()
     }
 }

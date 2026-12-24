@@ -36,12 +36,17 @@ impl OutlineFilter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutlineState {
+    #[serde(default, skip_serializing_if = "first_outline_page")]
+    pub start: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<OutlineFilter>,
     pub folded: Vec<usize>,
     pub limit: usize,
     /// Distance from the top in logical pixels.
     pub scroll_y: u32,
+}
+fn first_outline_page(start: &usize) -> bool {
+    *start == 0
 }
 impl OutlineState {
     pub const PAGE: usize = 150;
@@ -50,6 +55,7 @@ impl OutlineState {
     pub const MAX_SCROLL: u32 = 16_777_216;
     pub fn valid(&self) -> bool {
         self.filter.as_ref().is_none_or(OutlineFilter::valid)
+            && self.start < u32::MAX as usize
             && (Self::PAGE..=Self::MAX_ROWS).contains(&self.limit)
             && self.scroll_y <= Self::MAX_SCROLL
             && self.folded.len() <= Self::MAX_FOLDS
@@ -97,6 +103,8 @@ pub struct GraphState {
     pub options: graph::Options,
     pub sections: [bool; 4],
     pub colors: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<graph::Group>,
     pub zoom: f32,
     pub pan: [f32; 2],
     pub arrows: bool,
@@ -107,7 +115,10 @@ pub struct GraphState {
 impl GraphState {
     pub(crate) fn valid(&self) -> bool {
         let o = &self.options;
-        o.local.as_deref().is_none_or(note_path)
+        self.groups.len() <= graph::Group::LIMIT
+            && self.groups.iter().all(|g| g.color <= 0xffffff)
+            && o.valid_pins()
+            && o.local.as_deref().is_none_or(note_path)
             && (1..=10).contains(&o.depth)
             && (0.0..=2.0).contains(&o.center)
             && (0.0..=50.0).contains(&o.repel)
@@ -165,6 +176,13 @@ pub enum FileView {
     Pdf(PdfState),
 }
 impl FileView {
+    pub fn path_mut(&mut self) -> &mut String {
+        match self {
+            Self::Board(t) => &mut t.path,
+            Self::Base(t) => &mut t.path,
+            Self::Pdf(t) => &mut t.path,
+        }
+    }
     pub fn path(&self) -> &str {
         match self {
             Self::Board(t) => &t.path,
@@ -331,6 +349,9 @@ impl Split {
         for path in self
             .current
             .iter_mut()
+            .chain(self.file_slots.iter_mut().map(|(p, _)| p))
+            .chain(self.selected_file.iter_mut())
+            .chain(self.shared.iter_mut().map(FileView::path_mut))
             .chain(std::iter::once(&mut self.selected))
         {
             if path == old {
@@ -353,6 +374,9 @@ impl Split {
                     .chain(&mut self.ahead)
                     .map(Visit::path_mut),
             )
+            .chain(self.file_slots.iter_mut().map(|(p, _)| p))
+            .chain(self.selected_file.iter_mut())
+            .chain(self.shared.iter_mut().map(FileView::path_mut))
             .chain(std::iter::once(&mut self.selected))
             .chain(self.other.iter_mut().map(|v| &mut v.path))
         {
@@ -393,10 +417,254 @@ pub struct PdfState {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WindowOutline {
+    #[serde(default, skip_serializing_if = "first_outline_page")]
+    pub start: usize,
+    pub path: String,
+    pub revision: String,
+    pub folded: Vec<usize>,
+    pub limit: usize,
+    pub scroll_y: u32,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowTags {
+    pub tree: bool,
+    pub frequency: bool,
+    pub limit: usize,
+    pub collapsed: Vec<String>,
+}
+impl WindowTags {
+    pub const MAX_BYTES: usize = 65536;
+    fn valid(&self) -> bool {
+        (150..=OutlineState::MAX_ROWS).contains(&self.limit)
+            && self.collapsed.len() <= 4096
+            && self.collapsed.windows(2).all(|p| p[0] < p[1])
+            && self
+                .collapsed
+                .iter()
+                .all(|s| !s.is_empty() && WindowPanel::filter_valid(s))
+            && self.collapsed.iter().map(String::len).sum::<usize>() <= Self::MAX_BYTES
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowBacklinks {
+    pub order: SearchOrder,
+    pub expanded: bool,
+    pub collapsed: bool,
+    pub folded: [bool; 2],
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowPanel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<WindowTags>,
+    #[serde(default)]
+    pub backlink_options: WindowBacklinks,
+    pub kind: RightTab,
+    pub visible: bool,
+    pub pin: Option<String>,
+    /// Outline, outgoing links, footnotes and properties have independent searches.
+    pub filters: [String; 4],
+    pub backlinks: String,
+    pub show_filter: bool,
+    pub outline: Option<WindowOutline>,
+}
+impl WindowPanel {
+    pub fn filter_valid(query: &str) -> bool {
+        query.len() <= 4096 && !query.chars().any(char::is_control)
+    }
+    fn valid(&self, sources: &BTreeMap<&str, &str>) -> bool {
+        self.kind != RightTab::History
+            && self.tags.as_ref().is_none_or(WindowTags::valid)
+            && self
+                .pin
+                .as_ref()
+                .is_none_or(|p| sources.contains_key(p.as_str()))
+            && self.filters.iter().all(|q| Self::filter_valid(q))
+            && Self::filter_valid(&self.backlinks)
+            && self.outline.as_ref().is_none_or(|o| {
+                sources.get(o.path.as_str()).copied() == Some(o.revision.as_str())
+                    && self.pin.as_ref().is_none_or(|p| p == &o.path)
+                    && (1..=OutlineState::MAX_ROWS).contains(&o.limit)
+                    && o.start < u32::MAX as usize
+                    && o.scroll_y <= OutlineState::MAX_SCROLL
+                    && o.folded.len() <= OutlineState::MAX_FOLDS
+                    && o.folded.windows(2).all(|p| p[0] < p[1])
+                    && o.folded.last().is_none_or(|&i| i < u32::MAX as usize)
+            })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSearch {
+    pub query: String,
+    pub visible: bool,
+    pub case_sensitive: bool,
+    pub offset: usize,
+    pub selected: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<SearchPosition>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub exceptions: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapsed: Option<bool>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MainSearch {
+    pub offset: usize,
+    pub position: Option<SearchPosition>,
+    pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub exceptions: BTreeSet<String>,
+}
+impl MainSearch {
+    pub fn valid(&self) -> bool {
+        self.offset <= 10_000_000
+            && self.offset % WindowSearch::PAGE == 0
+            && self.position.as_ref().is_none_or(SearchPosition::valid)
+            && self.exceptions.len() <= WindowSearch::PAGE
+            && self
+                .exceptions
+                .iter()
+                .all(|path| SearchPosition::valid_path(path))
+    }
+}
+impl WindowSearch {
+    pub const PAGE: usize = 200;
+    pub fn valid(&self) -> bool {
+        WindowPanel::filter_valid(&self.query)
+            && self.offset <= 10_000_000
+            && self.offset % Self::PAGE == 0
+            && self.selected <= 1_000_000
+            && self
+                .position
+                .as_ref()
+                .is_none_or(|p| !self.query.trim().is_empty() && p.valid())
+            && self.exceptions.len() <= Self::PAGE
+            && self
+                .exceptions
+                .iter()
+                .all(|path| SearchPosition::valid_path(path))
+            && (self.exceptions.is_empty()
+                || (self.collapsed.is_some() && !self.query.trim().is_empty()))
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MainPanel {
+    pub outgoing: String,
+    pub properties: String,
+    pub footnotes: String,
+    pub backlinks: String,
+    pub show_filter: bool,
+    pub backlink_options: WindowBacklinks,
+    pub tags: Option<WindowTags>,
+}
+impl MainPanel {
+    fn valid(&self) -> bool {
+        [
+            &self.outgoing,
+            &self.properties,
+            &self.footnotes,
+            &self.backlinks,
+        ]
+        .iter()
+        .all(|q| WindowPanel::filter_valid(q))
+            && self.tags.as_ref().is_none_or(WindowTags::valid)
+    }
+    fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickTab {
+    pub query: String,
+    pub offset: usize,
+    pub selected: usize,
+    /// Relative path used only to locate a result within the current catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+impl QuickTab {
+    pub const PAGE: usize = 100;
+    pub fn valid(&self) -> bool {
+        WindowPanel::filter_valid(&self.query)
+            && self.offset <= 10_000_000
+            && self.offset % Self::PAGE == 0
+            && self.selected < Self::PAGE
+            && self.path.as_deref().is_none_or(SearchPosition::valid_path)
+    }
+    pub fn relocate(&mut self, old: &str, new: &str) {
+        if let Some(path) = self
+            .path
+            .as_deref()
+            .and_then(|p| crate::relocated(p, old, new))
+        {
+            self.path = SearchPosition::valid_path(&path).then_some(path);
+        }
+    }
+    pub fn remember(&mut self, offset: usize, selected: usize, path: Option<&str>) {
+        self.offset = offset;
+        self.selected = selected;
+        // An untouched blank tab must stay blank when moved into the main window.
+        self.path = path
+            .filter(|_| {
+                !self.query.is_empty() || offset != 0 || selected != 0 || self.path.is_some()
+            })
+            .filter(|p| SearchPosition::valid_path(p))
+            .map(str::to_owned);
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BlankWindow {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quick_tabs: BTreeMap<usize, QuickTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<WindowSearch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<WindowPanel>,
+    /// Indices are local to the pathless slots of this window.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mirrors: BTreeMap<usize, Visit>,
     pub window: Option<Placement>,
     pub tabs: Vec<bool>,
 }
+/// A standalone preview has no corresponding file tab or playback session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaWindowState {
+    pub window: Placement,
+    /// None means fit to the viewport. 1000 means native size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom_milli: Option<u16>,
+    #[serde(default)]
+    pub scroll: [u32; 2],
+}
+impl MediaWindowState {
+    fn valid(&self, path: &str) -> bool {
+        if path.contains(['\\', ':', '\0'])
+            || path.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+            || !self.window.valid()
+        {
+            return false;
+        }
+        let picture = pictures::is_image(path);
+        match self.zoom_milli {
+            Some(zoom) => {
+                picture
+                    && (10..=8000).contains(&zoom)
+                    && self.scroll.iter().all(|&p| p <= i32::MAX as u32)
+            }
+            None => (picture || playback::supported(path)) && self.scroll == [0; 2],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
@@ -404,6 +672,8 @@ pub struct Layout {
     pub grid: Option<GroupGrid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub file_windows: BTreeMap<String, Placement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub media_windows: BTreeMap<String, MediaWindowState>,
     /// File paths in strip order, paired with the number of preceding Markdown and pathless tabs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_slots: Vec<(String, usize)>,
@@ -414,6 +684,36 @@ pub struct Layout {
     pub window_blanks: BTreeMap<usize, Vec<bool>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub window_slots: BTreeMap<usize, EmptySlots>,
+    /// Selected canonical tab index -> pathless slot -> linked note and position.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_mirrors: BTreeMap<usize, BTreeMap<usize, Visit>>,
+    /// Same leader index as window_mirrors. Pathless windows carry their own panel.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_panels: BTreeMap<usize, WindowPanel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_searches: BTreeMap<usize, WindowSearch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_quick_tabs: BTreeMap<usize, BTreeMap<usize, QuickTab>>,
+    /// 0 is the active group, 1 the secondary group, then grid branches in order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_quick_tabs: BTreeMap<usize, BTreeMap<usize, QuickTab>>,
+    #[serde(default, skip_serializing_if = "MainPanel::empty")]
+    pub main_panel: MainPanel,
+    /// Closed editor sources still displayed by one or more mirrors. No note text.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mirror_sources: BTreeMap<String, String>,
+    /// Independent main-window position while the writer occupies a linked tab.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub main_positions: BTreeMap<usize, Visit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_pins: BTreeMap<usize, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub main_mirrors: BTreeMap<usize, Visit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secondary_mirrors: BTreeMap<usize, Visit>,
+    /// Indices refer to GroupGrid.branches, independent of physical pane order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub branch_mirrors: BTreeMap<usize, BTreeMap<usize, Visit>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right_tab: Option<RightTab>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +721,13 @@ pub struct Layout {
     /// Backlink tabs in activation order. The last target is visible.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_backlinks: Vec<String>,
+    /// Group slots for docked backlink tabs. Unlisted tabs use the right column.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub linked_slots: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub linked_windows: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footnote_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -456,6 +763,8 @@ pub struct Layout {
     // Legacy layouts inferred the pane from the query and keyboard focus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_search: Option<MainSearch>,
     pub case_sensitive: bool,
     pub search_focus: bool,
     pub collapsed: BTreeSet<String>,
@@ -492,6 +801,9 @@ impl Default for Layout {
             right_tab: None,
             link_pin: None,
             linked_backlinks: Vec::new(),
+            linked_slots: BTreeMap::new(),
+            linked_windows: BTreeMap::new(),
+            footnote_pin: None,
             outline_pin: None,
             property_pin: None,
             stacked: false,
@@ -504,9 +816,22 @@ impl Default for Layout {
             empty_slots: Default::default(),
             file_slots: Vec::new(),
             file_windows: BTreeMap::new(),
+            media_windows: BTreeMap::new(),
             blank_windows: Vec::new(),
             window_blanks: Default::default(),
             window_slots: Default::default(),
+            window_mirrors: Default::default(),
+            window_panels: Default::default(),
+            window_searches: Default::default(),
+            window_quick_tabs: Default::default(),
+            group_quick_tabs: Default::default(),
+            main_panel: Default::default(),
+            mirror_sources: Default::default(),
+            window_pins: Default::default(),
+            main_mirrors: Default::default(),
+            secondary_mirrors: Default::default(),
+            branch_mirrors: Default::default(),
+            main_positions: Default::default(),
             tabs: vec![],
             active: 0,
             reading: false,
@@ -518,6 +843,7 @@ impl Default for Layout {
             backlinks: false,
             query: String::new(),
             search_open: None,
+            main_search: None,
             case_sensitive: false,
             search_focus: false,
             collapsed: Default::default(),
@@ -533,6 +859,10 @@ pub struct Layouts {
     pub recent: Vec<String>,
     pub last: Option<Layout>,
     pub named: BTreeMap<String, Layout>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub command_ids: BTreeMap<String, String>,
 }
 /// Older profiles contain plain paths. A position is only meaningful for
 /// the exact note revision that was visible when leaving it.
@@ -541,6 +871,11 @@ pub struct Layouts {
 pub enum Visit {
     Path(String),
     At(Box<View>),
+    /// A specific read-only tab, even if other tabs show the same path.
+    Linked {
+        linked: u64,
+        view: Box<View>,
+    },
 }
 
 impl From<&str> for Visit {
@@ -553,20 +888,28 @@ impl Visit {
     pub fn path(&self) -> &str {
         match self {
             Self::Path(p) => p,
-            Self::At(v) => &v.path,
+            Self::At(v) | Self::Linked { view: v, .. } => &v.path,
         }
     }
     pub fn path_mut(&mut self) -> &mut String {
         match self {
             Self::Path(p) => p,
-            Self::At(v) => &mut v.path,
+            Self::At(v) | Self::Linked { view: v, .. } => &mut v.path,
         }
     }
     fn valid(&self) -> bool {
         note_path(self.path())
             && match self {
                 Self::Path(_) => true,
-                Self::At(v) => {
+                Self::Linked { linked, view }
+                    if *linked == 0
+                        || view.reading != Some(false)
+                        || view.reading_anchor.is_some()
+                        || view.reading_y != 0 =>
+                {
+                    false
+                }
+                Self::At(v) | Self::Linked { view: v, .. } => {
                     !v.revision.is_empty()
                         && v.outline.is_none()
                         && v.window.is_none()
@@ -588,6 +931,50 @@ fn note_path(path: &str) -> bool {
             .all(|c| !c.is_empty() && !c.starts_with('.'))
 }
 impl Layouts {
+    pub fn ensure_command_id(&mut self, name: &str) -> Result<String> {
+        if !self.named.contains_key(name) {
+            return Err("Раскладка больше не существует".into());
+        }
+        Ok(self
+            .command_ids
+            .entry(name.to_owned())
+            .or_insert_with(|| format!("layout:{:032x}", fastrand::u128(..)))
+            .clone())
+    }
+
+    pub fn available_name(&self, input: &str, except: Option<&str>) -> Result<String> {
+        let name = input.trim();
+        if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+            return Err("Название должно содержать от 1 до 80 символов".into());
+        }
+        let folded = name.to_lowercase();
+        if self
+            .named
+            .keys()
+            .any(|key| Some(key.as_str()) != except && key.trim().to_lowercase() == folded)
+        {
+            return Err("Название уже занято".into());
+        }
+        Ok(name.to_owned())
+    }
+
+    pub fn copy_name(&self, source: &str) -> String {
+        let used: BTreeSet<_> = self.named.keys().map(|s| s.trim().to_lowercase()).collect();
+        for n in 1..=used.len() + 1 {
+            let suffix = if n == 1 {
+                " · копия".into()
+            } else {
+                format!(" · копия {n}")
+            };
+            let prefix: String = source.chars().take(80 - suffix.chars().count()).collect();
+            let candidate = format!("{}{suffix}", prefix.trim_end());
+            if !used.contains(&candidate.to_lowercase()) {
+                return candidate;
+            }
+        }
+        String::new()
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.recent.len() > 50
             || self.recent.iter().any(|s| {
@@ -603,6 +990,30 @@ impl Layouts {
                 || name.chars().any(char::is_control)
             {
                 return Err("Название должно содержать от 1 до 80 символов".into());
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for (name, id) in &self.command_ids {
+            if !self.named.contains_key(name)
+                || !id
+                    .strip_prefix("layout:")
+                    .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                || !ids.insert(id)
+            {
+                return Err("Недопустимый идентификатор команды раскладки".into());
+            }
+        }
+        let mut assigned = BTreeSet::new();
+        for (name, keys) in &self.shortcuts {
+            if !self.named.contains_key(name)
+                || keys.is_empty()
+                || keys.iter().any(|key| {
+                    key.trim().is_empty()
+                        || key.chars().any(char::is_control)
+                        || !assigned.insert(key)
+                })
+            {
+                return Err("Недопустимые сочетания клавиш для раскладок".into());
             }
         }
         for layout in self.last.iter().chain(self.named.values()) {
@@ -669,6 +1080,15 @@ impl Layouts {
             {
                 return Err("Недопустимое окно вложения".into());
             }
+            if layout
+                .media_windows
+                .iter()
+                .any(|(path, state)| !state.valid(path))
+            {
+                return Err(
+                    "Недопустимый путь, положение или масштаб окна изображения или аудио".into(),
+                );
+            }
             if !layout.file_slots.is_sorted_by_key(|(_, pos)| *pos)
                 || layout.file_slots.iter().any(|(path, pos)| {
                     *pos > notes + layout.empty_tabs.len() || !boards.remove(path)
@@ -716,6 +1136,164 @@ impl Layouts {
                     return Err("Недопустимые вкладки файлов соседней группы".into());
                 }
             }
+            if layout
+                .window_pins
+                .keys()
+                .any(|&i| !layout.tabs.get(i).is_some_and(|t| t.detached))
+            {
+                return Err("Недопустимое закрепление вкладки отдельного окна".into());
+            }
+            if layout.main_positions.iter().any(|(&index, visit)| {
+                let Some(tab) = layout.tabs.get(index) else {
+                    return true;
+                };
+                !tab.detached
+                    || !visit.valid()
+                    || visit.path() != tab.path
+                    || matches!(visit, Visit::Linked { .. })
+                    || matches!(visit, Visit::At(view) if view.revision != tab.revision)
+            }) {
+                return Err("Недопустимая позиция главного окна для связанной вкладки".into());
+            }
+            let mut sources: BTreeMap<_, _> = layout
+                .tabs
+                .iter()
+                .map(|t| (t.path.as_str(), t.revision.as_str()))
+                .collect();
+            let referenced: BTreeSet<_> = layout
+                .window_mirrors
+                .values()
+                .chain(layout.blank_windows.iter().map(|w| &w.mirrors))
+                .chain([&layout.main_mirrors, &layout.secondary_mirrors])
+                .chain(layout.branch_mirrors.values())
+                .flat_map(|slots| slots.values().map(Visit::path))
+                .collect();
+            for (path, revision) in &layout.mirror_sources {
+                if !note_path(path)
+                    || revision.is_empty()
+                    || !referenced.contains(path.as_str())
+                    || sources.insert(path.as_str(), revision.as_str()).is_some()
+                {
+                    return Err("Недопустимый источник связанного вида".into());
+                }
+            }
+            let valid_quick =
+                |quick: &BTreeMap<usize, QuickTab>,
+                 slots: usize,
+                 mirrors: Option<&BTreeMap<usize, Visit>>| {
+                    quick.iter().all(|(i, q)| {
+                        *i < slots && q.valid() && !mirrors.is_some_and(|m| m.contains_key(i))
+                    })
+                };
+            for (&group, quick) in &layout.group_quick_tabs {
+                let valid = match group {
+                    0 => valid_quick(quick, layout.empty_tabs.len(), Some(&layout.main_mirrors)),
+                    1 => layout.split.as_ref().is_some_and(|s| {
+                        valid_quick(quick, s.empty_tabs.len(), Some(&layout.secondary_mirrors))
+                    }),
+                    i => layout
+                        .grid
+                        .as_ref()
+                        .and_then(|grid| grid.branches.get(i - 2))
+                        .is_some_and(|(_, pane)| {
+                            valid_quick(
+                                quick,
+                                pane.empty_tabs.len(),
+                                layout.branch_mirrors.get(&(i - 2)),
+                            )
+                        }),
+                };
+                if !valid {
+                    return Err("Недопустимый запрос пустой вкладки группы".into());
+                }
+            }
+            if layout.window_quick_tabs.iter().any(|(leader, quick)| {
+                layout.window_blanks.get(leader).is_none_or(|tabs| {
+                    !valid_quick(quick, tabs.len(), layout.window_mirrors.get(leader))
+                })
+            }) || layout
+                .blank_windows
+                .iter()
+                .any(|w| !valid_quick(&w.quick_tabs, w.tabs.len(), Some(&w.mirrors)))
+            {
+                return Err("Недопустимый запрос пустой вкладки".into());
+            }
+            if !layout.main_panel.valid()
+                || layout.window_searches.iter().any(|(&leader, search)| {
+                    !layout
+                        .tabs
+                        .get(leader)
+                        .is_some_and(|t| t.detached && t.window_tab == Some(leader))
+                        || !search.valid()
+                })
+                || layout
+                    .blank_windows
+                    .iter()
+                    .any(|w| w.search.as_ref().is_some_and(|s| !s.valid()))
+            {
+                return Err("Недопустимые параметры поиска или фильтров раскладки".into());
+            }
+            if layout.window_panels.iter().any(|(&leader, panel)| {
+                !layout
+                    .tabs
+                    .get(leader)
+                    .is_some_and(|t| t.detached && t.window_tab == Some(leader))
+                    || !panel.valid(&sources)
+            }) || layout
+                .blank_windows
+                .iter()
+                .any(|w| w.panel.as_ref().is_some_and(|panel| !panel.valid(&sources)))
+            {
+                return Err("Недопустимая боковая панель отдельного окна".into());
+            }
+            let mut mirror_ids = BTreeSet::new();
+            let mut valid_mirrors = |mirrors: &BTreeMap<usize, Visit>, slots: usize| {
+                mirrors.iter().all(|(&slot, visit)| {
+                    slot < slots
+                        && visit.valid()
+                        && sources
+                            .get(visit.path())
+                            .is_some_and(|&revision| match visit {
+                                Visit::Path(_) => true,
+                                Visit::Linked { linked, .. } if !mirror_ids.insert(*linked) => {
+                                    false
+                                }
+                                Visit::At(view) | Visit::Linked { view, .. } => {
+                                    view.revision == revision
+                                        && view.reading == Some(false)
+                                        && view.reading_anchor.is_none()
+                                        && view.reading_y == 0
+                                }
+                            })
+                })
+            };
+            if !valid_mirrors(&layout.main_mirrors, layout.empty_tabs.len())
+                || !valid_mirrors(
+                    &layout.secondary_mirrors,
+                    layout.split.as_ref().map_or(0, |s| s.empty_tabs.len()),
+                )
+                || layout.branch_mirrors.iter().any(|(&index, slots)| {
+                    layout
+                        .grid
+                        .as_ref()
+                        .and_then(|grid| grid.branches.get(index))
+                        .is_none_or(|(_, pane)| !valid_mirrors(slots, pane.empty_tabs.len()))
+                })
+            {
+                return Err("Недопустимый связанный вид в группе вкладок".into());
+            }
+            if layout.window_mirrors.iter().any(|(leader, mirrors)| {
+                layout
+                    .window_blanks
+                    .get(leader)
+                    .is_none_or(|slots| !valid_mirrors(mirrors, slots.len()))
+            }) || layout
+                .blank_windows
+                .iter()
+                .any(|w| !valid_mirrors(&w.mirrors, w.tabs.len()))
+            {
+                return Err("Недопустимый связанный вид заметки в отдельном окне".into());
+            }
             if layout.window_slots.iter().any(|(&leader, slots)| {
                 let notes = layout
                     .tabs
@@ -747,11 +1325,30 @@ impl Layouts {
                 || layout.linked_backlinks.iter().any(|path| {
                     !linked.insert(path) || !layout.tabs.iter().any(|t| t.path == *path)
                 })
+                || layout.linked_windows.iter().any(|(path, anchor)| {
+                    !linked.contains(path)
+                        || layout.linked_slots.contains_key(path)
+                        || !layout.tabs.iter().any(|t| t.detached && t.path == *anchor)
+                })
+                || layout.linked_slots.iter().any(|(path, slot)| {
+                    !linked.contains(path)
+                        || layout.split.is_none()
+                        || *slot >= layout.grid.as_ref().map_or(2, |g| g.order.len())
+                })
                 || (layout.search_focus && !layout.shows_search())
-                || [&layout.link_pin, &layout.outline_pin, &layout.property_pin]
-                    .into_iter()
-                    .flatten()
-                    .any(|path| !layout.tabs.iter().any(|t| t.path == *path))
+                || layout
+                    .main_search
+                    .as_ref()
+                    .is_some_and(|s| layout.query.trim().is_empty() || !s.valid())
+                || [
+                    &layout.link_pin,
+                    &layout.outline_pin,
+                    &layout.footnote_pin,
+                    &layout.property_pin,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|path| !sources.contains_key(path.as_str()))
                 || layout.window.as_ref().is_some_and(|p| !p.valid())
                 || layout.active >= layout.tabs.len().max(1)
                 || layout.split.as_ref().is_some_and(|s| !s.valid(layout))
@@ -1365,6 +1962,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Layout>(&legacy).unwrap(), layout);
         let mut with_outline = layout.clone();
         let outline = OutlineState {
+            start: 0,
             filter: Some(OutlineFilter {
                 query: "Задача".into(),
                 scroll_y: 45,
@@ -1429,13 +2027,22 @@ mod tests {
         group.window_slots.insert(1, EmptySlots(vec![0, 1]));
         for tabs in [vec![], vec![false], vec![true, true]] {
             let mut invalid = group.clone();
-            invalid
-                .blank_windows
-                .push(BlankWindow { window: None, tabs });
+            invalid.blank_windows.push(BlankWindow {
+                quick_tabs: Default::default(),
+                search: None,
+                panel: None,
+                window: None,
+                tabs,
+                mirrors: Default::default(),
+            });
             data.last = Some(invalid);
             assert!(data.validate().is_err());
         }
         group.blank_windows.push(BlankWindow {
+            quick_tabs: Default::default(),
+            search: None,
+            panel: None,
+            mirrors: Default::default(),
             window: None,
             tabs: vec![true, false],
         });
@@ -1557,6 +2164,33 @@ impl EmptySlots {
     }
     pub fn retain_notes(&mut self, notes: usize) {
         self.0.truncate(self.tail(notes));
+    }
+    /// Compact a window's editors in strip order, keeping pathless tabs between
+    /// the same surviving neighbours. If the selection vanished, prefer the
+    /// next editor, then the last predecessor. Trailing blanks are implicit.
+    pub fn compact_window<T>(
+        &mut self,
+        members: impl IntoIterator<Item = Option<T>>,
+        selected: usize,
+    ) -> (Vec<T>, Option<usize>) {
+        let mut kept = Vec::new();
+        let mut slot = 0;
+        let mut focus = 0;
+        for (i, member) in members.into_iter().enumerate() {
+            if i == selected {
+                focus = kept.len();
+            }
+            while self.0.get(slot) == Some(&i) {
+                self.0[slot] = kept.len();
+                slot += 1;
+            }
+            if let Some(editor) = member {
+                kept.push(editor);
+            }
+        }
+        self.retain_notes(kept.len());
+        let selected = kept.len().checked_sub(1).map(|last| focus.min(last));
+        (kept, selected)
     }
     pub fn tail(&self, notes: usize) -> usize {
         self.0.partition_point(|&n| n < notes)

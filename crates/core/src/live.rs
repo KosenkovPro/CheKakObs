@@ -5,9 +5,14 @@ use std::ops::Range;
 /// Source byte ranges. Projection never changes the editable buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveStyle {
+    Comment,
     Marker,
     Heading,
     Task(bool),
+    Footnote {
+        number: usize,
+        body: Range<usize>,
+    },
     TableRule(char),
     Callout {
         kind: &'static str,
@@ -102,6 +107,8 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
         return Default::default();
     }
     let base = source.len() - body.len();
+    let (projected, comments) = crate::delimiters::project(source);
+    let body = &projected[base..];
     let mut spans = Vec::new();
     let mut add = |r: Range<usize>, style| {
         if !r.is_empty() {
@@ -151,7 +158,9 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
     let mut tags = tags.into_iter().peekable();
     // Tags in a link caption or destination must never steal the link click.
     // Both iterators are in source order, including unsupported URL schemes.
-    for (r, _, target) in crate::graph::visible_links(body, &visible) {
+    for (r, _, target) in
+        crate::web_links::clickable(body, &visible, &crate::defined_links::Defined::parse(body))
+    {
         while let Some(t) = tags.next_if(|t| t.span.start < r.end) {
             if t.span.end <= r.start {
                 add(t.span, LiveStyle::Tag(t.name));
@@ -160,7 +169,7 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
         if (!target.contains(':') && !target.starts_with("//"))
             || (!body[..r.start].ends_with('!') && crate::web::address(target).is_ok())
         {
-            add(r, LiveStyle::Link(target.into()));
+            add(r, LiveStyle::Link(crate::references::logical(target)));
         }
     }
     for t in tags {
@@ -268,6 +277,34 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
         }
     }
     folds.retain(|fold| fold.end > fold.row + 1);
+    let mut markers = vec![];
+    for (index, note) in crate::footnotes::parse_from(body, &visible, 0)
+        .into_iter()
+        .enumerate()
+    {
+        let body = base + note.body.start..base + note.body.end;
+        for (_, r) in note.uses {
+            markers.push((
+                base + r.start..base + r.end,
+                LiveStyle::Footnote {
+                    number: index + 1,
+                    body: body.clone(),
+                },
+            ));
+        }
+    }
+    if !markers.is_empty() {
+        markers.sort_by_key(|(r, _)| r.start);
+        // Inline footnote bodies are replaced as a single unit outside the active line.
+        spans.retain(|(range, _)| {
+            let i = markers.partition_point(|(m, _)| m.end <= range.start);
+            markers
+                .get(i)
+                .is_none_or(|(m, _)| range.start < m.start || range.end > m.end)
+        });
+        spans.extend(markers);
+    }
+    spans.extend(comments.into_iter().map(|r| (r, LiveStyle::Comment)));
     spans.sort_by_key(|(r, _)| r.start);
     (spans, folds)
 }
@@ -375,6 +412,28 @@ pub fn live_projection(
             continue;
         };
         match kind {
+            LiveStyle::Footnote { number, .. } => {
+                let digits = number.to_string();
+                let mut chars = raw.char_indices();
+                if raw.chars().take(digits.len()).count() < digits.len() {
+                    continue;
+                }
+                let mut start = r.start;
+                for (i, d) in digits.bytes().enumerate() {
+                    let Some((at, ch)) = chars.next() else {
+                        break;
+                    };
+                    let end = if i + 1 == digits.len() {
+                        r.end
+                    } else {
+                        r.start + at + ch.len_utf8()
+                    };
+                    let glyph =
+                        ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'][(d - b'0') as usize];
+                    parts.push((start..end, Some(glyph)));
+                    start = end;
+                }
+            }
             LiveStyle::TableRule(c) => parts.push((r.clone(), Some(*c))),
             LiveStyle::Marker => {
                 let space = usize::from(raw.starts_with('#') && source[r.end..].starts_with(' '));
@@ -387,25 +446,31 @@ pub fn live_projection(
                 let embed = prefix
                     .strip_suffix('!')
                     .is_some_and(|s| s.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0);
-                let label = if let Some(inner) =
+                let label = if raw == target {
+                    continue;
+                } else if raw.starts_with('<') && raw.ends_with('>') {
+                    1..raw.len() - 1
+                } else if let Some(inner) =
                     raw.strip_prefix("[[").and_then(|s| s.strip_suffix("]]"))
                 {
-                    if let Some((path, caption)) = inner.split_once('|')
+                    if let Some((_, caption)) = inner.split_once('|')
                         && embed
                         && crate::pictures::dimensions(caption).is_some()
                     {
-                        2..2 + path.len()
+                        2..2 + crate::references::address(inner).len()
                     } else {
                         let start = inner.find('|').map_or(0, |i| i + 1);
                         2 + start..raw.len() - 2
                     }
+                } else if let Some(label) = crate::defined_links::caption(raw) {
+                    label
                 } else if let Some(end) = raw.find("](") {
                     let caption = &raw[1..end];
                     let title = if embed
                         && let Some((alt, size)) = caption.rsplit_once('|')
                         && crate::pictures::dimensions(size).is_some()
                     {
-                        alt
+                        alt.strip_suffix('\\').unwrap_or(alt)
                     } else {
                         caption
                     };
@@ -426,7 +491,16 @@ pub fn live_projection(
                 if label.is_empty() || raw[label.clone()].trim().is_empty() {
                     continue;
                 }
-                parts.push((r.start - usize::from(embed)..r.start + label.start, None));
+                let playable = embed
+                    && (crate::playback::audio_link(target).is_some()
+                        || crate::pictures::video_link(target).is_some());
+                if playable {
+                    parts.push((r.start - 1..r.start, Some('▶')));
+                }
+                parts.push((
+                    r.start - usize::from(embed && !playable)..r.start + label.start,
+                    None,
+                ));
                 parts.push((r.start + label.end..r.end, None));
             }
             _ => {}

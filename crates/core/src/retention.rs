@@ -68,7 +68,7 @@ impl HistoryPlan {
 
 // Only the revision-nonce pattern emitted by write_note is eligible.
 // Draft JSON, draft-*.md, partial copies and unrecognized files stay untouched.
-fn revision_name(s: &Snapshot) -> Option<&str> {
+pub(crate) fn revision_name(s: &Snapshot) -> Option<&str> {
     if s.draft || s.source.extension()? != "md" {
         return None;
     }
@@ -88,13 +88,7 @@ impl Vault {
     fn cleanup_dir(&self, path: &str) -> Result<PathBuf> {
         let dir = self.history_dir(path)?;
         // Do not follow a redirected profile subdirectory for destructive operations.
-        let base = std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("HOME"))
-            .ok_or("Нет папки профиля")?;
-        let expected = PathBuf::from(base)
-            .canonicalize()
-            .map_err(err)?
-            .join("CheKakObs")
+        let expected = crate::profile::root()?
             .join("history")
             .join(hash(self.root.join(path).to_string_lossy().as_bytes()));
         if dir != expected {

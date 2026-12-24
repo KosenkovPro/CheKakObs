@@ -1,8 +1,28 @@
 use super::*;
 use backlinks::Panel;
 
+#[derive(Clone)]
+struct DragLinked {
+    panel: EntityId,
+    source: Option<usize>,
+    title: String,
+}
+impl Render for DragLinked {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .py_1()
+            .px_3()
+            .bg(rgb(0x513b74))
+            .text_color(rgb(0xffffff))
+            .child(self.title.clone())
+    }
+}
+
 pub(super) struct Linked {
     pub note: EntityId,
+    pub slot: Option<usize>,
+    pub anchor: Option<EntityId>,
     pub panel: Panel,
 }
 impl Linked {
@@ -14,7 +34,7 @@ impl Linked {
 }
 impl Desk {
     pub(super) fn show_linked(&mut self, note: EntityId, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.workspace.backlinks || !self.tabs.iter().any(|t| t.e.entity_id() == note) {
+        if !self.workspace.backlinks || self.link_source(note).is_none() {
             return;
         }
         let tab = if let Some(i) = self.linked_backlinks.iter().position(|l| l.note == note) {
@@ -22,6 +42,8 @@ impl Desk {
         } else {
             Linked {
                 note,
+                slot: None,
+                anchor: None,
                 panel: Panel::new(w, cx),
             }
         };
@@ -30,18 +52,131 @@ impl Desk {
     }
     pub(super) fn sync_linked(&mut self) {
         self.linked_backlinks.retain(|l| {
-            self.workspace.backlinks && self.tabs.iter().any(|t| t.e.entity_id() == l.note)
+            self.workspace.backlinks
+                && (self.tabs.iter().any(|t| t.e.entity_id() == l.note)
+                    || self.linked_sources.contains_key(&l.note))
         });
-        if let Some((_, hidden)) = self.linked_backlinks.split_last_mut() {
-            for l in hidden {
-                if l.panel.result.is_some() || l.panel.running() {
-                    l.panel.reset()
-                }
+        let count = self.linked_slot_count();
+        for l in &mut self.linked_backlinks {
+            if l.anchor.is_some_and(|id| {
+                !self
+                    .tabs
+                    .iter()
+                    .any(|t| t.e.entity_id() == id && (t.popout.is_some() || t.opening))
+            }) {
+                l.anchor = None;
+            }
+            if l.slot.is_some_and(|s| s >= count) {
+                l.slot = None;
+            }
+        }
+        let visible = self.visible_linked();
+        for l in &mut self.linked_backlinks {
+            if !visible.contains(&l.id()) && (l.panel.result.is_some() || l.panel.running()) {
+                l.panel.reset();
             }
         }
     }
-    pub(super) fn linked_view(&self, width: f32, cx: &Context<Self>) -> Option<AnyElement> {
-        let selected = self.linked_backlinks.last()?;
+    pub(super) fn linked_slot_count(&self) -> usize {
+        if self.split.is_some() {
+            self.grid.branches.len() + 2
+        } else {
+            0
+        }
+    }
+    fn linked_dock(&self, l: &Linked) -> Option<usize> {
+        l.slot.filter(|&s| {
+            s < self.linked_slot_count() && self.graph.is_none() && self.web.active.is_none()
+        })
+    }
+    pub(super) fn linked_selected(&self, slot: Option<usize>) -> Option<&Linked> {
+        self.linked_backlinks
+            .iter()
+            .rev()
+            .find(|l| self.linked_window(l).is_none() && self.linked_dock(l) == slot)
+    }
+    pub(super) fn visible_linked(&self) -> Vec<EntityId> {
+        let mut seen = std::collections::HashSet::new();
+        self.linked_backlinks
+            .iter()
+            .rev()
+            .filter(|l| seen.insert((self.linked_window(l), self.linked_dock(l))))
+            .map(Linked::id)
+            .collect()
+    }
+    pub(super) fn with_linked_slot(&self, pane: Div, slot: usize, cx: &Context<Self>) -> Div {
+        let accent = self.accent();
+        let pane = pane
+            .drag_over::<DragLinked>(move |d, _, _, _| d.border_b_4().border_color(accent))
+            .on_drop(cx.listener(move |s, drag: &DragLinked, w, cx| {
+                cx.stop_propagation();
+                if let Some(l) = s
+                    .linked_backlinks
+                    .iter()
+                    .find(|l| l.id() == drag.panel && l.slot == drag.source)
+                {
+                    s.action(Cmd::DockLinked(l.note, Some(slot)), w, cx);
+                }
+            }));
+        let Some(view) = self.linked_view(Some(slot), 0., cx) else {
+            return pane;
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(pane)
+            .child(view)
+    }
+    pub(super) fn linked_view(
+        &self,
+        slot: Option<usize>,
+        width: f32,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let selected = self.linked_selected(slot)?;
+        let mut header = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .text_xs()
+            .child(div().text_color(self.accent()).child("Обратные ссылки"));
+        if self.linked_slot_count() > 0 && self.graph.is_none() && self.web.active.is_none() {
+            if slot.is_some() {
+                header = header.child(self.btn(
+                    197800,
+                    "Справа".into(),
+                    Cmd::DockLinked(selected.note, None),
+                    cx,
+                ));
+            }
+            for i in 0..self.linked_slot_count() {
+                let name = format!("Группа {}", i + 1);
+                header = if slot == Some(i) {
+                    header.child(div().px_2().text_color(self.accent()).child(name))
+                } else {
+                    header.child(self.btn(
+                        197801 + i,
+                        name,
+                        Cmd::DockLinked(selected.note, Some(i)),
+                        cx,
+                    ))
+                };
+            }
+        }
+        for (i, &h) in self.popouts.iter().enumerate() {
+            if let Some(t) = self.window_tab(h) {
+                header = header.child(self.btn(
+                    198800 + i,
+                    format!("В окно · {}", t.n.path),
+                    Cmd::WindowLinked(selected.note, t.e.entity_id()),
+                    cx,
+                ));
+            }
+        }
         let mut strip = div()
             .flex()
             .flex_wrap()
@@ -50,14 +185,33 @@ impl Desk {
             .border_b_1()
             .border_color(self.selected());
         // Display in document order so selecting a tab doesn't move it.
-        for (i, t) in self.tabs.iter().enumerate() {
+        for (i, t) in self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .enumerate()
+        {
             let id = t.e.entity_id();
-            if !self.linked_backlinks.iter().any(|l| l.note == id) {
+            let Some(linked) = self.linked_backlinks.iter().find(|l| {
+                l.note == id && self.linked_window(l).is_none() && self.linked_dock(l) == slot
+            }) else {
                 continue;
-            }
+            };
             let name = t.n.path.strip_suffix(".md").unwrap_or(&t.n.path);
+            let drag = DragLinked {
+                panel: linked.id(),
+                source: linked.slot,
+                title: format!("🔗 {name}"),
+            };
             strip = strip.child(
                 div()
+                    .id(("linked-tab", linked.id()))
+                    .when(
+                        self.linked_slot_count() > 0
+                            && self.graph.is_none()
+                            && self.web.active.is_none(),
+                        |d| d.on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone())),
+                    )
                     .flex()
                     .items_center()
                     .min_w_0()
@@ -74,28 +228,18 @@ impl Desk {
         }
         Some(
             div()
-                .id("linked-backlinks")
-                .w(px(width))
+                .id(("linked-backlinks", selected.id()))
+                .when(slot.is_some(), |d| {
+                    d.h(relative(0.42)).w_full().border_t_1()
+                })
+                .when(slot.is_none(), |d| d.w(px(width)).border_l_1())
                 .min_h_0()
+                .overflow_hidden()
                 .flex_none()
-                .border_l_1()
                 .border_color(self.selected())
                 .flex()
                 .flex_col()
                 .px_2()
-                .child(
-                    div()
-                        .pt_2()
-                        .text_color(self.accent())
-                        .child("Обратные ссылки"),
-                )
-                .child(
-                    div()
-                        .id("linked-strip")
-                        .max_h(px(120.))
-                        .overflow_y_scroll()
-                        .child(strip),
-                )
                 .child(
                     div()
                         .id(("linked-scroll", selected.id()))
@@ -103,6 +247,8 @@ impl Desk {
                         .min_h_0()
                         .overflow_y_scroll()
                         .pt_2()
+                        .child(header)
+                        .child(strip)
                         .child(self.mentions_view(Some(selected.id()), &selected.panel, cx)),
                 )
                 .into_any_element(),

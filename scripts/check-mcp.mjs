@@ -25,7 +25,10 @@ try {
   await writeFile(join(root,path),source);
   await client.connect(new StdioClientTransport({command,args:["--vault",root]}));
   const tools=await client.listTools();
-  assert.equal(tools.tools.length,4);
+  assert.deepEqual(tools.tools.map(t=>t.name).sort(),[
+    "list_notes","note_backlinks","note_outline","note_properties","note_tasks",
+    "propose_edit","read_note","search_notes","unresolved_links"
+  ]);
   assert(tools.tools.every(t=>t.annotations.readOnlyHint));
   async function call(name,args){
     const value=await client.callTool({name,arguments:args});
@@ -37,6 +40,10 @@ try {
   const first=await call("read_note",{path,limit:8});
   const rest=await call("read_note",{path,offset:first.nextOffset,revision:first.revision});
   assert.equal(first.text+rest.text,source.slice(1).replaceAll("\r\n","\n"));
+  assert.equal((await call("note_tasks",{path,done:false})).tasks[0].line,5);
+  assert.equal((await call("note_properties",{path})).properties[0].name,"id");
+  assert.deepEqual((await call("note_backlinks",{path})).backlinks,[]);
+  assert.deepEqual((await call("unresolved_links",{})).links,[]);
   assert.equal((await call("note_outline",{path})).headings[0].line,4);
   assert.equal((await call("search_notes",{query:"tag:#работа"})).groups[0].lines[0].line,5);
   assert.equal(await readFile(join(root,path),"utf8"),source);

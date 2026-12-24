@@ -12,6 +12,7 @@ struct Raster {
 
 #[derive(Default)]
 pub(super) struct Cache {
+    pub(super) windows: HashMap<WindowId, Vec<Figure>>,
     light: bool,
     entries: HashMap<Figure, Option<Raster>>,
     pending: Option<Figure>,
@@ -52,6 +53,17 @@ impl Cache {
         })
     }
 }
+pub(super) fn line_figures(line: &vault::ReadingLine) -> impl Iterator<Item = &Figure> {
+    line.code
+        .as_ref()
+        .and_then(|c| c.header.as_ref())
+        .and_then(|h| h.diagram.as_ref())
+        .into_iter()
+        .chain(line.spans.iter().filter_map(|(_, span)| match span {
+            vault::Inline::Formula(f) => Some(f),
+            _ => None,
+        }))
+}
 impl Desk {
     pub(super) fn sync_figures(&mut self, cx: &mut Context<Self>) {
         let mut wanted = HashSet::new();
@@ -66,7 +78,12 @@ impl Desk {
         } else {
             &[]
         };
-        for line in main.iter().chain(
+        let slides = self
+            .slides
+            .iter()
+            .chain(self.window_slides.values())
+            .flat_map(|show| show.rows.iter());
+        for line in slides.chain(main.iter()).chain(
             self.split
                 .iter()
                 .chain(self.grid.branches.iter().map(|(_, p)| p))
@@ -75,25 +92,18 @@ impl Desk {
                 })
                 .flat_map(|p| p.page.iter()),
         ) {
-            if let Some(f) = line
-                .code
-                .as_ref()
-                .and_then(|c| c.header.as_ref())
-                .and_then(|h| h.diagram.as_ref())
-            {
+            for f in line_figures(line) {
                 add(f);
             }
-            for (_, span) in &line.spans {
-                if let vault::Inline::Formula(f) = span {
-                    add(f)
-                }
-            }
+        }
+        for f in self.figures.windows.values().flatten() {
+            add(f);
         }
         // Keep already-rendered figures while their source is revealed.
         // Never start a worker for hidden input or displace a visible figure.
         let mut hidden = HashSet::new();
         if self.workspace.live {
-            for view in self.live_views().filter(|v| !v.reading) {
+            for (_, view) in self.media_views().filter(|(_, v)| !v.reading) {
                 view.visit_figures(&mut |f, editing| {
                     if !editing {
                         add(f)

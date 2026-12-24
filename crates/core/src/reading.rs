@@ -5,7 +5,7 @@ use std::rc::Rc;
 mod live_cards;
 pub use live_cards::{LiveAsset, LiveCard, LiveLink, LiveNotes, LiveRow};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ReadingSources {
     revisions: BTreeMap<String, Option<String>>,
     drafts: std::collections::BTreeSet<String>,
@@ -55,6 +55,41 @@ impl ReadingBuffers {
     }
 }
 
+/// Only the file identity and encoding cross the UI boundary. The worker
+/// receives a snapshot of the editor separately, without cloning old links.
+pub struct ReadingSeed {
+    path: String,
+    bom: bool,
+    crlf: bool,
+}
+impl Note {
+    pub fn reading_seed(&self) -> ReadingSeed {
+        ReadingSeed {
+            path: self.path.clone(),
+            bom: self.bom,
+            crlf: self.crlf,
+        }
+    }
+}
+impl ReadingSeed {
+    pub fn render(
+        self,
+        vault: &Vault,
+        text: String,
+        buffers: &ReadingBuffers,
+    ) -> Result<ReadingPage> {
+        let note = Note {
+            path: self.path,
+            bom: self.bom,
+            crlf: self.crlf,
+            text: String::new(),
+            rev: String::new(),
+            links: Vec::new(),
+        };
+        vault.reading_with_buffers(note, text, None, buffers)
+    }
+}
+
 pub struct ReadingPage {
     pub lines: Vec<ReadingLine>,
     pub sources: ReadingSources,
@@ -69,6 +104,50 @@ impl ReadingSources {
     pub fn contains(&self, path: &str) -> bool {
         self.revisions.contains_key(path)
     }
+    /// Once the editors are flushed, a previously unsaved embed may now
+    /// be on disk at precisely the revision displayed by the reader.
+    pub fn saved_sources_changed(&self, vault: &Vault) -> bool {
+        self.revisions.iter().any(|(path, rev)| match rev {
+            Some(rev) => vault.changed(path, rev),
+            None => vault.read(path).is_ok(),
+        })
+    }
+    /// Keep the inputs for immediate undo while a live card is rerendering.
+    pub fn after_task(&self, inverse: &Task) -> Self {
+        let mut next = self.clone();
+        if let Some(rev) = next.revisions.get_mut(&inverse.path) {
+            *rev = Some(inverse.rev.clone());
+            next.drafts.remove(&inverse.path);
+        }
+        next
+    }
+
+    /// A draft that autosave just committed still represents the same page.
+    /// Check the visible bytes without flushing unrelated open editors.
+    /// A link originates in one rendered note. An unrelated embed changing
+    /// should not prevent navigation. Writes still validate the full input set.
+    pub fn matches_origin(&self, path: &str, vault: &Vault, buffers: &ReadingBuffers) -> bool {
+        let Some(Some(expected)) = self.revisions.get(path) else {
+            return false;
+        };
+        match buffers.draft(vault, path) {
+            Some(local) => local.is_ok_and(|note| note.rev == *expected),
+            None => !vault.changed(path, expected),
+        }
+    }
+
+    pub fn matches_inputs(&self, vault: &Vault, buffers: &ReadingBuffers) -> bool {
+        self.revisions.iter().all(|(path, rev)| {
+            if let Some(local) = buffers.draft(vault, path) {
+                return local.is_ok_and(|note| Some(&note.rev) == rev.as_ref());
+            }
+            match rev {
+                Some(rev) => !vault.changed(path, rev),
+                None => vault.read(path).is_err(),
+            }
+        })
+    }
+
     pub fn changed(&self, vault: &Vault) -> bool {
         self.changed_with_buffers(vault, &ReadingBuffers::default())
     }
@@ -125,6 +204,16 @@ pub struct Task {
     rev: String,
     checked_mark: char,
 }
+impl Task {
+    // The undo entry remembers the original x/X even after unchecking.
+    // The rendered unchecked row only contains a space in that position.
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.row == other.row
+            && self.rev == other.rev
+            && self.done == other.done
+    }
+}
 #[derive(Clone, Debug)]
 pub enum Inline {
     Formula(Figure),
@@ -160,11 +249,47 @@ impl CodeHeader {
         })
     }
 }
+#[derive(Debug)]
+pub struct ReadingOrigin {
+    pub path: String,
+    pub revision: String,
+}
+pub struct MediaEmbed {
+    pub path: String,
+    pub time: crate::MediaTime,
+    pub caption: Option<String>,
+    pub size: Option<(u32, Option<u32>)>,
+}
+impl MediaEmbed {
+    pub fn new(path: String, time: crate::MediaTime, source: &str, target: &str) -> Self {
+        let label = if source.starts_with("[[") {
+            target
+                .split_once('|')
+                .map_or(String::new(), |(_, caption)| caption.to_owned())
+        } else {
+            graph::inline_label(source, target)
+        };
+        let label = references::logical(&label);
+        let (prefix, last) = label.rsplit_once('|').unwrap_or(("", label.as_str()));
+        let size = crate::pictures::dimensions(last.trim());
+        let title = if size.is_some() { prefix } else { &label }.trim();
+        let caption = (!title.is_empty()).then(|| title.to_owned());
+        Self {
+            path,
+            time,
+            caption,
+            size,
+        }
+    }
+}
 #[derive(Default)]
 pub struct ReadingLine {
+    pub origin: Option<std::sync::Arc<ReadingOrigin>>,
+    pub layout: ReadingLayout,
     pub table: Option<ReadingRow>,
     pub embed_warning: bool,
     pub base: Option<crate::bases::Embed>,
+    pub media: Option<MediaEmbed>,
     pub pdf: Option<PdfTarget>,
     pub picture: Option<Picture>,
     pub parent_callout: Option<usize>,
@@ -249,36 +374,71 @@ fn yaml_end(text: &str) -> usize {
         .position(|s| matches!(s, "---" | "..."))
         .map_or(text.lines().count(), |n| n + 2)
 }
-fn checkbox(line: &str) -> Option<(usize, bool)> {
+fn checkbox(line: &str) -> Option<(usize, char)> {
     static TASK: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[([ xX])\](?:\s|$)").unwrap()
+        regex::Regex::new(r"^\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[([^\[\]\p{Cc}])\](?:\s|$)").unwrap()
     });
     let m = TASK.captures(line)?.get(1)?;
-    Some((m.start(), m.as_str() != " "))
+    Some((m.start(), m.as_str().chars().next()?))
 }
+
+fn task_rows<'a>(
+    text: &'a str,
+    filtered: &'a str,
+) -> impl Iterator<Item = (usize, &'a str, usize, char)> {
+    text.lines()
+        .zip(filtered.lines())
+        .enumerate()
+        .skip(yaml_end(text))
+        .filter_map(|(row, (line, visible))| {
+            let (offset, status) = checkbox(line)?;
+            (checkbox(visible) == Some((offset, status))).then_some((row, line, offset, status))
+        })
+}
+
+/// Read-only task inventory, including custom statuses. Line numbers start at one.
+pub fn visit_tasks<E>(
+    text: &str,
+    mut visit: impl FnMut(usize, char, &str) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    for (row, line, offset, status) in task_rows(text, &references::mask_code(text)) {
+        let body = &line[offset + status.len_utf8() + 1..];
+        visit(row + 1, status, body.trim_start())?;
+    }
+    Ok(())
+}
+
 pub(super) fn tasks(text: &str) -> BTreeMap<usize, (usize, bool)> {
     visible_tasks(text, &references::mask_code(text))
 }
 pub(super) fn visible_tasks(text: &str, filtered: &str) -> BTreeMap<usize, (usize, bool)> {
-    let mut out = BTreeMap::new();
-    for (row, (line, visible)) in text
-        .lines()
-        .zip(filtered.lines())
-        .enumerate()
-        .skip(yaml_end(text))
-    {
-        if let Some(mark) = checkbox(line)
-            && checkbox(visible) == Some(mark)
-        {
-            out.insert(row, mark);
-        }
-    }
-    out
+    // Only the standard, single-byte markers support reversible checkbox edits.
+    task_rows(text, filtered)
+        .filter(|(_, _, _, status)| matches!(status, ' ' | 'x' | 'X'))
+        .map(|(row, _, offset, status)| (row, (offset, status != ' ')))
+        .collect()
 }
 impl Vault {
     pub fn toggle_task(&self, task: &Task) -> Result<Task> {
+        self.toggle_task_note(task, None)
+            .map(|(inverse, _)| inverse)
+    }
+
+    /// Return the exact committed note alongside its inverse operation.
+    /// An editor snapshot must match both its saved base and the displayed
+    /// task. Commit the buffer and marker together in one checked write.
+    pub fn toggle_task_note(
+        &self,
+        task: &Task,
+        editor: Option<(&str, &str)>,
+    ) -> Result<(Task, Note)> {
         let mut n = self.read(&task.path)?;
-        if n.rev != task.rev {
+        if let Some((base, text)) = editor {
+            if n.rev != base || self.buffer_revision(&n, text)? != task.rev {
+                return Err("Исходная заметка изменилась. Обновите просмотр".into());
+            }
+            n.text = text.replace("\r\n", "\n");
+        } else if n.rev != task.rev {
             return Err("Задача изменилась. Обновите просмотр".into());
         }
         let row = task.row as usize;
@@ -303,12 +463,16 @@ impl Vault {
                 "x"
             },
         );
-        let rev = self.save(&n.path, &task.rev, &n.text)?;
-        Ok(Task {
-            rev,
-            done: !done,
-            ..task.clone()
-        })
+        n.rev = self.save(&n.path, &n.rev, &n.text)?;
+        n.links = crate::links(&n.text);
+        Ok((
+            Task {
+                rev: n.rev.clone(),
+                done: !done,
+                ..task.clone()
+            },
+            n,
+        ))
     }
     pub fn reading(&self, path: &str) -> Result<Vec<ReadingLine>> {
         Ok(self.reading_page(path, None)?.lines)
@@ -411,31 +575,60 @@ impl Vault {
         documents: &mut Documents<'_>,
     ) {
         let depth = stack.len();
+        let first_row = rows.len();
         stack.push((n.path.clone(), range.start, range.end));
+        let (source, comments) = crate::delimiters::project(&n.text);
         let mut blocks = Vec::new();
-        let visible = references::scan_code(&n.text, Some(&mut blocks));
+        let visible = references::scan_code(&source, Some(&mut blocks));
         let mut blocks = blocks.into_iter().peekable();
         let mut block_end = 0;
-        let mut renders = figures(&n.text).into_iter().peekable();
-        let mut tables = markdown_rows(&n.text).into_iter().peekable();
+        let mut renders = figures(&source).into_iter().peekable();
+        let mut tables = markdown_rows(&source).into_iter().peekable();
         let mut quotes = callouts::Quotes::default();
         let marks = visible_tasks(&n.text, &visible);
-        let body_start = n.text.len() - properties::body(&n.text).len();
-        let mut tags = tags::visible_tags(&n.text, &visible)
+        let body_start = source.len() - properties::body(&source).len();
+        let mut tags = tags::visible_tags(&source, &visible)
             .into_iter()
             .filter(|t| t.span.start >= body_start)
             .peekable();
-        let mut links = graph::visible_links(&n.text, &visible)
-            .filter(|(r, _, _)| r.start >= body_start)
-            .peekable();
-        let mut markup = markup::Markup::parse(&n.text[body_start..], body_start);
-        let notes = if depth == 0 {
-            crate::footnotes::parse(&n.text, &visible)
-        } else {
-            vec![]
-        };
+        let defined = crate::defined_links::Defined::parse(&source);
+        let links = crate::web_links::clickable(&source, &visible, &defined);
+        let headings = references::outline_projected(&source, &comments, Some(links.as_slice()));
+        let mut links = links.filter(|(r, _, _)| r.start >= body_start).peekable();
+        let mut structure = crate::reading_layout::Structure::default();
+        let mut markup = markup::Markup::parse_with_structure(
+            &source[body_start..],
+            body_start,
+            Some(&mut structure),
+        );
+        // Definitions may live outside a selected heading or block. Number only
+        // uses inside this particular transclusion, in first-appearance order.
+        let mut notes = crate::footnotes::parse(&source, &visible);
+        if depth != 0 {
+            for note in &mut notes {
+                note.uses
+                    .retain(|(row, _)| range.contains(&(*row as usize)));
+            }
+            notes.retain(|note| !note.uses.is_empty());
+            notes.sort_by_key(|note| note.uses[0].1.start);
+        }
         let mut markers = BTreeMap::new();
         let mut hidden = std::collections::BTreeSet::new();
+        if !comments.is_empty() {
+            markup.hide_comments(&source, &comments);
+            let mut start = 0;
+            for (row, line) in source.split_inclusive('\n').enumerate() {
+                let next = start + line.len();
+                if line.trim().is_empty()
+                    && comments
+                        .get(comments.partition_point(|r| r.end <= start))
+                        .is_some_and(|r| r.start < next)
+                {
+                    hidden.insert(row as u32);
+                }
+                start = next;
+            }
+        }
         for (i, note) in notes.iter().enumerate() {
             if !note.inline && !note.uses.is_empty() {
                 hidden.extend(note.row..=note.end_row);
@@ -448,10 +641,9 @@ impl Vault {
                 ));
             }
         }
-        let headings = outline(&n.text);
         let mut titles = headings.iter().peekable();
-        for (row, (line, masked)) in n.text.lines().zip(visible.lines()).enumerate() {
-            let start = line.as_ptr() as usize - n.text.as_ptr() as usize;
+        for (row, (line, masked)) in source.lines().zip(visible.lines()).enumerate() {
+            let start = line.as_ptr() as usize - source.as_ptr() as usize;
             if row >= range.end {
                 break;
             }
@@ -461,17 +653,34 @@ impl Vault {
             while tables.peek().is_some_and(|t| t.row < row) {
                 tables.next();
             }
+            let mut media_embed = None;
             let mut tokens = markers.remove(&(row as u32)).unwrap_or_default();
             while let Some((r, _, raw)) = links.next_if(|(r, _, _)| r.start < start + line.len()) {
-                if documents.expand_embeds && n.text[..r.start].ends_with('!') {
+                if documents.expand_embeds && source[..r.start].ends_with('!') {
                     let span = r.start - 1..r.end;
-                    if !n.text[..span.start].ends_with('\\')
-                        && visible.get(span.clone()) == Some(&n.text[span.clone()])
-                        && let Some(Ok(path)) = self.audio_target(&n.path, raw)
+                    if !source[..span.start].ends_with('\\')
+                        && visible.get(span.clone()) == Some(&source[span.clone()])
+                        && let Some(result) = self
+                            .audio_target(&n.path, raw)
+                            .map(|p| (p, ""))
+                            .or_else(|| self.video_target(&n.path, raw).map(|p| (p, "Видео · ")))
                     {
+                        let (file, kind) = result;
+                        let label =
+                            match file.and_then(|path| Ok((path, crate::MediaTime::parse(raw)?))) {
+                                Ok((path, time)) => {
+                                    let label = format!("▶  {kind}{path}{}", time.fragment());
+                                    media_embed = Some((
+                                        span.clone(),
+                                        MediaEmbed::new(path, time, &source[r.clone()], raw),
+                                    ));
+                                    label
+                                }
+                                Err(message) => message,
+                            };
                         tokens.push((
                             span,
-                            format!("▶  {path}"),
+                            label,
                             Inline::Link {
                                 from: n.path.clone(),
                                 target: raw.to_owned(),
@@ -479,11 +688,14 @@ impl Vault {
                         ));
                         continue;
                     }
-                    if !n.text[..span.start].ends_with('\\')
-                        && visible.get(span.clone()) == Some(&n.text[span.clone()])
+                    if !source[..span.start].ends_with('\\')
+                        && visible.get(span.clone()) == Some(&source[span.clone()])
                         && let Some(Ok(picture)) = self.picture_at(
                             &n.path,
-                            &n.text[span.clone()],
+                            defined
+                                .embed(span.start, &source[span.clone()])
+                                .as_deref()
+                                .unwrap_or(&source[span.clone()]),
                             &span,
                             tables.peek().filter(|t| t.row == row),
                         )
@@ -492,13 +704,7 @@ impl Vault {
                     }
                     continue;
                 }
-                if (raw.contains("://") && crate::web::address(raw).is_err())
-                    || raw.starts_with("mailto:")
-                {
-                    continue;
-                }
-                let label = graph::inline_label(&n.text[r.clone()], raw);
-                if !label.is_empty() {
+                if let Some(label) = markup::link_caption(&source[r.clone()], raw) {
                     tokens.push((
                         r,
                         label,
@@ -512,14 +718,18 @@ impl Vault {
             while let Some(t) = tags.next_if(|t| t.span.start < start + line.len()) {
                 tokens.push((
                     t.span.clone(),
-                    n.text[t.span].to_owned(),
+                    source[t.span].to_owned(),
                     Inline::Tag(t.name),
                 ));
             }
             while blocks.peek().is_some_and(|b| b.end <= row) {
                 blocks.next();
             }
-            if row < range.start || row < block_end || hidden.contains(&(row as u32)) {
+            if row < range.start
+                || row < block_end
+                || hidden.contains(&(row as u32))
+                || defined.overlaps(&(start..start + line.len()))
+            {
                 continue;
             }
             while titles
@@ -557,13 +767,13 @@ impl Vault {
                 }
                 tokens.push((
                     f.range.clone(),
-                    n.text[f.range].to_owned(),
+                    source[f.range].to_owned(),
                     Inline::Formula(f.figure),
                 ));
             }
             if let Some(f) = formula_block {
                 block_end = f.last + 1;
-                let text = n.text[f.range].to_owned();
+                let text = source[f.range].to_owned();
                 rows.push(ReadingLine {
                     source_row: row as u32,
                     spans: vec![(0..text.len(), Inline::Formula(f.figure))],
@@ -585,14 +795,18 @@ impl Vault {
             }
             if let Some(table) = tables.next_if(|t| t.row == row) {
                 if !table.divider() {
-                    rows.push(markdown_rows::render(&n.text, table, depth, tokens));
+                    rows.push(markdown_rows::render(&source, table, depth, tokens));
                 }
                 continue;
             }
+            let original = line[quote.prefix..].trim();
+            let at = start + line.len() - line[quote.prefix..].trim_start().len();
+            let projected_embed = defined.embed(at, original);
+            let standalone = projected_embed.as_deref().unwrap_or(original);
             if documents.expand_embeds
                 && quote.header.is_none()
                 && masked == line
-                && let Some(embed) = line[quote.prefix..].trim().strip_prefix('!')
+                && let Some(embed) = standalone.strip_prefix('!')
                 && let Some((span, _, target)) = graph::visible_links(embed, embed).next()
                 && span == (0..embed.len())
                 && let Some(base) = crate::bases::Embed::file(&n.path, target)
@@ -610,10 +824,7 @@ impl Vault {
             if documents.expand_embeds
                 && quote.header.is_none()
                 && masked == line
-                && let Some(embed) = line[quote.prefix..].trim().strip_prefix('!')
-                && let Some((span, _, target)) = graph::visible_links(embed, embed).next()
-                && span == (0..embed.len())
-                && let Some(result) = self.pdf_target(&n.path, target)
+                && let Some(result) = self.pdf_embed(&n.path, standalone)
             {
                 let (pdf, text) = match result {
                     Ok(p) => (Some(p), String::new()),
@@ -632,7 +843,7 @@ impl Vault {
             if documents.expand_embeds
                 && quote.header.is_none()
                 && masked == line
-                && let Some(result) = self.picture(&n.path, line[quote.prefix..].trim())
+                && let Some(result) = self.picture(&n.path, standalone)
             {
                 let (picture, text) = match result {
                     Ok(p) => (Some(p), String::new()),
@@ -650,7 +861,10 @@ impl Vault {
             }
             if documents.expand_embeds
                 && quote.header.is_none()
-                && let Some(embed) = masked[quote.prefix..].trim().strip_prefix('!')
+                && let Some(embed) = projected_embed
+                    .as_deref()
+                    .unwrap_or_else(|| masked[quote.prefix..].trim())
+                    .strip_prefix('!')
                 && let Some((span, _, target)) = graph::visible_links(embed, embed).next()
                 && span == (0..embed.len())
                 && !target.contains(['[', ']'])
@@ -661,7 +875,10 @@ impl Vault {
                 if candidates.len() > 1 {
                     let text = format!("Несколько заметок · {short}");
                     rows.push(ReadingLine {
+                        origin: None,
+                        layout: Default::default(),
                         base: None,
+                        media: None,
                         pdf: None,
                         picture: None,
                         parent_callout: quote.parent,
@@ -717,7 +934,10 @@ impl Vault {
                     label
                 };
                 rows.push(ReadingLine {
+                    origin: None,
+                    layout: Default::default(),
                     base: None,
+                    media: None,
                     pdf: None,
                     picture: None,
                     parent_callout: quote.parent,
@@ -787,9 +1007,22 @@ impl Vault {
             } else {
                 line
             };
+            let media = media_embed.and_then(|(span, path)| {
+                let body = &line[cursor..];
+                let first = start + cursor + body.len() - body.trim_start().len();
+                (quote.header.is_none()
+                    && !heading
+                    && task.is_none()
+                    && span.start == first
+                    && span.end == first + body.trim().len())
+                .then_some(path)
+            });
             let output = markup.render(&line[cursor..], start + cursor, prefix, tokens);
             rows.push(ReadingLine {
+                origin: None,
+                layout: Default::default(),
                 base: None,
+                media,
                 pdf: None,
                 picture: None,
                 parent_callout: quote.parent,
@@ -807,35 +1040,49 @@ impl Vault {
                 embed_warning: false,
             })
         }
+        structure.apply(&source, rows, first_row, depth);
+        crate::reading_layout::sections(rows, first_row, depth);
+        // Some syntactically valid uses are consumed by a block renderer.
+        // Never offer a return link to a row with no rendered reference.
+        let mut rendered = vec![Vec::new(); notes.len()];
+        if !notes.is_empty() {
+            for line in rows[first_row..].iter().filter(|r| r.depth == depth) {
+                for (_, action) in &line.spans {
+                    if let Inline::Footnote(i) = action {
+                        rendered[*i].push(line.source_row);
+                    }
+                }
+            }
+        }
         for (i, note) in notes.into_iter().enumerate() {
-            if note.uses.is_empty() || rows.len() >= 5000 {
+            if rows.len() >= 5000 {
                 break;
             }
-            let mut text = format!(
-                "{}. {}",
-                i + 1,
-                n.text[note.body]
-                    .lines()
-                    .map(str::trim)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            let mut spans = vec![];
-            for (index, (row, _)) in note.uses.iter().enumerate() {
-                text.push_str("  ");
-                let start = text.len();
-                text.push('↩');
-                if note.uses.len() > 1 {
-                    text.push_str(&(index + 1).to_string())
-                }
-                spans.push((start..text.len(), Inline::Return(i, *row)));
+            let uses = &rendered[i];
+            if uses.is_empty() {
+                continue;
             }
-            rows.push(ReadingLine {
-                source_row: note.row,
-                text,
-                spans,
-                ..Default::default()
+            crate::footnotes::Explanation {
+                from: &n.path,
+                source: &source,
+                document: &defined,
+                depth,
+            }
+            .append(rows, &note, i, uses);
+        }
+        // Children stamp their own source first, including recursively
+        // embedded fragments. Excerpts do not carry actionable row numbers.
+        if documents.expand_embeds && rows.len() > first_row {
+            // The Arc identity distinguishes repeated instances of the same revision.
+            let origin = std::sync::Arc::new(ReadingOrigin {
+                path: n.path.clone(),
+                revision: n.rev.clone(),
             });
+            for row in &mut rows[first_row..] {
+                if row.origin.is_none() {
+                    row.origin = Some(origin.clone())
+                }
+            }
         }
         stack.pop();
     }

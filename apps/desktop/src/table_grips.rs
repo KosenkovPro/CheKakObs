@@ -43,37 +43,58 @@ impl Render for Grip {
     }
 }
 
+fn active_editor(desk: &Desk, child: Option<AnyWindowHandle>) -> Option<&Tab> {
+    if !desk.workspace.live || desk.review.is_some() || desk.move_progress.is_some() {
+        return None;
+    }
+    let tab = if let Some(h) = child {
+        if desk.window_slides.contains_key(&h.window_id())
+            || desk
+                .window_blanks
+                .get(&h.window_id())
+                .is_some_and(|tabs| tabs.contains(&true))
+        {
+            return None;
+        }
+        desk.window_tab(h)?
+    } else {
+        if desk.preview() || desk.special_view() || desk.graph.is_some() {
+            return None;
+        }
+        desk.tabs.get(desk.active).filter(|t| t.popout.is_none())?
+    };
+    (!tab.opening && tab.conflict.is_none()).then_some(tab)
+}
+
 fn drop_part(
     desk: &mut Desk,
+    child: Option<AnyWindowHandle>,
     source: &Grip,
     target: &Grip,
     w: &mut Window,
     cx: &mut Context<Desk>,
-) {
-    let Some(t) = desk.tabs.get(desk.active) else {
-        return;
+) -> vault::Result<()> {
+    let Some(t) = active_editor(desk, child) else {
+        return Err("Редактор таблицы недоступен".into());
     };
-    if !desk.workspace.live
-        || desk.preview()
-        || desk.special_view()
-        || desk.review.is_some()
-        || desk.graph.is_some()
-        || !target.accepts(source)
-        || source.editor != t.e.entity_id()
+    if !target.accepts(source) {
+        return Ok(());
+    }
+    let editor = t.e.read(cx);
+    if source.editor != t.e.entity_id()
         || t.n.rev != source.revision
-        || !ropes_are_instances(t.e.read(cx).text(), &source.text)
+        || !ropes_are_instances(editor.text(), &source.text)
+        || editor.is_composing()
+        || !editor.is_editable()
     {
-        return;
+        return Err("Таблица изменилась. Повторите перенос".into());
     }
     let action = if source.column {
         vault::TableAction::ColumnTo(target.slot)
     } else {
         vault::TableAction::RowTo(target.slot)
     };
-    if let Err(message) = desk.move_table_part(source.editor, source.offset, action, w, cx) {
-        desk.status = message;
-        cx.notify();
-    }
+    desk.move_table_part(source.editor, source.offset, action, w, cx)
 }
 
 #[cfg(test)]
@@ -175,18 +196,22 @@ fn collect(t: &Tab, bounds: Bounds<Pixels>, cx: &App) -> Vec<(Grip, Bounds<Pixel
 }
 
 pub(crate) fn layer(id: EntityId, cx: &Context<Desk>) -> impl IntoElement {
-    let owner = cx.weak_entity();
+    editor_layer(id, cx.weak_entity(), None, |_, _| {})
+}
+
+pub(crate) fn editor_layer(
+    id: EntityId,
+    owner: WeakEntity<Desk>,
+    child: Option<AnyWindowHandle>,
+    report: impl Fn(Option<String>, &mut App) + Clone + 'static,
+) -> impl IntoElement {
     canvas(
         move |bounds, w, cx| {
             let Some(desk) = owner.upgrade() else {
                 return Vec::new();
             };
             let state = desk.read(cx);
-            let Some(t) = state
-                .tabs
-                .get(state.active)
-                .filter(|t| t.e.entity_id() == id)
-            else {
+            let Some(t) = active_editor(state, child).filter(|t| t.e.entity_id() == id) else {
                 return Vec::new();
             };
             let light = state.appearance.light;
@@ -201,6 +226,7 @@ pub(crate) fn layer(id: EntityId, cx: &Context<Desk>) -> impl IntoElement {
             let mut children = Vec::new();
             for (target, rect) in grips {
                 let weak = owner.clone();
+                let report = report.clone();
                 let over = target.clone();
                 let tip = format!("{} · Перетащите на другой маркер", target.label());
                 let mut element = div()
@@ -239,7 +265,18 @@ pub(crate) fn layer(id: EntityId, cx: &Context<Desk>) -> impl IntoElement {
                     })
                     .on_drop(move |source: &Grip, w, cx| {
                         cx.stop_propagation();
-                        let _ = weak.update(cx, |desk, cx| drop_part(desk, source, &target, w, cx));
+                        if child.is_some_and(|h| h != w.window_handle()) {
+                            return;
+                        }
+                        let _ = weak.update(cx, |desk, cx| {
+                            let error = drop_part(desk, child, source, &target, w, cx).err();
+                            if child.is_some() {
+                                report(error, cx);
+                            } else if let Some(message) = error {
+                                desk.status = message;
+                            }
+                            cx.notify();
+                        });
                     })
                     .into_any_element();
                 element.layout_as_root(rect.size.map(AvailableSpace::Definite), w, cx);

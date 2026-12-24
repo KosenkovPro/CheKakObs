@@ -11,7 +11,81 @@ pub(super) enum Action {
     Cancel,
 }
 
+#[derive(Clone)]
+pub(crate) enum Heading {
+    Main(EntityId, Arc<()>),
+    Window {
+        window: AnyWindowHandle,
+        host: AnyWindowHandle,
+        token: Arc<()>,
+        revision: String,
+    },
+}
+impl Heading {
+    fn source<'a>(&self, d: &'a Desk, cx: &App) -> Option<&'a Tab> {
+        match self {
+            Self::Main(owner, token) if d.can_mark_heading(*owner, token, cx) => {
+                d.panel_note(RightTab::Outline)
+            }
+            Self::Window {
+                window,
+                token,
+                revision,
+                ..
+            } => d.window_heading_source(*window, token, revision, cx),
+            _ => None,
+        }
+    }
+    pub(crate) fn menu(
+        &self,
+        menu: gpui_component::menu::PopupMenu,
+        desk: &WeakEntity<Desk>,
+        row: usize,
+        cx: &App,
+    ) -> gpui_component::menu::PopupMenu {
+        let Some(entity) = desk.upgrade() else {
+            return menu;
+        };
+        let d = entity.read(cx);
+        let Some(t) = self.source(d, cx) else {
+            return menu;
+        };
+        let Ok(mark) = vault::Bookmark::heading(&t.n.path, &t.n.text, row) else {
+            return menu;
+        };
+        let label = if d.workspace.targets.contains(&mark) {
+            "Изменить закладку…"
+        } else {
+            "Добавить в закладки…"
+        };
+        let origin = self.clone();
+        let desk = desk.clone();
+        menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+            let open = |w: &mut Window, cx: &mut App| {
+                let _ = desk.update(cx, |d, cx| {
+                    if d.mark_edit.is_some() || d.jump_busy(cx) || origin.source(d, cx).is_none() {
+                        return;
+                    }
+                    d.place_marks(vec![MarkItem::Target(mark.clone())], w, cx);
+                    if let Some(edit) = &mut d.mark_edit {
+                        edit.outline = Some(origin.clone());
+                        if matches!(origin, Self::Window { .. }) {
+                            w.activate_window();
+                        }
+                    }
+                });
+            };
+            if let Self::Window { host, .. } = &origin {
+                let _ = host.update(cx, |_, main, cx| open(main, cx));
+            } else {
+                open(w, cx)
+            }
+        }))
+    }
+}
+
 pub(super) struct Edit {
+    outline: Option<Heading>,
     pub input: Entity<InputState>,
     pub key: Option<MarkItem>,
     pub title: String,
@@ -48,6 +122,7 @@ impl Edit {
 
 #[derive(Clone)]
 pub(super) struct Drag {
+    pub snapshot: std::rc::Weak<bookmarks::Rows>,
     pub item: MarkItem,
     pub label: String,
 }
@@ -69,6 +144,14 @@ impl Desk {
         if !self.workspace.bookmarks_enabled {
             return;
         }
+        let carry = if matches!(change, MarkChange::Fold(_)) {
+            self.mark_transfer
+                .as_ref()
+                .filter(|drag| self.valid_mark_drag(drag))
+                .cloned()
+        } else {
+            None
+        };
         let mut next = self.workspace.clone();
         let result = next
             .organize(change)
@@ -76,6 +159,11 @@ impl Desk {
         match result {
             Ok(()) => {
                 self.workspace = next;
+                self.mark_transfer = carry.map(|source| {
+                    let mut drag = (*source).clone();
+                    drag.snapshot = std::rc::Rc::downgrade(&self.visible_marks());
+                    std::rc::Rc::new(drag)
+                });
                 self.mark_edit = None;
                 self.status = "Закладки обновлены".into();
             }
@@ -158,6 +246,7 @@ impl Desk {
         });
         let focus = !removing && items.len() <= 1;
         self.mark_edit = Some(Edit {
+            outline: None,
             input: input.clone(),
             key,
             title,
@@ -195,6 +284,7 @@ impl Desk {
         match self.v.save_workspace(&self.workspace, &next) {
             Ok(()) => {
                 self.workspace = next;
+                self.mark_transfer = None;
                 self.mark_edit = None;
                 self.status = "Закладка удалена".into();
                 self.focus_document(w, cx);
@@ -219,6 +309,17 @@ impl Desk {
                 }
             }
             Action::Apply => {
+                if self
+                    .mark_edit
+                    .as_ref()
+                    .and_then(|e| e.outline.as_ref())
+                    .is_some_and(|origin| origin.source(self, cx).is_none())
+                {
+                    self.mark_edit.as_mut().unwrap().error =
+                        "Структура изменилась. Выберите заголовок снова".into();
+                    cx.notify();
+                    return;
+                }
                 let Some(edit) = self.mark_edit.as_mut() else {
                     return;
                 };

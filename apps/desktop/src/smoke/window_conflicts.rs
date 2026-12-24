@@ -135,10 +135,13 @@ pub(super) fn advance(
             if step == 163 {
                 fs::write(root.join(B), raw("Диск Б2")).unwrap();
             } else {
+                assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
                 edit(s, B, "Текст Б2", cx);
             }
             s.action(Cmd::KeepBoth, w, cx);
-            assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
+            if step == 164 {
+                assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
+            }
             assert_eq!(
                 fs::read_dir(&root)
                     .unwrap()
@@ -156,14 +159,15 @@ pub(super) fn advance(
             let name = if step == 165 { B } else { A };
             assert_eq!(s.review.as_ref().unwrap().id, tab(s, name).e.entity_id());
             s.action(Cmd::KeepBoth, w, cx);
-            assert!(s.review.is_none());
         }
         166 => {
+            assert!(s.review.is_none());
             assert!(tab(s, A).conflict.is_some());
             assert_eq!(s.window_tab(h).unwrap().n.text, "Текст Б2\n");
             key(h, "ctrl-w", cx);
         }
         169 => {
+            assert!(s.review.is_none());
             assert_eq!(s.window_tabs(h).len(), 1);
             key(h, "ctrl-shift-w", cx);
         }

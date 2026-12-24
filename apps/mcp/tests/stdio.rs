@@ -108,7 +108,7 @@ fn handshake_and_discovery() {
     assert!(c.ask(list.clone()).get("error").is_some());
     c.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
     let out = c.ask(list);
-    assert_eq!(out["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(out["result"]["tools"].as_array().unwrap().len(), 9);
     assert!(out["result"].get("resultType").is_none());
     assert_eq!(c.ask(req)["error"]["code"], -32600);
     let unknown = json!({"jsonrpc":"2.0","method":"tools/list","id":6,"params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-12-31"}}});
@@ -205,6 +205,15 @@ fn pages_search_outline_and_revision() {
     let a = c.data("read_note", json!({"path":path,"limit":20}));
     let args = json!({"path":path,"offset":a["nextOffset"],"revision":a["revision"]});
     let b = c.data("read_note", args.clone());
+    let mut proposal = json!({"path":path,"revision":a["revision"],"offset":"---\nid: 007\n---\n# План 🌍\n- [ ] ".chars().count(),"before":"Пункт","after":"Задача"});
+    assert_eq!(
+        c.data("propose_edit", proposal.clone())["format"],
+        "CheKakObs-Edit/1"
+    );
+    proposal["offset"] = json!(4);
+    proposal["before"] = json!("id");
+    assert_eq!(c.call("propose_edit", proposal)["isError"], true);
+    assert_eq!(fs::read_to_string(&file).unwrap(), raw);
     assert_eq!(
         a["text"].as_str().unwrap().to_owned() + b["text"].as_str().unwrap(),
         raw[3..].replace("\r\n", "\n")
@@ -297,4 +306,42 @@ fn language_and_syntax_error() {
     assert_eq!(error["isError"], true);
     let next = c.data("search_notes", json!({"query":"\"Смена Старт\""}));
     assert_eq!(next["groups"][0]["path"], "B.md");
+}
+
+#[test]
+fn task_and_property_pages_and_live_links() {
+    let mut c = Client::start();
+    let path = "План.md";
+    let source =
+        "---\na: true\nb: [1, 2]\n---\n- [ ] Один\n- [✓] Два\n[[Цель]] [[Цель]] [[Нет|подпись]]";
+    fs::write(c.root.join(path), source).unwrap();
+    fs::write(c.root.join("Цель.md"), "# Раздел").unwrap();
+    let first = c.data("note_tasks", json!({"path":path,"limit":1}));
+    assert_eq!(first["tasks"][0]["line"], 5);
+    assert_eq!(first["nextOffset"], 1);
+    let next = json!({"path":path,"offset":1,"revision":first["revision"]});
+    let last = c.data("note_tasks", next.clone());
+    assert_eq!(last["tasks"][0]["status"], "✓");
+    assert_eq!(last["tasks"][0]["text"], "Два");
+    assert!(last["nextOffset"].is_null());
+    let custom = c.data("note_tasks", json!({"status":"✓"}));
+    assert_eq!(custom["tasks"], last["tasks"]);
+    let props = c.data("note_properties", next.clone());
+    assert_eq!(props["properties"][0]["value"], json!([1, 2]));
+    let refs = c.data("note_backlinks", json!({"path":"Цель.md"}));
+    assert_eq!(refs["backlinks"], json!([{"source":path,"count":2}]));
+    let missing = c.data("unresolved_links", json!({}));
+    assert_eq!(
+        missing["links"],
+        json!([{"source":path,"target":"Нет","count":1}])
+    );
+    assert_eq!(fs::read_to_string(c.root.join(path)).unwrap(), source);
+    fs::write(c.root.join(path), "Изменено").unwrap();
+    for tool in ["note_tasks", "note_properties"] {
+        assert_eq!(c.call(tool, next.clone())["isError"], true);
+        assert_eq!(
+            c.call(tool, json!({"path":path,"offset":1}))["isError"],
+            true
+        );
+    }
 }

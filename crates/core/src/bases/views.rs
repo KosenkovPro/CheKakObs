@@ -1,7 +1,10 @@
-use super::{BTreeMap, Result, Row, Value, Vault, View};
+use super::{
+    BTreeMap, File, Result, Row, Value, Vault, View,
+    expr::{Expr, Plan},
+};
 use std::collections::BTreeSet;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Presentation {
     Table,
     Cards {
@@ -15,13 +18,13 @@ pub enum Presentation {
         separator: String,
     },
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Marker {
     Bullet,
     Number,
     None,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Cover {
     Color(u32),
     Image(String),
@@ -139,30 +142,49 @@ fn compute(rows: &[Row], col: usize, name: &str) -> Result<String> {
         "Checked" => return Ok(bool_count(true).to_string()),
         "Unchecked" => return Ok(bool_count(false).to_string()),
         "Earliest" | "Latest" => {
-            let mut dates = cells()
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.parse::<jiff::civil::Date>()
-                        .map_err(|_| "Ожидалась дата YYYY-MM-DD".to_owned())
-                })
-                .collect::<Result<Vec<_>>>()?;
-            dates.sort_unstable();
-            let date = if name == "Earliest" {
-                dates.first()
-            } else {
-                dates.last()
-            };
-            return Ok(date.map(ToString::to_string).unwrap_or_default());
+            // Preserve the winning cell's precision. Use the original instant
+            // for repeated local times when the clocks move back.
+            let mut best: Option<(i64, &str)> = None;
+            for row in rows {
+                let cell = row.cells[col].as_str();
+                if cell.is_empty() {
+                    continue;
+                }
+                let key = row.scalars[col]
+                    .date(cell)
+                    .ok_or_else(|| format!("Ожидалась дата или дата со временем · {}", row.path))?;
+                if best.is_none_or(|(old, _)| {
+                    if name == "Earliest" {
+                        key < old
+                    } else {
+                        key > old
+                    }
+                }) {
+                    best = Some((key, cell));
+                }
+            }
+            return Ok(best.map(|(_, text)| text.to_owned()).unwrap_or_default());
         }
-        "Sum" | "Average" | "Min" | "Max" | "Median" | "Range" => (),
+        "Sum" | "Average" | "Min" | "Max" | "Median" | "Range" | "Stddev" => (),
         _ => return Err(format!("Не поддерживается сводка · {name}")),
     }
-    let mut nums = rows
+    if name == "Range"
+        && let Some(text) = super::scalar::temporal_range(rows, col)?
+    {
+        return Ok(text);
+    }
+    let nums = rows
         .iter()
-        .filter_map(|r| r.numbers[col])
+        .filter_map(|r| r.scalars[col].number())
         .collect::<Vec<_>>();
+    Ok(aggregate(nums, name)?
+        .map(|x| x.to_string())
+        .unwrap_or_default())
+}
+
+pub(super) fn aggregate(mut nums: Vec<f64>, name: &str) -> Result<Option<f64>> {
     if nums.is_empty() && name != "Sum" {
-        return Ok(String::new());
+        return Ok(None);
     }
     let min = || nums.iter().copied().fold(f64::INFINITY, f64::min);
     let max = || nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -172,6 +194,16 @@ fn compute(rows: &[Row], col: usize, name: &str) -> Result<String> {
         "Min" => min(),
         "Max" => max(),
         "Range" => max() - min(),
+        "Stddev" => {
+            // Population variance. Avoid subtracting the squares of large means.
+            let (mut mean, mut m2) = (0.0, 0.0);
+            for (i, &x) in nums.iter().enumerate() {
+                let delta = x - mean;
+                mean += delta / (i + 1) as f64;
+                m2 += delta * (x - mean);
+            }
+            (m2 / nums.len() as f64).sqrt()
+        }
         "Median" => {
             nums.sort_unstable_by(f64::total_cmp);
             let n = nums.len();
@@ -182,37 +214,113 @@ fn compute(rows: &[Row], col: usize, name: &str) -> Result<String> {
     if !result.is_finite() {
         return Err("Переполнение при расчёте сводки".into());
     }
-    Ok(result.to_string())
+    Ok(Some(result))
 }
 
-pub(super) fn summaries(view: &View, rows: &[Row]) -> Result<BTreeMap<usize, Vec<String>>> {
-    let mut output = BTreeMap::new();
-    if view.summaries.is_empty() {
-        return Ok(output);
-    }
-    for k in view.summaries.keys() {
-        if !view.order.contains(k) {
-            return Err(format!("Столбец сводки отсутствует · {k}"));
-        }
-    }
-    let mut start = 0;
-    loop {
-        let mut end = start;
-        while end < rows.len() && rows[start].same_group(&rows[end]) {
-            end += 1
-        }
-        let mut cells = vec![String::new(); view.order.len()];
-        for (i, key) in view.order.iter().enumerate() {
-            if let Some(name) = view.summaries.get(key) {
-                let value = compute(&rows[start..end], i, name)?;
-                cells[i] = format!("{name} · {value}");
+pub(super) struct Summaries {
+    custom: BTreeMap<String, Expr>,
+    columns: Vec<usize>,
+}
+impl Summaries {
+    pub(super) fn compile(
+        view: &View,
+        defs: &BTreeMap<String, Value>,
+        plan: &mut Plan,
+    ) -> Result<Self> {
+        let mut custom = BTreeMap::new();
+        let mut columns = Vec::new();
+        for (k, name) in &view.summaries {
+            if !view.order.contains(k) {
+                return Err(format!("Столбец сводки отсутствует · {k}"));
+            }
+            if let Some(def) = defs.get(name) {
+                if !custom.contains_key(name) {
+                    let source = def
+                        .as_str()
+                        .ok_or_else(|| format!("Ожидалась формула сводки · {name}"))?;
+                    let expr = plan
+                        .summary(source)
+                        .map_err(|e| format!("Сводка «{name}» · {e}"))?;
+                    custom.insert(name.clone(), expr);
+                }
+            } else {
+                compute(&[], 0, name)?;
             }
         }
-        output.insert(start, cells);
-        if end == rows.len() {
-            break;
+        for (i, k) in view.order.iter().enumerate() {
+            if view
+                .summaries
+                .get(k)
+                .is_some_and(|n| custom.contains_key(n))
+            {
+                columns.push(i)
+            }
         }
-        start = end;
+        Ok(Self { custom, columns })
     }
-    Ok(output)
+    pub(super) fn needs_value(&self, index: usize) -> bool {
+        self.columns.binary_search(&index).is_ok()
+    }
+    pub(super) fn render(
+        &self,
+        view: &View,
+        rows: &mut [Row],
+        plan: &Plan,
+        base: &File<'_>,
+        context: Option<&File<'_>>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BTreeMap<usize, Vec<String>>> {
+        let mut output = BTreeMap::new();
+        if view.summaries.is_empty() {
+            return Ok(output);
+        }
+        let mut bytes = 0;
+        let mut start = 0;
+        loop {
+            let mut end = start;
+            while end < rows.len() && rows[start].same_group(&rows[end]) {
+                end += 1
+            }
+            let mut cells = vec![String::new(); view.order.len()];
+            for (i, key) in view.order.iter().enumerate() {
+                if let Some(name) = view.summaries.get(key) {
+                    if cancelled() {
+                        return Err("Расчёт сводки отменён".into());
+                    }
+                    let value = if let Some(expr) = self.custom.get(name) {
+                        let index = self
+                            .columns
+                            .binary_search(&i)
+                            .map_err(|_| "Нет значений для сводки")?;
+                        let values = rows[start..end]
+                            .iter_mut()
+                            .map(|r| r.summary_values[index].take())
+                            .collect();
+                        plan.evaluator(base, context)
+                            .summarize(expr, values)
+                            .map_err(|e| format!("Сводка «{name}» · {key} · {e}"))?
+                    } else {
+                        compute(&rows[start..end], i, name)
+                            .map_err(|e| format!("Сводка «{name}» · {key} · {e}"))?
+                    };
+                    bytes += name.len() + value.len() + 32;
+                    if bytes > 32 * 1024 * 1024 {
+                        return Err("Слишком большой результат сводок".into());
+                    }
+                    cells[i] = format!("{name} · {value}");
+                }
+            }
+            output.insert(start, cells);
+            if end == rows.len() {
+                break;
+            }
+            start = end;
+        }
+        if !self.columns.is_empty() {
+            for row in rows {
+                row.summary_values = Box::default();
+            }
+        }
+        Ok(output)
+    }
 }

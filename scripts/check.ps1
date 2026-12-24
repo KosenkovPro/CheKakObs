@@ -38,7 +38,7 @@ try {
     Invoke-CheKakCheck 'npm-build' 'npm.cmd' @('--prefix','prototypes/tauri-editor','run','build')
     Invoke-CheKakCheck 'format' 'cargo' @('fmt','--all','--check')
     Invoke-CheKakCheck 'build' 'cargo' @('build','--locked','--release')
-    $release = @('target/release/chekakobs-mcp.exe', 'target/release/CheKakObs.exe')
+    $release = @('target/release/chekakobs-mcp.exe', 'target/release/CheKakObs.exe', 'target/release/ckobs.exe')
     $built = Get-FileHash -LiteralPath $release
     Invoke-CheKakCheck 'lint' 'cargo' @('clippy','--locked','--release','--workspace','--all-targets','--','-D','warnings')
     $env:CK_SECOND = '1'

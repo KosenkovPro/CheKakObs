@@ -1,4 +1,8 @@
 use super::*;
+use vault::quick::CardFiles;
+
+mod files;
+use files::Choices;
 use gpui_component::input::{Textarea, TextareaState};
 use vault::board::{
     BackgroundDraft, BackgroundMode, CardDraft, CardPlan, Geometry, NewCard, ObjectDraft,
@@ -7,25 +11,41 @@ use vault::board::{
 #[derive(Clone, Copy)]
 pub(super) enum Tool {
     New,
+    Duplicate,
+    Group,
+    Arrange,
+    Note,
+    Media,
     Background,
     Style,
     Remove,
 }
+const WIRE_ITEMS: [(&str, Action); 6] = [
+    ("Текстовая карточка", Action::Kind(NewCard::Text)),
+    ("Заметка из хранилища", Action::Files(CardFiles::Notes)),
+    ("Медиа или PDF", Action::Files(CardFiles::Media)),
+    ("Веб-ссылка", Action::Kind(NewCard::Link)),
+    ("Группа", Action::Kind(NewCard::Group)),
+    ("Отмена", Action::Cancel),
+];
 enum Draft {
+    Arrange(&'static str, vault::board::ArrangementDraft),
     Background(BackgroundDraft),
     Style(vault::board::StyleDraft),
     Object(ObjectDraft),
     Connection(vault::board::Connection),
     Card(CardDraft),
+    Duplicate(CardDraft),
     Edge(vault::board::EdgeDraft),
 }
 impl Draft {
     fn id(&self) -> &str {
         match self {
+            Self::Arrange(_, _) => "",
             Self::Background(d) => d.id(),
             Self::Style(d) => d.id(),
             Self::Object(d) => d.id(),
-            Self::Card(c) => c.id(),
+            Self::Card(c) | Self::Duplicate(c) => c.id(),
             Self::Edge(e) => e.id(),
             Self::Connection(c) => c.id(),
         }
@@ -34,7 +54,7 @@ impl Draft {
         match self {
             Self::Background(d) => d.image(),
             Self::Style(d) => d.color(),
-            Self::Object(_) => "",
+            Self::Object(_) | Self::Duplicate(_) | Self::Arrange(_, _) => "",
             Self::Card(c) => c.text(),
             Self::Edge(e) => e.text(),
             Self::Connection(c) => c.before(),
@@ -42,6 +62,12 @@ impl Draft {
     }
     fn removing(&self) -> bool {
         matches!(self,Self::Object(d) if d.removing())
+    }
+    fn wrapped_extra(&self) -> Option<usize> {
+        match self {
+            Self::Object(d) => d.wrapped_extra(),
+            _ => None,
+        }
     }
     fn creating(&self) -> bool {
         matches!(self,Self::Object(d) if !d.removing())
@@ -72,7 +98,7 @@ impl View {
                     curve[3] - curve[0],
                     marked || self.selected_edge == Some(index),
                 )
-                && offset.x.abs() <= px(48.)
+                && offset.x.abs() <= self.label_width(&edge.id) * 0.5
                 && offset.y.abs() <= px(11.)
             {
                 hits.push((index, if marked { -2.0 } else { -1.0 }));
@@ -119,17 +145,21 @@ struct Sample {
     natural: [u32; 2],
 }
 pub(super) struct Edit {
+    menu: Option<usize>,
     mode: BackgroundMode,
     sample: Option<Entity<Sample>>,
     _watch: Option<Subscription>,
     draft: Arc<Draft>,
     ends: Option<[bool; 2]>,
     kind: NewCard,
+    choices: Choices,
     input: Option<Entity<TextareaState>>,
     geometry: Option<Geometry>,
     pending: bool,
     plan: Option<CardPlan>,
-    reviewed: bool,
+    stage: Arc<()>,
+    submitted: Option<SharedString>,
+    pub(super) reviewed: bool,
     error: Option<String>,
 }
 #[derive(Clone, Copy)]
@@ -138,6 +168,8 @@ enum Action {
     Tint(&'static str),
     Arrows([bool; 2]),
     Kind(NewCard),
+    Files(CardFiles),
+    Page(bool),
     Cancel,
     Preview,
     Back,
@@ -159,6 +191,17 @@ impl View {
 }
 
 impl Desk {
+    pub(crate) fn guard_board_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = self.board.as_mut().and_then(|v| v.edit.as_mut()) else {
+            return true;
+        };
+        edit.error.get_or_insert_with(|| {
+            "Завершите или отмените правку холста, чтобы продолжить.".into()
+        });
+        cx.notify();
+        false
+    }
+
     pub(super) fn edit_card_at(
         &mut self,
         position: Point<Pixels>,
@@ -191,6 +234,7 @@ impl Desk {
         };
         let Some(draft) = draft else {
             if let Some(n) = node {
+                view.multi.clear();
                 view.selected_node = view.data.index.get(&n.id).copied();
                 view.selected_edge = None;
                 self.view_focus.focus(w, cx);
@@ -211,29 +255,119 @@ impl Desk {
             .new(|cx| TextareaState::new(w, cx).default_value(draft.text().replace("\r\n", "\n")));
         input.update(cx, |i, cx| i.focus(w, cx));
         view.edit = Some(Edit {
+            menu: None,
             mode: if let Draft::Background(d) = &draft {
                 d.mode().unwrap_or(BackgroundMode::Cover)
             } else {
                 BackgroundMode::Cover
             },
             sample: None,
-            _watch: matches!(draft, Draft::Background(_))
-                .then(|| cx.observe(&input, |_, _, cx| cx.notify())),
+            _watch: if draft.creating() {
+                Some(cx.observe(&input, |s, field, cx| {
+                    if s.board
+                        .as_ref()
+                        .and_then(|v| v.edit.as_ref())
+                        .and_then(|e| e.input.as_ref())
+                        == Some(&field)
+                    {
+                        s.refresh_card_files(cx);
+                    }
+                }))
+            } else {
+                matches!(draft, Draft::Background(_))
+                    .then(|| cx.observe(&input, |_, _, cx| cx.notify()))
+            },
             ends: if let Draft::Style(d) = &draft {
                 d.arrows()
             } else {
                 None
             },
+            kind: if draft.wrapped_extra().is_some() {
+                NewCard::Group
+            } else {
+                NewCard::Text
+            },
             draft: Arc::new(draft),
-            kind: NewCard::Text,
+            choices: Choices::default(),
             input: Some(input),
             geometry: None,
             pending: false,
             plan: None,
+            stage: Arc::new(()),
+            submitted: None,
             reviewed: false,
             error: None,
         });
         cx.notify();
+    }
+    pub(super) fn drop_canvas_files(
+        &mut self,
+        paths: Vec<String>,
+        p: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.board.as_ref() else {
+            return;
+        };
+        if view.pending.is_some()
+            || view.error.is_some()
+            || view.edit.is_some()
+            || view.history.is_some()
+            || view.external.is_some()
+            || self.rename.is_some()
+            || self.deleting.is_some()
+            || self.move_progress.is_some()
+            || self.review.is_some()
+            || !self.workspace.canvas
+        {
+            return;
+        }
+        let world = view.center + (p - middle(view) - view.pan) * (1. / view.scale());
+        let opts = self.workspace.canvas_options;
+        let g = Geometry {
+            x: opts.align((f32::from(world.x) - 130.).round() as i32),
+            y: opts.align((f32::from(world.y) - 70.).round() as i32),
+            width: 260,
+            height: 140,
+        };
+        match view.data.file_cards(&view.path, g, paths) {
+            Ok(draft) => self.review_change(Draft::Object(draft), None, w, cx),
+            Err(error) => {
+                self.status = error;
+                cx.notify()
+            }
+        }
+    }
+    pub(super) fn choose_wire_card(
+        &mut self,
+        draft: ObjectDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace.canvas
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self
+                .board
+                .as_ref()
+                .is_none_or(|v| v.edit.is_some() || v.history.is_some() || v.external.is_some())
+        {
+            return;
+        }
+        self.open_card_input(Draft::Object(draft), w, cx);
+        if let Some(edit) = self.board.as_mut().and_then(|v| v.edit.as_mut()) {
+            edit.menu = Some(0);
+            self.view_focus.focus(w, cx);
+        }
+    }
+    pub(super) fn review_wire_removal(
+        &mut self,
+        draft: ObjectDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_change(Draft::Object(draft), None, w, cx)
     }
     fn new_canvas_card(
         &mut self,
@@ -257,8 +391,14 @@ impl Desk {
         let delta = p.unwrap_or_else(|| middle(view)) - middle(view) - view.pan;
         let world = view.center + delta * (1. / view.scale());
         let g = Geometry {
-            x: (f32::from(world.x) - 130.).round() as i32,
-            y: (f32::from(world.y) - 70.).round() as i32,
+            x: self
+                .workspace
+                .canvas_options
+                .align((f32::from(world.x) - 130.).round() as i32),
+            y: self
+                .workspace
+                .canvas_options
+                .align((f32::from(world.y) - 70.).round() as i32),
             width: 260,
             height: 140,
         };
@@ -274,7 +414,7 @@ impl Desk {
     fn delete_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.edit_selection(Tool::Remove, w, cx)
     }
-    fn edit_selection(&mut self, tool: Tool, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_selection(&mut self, tool: Tool, w: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace.canvas || self.review.is_some() {
             return;
         }
@@ -294,6 +434,38 @@ impl Desk {
         else {
             return;
         };
+        if matches!(tool, Tool::Group) {
+            if edge || v.external.is_some() || self.move_progress.is_some() {
+                return;
+            }
+            match v.data.group_selection(&v.path, &v.selection()) {
+                Ok(draft) => self.open_card_input(Draft::Object(draft), w, cx),
+                Err(error) => {
+                    self.status = error;
+                    cx.notify()
+                }
+            }
+            return;
+        }
+        if matches!(tool, Tool::Duplicate) && !edge {
+            if let Some(draft) = v.data.selection_draft(&v.path, id, &v.multi) {
+                let shift = self.workspace.canvas_options.spacing;
+                let mut next = draft.moved(shift, shift);
+                if next == draft.geometry() {
+                    next = draft.moved(-shift, -shift)
+                }
+                self.review_geometry(draft, next, true, w, cx);
+            }
+            return;
+        }
+        if !v.multi.is_empty() {
+            if matches!(tool, Tool::Remove)
+                && let Some(d) = v.data.remove_selection(&v.path, &v.multi)
+            {
+                self.review_change(Draft::Object(d), None, w, cx);
+            }
+            return;
+        }
         if matches!(tool, Tool::Background) && !edge {
             if let Some(d) = v.data.background_draft(&v.path, id) {
                 match d.mode() {
@@ -321,7 +493,31 @@ impl Desk {
     ) -> impl IntoElement {
         let viewport = v.bounds.clone();
         let tint = self.selected();
-        let (key, label) = if matches!(tool, Tool::Background) {
+        let (key, label) = if matches!(tool, Tool::Arrange) {
+            (145142usize, "Выровнять")
+        } else if matches!(tool, Tool::Group) {
+            (
+                145141usize,
+                if compact {
+                    "Группа"
+                } else {
+                    "В группу"
+                },
+            )
+        } else if matches!(tool, Tool::Duplicate) {
+            (
+                145140usize,
+                if compact {
+                    "Копия"
+                } else {
+                    "Дублировать"
+                },
+            )
+        } else if matches!(tool, Tool::Note) {
+            (145110usize, "+ Заметка")
+        } else if matches!(tool, Tool::Media) {
+            (145111usize, "+ Медиа")
+        } else if matches!(tool, Tool::Background) {
             (145090usize, "Фон")
         } else if matches!(tool, Tool::Style) {
             (
@@ -353,6 +549,8 @@ impl Desk {
         };
         let d = div()
             .id(key)
+            .flex_none()
+            .whitespace_nowrap()
             .px_2()
             .py_1()
             .rounded_md()
@@ -364,10 +562,36 @@ impl Desk {
                     .as_ref()
                     .is_some_and(|active| std::rc::Rc::ptr_eq(&active.bounds, &viewport))
                 {
-                    if !matches!(tool, Tool::New) {
-                        s.edit_selection(tool, w, cx)
-                    } else {
-                        s.new_canvas_card(None, w, cx);
+                    if !matches!(tool, Tool::Arrange)
+                        && let Some(v) = &mut s.board
+                    {
+                        v.arrange = None;
+                    }
+                    match tool {
+                        Tool::Arrange => {
+                            if let Some(v) = &mut s.board {
+                                v.options_open = false;
+                                if v.arrange.take().is_none() {
+                                    v.arrange = Some(Default::default())
+                                }
+                                s.view_focus.focus(w, cx);
+                                cx.notify();
+                            }
+                        }
+                        Tool::New | Tool::Note | Tool::Media => {
+                            if s.new_canvas_card(None, w, cx) && !matches!(tool, Tool::New) {
+                                s.card_action(
+                                    Action::Files(if matches!(tool, Tool::Note) {
+                                        CardFiles::Notes
+                                    } else {
+                                        CardFiles::Media
+                                    }),
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }
+                        _ => s.edit_selection(tool, w, cx),
                     }
                 }
             }));
@@ -387,10 +611,20 @@ impl Desk {
         &mut self,
         draft: CardDraft,
         next: Geometry,
+        duplicate: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.review_change(Draft::Card(draft), Some(next), w, cx)
+        self.review_change(
+            if duplicate {
+                Draft::Duplicate(draft)
+            } else {
+                Draft::Card(draft)
+            },
+            Some(next),
+            w,
+            cx,
+        )
     }
     pub(super) fn review_connection(
         &mut self,
@@ -399,6 +633,15 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.review_change(Draft::Connection(c), None, w, cx)
+    }
+    pub(super) fn review_arrangement(
+        &mut self,
+        title: &'static str,
+        draft: vault::board::ArrangementDraft,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.review_change(Draft::Arrange(title, draft), None, w, cx)
     }
     fn review_change(
         &mut self,
@@ -416,8 +659,10 @@ impl Desk {
             return;
         }
         view.edit = Some(Edit {
+            menu: None,
             draft: Arc::new(draft),
             kind: NewCard::Text,
+            choices: Choices::default(),
             geometry,
             mode: BackgroundMode::Cover,
             sample: None,
@@ -426,12 +671,19 @@ impl Desk {
             input: None,
             pending: false,
             plan: None,
+            stage: Arc::new(()),
+            submitted: None,
             reviewed: false,
             error: None,
         });
         self.card_action(Action::Preview, w, cx)
     }
     pub(super) fn reload_cards(&mut self, path: &str, fit: bool, cx: &mut Context<Self>) {
+        let steps = self
+            .board
+            .as_mut()
+            .filter(|v| v.path == path)
+            .map(|v| std::mem::take(&mut v.steps));
         let panes = self
             .split
             .iter_mut()
@@ -454,6 +706,9 @@ impl Desk {
             }
             *v = next;
         }
+        if let (Some(v), Some(steps)) = (&mut self.board, steps) {
+            v.steps = steps;
+        }
     }
 
     fn card_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
@@ -464,6 +719,22 @@ impl Desk {
             .as_ref()
             .is_some_and(|input| input.read(cx).is_composing())
         {
+            return;
+        }
+        if matches!(action, Action::Review | Action::Save)
+            && edit.plan.is_some()
+            && edit.submitted != edit.input.as_ref().map(|input| input.read(cx).value())
+        {
+            edit.plan = None;
+            edit.sample = None;
+            edit.submitted = None;
+            edit.stage = Arc::new(());
+            edit.reviewed = false;
+            edit.error = Some("Текст изменился. Проверьте правку заново.".into());
+            if let Some(input) = &edit.input {
+                input.update(cx, |i, cx| i.focus(w, cx));
+            }
+            cx.notify();
             return;
         }
         match action {
@@ -489,12 +760,32 @@ impl Desk {
                 edit.ends = Some(pair);
                 edit.error = None;
             }
-            Action::Kind(kind) if edit.draft.creating() && !edit.pending && edit.plan.is_none() => {
+            Action::Page(next)
+                if edit.kind == NewCard::File && !edit.pending && edit.plan.is_none() =>
+            {
+                edit.choices.page(next);
+            }
+            Action::Kind(_) | Action::Files(_)
+                if edit.draft.creating()
+                    && edit.draft.wrapped_extra().is_none()
+                    && !edit.pending
+                    && edit.plan.is_none() =>
+            {
+                let (kind, scope) = match action {
+                    Action::Files(scope) => (NewCard::File, scope),
+                    Action::Kind(kind) => (kind, CardFiles::All),
+                    _ => unreachable!(),
+                };
+                if edit.menu.take().is_some() {
+                    edit.stage = Arc::new(());
+                }
                 edit.kind = kind;
+                edit.choices.scope = scope;
                 edit.error = None;
                 if let Some(input) = &edit.input {
                     input.update(cx, |v, cx| v.focus(w, cx));
                 }
+                self.refresh_card_files(cx);
             }
             Action::Cancel => {
                 view.edit = None;
@@ -508,7 +799,10 @@ impl Desk {
                 let ends = edit.ends;
                 let mode = edit.mode;
                 let vault = self.v.clone();
-                let id = Arc::downgrade(&edit.draft);
+                edit.stage = Arc::new(());
+                let id = Arc::downgrade(&edit.stage);
+                edit.submitted = text.clone();
+                edit.reviewed = false;
                 edit.pending = true;
                 edit.error = None;
                 self.view_focus.focus(w, cx);
@@ -521,9 +815,12 @@ impl Desk {
                         return Ok((plan, sample));
                     }
                     match (draft.as_ref(), geometry, text) {
+                        (Draft::Arrange(_, d), _, _) => vault.plan_arrangement(d),
                         (Draft::Style(d), _, Some(text)) => vault.plan_style(d, &text, ends),
+                        (Draft::Object(d), _, _) if d.files() => vault.plan_file_cards(d),
                         (Draft::Object(d), _, _) if d.removing() => vault.plan_remove_object(d),
                         (Draft::Object(d), _, Some(text)) => vault.plan_new_card(d, kind, &text),
+                        (Draft::Duplicate(c), Some(next), _) => vault.plan_duplicate(c, next),
                         (Draft::Card(c), Some(next), _) => vault.plan_card_geometry(c, next),
                         (Draft::Card(c), _, Some(text)) => vault.plan_card_text(c, &text),
                         (Draft::Connection(c), _, _) => vault.plan_connection(c),
@@ -538,10 +835,24 @@ impl Desk {
                         let Some(edit) = s.board.as_mut().and_then(|v| v.edit.as_mut()) else {
                             return;
                         };
-                        if !id.ptr_eq(&Arc::downgrade(&edit.draft)) || !edit.pending {
+                        if !id.ptr_eq(&Arc::downgrade(&edit.stage)) || !edit.pending {
                             return;
                         }
                         edit.pending = false;
+                        edit.stage = Arc::new(());
+                        if edit
+                            .input
+                            .as_ref()
+                            .is_some_and(|i| i.read(cx).is_composing())
+                            || edit.submitted != edit.input.as_ref().map(|i| i.read(cx).value())
+                        {
+                            edit.submitted = None;
+                            edit.error = Some(
+                                "Текст изменился во время проверки. Повторите проверку.".into(),
+                            );
+                            cx.notify();
+                            return;
+                        }
                         match result {
                             Ok((plan, sample)) => {
                                 edit.plan = Some(plan);
@@ -563,6 +874,8 @@ impl Desk {
                 .detach();
             }
             Action::Back => {
+                edit.stage = Arc::new(());
+                edit.submitted = None;
                 edit.sample = None;
                 edit.plan = None;
                 edit.reviewed = false;
@@ -571,17 +884,50 @@ impl Desk {
                     input.update(cx, |i, cx| i.focus(w, cx));
                 }
             }
-            Action::Review if edit.plan.is_some() => edit.reviewed = !edit.reviewed,
-            Action::Save if edit.reviewed && self.workspace.canvas => {
+            Action::Review if edit.plan.is_some() && view.external.is_none() => {
+                edit.reviewed = !edit.reviewed
+            }
+            Action::Save if edit.reviewed && self.workspace.canvas && view.external.is_none() => {
                 let Some(plan) = &edit.plan else { return };
-                match self.v.apply_card(plan, edit.reviewed) {
+                match self.v.apply_card_with_undo(plan, edit.reviewed) {
                     Err(e) => {
                         edit.reviewed = false;
                         edit.error = Some(e)
                     }
-                    Ok(()) => {
+                    Ok(step) => {
+                        let selected = match edit.draft.as_ref() {
+                            Draft::Arrange(_, _) => view
+                                .multi
+                                .iter()
+                                .map(|&i| view.data.nodes[i].id.clone())
+                                .collect(),
+                            Draft::Object(d) if d.wrapped_extra().is_some() => {
+                                vec![d.id().to_owned()]
+                            }
+                            Draft::Card(c) | Draft::Duplicate(c) if edit.geometry.is_some() => {
+                                let map = |id: &str| plan.duplicate_id(id).unwrap_or(id).to_owned();
+                                if view
+                                    .data
+                                    .index
+                                    .get(c.id())
+                                    .is_some_and(|i| view.multi.contains(i))
+                                {
+                                    view.multi
+                                        .iter()
+                                        .map(|&i| map(&view.data.nodes[i].id))
+                                        .collect()
+                                } else {
+                                    vec![map(c.id())]
+                                }
+                            }
+                            _ => Vec::new(),
+                        };
+                        view.steps.record(None, step);
                         let path = view.path.clone();
                         self.reload_cards(&path, false, cx);
+                        if let Some(view) = &mut self.board {
+                            view.pending_selection = selected;
+                        }
                         self.view_focus.focus(w, cx);
                         self.status = "Холст сохранён".into();
                     }
@@ -597,7 +943,43 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.history_key(e, w, cx) {
+        if let Some(index) = self
+            .board
+            .as_mut()
+            .and_then(|v| v.edit.as_mut())
+            .and_then(|e| e.menu.as_mut())
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            match e.keystroke.key.as_str() {
+                "up" => *index = (*index + WIRE_ITEMS.len() - 1) % WIRE_ITEMS.len(),
+                "down" => *index = (*index + 1) % WIRE_ITEMS.len(),
+                "enter" if !e.is_held => {
+                    let action = WIRE_ITEMS[*index].1;
+                    self.card_action(action, w, cx);
+                }
+                "escape" if !e.is_held => self.card_action(Action::Cancel, w, cx),
+                _ => {}
+            }
+            cx.notify();
+            return true;
+        }
+        if self.arrangement_key(e, w, cx)
+            || self.card_file_key(e, w, cx)
+            || self.history_key(e, w, cx)
+            || self.selection_key(e, w, cx)
+        {
+            return true;
+        }
+        if e.keystroke.key == "escape"
+            && let Some(view) = &mut self.board
+            && view.options_open
+            && view.edit.is_none()
+        {
+            view.options_open = false;
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
             return true;
         }
         if e.keystroke.key == "delete"
@@ -617,11 +999,18 @@ impl Desk {
         if e.keystroke.key == "escape"
             && let Some(view) = &mut self.board
             && view.edit.is_none()
-            && (view.gesture.take().is_some()
-                || view.wire.take().is_some()
-                || view.selected_edge.take().is_some()
-                || view.selected_node.take().is_some())
+            && (view.marquee.is_some()
+                || view.gesture.is_some()
+                || view.wire.is_some()
+                || view.selected_edge.is_some()
+                || view.selected_node.is_some())
         {
+            if view.marquee.take().is_none()
+                && view.gesture.take().is_none()
+                && view.wire.take().is_none()
+            {
+                view.set_nodes(Default::default());
+            }
             view.drag = None;
             cx.stop_propagation();
             w.prevent_default();
@@ -651,7 +1040,7 @@ impl Desk {
             return self.history_overlay(view, cx);
         }
         let edit = view.edit.as_ref()?;
-        let id = Arc::downgrade(&edit.draft);
+        let id = Arc::downgrade(&edit.stage);
         let tint = self.selected();
         let button = |key: usize, label: &'static str, action: Action| {
             let id = id.clone();
@@ -667,7 +1056,7 @@ impl Desk {
                     if s.board
                         .as_ref()
                         .and_then(|v| v.edit.as_ref())
-                        .is_some_and(|e| id.ptr_eq(&Arc::downgrade(&e.draft)))
+                        .is_some_and(|e| id.ptr_eq(&Arc::downgrade(&e.stage)))
                     {
                         s.card_action(action, w, cx)
                     }
@@ -676,6 +1065,42 @@ impl Desk {
             let d = smoke::toolbar_point(d, key);
             d
         };
+        if let Some(selected) = edit.menu {
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .p_3()
+                .gap_1()
+                .bg(self.panel())
+                .rounded_lg()
+                .shadow_lg()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Карточка на конце связи"),
+                );
+            for (i, (label, action)) in WIRE_ITEMS.into_iter().enumerate() {
+                list = list.child(
+                    div()
+                        .rounded_md()
+                        .when(i == selected, |d| d.bg(tint))
+                        .child(button(145130 + i, label, action)),
+                );
+            }
+            return Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(rgba(0x00000055))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(list.id("canvas-wire-menu").max_h_full().overflow_y_scroll()),
+            );
+        }
         let mut area = div()
             .flex()
             .flex_col()
@@ -692,7 +1117,11 @@ impl Desk {
             .child(div().truncate().child(format!(
                 "{} · {} {}",
                 view.path,
-                if matches!(edit.draft.as_ref(), Draft::Background(_)) {
+                if let Draft::Arrange(title, _) = edit.draft.as_ref() {
+                    *title
+                } else if matches!(edit.draft.as_ref(), Draft::Duplicate(_)) {
+                    "Дублирование карточек"
+                } else if matches!(edit.draft.as_ref(), Draft::Background(_)) {
                     "Фон группы"
                 } else if matches!(edit.draft.as_ref(), Draft::Style(_)) {
                     if edit.ends.is_some() {
@@ -705,6 +1134,12 @@ impl Desk {
                         "Удаление связи"
                     } else if d.removing() {
                         "Удаление карточки"
+                    } else if d.files() {
+                        "Карточки из проводника"
+                    } else if d.wrapped_extra().is_some() {
+                        "Группа вокруг выделения"
+                    } else if d.connected() {
+                        "Новая карточка со связью"
                     } else {
                         "Новая карточка"
                     }
@@ -725,6 +1160,25 @@ impl Desk {
                 .flex_wrap()
                 .gap_1()
                 .child(button(145020, "Отмена", Action::Cancel));
+        if let Some(message) = &view.external {
+            area = area.child(div().text_color(self.accent()).child(message.clone()));
+            if let Some(input) = edit.input.clone() {
+                area = area.child(
+                    div()
+                        .id("copy-canvas-draft")
+                        .cursor_pointer()
+                        .child("Скопировать введённый текст")
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if !input.read(cx).is_composing() {
+                                let text = input.read(cx).value().to_string();
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                s.status = "Текст правки холста скопирован".into();
+                                cx.notify()
+                            }
+                        })),
+                );
+            }
+        }
         if let Some(error) = &edit.error {
             area = area.child(div().text_color(self.accent()).child(error.clone()))
         }
@@ -738,7 +1192,7 @@ impl Desk {
                 .overflow_scroll()
                 .p_3()
                 .font_family("Consolas")
-                .when(!matches!(edit.draft.as_ref(),Draft::Object(_)),|d|d.child("Было"))
+                .when(!matches!(edit.draft.as_ref(),Draft::Object(_)|Draft::Duplicate(_)|Draft::Arrange(_,_)),|d|d.child("Было"))
                 .child(div().child(
                     if let (Draft::Card(c), Some(_)) = (edit.draft.as_ref(), edit.geometry) {
                         c.geometry().to_string()
@@ -746,9 +1200,16 @@ impl Desk {
                         edit.draft.text().to_owned()
                     },
                 ))
+                .when_some(edit.draft.wrapped_extra().filter(|n|*n>0),|d,n|d.child(format!("При перемещении группы вместе с ней переместятся и невыделенные карточки внутри рамки · {n}")))
+                .when_some(match edit.draft.as_ref(){Draft::Duplicate(c)=>Some(c.count()),_=>None},|d,n|d.child(format!("Карточек для копирования · {n}")))
                 .child(if edit.draft.removing(){"Будут удалены перечисленные объекты со всеми их полями. Файлы останутся в хранилище."}
                 else if matches!(edit.draft.as_ref(),Draft::Style(_)|Draft::Background(_)){"Станет"}
+                else if matches!(edit.draft.as_ref(),Draft::Object(d) if d.files()){"Будут добавлены ссылки на файлы. Сами файлы останутся на месте."}
+                else if matches!(edit.draft.as_ref(),Draft::Object(d) if d.connected()){"Будут добавлены карточка и связь"}
+                else if edit.draft.wrapped_extra().is_some(){"Добавится рамка под карточками. Координаты карточек и связи сохранятся."}
                 else if edit.draft.creating(){"Будет добавлена карточка"}
+                else if matches!(edit.draft.as_ref(),Draft::Duplicate(_)) {"Новые карточки и внутренние связи. Ссылки внутри дополнительных полей остаются без изменений."}
+                else if matches!(edit.draft.as_ref(),Draft::Arrange(_,_)) {"Координаты до и после перемещения"}
                 else if edit.geometry.is_some() {
                     "Новые координаты и размер"
                 } else if matches!(edit.draft.as_ref(), Draft::Connection(_)) {
@@ -771,9 +1232,15 @@ impl Desk {
                     s.child(paint_background(frame,data.image.clone(),edit.mode.key(),space,data.natural,k,&mut budget))
                 })
                 .child(format!(
-                    "Дополнительные поля исходного холста · {}",
-                    plan.fields().len()
+                    "Дополнительные поля · сохранятся {} · удалятся {}",
+                    plan.fields().len()-plan.removed_fields(),plan.removed_fields()
                 ));
+            if plan.removed_fields() > 0 {
+                area = area.child(div().text_color(rgb(0xdf647b)).child(format!(
+                    "Вместе с объектами удалятся дополнительные поля · {}",
+                    plan.removed_fields()
+                )));
+            }
             for field in plan.fields() {
                 source = source.child(div().child(field.clone()))
             }
@@ -789,7 +1256,7 @@ impl Desk {
             if edit.input.is_some() {
                 actions = actions.child(button(145023, "Назад", Action::Back));
             }
-            if edit.reviewed {
+            if edit.reviewed && view.external.is_none() {
                 actions = actions.child(button(
                     145024,
                     if edit.draft.removing() {
@@ -874,7 +1341,7 @@ impl Desk {
                         .child(name.clone())
                         .on_click(cx.listener(move |s, _, w, cx| {
                             if let Some(edit) = s.board.as_mut().and_then(|v| v.edit.as_mut())
-                                && id.ptr_eq(&Arc::downgrade(&edit.draft))
+                                && id.ptr_eq(&Arc::downgrade(&edit.stage))
                                 && !edit.pending
                                 && edit.plan.is_none()
                                 && let Some(input) = &edit.input
@@ -889,7 +1356,14 @@ impl Desk {
                     area = area.child(choice)
                 }
             }
-            if edit.draft.creating() {
+            if let Some(extra) = edit.draft.wrapped_extra() {
+                area = area.child("Название группы (необязательно)");
+                if extra > 0 {
+                    area = area.child(format!(
+                        "В рамку также попадут невыделенные карточки · {extra}"
+                    ));
+                }
+            } else if edit.draft.creating() {
                 let mut types = div().flex().flex_wrap().gap_1();
                 for (id, kind, name) in [
                     (145062, NewCard::Text, "Текст"),
@@ -907,7 +1381,7 @@ impl Desk {
                 area = area.child(types).child(match edit.kind {
                     NewCard::Text => "Текст в формате Markdown",
                     NewCard::Group => "Название группы (необязательно)",
-                    NewCard::File => "Путь от корня хранилища, включая расширение",
+                    NewCard::File => "Поиск по имени или пути · ↑ ↓ выбор · Enter подставить путь",
                     NewCard::Link => "Адрес http:// или https://",
                 });
             }
@@ -922,6 +1396,46 @@ impl Desk {
                     240.
                 },
             )));
+            if edit.kind == NewCard::File {
+                let mut filters = div().flex().flex_wrap().gap_1();
+                for (i, (scope, label)) in [
+                    (CardFiles::All, "Все файлы"),
+                    (CardFiles::Notes, "Заметки"),
+                    (CardFiles::Media, "Медиа и PDF"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    filters = filters.child(
+                        div()
+                            .rounded_md()
+                            .when(edit.choices.scope == scope, |d| d.bg(tint))
+                            .child(button(145112 + i, label, Action::Files(scope))),
+                    );
+                }
+                area = area.child(filters).child(self.card_file_choices(edit, cx));
+                if edit.choices.rows.len() > files::PAGE {
+                    area = area.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(edit.choices.offset > 0, |d| {
+                                d.child(button(145115, "Назад", Action::Page(false)))
+                            })
+                            .child(format!(
+                                "{}–{} из {}",
+                                edit.choices.offset + 1,
+                                (edit.choices.offset + files::PAGE).min(edit.choices.rows.len()),
+                                edit.choices.rows.len()
+                            ))
+                            .when(
+                                edit.choices.offset + files::PAGE < edit.choices.rows.len(),
+                                |d| d.child(button(145116, "Далее", Action::Page(true))),
+                            ),
+                    );
+                }
+            }
             actions = actions.child(button(145021, "Проверить", Action::Preview))
         }
         Some(
@@ -934,7 +1448,11 @@ impl Desk {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(area.child(actions)),
+                .child(
+                    area.child(actions)
+                        .id("canvas-edit-scroll")
+                        .overflow_y_scroll(),
+                ),
         )
     }
 }

@@ -1,0 +1,169 @@
+use super::*;
+use crate::{
+    Note,
+    properties::{Action, Field, Format},
+};
+
+impl Table {
+    pub fn note_key(&self, column: usize) -> Option<&str> {
+        let key = self.keys.get(column)?.as_str();
+        if key.starts_with("file.") || key.starts_with("formula.") || key.starts_with("this.") {
+            return None;
+        }
+        let name = key.strip_prefix("note.").unwrap_or(key);
+        (!name.is_empty()
+            && name.trim() == name
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || " _-".contains(c)))
+        .then_some(name)
+    }
+}
+
+pub struct CellDraft {
+    pub note: Note,
+    pub key: String,
+    pub field: Option<Field>,
+    base: String,
+    revision: String,
+}
+impl CellDraft {
+    pub fn check_closed_note(&self, v: &Vault) -> Result<()> {
+        if crate::pair::has_draft(v, &self.note.path)? {
+            return Err("Для заметки есть черновик. Проверьте его перед правкой ячейки".into());
+        }
+        Ok(())
+    }
+    pub fn verify(&self, v: &Vault) -> Result<()> {
+        if v.base_changed(&self.base, &self.revision) || v.changed(&self.note.path, &self.note.rev)
+        {
+            return Err(
+                "Конфликт · база или заметка изменилась. Скопируйте ввод и обновите представление"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    pub fn removal(&self, index: Option<usize>) -> Result<(std::ops::Range<usize>, String)> {
+        let field = self
+            .field
+            .as_ref()
+            .filter(|f| f.key == self.key && !f.read_only)
+            .ok_or("Нет доступного свойства")?;
+        if index.is_some_and(|i| !field.list || i >= field.values.len()) {
+            return Err("Нет выбранного элемента списка".into());
+        }
+        properties::removal(&self.note.text, &self.key, index)
+    }
+    pub fn patch(&self, action: Action, input: &str) -> Result<(std::ops::Range<usize>, String)> {
+        match (&self.field, action) {
+            (None, Action::Add(_)) => {}
+            (Some(f), Action::Add(_)) if !f.list && f.values.is_empty() => {}
+            (Some(f), Action::Value(i)) if i < f.values.len() => {}
+            (Some(f), Action::Append) if f.list || f.values.is_empty() => {}
+            _ => return Err("Недоступная правка ячейки".into()),
+        }
+        let text = &self.note.text;
+        let (span, token) = match (&self.field, action) {
+            (Some(_), Action::Add(kind)) => properties::fill_blank(text, &self.key, kind, input)?,
+            _ => properties::change(text, action, &self.key, input)?,
+        };
+        if text[span.clone()] == token {
+            return Err("Значение не изменилось".into());
+        }
+        let mut next = text.clone();
+        next.replace_range(span.clone(), &token);
+        let fields = properties::fields(&next)?;
+        let result = fields
+            .iter()
+            .find(|f| f.key == self.key)
+            .ok_or("Свойство не найдено после правки")?;
+        let pos = match action {
+            Action::Value(i) => i,
+            Action::Append => self.field.as_ref().unwrap().values.len(),
+            Action::Add(Format::List)
+                if input.is_empty() && result.list && result.values.is_empty() =>
+            {
+                return Ok((span, token));
+            }
+            _ => 0,
+        };
+        if properties::body(text) != properties::body(&next)
+            || result.values.get(pos).is_none_or(|v| v.text != input)
+        {
+            return Err("Невозможно сохранить точное значение свойства".into());
+        }
+        Ok((span, token))
+    }
+}
+/// Keep only the requested cell and shared row hashes while reading a note.
+pub struct CellRequest {
+    base: String,
+    revision: String,
+    path: String,
+    key: String,
+    watch: std::sync::Arc<RowWatch>,
+}
+impl Document {
+    pub fn cell_request(&self, base: &str, row: usize, column: usize) -> Result<CellRequest> {
+        let revision = self.file_revision().ok_or("Откройте файл базы")?;
+        let table = self.table.as_ref().map_err(Clone::clone)?;
+        let key = table
+            .note_key(column)
+            .ok_or("Вычисляемое поле доступно только для чтения")?;
+        let item = table.rows.get(row).ok_or("Строка недоступна")?;
+        Ok(CellRequest {
+            base: base.into(),
+            revision: revision.into(),
+            path: item.path.clone(),
+            key: key.into(),
+            watch: self.rows_watch.clone(),
+        })
+    }
+}
+impl Vault {
+    pub fn base_cell(
+        &self,
+        base: &str,
+        doc: &Document,
+        row: usize,
+        column: usize,
+    ) -> Result<CellDraft> {
+        self.read_base_cell(doc.cell_request(base, row, column)?)
+    }
+    pub fn read_base_cell(&self, request: CellRequest) -> Result<CellDraft> {
+        let CellRequest {
+            base,
+            revision,
+            path,
+            key,
+            watch,
+        } = request;
+        if self.base_changed(&base, &revision) {
+            return Err("База изменилась. Обновите представление".into());
+        }
+        let path = path.as_str();
+        if !self.contains_note(path) {
+            return Err("Выберите Markdown-заметку".into());
+        }
+        let note = self.read(path)?;
+        if !watch.matches_row(self, path) || self.changed(path, &note.rev) {
+            return Err("Свойства заметки изменились. Обновите базу".into());
+        }
+        let field = properties::fields(&note.text)?.into_iter().find(|f| {
+            f.key.eq_ignore_ascii_case(&key) || f.key.to_lowercase() == key.to_lowercase()
+        });
+        if let Some(f) = &field
+            && (f.key != key || f.read_only)
+        {
+            return Err("Проверьте регистр ключа и разметку свойства в исходнике".into());
+        }
+        Ok(CellDraft {
+            note,
+            key,
+            field,
+            base,
+            revision,
+        })
+    }
+}

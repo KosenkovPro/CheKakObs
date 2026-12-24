@@ -32,26 +32,93 @@ pub fn address(raw: &str) -> Result<String> {
     }
     Ok(url.into())
 }
-/// Match complete host labels only. No remote filter list is fetched.
-pub fn blocked_resource(raw: &str) -> bool {
-    let Ok(url) = url::Url::parse(raw) else {
-        return true;
-    };
-    if !matches!(url.scheme(), "http" | "https") {
-        return true;
+/// Match DNS label boundaries, including IDNA names, without fetching lists.
+#[derive(Default, Clone)]
+pub struct Filter(std::collections::BTreeSet<String>);
+impl Filter {
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw.len() > 16384 {
+            return Err("Список доменов длиннее 16 КиБ".into());
+        }
+        let mut domains = std::collections::BTreeSet::new();
+        for (i, item) in raw.split([';', ',', '\n']).enumerate() {
+            let name = item.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let bad = || {
+                format!(
+                    "Домен №{} · укажите имя без схемы, порта, пути и маски",
+                    i + 1
+                )
+            };
+            if name.contains(['/', ':', '@', '\\', '?', '#', '%'])
+                || name.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(bad());
+            }
+            let url::Host::Domain(domain) = url::Host::parse(name).map_err(|_| bad())? else {
+                return Err(bad());
+            };
+            let domain = domain.strip_suffix('.').unwrap_or(&domain);
+            if domain.len() > 253
+                || domain.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return Err(bad());
+            }
+            domains.insert(domain.to_owned());
+            if domains.len() > 256 {
+                return Err("Можно указать до 256 доменов".into());
+            }
+        }
+        Ok(Self(domains))
     }
-    let host = url.host_str().unwrap_or("").trim_end_matches('.');
-    [
-        "doubleclick.net",
-        "googlesyndication.com",
-        "googleadservices.com",
-        "adnxs.com",
-        "ads.localhost",
-    ]
-    .iter()
-    .any(|suffix| host == *suffix || host.strip_suffix(suffix).is_some_and(|s| s.ends_with('.')))
+    pub fn blocks(&self, raw: &str) -> bool {
+        let Ok(url) = url::Url::parse(raw) else {
+            return true;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return true;
+        }
+        let Some(mut host) = url.host_str().map(|h| h.trim_end_matches('.')) else {
+            return true;
+        };
+        loop {
+            if matches!(
+                host,
+                "doubleclick.net"
+                    | "googlesyndication.com"
+                    | "googleadservices.com"
+                    | "adnxs.com"
+                    | "ads.localhost"
+            ) || self.0.contains(host)
+            {
+                return true;
+            }
+            let Some((_, tail)) = host.split_once('.') else {
+                return false;
+            };
+            host = tail;
+        }
+    }
+}
+pub fn blocked_resource(raw: &str) -> bool {
+    Filter::default().blocks(raw)
 }
 impl Vault {
+    pub fn video_profile(&self) -> Result<std::path::PathBuf> {
+        let dir = self.state_dir("video", &self.root)?;
+        std::fs::create_dir_all(&dir).map_err(super::err)?;
+        self.state_dir("video", &self.root)
+    }
     pub fn web_profile(&self) -> Result<std::path::PathBuf> {
         let dir = self.state_dir("web", &self.root)?;
         std::fs::create_dir_all(&dir).map_err(super::err)?;
@@ -59,6 +126,69 @@ impl Vault {
     }
     /// Web text stays literal, even if it contains embeds, HTML or front matter.
     pub fn save_page(&mut self, raw: &str, title: &str, text: &str) -> Result<String> {
+        self.save_page_in("", raw, title, text)
+    }
+    pub fn check_web_folder(&self, folder: &str) -> Result<()> {
+        if folder.is_empty() {
+            return Ok(());
+        }
+        if folder.len() > 4096 || !self.folders.contains(&format!("{folder}/")) {
+            return Err("Выберите существующую папку хранилища".into());
+        }
+        let dest = self.destination(&format!("{folder}/web.md"))?;
+        if !dest.parent().is_some_and(|p| p.is_dir()) {
+            return Err("Папка для веб-копий недоступна".into());
+        }
+        Ok(())
+    }
+    pub fn save_page_in(
+        &mut self,
+        folder: &str,
+        raw: &str,
+        title: &str,
+        text: &str,
+    ) -> Result<String> {
+        let draft = self.prepare_page(folder, raw, title, text)?;
+        self.save_clip(draft)
+    }
+    pub fn prepare_page(
+        &self,
+        folder: &str,
+        raw: &str,
+        title: &str,
+        text: &str,
+    ) -> Result<ClipDraft> {
+        self.prepare_web_note(folder, raw, title, text, false, None)
+    }
+    pub fn prepare_clip(&self, folder: &str, title: &str, clip: &Clip) -> Result<ClipDraft> {
+        self.prepare_clip_with_template(folder, title, clip, None)
+    }
+    pub fn prepare_clip_with_template(
+        &self,
+        folder: &str,
+        title: &str,
+        clip: &Clip,
+        template: Option<(&super::Journal, &str)>,
+    ) -> Result<ClipDraft> {
+        self.prepare_web_note(
+            folder,
+            &clip.url,
+            title,
+            clip.preview(),
+            clip.is_structured(),
+            template,
+        )
+    }
+    fn prepare_web_note(
+        &self,
+        folder: &str,
+        raw: &str,
+        title: &str,
+        text: &str,
+        structured: bool,
+        template: Option<(&super::Journal, &str)>,
+    ) -> Result<ClipDraft> {
+        self.check_web_folder(folder)?;
         let url = address(raw)?;
         if text.trim().is_empty() || text.len() > 2_000_000 || text.contains('\0') {
             return Err("Пустая или слишком большая страница".into());
@@ -73,38 +203,459 @@ impl Vault {
         } else {
             name.trim()
         };
-        let mut depth = 3;
-        for l in text.lines() {
-            depth = depth.max(l.trim_start().bytes().take_while(|b| *b == b'~').count() + 1);
-        }
-        if depth > 128 {
-            return Err("Слишком длинная граница блока".into());
-        }
-        let fence = "~".repeat(depth);
-        let source = url
-            .replace('<', "%3C")
-            .replace('>', "%3E")
-            .replace('[', "%5B")
-            .replace(']', "%5D");
-        let body = format!(
-            "# {name}\n\n[Источник](<{source}>)\n\n{fence}text\n{}\n{fence}\n",
-            text.replace("\r\n", "\n").replace('\r', "\n")
-        );
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let content = if structured {
+            text
+        } else {
+            fenced(&text, "text")?
+        };
+        let source = markdown_destination(&url);
+        let source = format!("[Источник](<{source}>)");
         for i in 1..=999 {
             let path = if i == 1 {
                 format!("{name}.md")
             } else {
                 format!("{name} {i}.md")
             };
+            let path = if folder.is_empty() {
+                path
+            } else {
+                format!("{folder}/{path}")
+            };
             if self.contains_note(&path)
                 || self.destination(&path)?.try_exists().map_err(super::err)?
             {
                 continue;
             }
-            self.create(&path, &body)?;
-            return Ok(path);
+            self.validate_note_path(&path)?;
+            let (body, revision) = if let Some((settings, file)) = template {
+                let (layout, rev) = self.web_template(settings, file, &path)?;
+                (
+                    apply_layout(layout, &source, &content)?,
+                    Some((file.to_owned(), rev)),
+                )
+            } else {
+                (format!("# {name}\n\n{source}\n\n{content}\n"), None)
+            };
+            return Ok(ClipDraft {
+                template: revision,
+                path,
+                body,
+                root: self.root.clone(),
+            });
         }
         Err("Нет свободного имени для страницы".into())
+    }
+    pub fn save_clip(&mut self, draft: ClipDraft) -> Result<String> {
+        if self.root != draft.root {
+            return Err("Хранилище изменилось".into());
+        }
+        if let Some((path, rev)) = &draft.template {
+            if self.review_revision(path).as_ref() != Ok(rev) {
+                return Err("Шаблон изменился или недоступен. Проверьте вырезку заново".into());
+            }
+        }
+        self.create(&draft.path, &draft.body)?;
+        Ok(draft.path)
+    }
+}
+
+// Expand trusted local template variables first. Never reparse page data as a template.
+fn apply_layout(mut layout: String, source: &str, content: &str) -> Result<String> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    const BODY: &str = "{{content}}";
+    const SOURCE: &str = "{{source}}";
+    if layout.matches(BODY).count() > 1 || layout.matches(SOURCE).count() > 1 {
+        return Err("Используйте {{content}} и {{source}} не более одного раза".into());
+    }
+    if !layout.contains(BODY) {
+        layout.push_str("\n\n{{content}}\n");
+    }
+    let separate = layout.contains(SOURCE);
+    let mut depth = 0usize;
+    let mut slots = Vec::new();
+    let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES;
+    for (event, range) in Parser::new_ext(&layout, options).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0 && matches!(tag, Tag::Paragraph) {
+                    let token = layout[range.clone()].trim_end();
+                    if matches!(token, BODY | SOURCE)
+                        && (range.start == 0 || layout[..range.start].ends_with('\n'))
+                    {
+                        super::templates::check_body_position(&layout, range.start)?;
+                        slots.push((range.start..range.start + token.len(), token == BODY));
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    if slots.len() != 1 + usize::from(separate) {
+        return Err(
+            "Поместите {{content}} и {{source}} в отдельные абзацы вне свойств, списков и кода"
+                .into(),
+        );
+    }
+    for (range, body) in slots.into_iter().rev() {
+        if body && !separate {
+            layout.replace_range(range, &format!("{source}\n\n{content}"));
+        } else {
+            layout.replace_range(range, if body { content } else { source });
+        }
+    }
+    if layout.len() > 2_100_000 || layout.contains('\0') {
+        return Err("Слишком большой или некорректный результат шаблона".into());
+    }
+    Ok(layout)
+}
+
+fn fenced(text: &str, language: &str) -> Result<String> {
+    let mut depth = 3;
+    for line in text.lines() {
+        depth = depth.max(line.trim_start().bytes().take_while(|b| *b == b'~').count() + 1);
+    }
+    if depth > 128 {
+        return Err("Слишком длинная граница блока".into());
+    }
+    let fence = "~".repeat(depth);
+    Ok(format!("{fence}{language}\n{text}\n{fence}"))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Article {
+    title: String,
+    url: String,
+    blocks: Vec<Block>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Block {
+    kind: Kind,
+    text: String,
+    #[serde(default)]
+    depth: usize,
+    #[serde(default)]
+    links: Vec<ClipLink>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipLink {
+    start: usize,
+    end: usize,
+    url: String,
+}
+
+fn escape_fragment(text: &str, out: &mut String) {
+    if text.starts_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    let mut first = true;
+    for word in text.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        for (i, c) in word.char_indices() {
+            if r"\~`*_{}[]<>#!|^$%=&".contains(c)
+                || (first
+                    && (matches!(c, '-' | '+') && i == 0
+                        || matches!(c, '.' | ')')
+                            && i > 0
+                            && i <= 9
+                            && word[..i].bytes().all(|b| b.is_ascii_digit())))
+            {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        first = false;
+    }
+
+    if !first && text.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+}
+
+// Preserve IPv6 authority delimiters. Escape brackets in the path/query only.
+fn markdown_destination(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let at = url[start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| start + i);
+    let suffix = url[at..].replace('[', "%5B").replace(']', "%5D");
+    format!("{}{suffix}", &url[..at])
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+        .replace('&', "&amp;")
+}
+
+fn inline_clip(text: &str, links: Vec<ClipLink>, out: &mut String) -> Result<()> {
+    let bad = "Некорректная ссылка в вырезке";
+    let mut cursor = 0;
+    for link in links {
+        let prefix = text.get(cursor..link.start).ok_or(bad)?;
+        let label = text.get(link.start..link.end).ok_or(bad)?;
+        if label.trim().is_empty() || label.trim() != label {
+            return Err(bad.into());
+        }
+        let url = address(&link.url)?;
+        escape_fragment(prefix, out);
+        out.push('[');
+        escape_fragment(label, out);
+        out.push_str("](<");
+        out.push_str(&markdown_destination(&url));
+        out.push_str(">)");
+        cursor = link.end;
+    }
+    escape_fragment(&text[cursor..], out);
+    Ok(())
+}
+#[derive(serde::Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Paragraph,
+    H1,
+    H2,
+    H3,
+    H4,
+    H5,
+    H6,
+    Quote,
+    Bullet,
+    Number,
+    Code,
+}
+
+// Only local prefixes supply Markdown syntax. Clipboard strings never become raw markup.
+fn render_blocks(blocks: Vec<Block>) -> Result<(String, String)> {
+    use Kind::*;
+    if blocks.is_empty() || blocks.len() > 10_000 {
+        return Err("Вырезка должна содержать от 1 до 10 000 блоков".into());
+    }
+    let mut plain = String::new();
+    let mut md = String::new();
+    let mut widths: Vec<usize> = Vec::new();
+    let mut link_count = 0;
+    for Block {
+        kind,
+        text,
+        depth,
+        links,
+    } in blocks
+    {
+        link_count += links.len();
+        if link_count > 2048 || (kind == Code && !links.is_empty()) {
+            return Err("Проверьте количество и расположение ссылок в вырезке".into());
+        }
+        let list = matches!(kind, Bullet | Number);
+        if depth > 12 || depth > widths.len() || (!list && depth != 0) {
+            return Err("Неверная вложенность списка в вырезке".into());
+        }
+        if text.trim().is_empty()
+            || text.chars().any(|c| {
+                (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                    || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("Пустой блок или скрытые управляющие символы в статье".into());
+        }
+        if !links.is_empty() && (text.contains(['\n', '\r']) || text.trim() != text) {
+            return Err("Некорректные границы текста со ссылками".into());
+        }
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if !md.is_empty() {
+            plain.push_str("\n\n");
+            md.push_str(if list && !widths.is_empty() {
+                "\n"
+            } else {
+                "\n\n"
+            });
+        }
+        widths.truncate(depth);
+        if list {
+            md.push_str(&" ".repeat(widths.iter().sum()));
+            widths.push(if kind == Number { 3 } else { 2 });
+        }
+        plain.push_str(&text);
+        if kind == Code {
+            md.push_str(&fenced(&text, "")?);
+        } else {
+            md.push_str(match kind {
+                Paragraph => "",
+                H1 => "# ",
+                H2 => "## ",
+                H3 => "### ",
+                H4 => "#### ",
+                H5 => "##### ",
+                H6 => "###### ",
+                Quote => "> ",
+                Bullet => "- ",
+                Number => "1. ",
+                Code => unreachable!(),
+            });
+            inline_clip(&text, links, &mut md)?;
+        }
+        if md.len() > 2_000_000 || plain.len() > 2_000_000 {
+            return Err("Статья после преобразования превышает 2 МБ".into());
+        }
+    }
+    Ok((plain, md))
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ClipRule {
+    pub folder: String,
+    pub template: Option<String>,
+}
+
+fn clip_origin(raw: &str) -> Result<String> {
+    let url = url::Url::parse(&address(raw)?).map_err(|_| "Проверьте адрес сайта")?;
+    Ok(url.origin().ascii_serialization())
+}
+
+pub(super) fn validate_rules(workspace: &super::Workspace) -> Result<()> {
+    if workspace.clip_rules.len() > 128 {
+        return Err(
+            "Можно сохранить правила для 128 сайтов. Удалите ненужные в настройках веб-просмотра"
+                .into(),
+        );
+    }
+    for (site, rule) in &workspace.clip_rules {
+        if site.len() > 1024
+            || clip_origin(site)? != *site
+            || rule.folder.len() > 4096
+            || rule
+                .template
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.len() > 4096)
+        {
+            return Err("Проверьте правила веб-вырезок".into());
+        }
+    }
+    Ok(())
+}
+
+impl Vault {
+    pub fn check_clip_rule(&self, journal: &super::Journal, rule: &ClipRule) -> Result<()> {
+        self.check_web_folder(&rule.folder)?;
+        self.check_indexed_clip_rule(journal, rule)
+    }
+    // Settings can render every frame. Only consult the in-memory file index here.
+    pub fn check_indexed_clip_rule(&self, journal: &super::Journal, rule: &ClipRule) -> Result<()> {
+        if !rule.folder.is_empty() && !self.folders.contains(&format!("{}/", rule.folder)) {
+            return Err("Папка сайта недоступна".into());
+        }
+        if let Some(path) = &rule.template {
+            if !journal.templates
+                || journal.library.is_empty()
+                || !path.starts_with(&super::templates::prefix(&journal.library))
+                || !self.contains_note(path)
+            {
+                return Err(
+                    "Шаблон сайта недоступен. Проверьте папку шаблонов и состояние модуля".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct ClipDraft {
+    template: Option<(String, String)>,
+    path: String,
+    body: String,
+    root: std::path::PathBuf,
+}
+impl ClipDraft {
+    pub fn rule(&self) -> ClipRule {
+        ClipRule {
+            folder: self
+                .path
+                .rsplit_once('/')
+                .map_or("", |(folder, _)| folder)
+                .to_owned(),
+            template: self.template.as_ref().map(|(name, _)| name.clone()),
+        }
+    }
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+    pub fn markdown(&self) -> &str {
+        &self.body
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clip {
+    pub title: String,
+    pub url: String,
+    pub text: String,
+    #[serde(skip)]
+    structured: Option<String>,
+}
+impl Clip {
+    pub fn origin(&self) -> Result<String> {
+        clip_origin(&self.url)
+    }
+    pub fn from_reader(url: &str, title: &str, text: &str) -> Result<Self> {
+        if text.trim().is_empty() || text.len() > 2_000_000 || text.contains('\0') {
+            return Err("Пустая или слишком большая страница".into());
+        }
+        Ok(Self {
+            url: address(url)?,
+            title: title
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(240)
+                .collect(),
+            text: text.to_owned(),
+            structured: None,
+        })
+    }
+    pub fn preview(&self) -> &str {
+        self.structured.as_deref().unwrap_or(&self.text)
+    }
+    pub fn is_structured(&self) -> bool {
+        self.structured.is_some()
+    }
+    pub fn decode(input: &str) -> Result<Self> {
+        if input.len() > 4_194_304 {
+            return Err("Вырезка превышает 4 МиБ".into());
+        }
+        let bad = "Повреждённая вырезка";
+        let (header, payload) = input.split_once('\n').ok_or(bad)?;
+        let mut clip: Self = match header.strip_suffix('\r').unwrap_or(header) {
+            "CheKakObs-Clip/1" => serde_json::from_str(payload).map_err(|_| bad)?,
+            "CheKakObs-Clip/2" => {
+                let data: Article = serde_json::from_str(payload).map_err(|_| bad)?;
+                let (text, markdown) = render_blocks(data.blocks)?;
+                Self {
+                    title: data.title,
+                    url: data.url,
+                    text,
+                    structured: Some(markdown),
+                }
+            }
+            _ => return Err("Скопируйте вырезку в расширении CheKakObs".into()),
+        };
+        clip.url = address(&clip.url)?;
+        if clip.title.len() > 1024
+            || clip.title.chars().any(char::is_control)
+            || clip.text.trim().is_empty()
+            || clip.text.len() > 2_000_000
+            || clip.text.contains('\0')
+        {
+            return Err("Проверьте заголовок и текст вырезки".into());
+        }
+        Ok(clip)
     }
 }
 #[cfg(test)]

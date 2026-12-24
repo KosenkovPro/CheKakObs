@@ -1,5 +1,6 @@
 use super::*;
 use vault::PreviewTarget;
+mod card;
 
 pub(super) struct Content {
     pub path: String,
@@ -62,9 +63,44 @@ struct Snapshot {
     text: gpui_component::input::Rope,
 }
 
+#[derive(Clone)]
+pub(super) enum SearchSource {
+    Panel(u64),
+    Results(std::sync::Weak<()>, Option<AnyWindowHandle>),
+}
+impl SearchSource {
+    fn window(&self) -> Option<AnyWindowHandle> {
+        match self {
+            Self::Panel(_) => None,
+            Self::Results(_, h) => *h,
+        }
+    }
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Panel(a), Self::Panel(b)) => a == b,
+            (Self::Results(a, x), Self::Results(b, y)) => x == y && a.ptr_eq(b),
+            _ => false,
+        }
+    }
+    fn current(&self, desk: &Desk, cx: &App) -> bool {
+        desk.workspace.search_enabled
+            && match self {
+                Self::Panel(id) => desk.query_id == *id && desk.search_ready(cx),
+                Self::Results(token, h) => {
+                    token.strong_count() > 0 && h.is_none_or(|window| desk.has_window(window))
+                }
+            }
+    }
+}
+
 pub(super) struct Hover {
+    desk: WeakEntity<Desk>,
+    bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    entered: std::cell::Cell<bool>,
+    scroll: ScrollHandle,
     snapshots: Vec<Snapshot>,
     source: Option<Source>,
+    search: Option<SearchSource>,
     vault: std::sync::Weak<Vault>,
     pub(super) generation: Arc<()>,
     pub position: Point<Pixels>,
@@ -78,11 +114,17 @@ impl Hover {
         self.source
             .as_ref()
             .and_then(|s| s.window)
+            .or_else(|| self.search.as_ref().and_then(SearchSource::window))
             .map(|w| w.window_id())
             == window.map(|w| w.window_id())
     }
     fn valid(&self, s: &Desk, cx: &App) -> bool {
-        if !self.vault.ptr_eq(&Arc::downgrade(&s.v)) {
+        if !self.vault.ptr_eq(&Arc::downgrade(&s.v))
+            || self
+                .search
+                .as_ref()
+                .is_some_and(|origin| !origin.current(s, cx))
+        {
             return false;
         }
         // A stale target can be edited in another pane while the pointer stays still.
@@ -90,7 +132,12 @@ impl Hover {
             && data.picture.is_none()
         {
             let old = self.snapshots.iter().rev().find(|t| t.path == data.path);
-            let current = s.tabs.iter().rev().find(|t| t.n.path == data.path);
+            let current = s
+                .tabs
+                .iter()
+                .chain(s.linked_sources.values())
+                .filter(|t| t.n.path == data.path)
+                .last();
             match (old, current) {
                 (None, None) => (),
                 (Some(a), Some(b))
@@ -146,6 +193,7 @@ impl Desk {
                 text,
                 window,
             }),
+            None,
             cx,
         )
     }
@@ -177,15 +225,48 @@ impl Desk {
         e: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
-        self.request_hover(target, e, None, cx)
+        self.request_hover(target, e, None, None, cx)
+    }
+    pub(super) fn search_preview(
+        &mut self,
+        path: &str,
+        row: Option<u32>,
+        origin: SearchSource,
+        e: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.page_preview && origin.current(self, cx) && self.v.can_preview(path) {
+            self.request_hover(
+                PreviewTarget::File(path.to_owned(), row),
+                e,
+                None,
+                Some(origin),
+                cx,
+            );
+        }
     }
     fn request_hover(
         &mut self,
         target: PreviewTarget,
         e: &MouseMoveEvent,
         source: Option<Source>,
+        search: Option<SearchSource>,
         cx: &mut Context<Self>,
     ) {
+        let window = source
+            .as_ref()
+            .and_then(|s| s.window)
+            .or_else(|| search.as_ref().and_then(SearchSource::window));
+        if !e.dragging()
+            && self.hover.as_ref().is_some_and(|h| {
+                h.bounds.get().is_some()
+                    && h.in_window(window)
+                    && h.keep_at(e.position)
+                    && h.valid(self, cx)
+            })
+        {
+            return;
+        }
         let ctrl = source.is_some() || self.workspace.preview_ctrl;
         if !self.workspace.page_preview
             || e.dragging()
@@ -198,7 +279,12 @@ impl Desk {
         if let Some(h) = &mut self.hover
             && h.source.as_ref().map(|s| s.editor.entity_id())
                 == source.as_ref().map(|s| s.editor.entity_id())
-            && h.in_window(source.as_ref().and_then(|s| s.window))
+            && h.in_window(window)
+            && match (&h.search, &search) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            }
             && h.target == target
             && h.ctrl == ctrl
         {
@@ -206,6 +292,8 @@ impl Desk {
                 cx.notify()
             }
             h.position = e.position;
+            h.bounds.set(None);
+            h.entered.set(false);
             return;
         }
         self.dismiss_hover(cx);
@@ -219,6 +307,7 @@ impl Desk {
                 .timer(std::time::Duration::from_millis(330))
                 .await;
             let Ok(Some(buffers)) = this.update(cx, |s, cx| {
+                s.validate_hover(cx);
                 let h = s.hover.as_mut()?;
                 if !token.ptr_eq(&Arc::downgrade(&h.generation)) {
                     return None;
@@ -227,6 +316,7 @@ impl Desk {
                 h.snapshots = s
                     .tabs
                     .iter()
+                    .chain(s.linked_sources.values())
                     .map(|t| {
                         let text = t.e.read(cx).committed_text().clone();
                         let copy = text.clone();
@@ -258,9 +348,14 @@ impl Desk {
         #[cfg(all(test, windows))]
         smoke::group_preview::clear_interruption();
         self.hover = Some(Hover {
+            desk: cx.weak_entity(),
+            bounds: Default::default(),
+            entered: Default::default(),
+            scroll: ScrollHandle::new(),
             snapshots: Vec::new(),
             vault: weak,
             source,
+            search,
             generation,
             target,
             position: e.position,
@@ -290,12 +385,12 @@ impl Desk {
             cx.notify()
         }
     }
-    fn markdown_card(&self, lines: &[vault::ReadingLine]) -> Div {
+    fn markdown_card(&self, lines: &[vault::ReadingLine], nav: &card::Navigation) -> Div {
         let body = div().text_sm().line_height(px(20.));
         if lines.is_empty() {
             return body.child("Пустая заметка");
         }
-        body.children(lines.iter().filter_map(|line| {
+        body.children(lines.iter().enumerate().filter_map(|(i, line)| {
             let parent = line
                 .parent_callout
                 .and_then(|i| lines.get(i))
@@ -333,7 +428,7 @@ impl Desk {
             if line.code.is_some() {
                 row = row.font_family("Consolas").bg(self.selected()).px_2();
             }
-            Some(row.child(self.styled_range(line, 0..line.text.len())))
+            Some(row.child(nav.inline(i, line, self.styled_range(line, 0..line.text.len()))))
         }))
     }
 
@@ -343,11 +438,21 @@ impl Desk {
         w: &Window,
         cx: &App,
     ) -> Option<AnyElement> {
+        self.hover_card_in(window, None, w, cx)
+    }
+    pub(super) fn hover_card_in(
+        &self,
+        window: Option<AnyWindowHandle>,
+        host: Option<AnyWindowHandle>,
+        w: &Window,
+        cx: &App,
+    ) -> Option<AnyElement> {
         let h = self
             .hover
             .as_ref()
             .filter(|h| h.in_window(window) && h.valid(self, cx))?;
         let card_size = preview_size(w.viewport_size())?;
+        let nav = card::Navigation::new(h, host);
         let (title, body) = match h.result.as_ref()? {
             Ok(Content {
                 path,
@@ -366,16 +471,23 @@ impl Desk {
             }
             Ok(data) => (
                 data.path.clone(),
-                self.markdown_card(&data.lines).into_any_element(),
+                self.markdown_card(&data.lines, &nav).into_any_element(),
             ),
             Err(msg) => (
                 "Предпросмотр".into(),
                 div().text_sm().child(msg.clone()).into_any_element(),
             ),
         };
+        let bounds = h.bounds.clone();
+        let target = h.target.clone();
         let card = div()
+            .id("page-preview")
+            .relative()
+            .occlude()
             .w(card_size.width)
             .max_h(card_size.height)
+            .flex()
+            .flex_col()
             .overflow_hidden()
             .bg(self.panel())
             .border_1()
@@ -385,22 +497,47 @@ impl Desk {
             .p_3()
             .child(
                 div()
+                    .id("preview-title")
+                    .flex_none()
                     .truncate()
                     .text_color(self.accent())
                     .font_weight(FontWeight::SEMIBOLD)
                     .mb_2()
+                    .when(h.result.as_ref()?.is_ok(), |d| {
+                        d.cursor_pointer().hover(|d| d.underline()).on_click(
+                            move |e: &ClickEvent, w, cx| {
+                                cx.stop_propagation();
+                                nav.visit(
+                                    card::Destination::Target(target.clone()),
+                                    e.modifiers(),
+                                    w,
+                                    cx,
+                                );
+                            },
+                        )
+                    })
                     .child(title),
             )
-            .child(body);
-        #[cfg(all(test, windows))]
-        let card = card.relative().child(
-            canvas(
-                |_, _, _| (),
-                |bounds, _, w, _| smoke::group_preview::painted(bounds, w),
+            .child(
+                div()
+                    .id("preview-body")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&h.scroll)
+                    .child(body),
             )
-            .absolute()
-            .inset_0(),
-        );
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |area, _, _w, _| {
+                        bounds.set(Some(area));
+                        #[cfg(all(test, windows))]
+                        smoke::group_preview::painted(area, _w);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         Some(
             deferred(
                 anchored()
@@ -408,7 +545,7 @@ impl Desk {
                         Bounds::new(h.position, Size::default()),
                         Anchor::BottomRight,
                     )
-                    .offset(point(px(12.), px(20.)))
+                    .offset(point(px(12.), px(16.)))
                     .snap_to_window_with_margin(px(8.))
                     .child(card),
             )
@@ -422,6 +559,13 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.in_window(None) && h.over_card(w.mouse_position()))
+        {
+            return;
+        }
         if ev.modifiers.control || ev.modifiers.platform {
             if self.workspace.page_preview
                 && self.picker.is_none()

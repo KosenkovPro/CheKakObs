@@ -7,8 +7,8 @@ pub enum CanvasMatch {
 #[derive(Default)]
 pub(crate) struct SearchDocument {
     pub text: String,
-    pub(super) canvas_revision: Option<blake3::Hash>,
-    pub(super) anchors: Vec<(u32, CanvasMatch)>,
+    pub(crate) canvas_revision: Option<blake3::Hash>,
+    pub(crate) anchors: Vec<(u32, CanvasMatch, std::ops::Range<usize>)>,
 }
 impl From<String> for SearchDocument {
     fn from(text: String) -> Self {
@@ -54,7 +54,7 @@ impl Vault {
         Ok(board)
     }
 
-    fn canvas_document(
+    pub(crate) fn canvas_document(
         &self,
         path: &str,
         board: &board::Board,
@@ -88,7 +88,8 @@ impl Vault {
                 }
                 row += 2;
             }
-            doc.anchors.push((row, target));
+            let start = doc.text.len();
+            doc.anchors.push((row, target, start..start + value.len()));
             row += value.bytes().filter(|&b| b == b'\n').count() as u32;
             if collect_text {
                 doc.text.push_str(value);
@@ -128,7 +129,7 @@ impl Vault {
 }
 impl SearchDocument {
     pub(super) fn target(&self, row: u32) -> Option<&CanvasMatch> {
-        let i = self.anchors.partition_point(|(start, _)| *start <= row);
+        let i = self.anchors.partition_point(|(start, ..)| *start <= row);
         i.checked_sub(1).map(|k| &self.anchors[k].1)
     }
 }

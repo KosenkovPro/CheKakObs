@@ -1,10 +1,12 @@
 use super::{
     Cmd, Desk,
+    grid::Direction::{Down as GroupDown, Left as GroupLeft, Right as GroupRight, Up as GroupUp},
     live_table::Cells::{ClearContents, CopyRange, PasteBlock},
 };
 use gpui::{Context, Keystroke};
 use vault::{
     Format::{Code, Emphasis, Highlight, Strike, Strong},
+    LineAction::{Down, Duplicate, RawDown, RawDuplicate, RawUp, Up},
     LineStyle::{Bullet, H1, H2, H3, H4, H5, H6, Numbered, Quote, Task},
     TableAction::{
         AlignCenter, AlignLeft, AlignRight, ColumnAfter, ColumnBefore, ColumnLeft, ColumnRight,
@@ -44,6 +46,11 @@ catalog! {
     "bookmarks", "Закладки", Bookmarks, [];
     "bookmark", "Добавить или изменить закладку", Bookmark, [];
     "bookmark-group", "Закладки · Новая группа", NewMarkGroup, [];
+    "tree-select-files", "Проводник · Выбрать все видимые файлы", SelectTreeFiles, [];
+    "tree-copy-paths", "Проводник · Скопировать выбранные пути", CopyTreePaths, [];
+    "tree-copy-links", "Проводник · Скопировать ссылки на выбранные заметки", CopyTreeLinks, [];
+    "tree-move-files", "Проводник · Переместить или переименовать файлы и папки", MoveTreeFiles, [];
+    "tree-clear-selection", "Проводник · Снять выделение", ClearSelection, [];
     "bookmark-selection", "Закладки · Выбранные файлы", MarkSelection, [];
     "bookmark-tabs", "Закладки · Добавить открытые вкладки", MarkTabs, [];
     "bookmark-heading", "Закладки · Текущий раздел", MarkCursor(false), [];
@@ -62,9 +69,19 @@ catalog! {
     "tab-7", "Вкладка 7", TabNumber(7), ["Ctrl+7"];
     "tab-8", "Вкладка 8", TabNumber(8), ["Ctrl+8"];
     "tab-last", "Последняя вкладка", TabNumber(9), ["Ctrl+9"];
+    "linked-tab", "Открыть связанный вид во вкладке", LinkedTab, [];
+    "linked-popout", "Открыть связанный вид в новом окне", LinkedPopout, [];
     "popout", "Вынести редактор в отдельное окно", Popout, [];
     "split-right", "Разделить вправо", Split(false), [];
     "rotate-groups", "Изменить направление разделения групп", RotateGroups, [];
+    "sync-scroll", "Синхронная прокрутка одной заметки в группах и окнах", SyncScroll, [];
+    "recent-tabs", "Вкладки по времени последнего использования", RecentTabs, [];
+    "find-tabs", "Найти открытую вкладку во всех окнах", FindTabs, [];
+    "previous-group", "Предыдущая группа вкладок", PreviousGroup, [];
+    "focus-group-left", "Перейти в группу вкладок слева", FocusGroup(GroupLeft), [];
+    "focus-group-right", "Перейти в группу вкладок справа", FocusGroup(GroupRight), [];
+    "focus-group-up", "Перейти в группу вкладок сверху", FocusGroup(GroupUp), [];
+    "focus-group-down", "Перейти в группу вкладок снизу", FocusGroup(GroupDown), [];
     "next-group", "Следующая группа вкладок", NextGroup, [];
     "split-down", "Разделить вниз", Split(true), [];
     "spread-files-right", "Разнести вложения по группам вправо", Spread(false), [];
@@ -73,6 +90,21 @@ catalog! {
     "merge-groups", "Объединить группы вкладок", MergeGroups, [];
     "pin", "Закрепить или открепить вкладку", Pin, [];
     "copy-path", "Скопировать путь", CopyPath, [];
+    "copy-uri", "Скопировать URI CheKakObs", CopyUri, [];
+    "copy-vault-path", "Скопировать путь от корня хранилища", CopyVaultPath, [];
+    "follow-link", "Открыть ссылку под курсором", CursorLink(false), ["Alt+Enter"];
+    "follow-link-beside", "Открыть ссылку под курсором в новой вкладке", CursorLink(true), ["Alt+Shift+Enter"];
+    "edit-link", "Вставить ссылку или изменить адрес", EditLink, ["Ctrl+K"];
+    "remove-link", "Убрать ссылку и оставить подпись", RemoveLink, [];
+    "copy-block-link", "Скопировать ссылку на блок · добавить ID при необходимости", CopyBlockLink(false), [];
+    "copy-block-embed", "Скопировать вложение блока · добавить ID при необходимости", CopyBlockLink(true), [];
+    "copy-note-link", "Скопировать ссылку на заметку", CopyNoteLink, [];
+    "toggle-inline-title", "Показать или скрыть заголовок в заметке", ToggleTitle, [];
+    "toggle-note-header", "Показать или скрыть путь к заметке", ToggleHeader, [];
+    "toggle-readable-width", "Включить или отключить читаемую ширину", ToggleWidth, [];
+    "open-note-external", "Открыть заметку во внешней программе", OpenExternal, [];
+    "find-in-note", "Найти в заметке", FindInNote(false), [];
+    "replace-in-note", "Найти и заменить в заметке", FindInNote(true), [];
     "reveal", "Показать в проводнике", Reveal, [];
     "reveal-tree", "Показать текущий файл в дереве", RevealTree, [];
     "new-tab", "Новая вкладка", NewTab, ["Ctrl+T"];
@@ -94,6 +126,13 @@ catalog! {
     "heading-5", "Заголовок 5", Lines(H5), [];
     "heading-6", "Заголовок 6", Lines(H6), [];
     "bullet-list", "Маркированный список", Lines(Bullet), [];
+    "move-up", "Переместить строку или пункт списка вверх", ReorderLines(Up), ["Alt+↑"];
+    "move-down", "Переместить строку или пункт списка вниз", ReorderLines(Down), ["Alt+↓"];
+    "duplicate-line", "Дублировать строку или пункт списка", ReorderLines(Duplicate), ["Ctrl+Shift+D"];
+    "raw-line-up", "Переместить только строки вверх", ReorderLines(RawUp), [];
+    "raw-line-down", "Переместить только строки вниз", ReorderLines(RawDown), [];
+    "raw-line-duplicate", "Дублировать только строки", ReorderLines(RawDuplicate), [];
+    "renumber-list", "Перенумеровать пункты списка", RenumberList, [];
     "numbered-list", "Нумерованный список", Lines(Numbered), [];
     "quote", "Цитата", Lines(Quote), [];
     "task", "Создать задачу или переключить отметку", Lines(Task), ["Ctrl+L"];
@@ -121,9 +160,29 @@ catalog! {
     "bold", "Полужирный текст", Format(Strong), ["Ctrl+B"];
     "italic", "Курсив", Format(Emphasis), ["Ctrl+I"];
     "strike", "Зачёркнутый текст", Format(Strike), [];
+    "toggle-comment", "Добавить или убрать комментарий %%", ToggleComment, ["Ctrl+/"];
+    "code-language", "Изменить язык блока кода", CodeLanguage, [];
+    "toggle-code-block", "Добавить или убрать блок кода", ToggleFence, [];
     "inline-code", "Строчный код", Format(Code), [];
     "highlight", "Выделить текст цветом", Format(Highlight), [];
     "insert-callout", "Вставить выноску (Callout)", InsertCallout, [];
+    "callout-select", "Выноска · Выбрать маркер для ввода своего типа", Callout("select"), [];
+    "callout-expanded", "Выноска · Развернуть по умолчанию", Callout("+"), [];
+    "callout-collapsed", "Выноска · Свернуть по умолчанию", Callout("-"), [];
+    "callout-fixed", "Выноска · Убрать сворачивание", Callout(""), [];
+    "callout-note", "Выноска · Заметка (note)", Callout("note"), [];
+    "callout-abstract", "Выноска · Краткое содержание (abstract)", Callout("abstract"), [];
+    "callout-info", "Выноска · Информация (info)", Callout("info"), [];
+    "callout-todo", "Выноска · Задача (todo)", Callout("todo"), [];
+    "callout-tip", "Выноска · Совет (tip)", Callout("tip"), [];
+    "callout-success", "Выноска · Успех (success)", Callout("success"), [];
+    "callout-question", "Выноска · Вопрос (question)", Callout("question"), [];
+    "callout-warning", "Выноска · Предупреждение (warning)", Callout("warning"), [];
+    "callout-failure", "Выноска · Неудача (failure)", Callout("failure"), [];
+    "callout-danger", "Выноска · Опасность (danger)", Callout("danger"), [];
+    "callout-bug", "Выноска · Ошибка (bug)", Callout("bug"), [];
+    "callout-example", "Выноска · Пример (example)", Callout("example"), [];
+    "callout-quote", "Выноска · Цитата (quote)", Callout("quote"), [];
     "date", "Вставить текущую дату", Clock(false), [];
     "time", "Вставить текущее время", Clock(true), [];
     "clear-recent-documents", "Очистить недавние документы", ClearRecent, [];
@@ -131,8 +190,18 @@ catalog! {
     "search", "Поиск", Search, ["Ctrl+Shift+F"];
     "graph", "Открыть граф", Graph(false), ["Ctrl+G"];
     "local-graph", "Локальный граф", Graph(true), [];
+    "collapse-reading", "Заметка · Свернуть всё", FoldAll(true), [];
+    "expand-reading", "Заметка · Развернуть всё", FoldAll(false), [];
+    "toggle-fold", "Свернуть или развернуть блок под курсором", ToggleFold, [];
+    "fold-level-1", "Свернуть блоки на уровне вложенности 1", FoldLevel(1), [];
+    "fold-level-2", "Свернуть блоки на уровне вложенности 2", FoldLevel(2), [];
+    "fold-level-3", "Свернуть блоки на уровне вложенности 3", FoldLevel(3), [];
+    "fold-level-4", "Свернуть блоки на уровне вложенности 4", FoldLevel(4), [];
+    "fold-level-5", "Свернуть блоки на уровне вложенности 5", FoldLevel(5), [];
+    "fold-level-6", "Свернуть блоки на уровне вложенности 6", FoldLevel(6), [];
     "read", "Чтение / правка", Read, ["Ctrl+E"];
     "save", "Сохранить", Save, ["Ctrl+S"];
+    "move-current-note", "Переместить текущую заметку в папку…", MoveCurrent, [];
     "rename", "Переименовать или переместить", Rename, ["F2"];
     "move-log", "Журнал переименования", MoveLog, [];
     "undo-move", "Отменить последнее переименование", UndoMove, [];
@@ -141,12 +210,16 @@ catalog! {
     "merge-note", "Объединить текущую заметку с другой…", Compose(false), [];
     "pair","Синхронизация · Сравнить две папки…",Pair,[];
     "publish","Опубликовать изменения…",Publish,[];
+    "export-note","Экспорт в PDF, HTML и печать…",ExportNote,[];
     "record-recover","Диктофон · Восстановить прерванную запись",RecoverRecording,[];
     "record-start","Диктофон · Начать запись",StartRecording,[];
     "record-stop","Диктофон · Остановить и вставить запись",StopRecording,[];
     "record-cancel","Диктофон · Отменить запись",CancelRecording,[];
+    "audio-copy-time","Скопировать ссылку на текущий момент аудиозаписи",CopyAudioTime,[];
     "audio-pause","Пауза или продолжение воспроизведения",PausePlayback,[];
     "audio-stop","Остановить воспроизведение",StopPlayback,[];
+    "review-mcp-edit", "MCP · Проверить правку из буфера обмена…", ReviewProposal, [];
+    "import-web-clip", "Вставить веб-вырезку из буфера обмена…", ImportClip, [];
     "web-viewer", "Открыть веб-страницу…", Web, [];
     "slides", "Начать презентацию", Slides, [];
     "undo-composition", "Отменить последнюю компоновку заметок", UndoComposition, [];
@@ -158,9 +231,13 @@ catalog! {
     "outgoing", "Исходящие ссылки", Outgoing, [];
     "unlinked", "Упоминания без ссылки", Unlinked, [];
     "tags", "Показать теги", Tags, [];
+    "visit-footnote", "Перейти от ссылки к сноске или обратно", VisitFootnote, [];
+    "insert-footnote", "Вставить сноску в конце заметки", InsertFootnote(false), [];
+    "inline-footnote", "Вставить встроенную сноску", InsertFootnote(true), [];
     "footnotes", "Показать сноски", Footnotes, [];
     "outline", "Показать структуру заметки", Outline, [];
     "properties", "Показать свойства заметки", Properties, [];
+    "all-properties", "Показать все свойства хранилища", AllProperties, [];
     "add-property", "Добавить свойство", AddProperty, [];
     "trash", "Корзина · восстановить", Trash, [];
     "drafts", "Черновики хранилища", Drafts, [];
@@ -172,6 +249,10 @@ catalog! {
     "back", "Назад", GoBack, ["Alt+←","Ctrl+Alt+←"];
     "forward", "Вперёд", GoForward, ["Alt+→","Ctrl+Alt+→"];
     "left", "Левая панель", ToggleLeft, [];
+    "left-next", "Левая панель · Следующая вкладка", CycleLeft(true), [];
+    "left-previous", "Левая панель · Предыдущая вкладка", CycleLeft(false), [];
+    "right-next", "Правая панель · Следующая вкладка", CycleRight(true), [];
+    "right-previous", "Правая панель · Предыдущая вкладка", CycleRight(false), [];
     "right", "Правая панель", ToggleRight, [];
     "store", "CheKakStore ↗", Store, [];
 }
@@ -192,24 +273,7 @@ impl Command {
     }
     pub fn bind(self, p: &mut Workspace, change: Change) -> vault::Result<()> {
         let mut keys: Vec<String> = self.keys(p).into_iter().map(str::to_owned).collect();
-        match change {
-            Change::Reset => keys = self.defaults.iter().map(|s| s.to_string()).collect(),
-            Change::Remove(i) => {
-                if i >= keys.len() {
-                    return Err("Список изменился".into());
-                }
-                keys.remove(i);
-            }
-            Change::Add(k) => {
-                if reserved(&k) {
-                    return Err("Сочетание занято редактором или системой".into());
-                }
-                if keys.contains(&k) {
-                    return Err("Уже назначено этой команде".into());
-                }
-                keys.push(k)
-            }
-        }
+        change.apply(&mut keys, self.defaults)?;
         for k in &keys {
             if let Some(other) = COMMANDS.iter().find(|c| c.id != self.id && c.matches(p, k)) {
                 return Err(format!("{k} уже назначено команде «{}»", other.title));
@@ -235,12 +299,86 @@ pub enum Change {
     Reset,
 }
 
+impl Change {
+    fn apply(self, keys: &mut Vec<String>, defaults: &[&str]) -> vault::Result<()> {
+        match self {
+            Change::Reset => *keys = defaults.iter().map(|s| s.to_string()).collect(),
+            Change::Remove(i) => {
+                if i >= keys.len() {
+                    return Err("Список изменился".into());
+                }
+                keys.remove(i);
+            }
+            Change::Add(k) => {
+                if reserved(&k) {
+                    return Err("Сочетание занято редактором или системой".into());
+                }
+                if keys.contains(&k) {
+                    return Err("Уже назначено этой команде".into());
+                }
+                keys.push(k)
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum Binding {
+    Command(Command),
+    Layout(String),
+}
+
+fn layout_owner<'a>(layouts: &'a vault::Layouts, key: &str) -> Option<&'a String> {
+    layouts
+        .shortcuts
+        .iter()
+        .find_map(|(name, keys)| keys.iter().any(|k| k == key).then_some(name))
+}
+
+// A held shortcut must not fall through to the editor after the last task
+// disappears. Track the physical letter independently of Ctrl and Shift.
+#[derive(Default)]
+pub(super) struct HistoryPress {
+    z: bool,
+    y: bool,
+}
+
+impl HistoryPress {
+    fn slot(&mut self, k: &Keystroke) -> Option<&mut bool> {
+        match k.key.as_str() {
+            "z" | "Z" | "я" | "Я" => Some(&mut self.z),
+            "y" | "Y" | "н" | "Н" => Some(&mut self.y),
+            _ => None,
+        }
+    }
+
+    pub(super) fn suppress_repeat(&mut self, event: &gpui::KeyDownEvent) -> bool {
+        let Some(claimed) = self.slot(&event.keystroke) else {
+            return false;
+        };
+        if !event.is_held {
+            *claimed = false;
+        }
+        *claimed
+    }
+
+    pub(super) fn claim(&mut self, k: &Keystroke) {
+        if let Some(claimed) = self.slot(k) {
+            *claimed = true;
+        }
+    }
+}
+
 pub fn chord(k: &Keystroke) -> Option<String> {
-    let m = k.modifiers;
+    named_chord(&k.key, k.modifiers)
+}
+
+pub(super) fn named_chord(name: &str, m: gpui::Modifiers) -> Option<String> {
     if m.platform || m.function {
         return None;
     }
-    let raw = k.key.to_lowercase();
+    let raw = name.to_lowercase();
     let function = raw
         .strip_prefix('f')
         .and_then(|n| n.parse::<u8>().ok())
@@ -253,12 +391,14 @@ pub fn chord(k: &Keystroke) -> Option<String> {
         return None;
     }
     let key = match raw.as_str() {
+        "enter" if m.alt => "Enter".into(),
         "tab" if m.control => "Tab".into(),
         "left" => "←".into(),
         "right" => "→".into(),
         "up" => "↑".into(),
         "down" => "↓".into(),
         "comma" | "," | "б" => ",".into(),
+        "slash" | "/" => "/".into(),
         _ if function => raw.to_ascii_uppercase(),
         _ => {
             let ch = raw.chars().next()?;
@@ -312,7 +452,7 @@ pub fn resolve(p: &Workspace, key: &str) -> Option<Cmd> {
 }
 // Distinguish exact labels and shortcuts, initial letters and ordered subsequences.
 // Keep the original command order on ties.
-fn match_score(label: &str, query: &str) -> Option<(u8, usize, usize)> {
+pub(super) fn match_score(label: &str, query: &str) -> Option<(u8, usize, usize)> {
     if query.is_empty() {
         return Some((0, 0, 0));
     }
@@ -355,8 +495,45 @@ fn match_score(label: &str, query: &str) -> Option<(u8, usize, usize)> {
     None
 }
 
-fn ranked(p: &Workspace, query: &str, enabled: impl Fn(&Cmd) -> bool) -> Vec<(String, Cmd)> {
+pub(super) fn pin_key(k: &Keystroke) -> bool {
+    k.key == "enter"
+        && (k.modifiers.control || k.modifiers.platform)
+        && !k.modifiers.alt
+        && !k.modifiers.shift
+}
+
+pub(super) fn row_index(rows: &[(String, Cmd)], selected: &Cmd) -> Option<usize> {
+    rows.iter().position(|(_, cmd)| match (cmd, selected) {
+        (Cmd::LoadLayout(a), Cmd::LoadLayout(b)) => a == b,
+        _ => Command::lookup(selected).is_some_and(|id| Command::lookup(cmd) == Some(id)),
+    })
+}
+
+pub(super) fn ranked(
+    p: &Workspace,
+    query: &str,
+    enabled: impl Fn(&Cmd) -> bool,
+) -> Vec<(String, Cmd)> {
+    palette_rows(p, None, query, enabled)
+}
+
+pub(super) fn palette_rows(
+    p: &Workspace,
+    layouts: Option<&vault::Layouts>,
+    query: &str,
+    enabled: impl Fn(&Cmd) -> bool,
+) -> Vec<(String, Cmd)> {
     let query = query.to_lowercase().replace('ё', "е");
+    let rank = |key: &str, label: &mut String, fallback: u8| {
+        if let Some(i) = p.pinned_commands.iter().position(|id| id == key) {
+            label.insert_str(0, "★  ");
+            (0, i)
+        } else if let Some(i) = p.recent_commands.iter().position(|id| id == key) {
+            (1, i)
+        } else {
+            (fallback, 0)
+        }
+    };
     let mut rows = COMMANDS
         .iter()
         .filter_map(|c| {
@@ -366,47 +543,168 @@ fn ranked(p: &Workspace, query: &str, enabled: impl Fn(&Cmd) -> bool) -> Vec<(St
             }
             let mut label = c.label(p);
             let score = match_score(&label, &query)?;
-            let pinned = p.pinned_commands.iter().position(|id| id == c.id);
-            let recent = p.recent_commands.iter().position(|id| id == c.id);
-            let rank = if let Some(i) = pinned {
-                label.insert_str(0, "★  ");
-                (0, i)
-            } else if let Some(i) = recent {
-                (1, i)
-            } else {
-                (2, 0)
-            };
+            let rank = rank(c.id, &mut label, 2);
             Some(((score, rank), label, cmd))
         })
         .collect::<Vec<_>>();
+    for pack in p.extensions.iter().filter(|e| e.enabled) {
+        for command in &pack.package.commands {
+            let label = format!("{} · {}", pack.package.name, command.name);
+            if let Some(score) = match_score(&label, &query) {
+                let cmd = Cmd::Extension(pack.package.id.clone(), Box::new(command.clone()));
+                if enabled(&cmd) {
+                    rows.push(((score, (3, 0)), label, cmd));
+                }
+            }
+        }
+    }
+    if p.workspaces
+        && let Some(layouts) = layouts
+    {
+        for name in layouts.named.keys() {
+            let mut label = format!("Раскладка · Открыть «{name}»");
+            if let Some(keys) = layouts.shortcuts.get(name) {
+                label.push_str("   ");
+                label.push_str(&keys.join(" · "));
+            }
+            let score = [
+                match_score(name, &query),
+                match_score(&label, &query),
+                match_score(&format!("Рабочие пространства {name}"), &query),
+                match_score(&format!("Раскладка {name}"), &query),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            if let Some(score) = score {
+                let cmd = Cmd::LoadLayout(name.clone());
+                if enabled(&cmd) {
+                    let priority = layouts
+                        .command_ids
+                        .get(name)
+                        .map_or((4, 0), |id| rank(id, &mut label, 4));
+                    rows.push(((score, priority), label, cmd));
+                }
+            }
+        }
+    }
     rows.sort_by_key(|r| r.0);
     rows.into_iter().map(|(_, label, c)| (label, c)).collect()
 }
 impl Desk {
     pub(super) fn commands(&self, query: &str) -> Vec<(String, Cmd)> {
-        ranked(&self.workspace, query, |c| self.enabled(c))
+        palette_rows(&self.workspace, Some(&self.layouts), query, |c| {
+            self.enabled(c)
+        })
     }
+    pub(super) fn toggle_palette_pin(
+        &mut self,
+        cmd: &Cmd,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self.v.name().is_none() {
+            return Err("Для закрепления откройте хранилище".into());
+        }
+        let id = match cmd {
+            Cmd::LoadLayout(name) if self.can_switch_layout(name) => {
+                self.layout_command_id(name)?
+            }
+            _ => Command::lookup(cmd)
+                .ok_or("Эту команду закрепить нельзя")?
+                .id
+                .to_owned(),
+        };
+        let mut next = self.workspace.clone();
+        self.edit_pin(&mut next, &id, false);
+        self.v.save_workspace(&self.workspace, &next)?;
+        self.workspace = next;
+        self.refresh_palette_pins(cx);
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn remember_command(&mut self, c: &Cmd) {
         let Some(command) = Command::lookup(c) else {
             return;
         };
+        self.remember_id(command.id);
+    }
+
+    pub(super) fn layout_command_id(&mut self, name: &str) -> vault::Result<String> {
+        if !self.workspace.workspaces {
+            return Err("Рабочие пространства отключены".into());
+        }
+        if let Some(id) = self.layouts.command_ids.get(name) {
+            return Ok(id.clone());
+        }
+        let mut next = self.layouts.clone();
+        let id = next.ensure_command_id(name)?;
+        self.commit_layouts(next)?;
+        Ok(id)
+    }
+
+    pub(super) fn remember_id(&mut self, key: &str) {
         if self.v.name().is_none()
             || self
                 .workspace
                 .recent_commands
                 .first()
-                .is_some_and(|id| id == command.id)
+                .is_some_and(|id| id == key)
         {
             return;
         }
         let mut next = self.workspace.clone();
-        next.recent_commands.retain(|id| id != command.id);
-        next.recent_commands.insert(0, command.id.into());
+        next.recent_commands.retain(|id| id != key);
+        next.recent_commands.insert(0, key.into());
         next.recent_commands.truncate(12);
         if self.v.save_workspace(&self.workspace, &next).is_ok() {
             self.workspace = next
         }
     }
+    pub(super) fn resolve_shortcut(&self, key: &str) -> Option<Cmd> {
+        if self.workspace.workspaces
+            && !reserved(key)
+            && let Some(name) = layout_owner(&self.layouts, key)
+        {
+            return (self.layouts.named.contains_key(name)
+                && !COMMANDS.iter().any(|c| c.matches(&self.workspace, key)))
+            .then(|| Cmd::LoadLayout(name.clone()));
+        }
+        resolve(&self.workspace, key)
+    }
+
+    pub(super) fn bind_shortcut(
+        &mut self,
+        binding: Binding,
+        change: Change,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let name = match binding {
+            Binding::Command(cmd) => return self.bind_key(cmd, change, cx),
+            Binding::Layout(name) => name,
+        };
+        if !self.workspace.workspaces || !self.layouts.named.contains_key(&name) {
+            return Err("Раскладка недоступна".into());
+        }
+        if let Change::Add(key) = &change {
+            if let Some(c) = COMMANDS.iter().find(|c| c.matches(&self.workspace, key)) {
+                return Err(format!("{key} уже назначено команде «{}»", c.title));
+            }
+            if let Some(other) = layout_owner(&self.layouts, key) {
+                return Err(format!("{key} уже назначено раскладке «{other}»"));
+            }
+        }
+        let mut next = self.layouts.clone();
+        let keys = next.shortcuts.entry(name.clone()).or_default();
+        change.apply(keys, &[])?;
+        if keys.is_empty() {
+            next.shortcuts.remove(&name);
+        }
+        self.commit_layouts(next)?;
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn bind_key(
         &mut self,
         command: Command,
@@ -415,6 +713,11 @@ impl Desk {
     ) -> vault::Result<()> {
         let mut next = self.workspace.clone();
         command.bind(&mut next, change)?;
+        for key in command.keys(&next) {
+            if let Some(name) = layout_owner(&self.layouts, key) {
+                return Err(format!("{key} уже назначено раскладке «{name}»"));
+            }
+        }
         self.v.save_workspace(&self.workspace, &next)?;
         self.workspace = next;
         cx.notify();

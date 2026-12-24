@@ -13,7 +13,7 @@ $run=Join-Path $root "target/checks/clean-$id"
 $build=Join-Path $run 'out'
 $install=Join-Path $run 'Приложение CheKakObs'
 $manifest=Join-Path $run 'files.csv'
-$files=@('CheKakObs.exe','chekakobs-mcp.exe','LICENSE')
+$files=@('CheKakObs.exe','ckobs.exe','chekakobs-mcp.exe','LICENSE')
 function Confirm-LocalInstall {
     $items=@(Get-ChildItem -Force -LiteralPath $install)
     $hashes=@(Import-Csv -LiteralPath $manifest)
@@ -65,6 +65,16 @@ try {
         if ($BuildOnly) { return }
     }
     Confirm-LocalInstall
+    $folder = Join-Path $run 'Папка для MCP'
+    if (!(Test-Path -LiteralPath $folder)) {
+        New-Item -ItemType Directory -Path $folder | Out-Null
+    }
+    $config = & (Join-Path $install 'ckobs.exe') --vault $folder mcp:config
+    if ($LASTEXITCODE) { throw 'CLI configuration failed' }
+    $server = ($config -join [Environment]::NewLine | ConvertFrom-Json).mcpServers.chekakobs
+    if ($server.command -cne (Join-Path $install 'chekakobs-mcp.exe') -or
+        $server.args.Count -ne 2 -or $server.args[0] -cne '--vault' -or
+        $server.args[1] -cne $folder) { throw 'Unexpected MCP configuration' }
     node scripts/check-mcp.mjs --local-install $id
     if ($LASTEXITCODE) { throw 'MCP check failed' }
     ./scripts/bench-startup.ps1 -LocalInstall $id

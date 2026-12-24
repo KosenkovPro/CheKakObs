@@ -5,6 +5,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
     pub light: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub accent: String,
     pub font: u8,
     pub mono: bool,
     pub ribbon: bool,
@@ -14,6 +16,7 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             light: false,
+            accent: String::new(),
             font: 16,
             mono: false,
             ribbon: true,
@@ -24,6 +27,8 @@ impl Default for Appearance {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Workspace {
+    pub canvas_options: CanvasOptions,
+    pub canvas_folder: String,
     pub retention: crate::Retention,
     pub search: SearchPreferences,
     pub links: LinkFormat,
@@ -35,17 +40,39 @@ pub struct Workspace {
     pub backlinks: bool,
     pub document_backlinks: bool,
     pub quick_switcher: bool,
+    pub quick_existing_only: bool,
+    pub quick_attachments: bool,
     pub workspaces: bool,
     pub graph: bool,
     pub composer: bool,
     pub slides: bool,
     pub web: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub web_folder: String,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub clip_rules: std::collections::BTreeMap<String, web::ClipRule>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub web_domains: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<crate::extensions::Installed>,
     pub recorder: bool,
     pub publish: bool,
     pub pairing: bool,
+    #[serde(skip_serializing_if = "crate::pair::Selection::is_empty")]
+    pub pair_selection: crate::pair::Selection,
     pub extract_replacement: Replacement,
     pub slash: bool,
     pub palette: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ribbon_order: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_tab_order: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub right_tab_order: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sync_scroll: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub ribbon_hidden: BTreeSet<String>,
     pub pinned_commands: Vec<String>,
     pub recent_commands: Vec<String>,
     pub hotkeys: std::collections::BTreeMap<String, Vec<String>>,
@@ -55,6 +82,12 @@ pub struct Workspace {
     pub indent: u8,
     pub hard_tabs: bool,
     pub readable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_width: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_title: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_order: Option<crate::TreeOrder>,
     pub header: bool,
     pub bases: bool,
     pub canvas: bool,
@@ -66,6 +99,8 @@ pub struct Workspace {
     pub preview_ctrl: bool,
     pub footnotes: bool,
     pub properties: bool,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub property_types: std::collections::BTreeMap<String, (String, crate::properties::Format)>,
     pub bookmarks: BTreeSet<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub targets: BTreeSet<Bookmark>,
@@ -86,17 +121,29 @@ impl Default for Workspace {
             backlinks: true,
             document_backlinks: false,
             quick_switcher: true,
+            quick_existing_only: false,
+            quick_attachments: true,
             workspaces: true,
             graph: true,
             composer: true,
             slides: true,
             web: true,
+            web_folder: String::new(),
+            clip_rules: Default::default(),
+            web_domains: String::new(),
+            extensions: Vec::new(),
             recorder: true,
             publish: true,
             pairing: true,
+            pair_selection: Default::default(),
             extract_replacement: Replacement::Link,
             slash: true,
             palette: true,
+            ribbon_order: vec![],
+            left_tab_order: vec![],
+            right_tab_order: vec![],
+            sync_scroll: false,
+            ribbon_hidden: BTreeSet::new(),
             pinned_commands: vec![],
             recent_commands: vec![],
             hotkeys: Default::default(),
@@ -106,9 +153,14 @@ impl Default for Workspace {
             indent: 4,
             hard_tabs: false,
             readable: true,
+            line_width: None,
+            inline_title: None,
+            tree_order: None,
             header: true,
             bases: true,
             canvas: true,
+            canvas_options: Default::default(),
+            canvas_folder: String::new(),
             words: true,
             tags: true,
             outline: true,
@@ -117,12 +169,86 @@ impl Default for Workspace {
             preview_ctrl: false,
             footnotes: true,
             properties: true,
+            property_types: Default::default(),
             bookmarks: Default::default(),
             targets: Default::default(),
             mark_order: Vec::new(),
         }
     }
 }
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct CanvasOptions {
+    pub dots: bool,
+    pub snap: bool,
+    pub spacing: i32,
+    pub objects: bool,
+    pub vertical_wheel: bool,
+    pub ctrl_drag: bool,
+    pub titles: bool,
+}
+impl Default for CanvasOptions {
+    fn default() -> Self {
+        Self {
+            dots: true,
+            snap: false,
+            spacing: 24,
+            objects: false,
+            vertical_wheel: true,
+            ctrl_drag: true,
+            titles: true,
+        }
+    }
+}
+impl CanvasOptions {
+    fn validate(self) -> Result<()> {
+        if matches!(self.spacing, 12 | 24 | 48) {
+            Ok(())
+        } else {
+            Err("Недопустимый шаг сетки холста".into())
+        }
+    }
+    pub fn align(self, value: i32) -> i32 {
+        if self.snap && self.spacing > 0 {
+            ((value as f64 / self.spacing as f64).round() * self.spacing as f64) as i32
+        } else {
+            value
+        }
+    }
+    pub fn pitch(self, scale: f32) -> f32 {
+        if self.snap {
+            self.spacing as f32 * scale * 2f32.powf((-scale.log2()).ceil().max(0.))
+        } else {
+            self.spacing as f32 * 2f32.powf(scale.log2().rem_euclid(1.))
+        }
+    }
+}
+impl Workspace {
+    pub fn property_type(&self, key: &str) -> Option<crate::properties::Format> {
+        self.property_types
+            .get(&key.to_lowercase())
+            .map(|(_, kind)| *kind)
+    }
+    fn check_property_types(&self) -> Result<()> {
+        if self.property_types.iter().any(|(key, (name, _))| {
+            name.to_lowercase() != *key
+                || key.is_empty()
+                || key.trim() != key
+                || key.chars().any(char::is_control)
+                || key.to_lowercase() != *key
+        }) {
+            return Err("Недопустимое имя для типа свойства".into());
+        }
+        Ok(())
+    }
+    pub fn readable_width(&self) -> u16 {
+        self.line_width.unwrap_or(760).clamp(440, 1440)
+    }
+    pub fn show_title(&self) -> bool {
+        self.inline_title.unwrap_or(true)
+    }
+}
+
 pub(super) fn read<T: Default + DeserializeOwned>(dir: &Path) -> Result<T> {
     let file = dir.join("settings.json");
     match file.symlink_metadata() {
@@ -159,6 +285,38 @@ pub(super) fn store<T: Default + DeserializeOwned + Serialize + PartialEq>(
     Ok(())
 }
 impl Vault {
+    // Desktop-only state outside the vault. Listing does not probe any saved location.
+    fn recent_dir(&self) -> Result<PathBuf> {
+        self.state_dir("appearance", Path::new("recent-vaults"))
+    }
+    pub fn recent_vaults(&self) -> Result<Vec<PathBuf>> {
+        let paths: Vec<PathBuf> = read(&self.recent_dir()?)?;
+        if paths.len() > 10 || paths.iter().any(|p| !p.is_absolute()) {
+            return Err("Проверьте список недавних хранилищ".into());
+        }
+        Ok(paths)
+    }
+    pub fn is_current_vault(&self, path: &Path) -> bool {
+        self.root == path
+    }
+    pub fn remember_vault(&self) -> Result<()> {
+        if self.root.as_os_str().is_empty() {
+            return Err("Нет хранилища".into());
+        }
+        let old = self.recent_vaults()?;
+        let mut next = old.clone();
+        next.retain(|p| p != &self.root);
+        next.insert(0, self.root.clone());
+        next.truncate(10);
+        if next != old {
+            store(&self.recent_dir()?, &old, &next)?;
+        }
+        Ok(())
+    }
+    pub fn clear_recent_vaults(&self, shown: &[PathBuf]) -> Result<()> {
+        store(&self.recent_dir()?, &shown.to_vec(), &Vec::new())
+    }
+
     fn appearance_dir(&self) -> Result<PathBuf> {
         self.state_dir("appearance", Path::new("desktop"))
     }
@@ -189,6 +347,19 @@ impl Vault {
             .and_then(|p| p.recovery_enabled)
             .unwrap_or(true)
     }
+    pub fn check_canvas_folder(&self, folder: &str) -> Result<()> {
+        if folder.is_empty() {
+            return Ok(());
+        }
+        if folder.len() > 4096 || !self.folders.contains(&format!("{folder}/")) {
+            return Err("Выберите существующую папку для холстов".into());
+        }
+        let dest = self.entry_destination(&format!("{folder}/canvas.canvas"))?;
+        if !dest.parent().is_some_and(|p| p.is_dir()) {
+            return Err("Папка для холстов недоступна".into());
+        }
+        Ok(())
+    }
     pub fn workspace(&self) -> Result<Workspace> {
         if self.root.as_os_str().is_empty() {
             return Ok(Workspace::default());
@@ -197,6 +368,11 @@ impl Vault {
         if !(1..=8).contains(&w.indent) {
             return Err("Неверная ширина табуляции".into());
         }
+        crate::extensions::validate(&w.extensions)?;
+        web::Filter::parse(&w.web_domains)?;
+        web::validate_rules(&w)?;
+        w.canvas_options.validate()?;
+        w.check_property_types()?;
         w.check_marks()?;
         Ok(w)
     }
@@ -204,6 +380,29 @@ impl Vault {
         if !(1..=8).contains(&next.indent) {
             return Err("Неверная ширина табуляции".into());
         }
+        if next.extensions != old.extensions {
+            crate::extensions::validate(&next.extensions)?;
+        }
+        web::Filter::parse(&next.web_domains)?;
+        if next.web_folder != old.web_folder {
+            self.check_web_folder(&next.web_folder)?;
+        }
+        if next.pair_selection != old.pair_selection {
+            next.pair_selection.folders()?;
+        }
+        if next.clip_rules != old.clip_rules {
+            web::validate_rules(next)?;
+            for (origin, rule) in &next.clip_rules {
+                if old.clip_rules.get(origin) != Some(rule) {
+                    self.check_clip_rule(&next.journal, rule)?;
+                }
+            }
+        }
+        if next.canvas_folder != old.canvas_folder {
+            self.check_canvas_folder(&next.canvas_folder)?;
+        }
+        next.canvas_options.validate()?;
+        next.check_property_types()?;
         next.check_marks()?;
         for target in &next.targets {
             if let Bookmark::Link(link) = target

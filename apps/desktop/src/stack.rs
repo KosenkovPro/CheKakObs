@@ -216,7 +216,7 @@ impl Desk {
             Cmd::Cycle(true) => (i + 1) % n,
             Cmd::Cycle(false) => (i + n - 1) % n,
             Cmd::TabNumber(9) => n - 1,
-            Cmd::TabNumber(k) => k - 1,
+            Cmd::TabNumber(k) => k.saturating_sub(1),
             _ => return,
         };
         if target == i && self.graph.is_none() {
@@ -229,7 +229,7 @@ impl Desk {
         if target >= empty_start {
             self.show_empty(Some(target - empty_start), w, cx)
         } else if target >= web_start {
-            self.select_web(target - web_start, w, cx)
+            self.focus_web_tab(target - web_start, w, cx)
         } else if target >= pdf_start {
             self.select_pdf(self.pdf.tabs[target - pdf_start].path.clone(), w, cx)
         } else if let Some(t) = tabs.get(target) {

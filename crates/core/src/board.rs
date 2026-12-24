@@ -1,11 +1,13 @@
 //! JSON Canvas 1.0. Never serialize this projection over the source.
 mod edit;
 pub use edit::{
-    BackgroundDraft, BackgroundMode, CanvasHistory, CanvasRestore, CanvasSnapshot, CardDraft,
-    CardPlan, Connection, EdgeDraft, Geometry, NewCard, ObjectDraft, StyleDraft,
+    Arrangement, ArrangementDraft, BackgroundDraft, BackgroundMode, CanvasHistory, CanvasRestore,
+    CanvasSnapshot, CanvasStep, CardDraft, CardPlan, Connection, EdgeDraft, Geometry, NewCard,
+    ObjectDraft, StyleDraft,
 };
 mod card;
 use super::{Result, Vault, err};
+pub use card::{CardBlock, CardPreview, CardStyle};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -23,6 +25,40 @@ pub struct Board {
     pub edges: Vec<Edge>,
     #[serde(skip)]
     pub index: HashMap<String, usize>,
+}
+/// Dependencies of the bounded file previews, never paths to read directly.
+#[derive(Default)]
+pub struct CardWatch(Vec<(String, Option<super::index::Stamp>)>);
+impl CardWatch {
+    fn stamp(v: &Vault, path: &str) -> Option<super::index::Stamp> {
+        let checked = v.checked(path).ok()?;
+        super::index::Stamp::new(checked.metadata().ok()?)
+    }
+    pub fn capture(v: &Vault, board: &Board) -> Self {
+        let mut files = 0;
+        let mut entries = Vec::new();
+        for n in &board.nodes {
+            if let Kind::File { file, .. } = &n.kind {
+                let stamp = Self::stamp(v, file);
+                files += usize::from(stamp.is_some());
+                entries.push((file.clone(), stamp));
+                if files >= 64 {
+                    break;
+                }
+            }
+        }
+        Self(entries)
+    }
+    pub fn changed(&self, v: &Vault) -> bool {
+        self.0
+            .iter()
+            .any(|(path, stamp)| *stamp != Self::stamp(v, path))
+    }
+}
+impl Board {
+    pub fn file_revision(&self) -> &str {
+        &self.revision
+    }
 }
 #[derive(Deserialize, Debug)]
 pub struct Node {
@@ -108,6 +144,48 @@ impl Node {
         super::pictures::is_image(path).then_some(path)
     }
 }
+fn pdf_card(result: Result<crate::PdfTarget>) -> crate::ReadingLine {
+    match result {
+        Ok(pdf) => crate::ReadingLine {
+            pdf: Some(pdf),
+            ..Default::default()
+        },
+        Err(text) => crate::ReadingLine {
+            text,
+            ..Default::default()
+        },
+    }
+}
+fn media_card(file: String, part: &str, source: &str, link: &str) -> crate::ReadingLine {
+    let fragment = part.strip_prefix('#').unwrap_or(part);
+    let time = if fragment.is_empty() {
+        Ok(crate::MediaTime::default())
+    } else if fragment.starts_with("t=") && !fragment.contains(['#', '|', '&']) {
+        crate::MediaTime::parse(&format!("#{fragment}"))
+    } else {
+        Err("Неподдерживаемый фрагмент медиафайла".to_owned())
+    };
+    match time {
+        Ok(time) => crate::ReadingLine {
+            media: Some(if source.is_empty() {
+                crate::MediaEmbed {
+                    path: file,
+                    time,
+                    caption: None,
+                    size: None,
+                }
+            } else {
+                crate::MediaEmbed::new(file, time, source, link)
+            }),
+            ..Default::default()
+        },
+        Err(text) => crate::ReadingLine {
+            text,
+            ..Default::default()
+        },
+    }
+}
+
 impl Vault {
     pub fn board_images(&self, board: &Board) -> Vec<String> {
         let mut seen = HashSet::new();
@@ -122,26 +200,23 @@ impl Vault {
     }
     /// Bounded previews for a single view. Only indexed Markdown may be read.
     pub fn board_previews(&self, board: &Board) -> HashMap<String, String> {
-        self.board_snippets(board, |_, raw| {
-            raw.lines()
-                .map(super::markup::plain_title)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+        self.board_snippets(board, |_, raw| super::markup::plain_snippet(raw))
     }
 
     pub fn board_cards(&self, path: &str, board: &Board) -> HashMap<String, crate::ReadingLine> {
-        self.board_snippets(board, |kind, raw| {
-            // Resolve only a complete standalone embed, never a clipped prefix.
+        self.board_card_layouts(path, board)
+            .into_iter()
+            .map(|(id, preview)| (id, preview.line))
+            .collect()
+    }
+
+    pub fn board_card_layouts(&self, path: &str, board: &Board) -> HashMap<String, CardPreview> {
+        let mut cards = self.board_snippets(board, |kind, raw| {
             if let Kind::Text { text } = kind
                 && raw == text
-                && !text.trim().contains(['\n', '\r'])
-                && let Some(Ok(picture)) = self.picture(path, text.trim())
+                && let Some(line) = self.card_embed(path, text)
             {
-                return crate::ReadingLine {
-                    picture: Some(picture),
-                    ..Default::default()
-                };
+                return CardPreview::from(line);
             }
             if let Kind::File { file, subpath } = kind {
                 if subpath.as_deref().is_none_or(str::is_empty) {
@@ -151,7 +226,92 @@ impl Vault {
                 return card::render(file, raw);
             }
             card::render(path, raw)
+        });
+        // Canvas file nodes are vault-root paths, not Markdown links.
+        // Never reinterpret a literal percent escape or '#' in the filename.
+        for node in &board.nodes {
+            let Kind::File { file, subpath } = &node.kind else {
+                continue;
+            };
+            let Some(kind) = self.local_media(file) else {
+                continue;
+            };
+            let part = subpath.as_deref().unwrap_or_default();
+            let line = match kind {
+                crate::LocalMedia::Picture => continue,
+                crate::LocalMedia::Pdf => {
+                    pdf_card(crate::PdfTarget::new(file.clone()).fragment(part))
+                }
+                crate::LocalMedia::Audio | crate::LocalMedia::Video => {
+                    media_card(file.clone(), part, "", "")
+                }
+            };
+            cards.insert(node.id.clone(), CardPreview::from(line));
+        }
+        cards
+    }
+
+    fn card_embed(&self, path: &str, text: &str) -> Option<crate::ReadingLine> {
+        let raw = Self::card_source(text)?;
+        if let Some(Ok(picture)) = self.picture(path, &raw) {
+            return Some(crate::ReadingLine {
+                picture: Some(picture),
+                ..Default::default()
+            });
+        }
+        if let Some(target) = self.pdf_embed(path, &raw) {
+            return Some(pdf_card(target));
+        }
+        let source = raw.strip_prefix('!')?;
+        let (r, _, link) = crate::graph::visible_links(source, source).next()?;
+        if r != (0..source.len()) {
+            return None;
+        }
+        let file = self
+            .audio_target(path, link)
+            .or_else(|| self.video_target(path, link))?;
+        Some(match file {
+            Ok(file) => media_card(
+                file,
+                crate::references::address(link)
+                    .split_once('#')
+                    .map_or("", |(_, s)| s),
+                source,
+                link,
+            ),
+            Err(text) => crate::ReadingLine {
+                text,
+                ..Default::default()
+            },
         })
+    }
+
+    fn card_source(text: &str) -> Option<String> {
+        if !text.trim().contains(['\n', '\r']) {
+            return text
+                .trim()
+                .starts_with("![")
+                .then(|| text.trim().to_owned());
+        }
+        if !text.contains("![") || !text.contains("]:") {
+            return None;
+        }
+        let defined = crate::defined_links::Defined::parse(text);
+        let mut single = None;
+        let mut at = 0;
+        for line in text.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
+            if line.trim().is_empty() || defined.overlaps(&(start..at)) {
+                continue;
+            }
+            if single.is_some() {
+                return None;
+            }
+            single =
+                Some(defined.embed(start + line.len() - line.trim_start().len(), line.trim())?);
+        }
+        single
     }
 
     fn board_snippets<T>(
@@ -242,7 +402,7 @@ impl Vault {
         self.canvases.contains(path)
     }
     pub fn board_target(&self, from: &str, link: &str) -> Option<Result<String>> {
-        let name = link.split(['|', '#']).next()?.trim();
+        let name = crate::references::path_part(link).trim();
         if !percent_encoding::percent_decode_str(name)
             .decode_utf8()
             .ok()?
@@ -254,6 +414,16 @@ impl Vault {
         self.attachment_target(from, name)
     }
     pub fn board(&self, path: &str) -> Result<Board> {
+        self.decode_board(path, &self.board_bytes(path)?)
+    }
+    pub fn board_if_changed(&self, path: &str, revision: &str) -> Result<Option<Board>> {
+        let bytes = self.board_bytes(path)?;
+        if self.revision(path, &bytes) == revision {
+            return Ok(None);
+        }
+        self.decode_board(path, &bytes).map(Some)
+    }
+    pub(crate) fn board_bytes(&self, path: &str) -> Result<Vec<u8>> {
         if !self.is_board(path) {
             return Err("Холст не найден".into());
         }
@@ -267,9 +437,9 @@ impl Vault {
         if bytes.len() as u64 > LIMIT {
             return Err("Холст больше 8 МиБ".into());
         }
-        self.decode_board(path, &bytes)
+        Ok(bytes)
     }
-    fn decode_board(&self, path: &str, bytes: &[u8]) -> Result<Board> {
+    pub(crate) fn decode_board(&self, path: &str, bytes: &[u8]) -> Result<Board> {
         let mut board: Board =
             serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
                 .map_err(|e| format!("{path} · {e}"))?;

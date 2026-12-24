@@ -61,10 +61,14 @@ pub struct Capture {
     writer: std::thread::JoinHandle<Recording>,
     pub errors: Receiver<String>,
     frames: Arc<AtomicU32>,
+    peak: Arc<AtomicU32>,
     rate: u32,
 }
 
 impl Capture {
+    pub fn take_peak(&self) -> u32 {
+        self.peak.swap(0, Ordering::Relaxed)
+    }
     pub fn seconds(&self) -> u32 {
         self.frames.load(Ordering::Relaxed) / self.rate
     }
@@ -101,6 +105,10 @@ impl Capture {
                 return Err("Нет канала записи".into());
             }
             let stream = match supported.sample_format() {
+                SampleFormat::F64 => input::<f64>(&device, &config, tx, err.clone()),
+                SampleFormat::I8 => input::<i8>(&device, &config, tx, err.clone()),
+                SampleFormat::U8 => input::<u8>(&device, &config, tx, err.clone()),
+                SampleFormat::U32 => input::<u32>(&device, &config, tx, err.clone()),
                 SampleFormat::F32 => input::<f32>(&device, &config, tx, err.clone()),
                 SampleFormat::I16 => input::<i16>(&device, &config, tx, err.clone()),
                 SampleFormat::I32 => input::<i32>(&device, &config, tx, err.clone()),
@@ -112,6 +120,8 @@ impl Capture {
         let mut audio = v.start_recording(rate)?;
         let frames = Arc::new(AtomicU32::new(0));
         let count = frames.clone();
+        let peak = Arc::new(AtomicU32::new(0));
+        let meter = peak.clone();
         let writer = std::thread::Builder::new()
             .name("wav-writer".into())
             .spawn(move || {
@@ -120,6 +130,9 @@ impl Capture {
                         let _ = err.send(e);
                         break;
                     }
+                    // Measure only samples accepted by the writer, off the device callback.
+                    let amplitude = chunk.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+                    meter.fetch_max(u32::from(amplitude), Ordering::Relaxed);
                     count.fetch_add(chunk.len() as u32, Ordering::Relaxed);
                 }
                 audio
@@ -131,6 +144,7 @@ impl Capture {
         Ok(Self {
             stream,
             writer,
+            peak,
             errors,
             frames,
             rate,
@@ -180,6 +194,10 @@ fn renderer<T: SizedSample + FromSample<f32>>(
         if clock.paused.load(Ordering::Relaxed) {
             return;
         }
+        let gain = clock
+            .volume
+            .as_ref()
+            .map_or(1.0, |v| v.load(Ordering::Relaxed) as f32 / 100.);
         let mut consumed = 0;
         for frame in data.chunks_exact_mut(channels) {
             if samples.len() == 0 {
@@ -194,7 +212,7 @@ fn renderer<T: SizedSample + FromSample<f32>>(
                 }
             }
             if let Some(value) = samples.next() {
-                write_frame(frame, value);
+                write_frame(frame, [value[0] * gain, value[1] * gain]);
                 consumed += 1;
             }
         }
@@ -232,6 +250,7 @@ fn write_frame<T: SizedSample + FromSample<f32>>(frame: &mut [T], value: [f32; 2
     }
 }
 struct Clock {
+    volume: Option<Arc<AtomicU32>>,
     paused: AtomicBool,
     played: AtomicU64,
     rate: u32,
@@ -269,12 +288,19 @@ impl Player {
     pub fn source_rate(&self) -> u32 {
         self.clock.source_rate
     }
-    pub fn start(path: String, wav: Playback, start: u32, paused: bool) -> Result<Self> {
+    pub fn start(
+        path: String,
+        wav: Playback,
+        start: u32,
+        paused: bool,
+        volume: Arc<AtomicU32>,
+    ) -> Result<Self> {
         let version = wav.version.clone();
         let frames = wav.frames;
         let source_rate = wav.rate;
         let clock = |rate| {
             Arc::new(Clock {
+                volume: Some(volume.clone()),
                 paused: AtomicBool::new(paused),
                 played: AtomicU64::new(0),
                 start,
@@ -345,12 +371,72 @@ impl Player {
         })
     }
 }
+/// Audio clock for a local video. The callback never waits for the decoder.
+pub(crate) struct VideoSound {
+    clock: Arc<Clock>,
+    _stream: Stream,
+    done: Receiver<Result<()>>,
+}
+impl VideoSound {
+    pub(crate) fn prepare(volume: Arc<AtomicU32>) -> Result<(Self, SyncSender<Vec<[f32; 2]>>)> {
+        let device = cpal::default_host()
+            .default_output_device()
+            .ok_or("Нет устройства воспроизведения")?;
+        let supported = device.default_output_config().map_err(error)?;
+        let config = supported.config();
+        let rate = config.sample_rate.0;
+        if !(8000..=192000).contains(&rate) || config.channels == 0 {
+            return Err("Неподдерживаемая частота устройства".into());
+        }
+        let clock = Arc::new(Clock {
+            volume: Some(volume),
+            paused: AtomicBool::new(true),
+            played: AtomicU64::new(0),
+            start: 0,
+            source_rate: rate,
+            rate,
+            frames: u32::MAX,
+        });
+        let (tx, rx) = mpsc::sync_channel(8);
+        let (signal, done) = mpsc::channel();
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => output::<f32>(&device, &config, rx, clock.clone(), signal),
+            SampleFormat::I16 => output::<i16>(&device, &config, rx, clock.clone(), signal),
+            SampleFormat::I32 => output::<i32>(&device, &config, rx, clock.clone(), signal),
+            SampleFormat::U16 => output::<u16>(&device, &config, rx, clock.clone(), signal),
+            _ => Err("Формат устройства недоступен".into()),
+        }?;
+        stream.play().map_err(error)?;
+        Ok((
+            Self {
+                clock,
+                _stream: stream,
+                done,
+            },
+            tx,
+        ))
+    }
+    pub(crate) fn rate(&self) -> u32 {
+        self.clock.rate
+    }
+    pub(crate) fn pause(&self, value: bool) {
+        self.clock.paused.store(value, Ordering::Relaxed)
+    }
+    pub(crate) fn elapsed_ms(&self) -> u64 {
+        self.clock.played.load(Ordering::Relaxed) * 1000 / u64::from(self.rate())
+    }
+    pub(crate) fn finished(&self) -> bool {
+        !matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn pause_does_not_consume() {
         let clock = Arc::new(Clock {
+            volume: None,
             paused: AtomicBool::new(true),
             played: AtomicU64::new(0),
             start: 0,
@@ -390,6 +476,7 @@ mod tests {
         write_frame(&mut mono, [0.25, -0.5]);
         assert_eq!(mono, [-0.125]);
         let clock = Clock {
+            volume: None,
             paused: AtomicBool::new(false),
             played: AtomicU64::new(24000),
             start: 22050,

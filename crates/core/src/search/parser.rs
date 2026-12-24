@@ -26,6 +26,11 @@ pub(super) enum Expr {
     All(Vec<Expr>),
     Any(Vec<Expr>),
     Not(Box<Expr>),
+    Wiki {
+        target: String,
+        embed: bool,
+        case: bool,
+    },
     Pattern {
         re: Regex,
         literal: Option<String>,
@@ -162,6 +167,25 @@ impl Parser<'_> {
             && self.eat("-")
         {
             return Ok(Expr::Not(Box::new(self.atom(mode, case, depth + 1)?)));
+        }
+        // A pasted wiki link is a single search term, including spaces in
+        // its filename. A single opening bracket still starts a property.
+        if mode == Mode::Text && (self.rest.starts_with("[[") || self.rest.starts_with("![[")) {
+            let embed = self.rest.starts_with('!');
+            let rest = &self.rest[2 + usize::from(embed)..];
+            let (inner, tail) = rest.split_once("]]").ok_or("Не закрыта ссылка [[…]]")?;
+            if inner.contains(['[', ']', '\n', '\r'])
+                || crate::references::address(inner).trim().is_empty()
+            {
+                return Err("Укажите адрес внутри [[…]]");
+            }
+            self.rest = tail;
+            let target = crate::references::logical(inner);
+            return Ok(Expr::Wiki {
+                target,
+                embed,
+                case,
+            });
         }
         if mode == Mode::Text && self.eat("[") {
             let key = self.or(Mode::Key, case, depth + 1)?;

@@ -182,15 +182,7 @@ impl Vault {
         Err(none.into())
     }
     pub fn audio_target(&self, from: &str, link: &str) -> Option<Result<String>> {
-        let path = link.split(['|', '#']).next()?.trim();
-        if !playback::supported(
-            &percent_encoding::percent_decode_str(path)
-                .decode_utf8()
-                .ok()?,
-        ) {
-            return None;
-        }
-        self.attachment_target(from, path)
+        self.attachment_target(from, playback::audio_link(link)?)
     }
     pub fn check_recording_target(&self, path: &str, rev: &str) -> Result<()> {
         let note = self.read(path)?;
@@ -333,7 +325,7 @@ mod tests {
         assert_eq!(v.local_media(path), Some(LocalMedia::Audio));
         assert_eq!(v.local_media("A/Изо%20#2.PNG"), Some(LocalMedia::Picture));
         assert_eq!(v.local_media("A/Изо #2.PNG"), None);
-        assert_eq!(v.local_media("A/Клип.mp4"), None);
+        assert_eq!(v.local_media("A/Клип.mp4"), Some(LocalMedia::Video));
         assert_eq!(v.local_media("../A/Звук #2.WAV"), None);
         assert_eq!(
             v.audio_target("А.md", "A/Звук%20%232%2EWAV")

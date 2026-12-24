@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 pub(crate) struct Tag {
     pub name: String,
@@ -24,43 +25,31 @@ pub(super) fn visible_tags(text: &str, visible: &str) -> Vec<Tag> {
     let body = properties::body(text);
     let offset = text.len() - body.len();
     if offset > 0 {
+        let tag_key =
+            |key: &str| key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag");
+        let mut add = |value: &str, span: Range<usize>| {
+            let value = value.trim();
+            let name = value.strip_prefix('#').unwrap_or(value);
+            if valid(name) {
+                found.push(Tag {
+                    name: name.to_string(),
+                    span,
+                });
+            }
+        };
         if let Ok(fields) = properties::fields(text) {
-            for f in fields.iter().filter(|f| f.key.eq_ignore_ascii_case("tags")) {
-                for v in &f.values {
-                    let name = v.text.strip_prefix('#').unwrap_or(&v.text);
-                    if valid(name) {
-                        found.push(Tag {
-                            name: name.to_string(),
-                            span: v.span.clone(),
-                        });
-                    }
+            for field in fields.into_iter().filter(|f| tag_key(&f.key)) {
+                for item in field.values {
+                    add(&item.text, item.span);
                 }
             }
-        } else {
-            // Read only a simple tags list when unrelated YAML is outside the editable subset.
-            let mut list = false;
-            for line in text[..offset].lines().skip(1) {
-                let field = if let Some(value) = line.strip_prefix("tags:") {
-                    list = true;
-                    value
-                } else if list && let Some(value) = line.trim_start().strip_prefix("- ") {
-                    value
-                } else if line.trim().is_empty() || line.trim_start().starts_with('#') {
-                    continue;
-                } else {
-                    list = false;
-                    continue;
-                };
-                let field = field.split_once(" #").map_or(field, |(a, _)| a);
-                for part in field.trim().trim_matches(['[', ']']).split(',') {
-                    let raw = part.trim().trim_matches(['\'', '"']);
-                    let name = raw.strip_prefix('#').unwrap_or(raw);
-                    if valid(name) {
-                        let start = raw.as_ptr() as usize - text.as_ptr() as usize;
-                        found.push(Tag {
-                            name: name.to_string(),
-                            span: start..start + raw.len(),
-                        });
+        } else if let Some(fields) = properties::located_fields(text) {
+            for field in fields.into_iter().filter(|f| tag_key(&f.name)) {
+                for item in field.scalars {
+                    if item.direct
+                        && let Some(s) = item.text
+                    {
+                        add(&s, item.span);
                     }
                 }
             }
@@ -102,13 +91,12 @@ pub(crate) fn matches(name: &str, term: &str) -> bool {
 pub struct Catalog {
     pub skipped: usize,
     entries: BTreeMap<String, Entry>,
-    documents: BTreeMap<String, NoteTags>,
+    documents: BTreeMap<Arc<str>, NoteTags>,
 }
 #[derive(Default)]
 struct Entry {
-    label: String,
+    sources: BTreeSet<Arc<str>>,
     own: usize,
-    inclusive: usize,
     branches: usize,
 }
 pub struct Row {
@@ -154,27 +142,26 @@ impl Catalog {
         if let Some(old) = self.documents.remove(path) {
             for (key, (_, own, branch)) in old.0 {
                 if let Some(entry) = self.entries.get_mut(&key) {
-                    entry.inclusive -= 1;
+                    entry.sources.remove(path);
                     entry.own -= usize::from(own);
                     entry.branches -= usize::from(branch);
-                    if entry.inclusive == 0 {
+                    if entry.sources.is_empty() {
                         self.entries.remove(&key);
                     }
                 }
             }
         }
-        for (key, (name, own, branch)) in &tags.0 {
-            let entry = self.entries.entry(key.clone()).or_insert_with(|| Entry {
-                label: name.clone(),
-                ..Entry::default()
-            });
-            entry.inclusive += 1;
+        if tags.0.is_empty() {
+            return true;
+        }
+        let path: Arc<str> = path.into();
+        for (key, (_, own, branch)) in &tags.0 {
+            let entry = self.entries.entry(key.clone()).or_default();
+            entry.sources.insert(path.clone());
             entry.own += usize::from(*own);
             entry.branches += usize::from(*branch);
         }
-        if !tags.0.is_empty() {
-            self.documents.insert(path.into(), tags);
-        }
+        self.documents.insert(path, tags);
         true
     }
     pub fn branches(&self) -> BTreeSet<String> {
@@ -195,12 +182,15 @@ impl Catalog {
             } else {
                 ""
             };
+            // Match a fresh path-ordered scan after a rename or removal.
+            let source = entry.sources.first().expect("nonempty tag entry");
+            let label = &self.documents[source].0[key].0;
             groups.entry(parent).or_default().push(Row {
                 key: key.clone(),
-                name: entry.label.clone(),
+                name: label.clone(),
                 branch: tree && entry.branches > 0,
                 depth: if tree { key.matches('/').count() } else { 0 },
-                count: if tree { entry.inclusive } else { entry.own },
+                count: if tree { entry.sources.len() } else { entry.own },
             });
         }
         let mut out = vec![];
@@ -223,27 +213,93 @@ impl Catalog {
         out
     }
 }
+/// Bound to the same immutable Vault as the catalog. Entries follow the
+/// vault's ordered path set, so a rescan always starts a new watch.
+#[derive(Default)]
+pub struct TagWatch(Vec<(Option<super::index::Stamp>, bool)>);
+pub struct TagDelta {
+    next: TagWatch,
+    changes: Vec<(String, NoteTags)>,
+    skipped: usize,
+}
+impl TagDelta {
+    pub fn apply(self, catalog: &mut Catalog) -> (TagWatch, bool) {
+        let mut changed = catalog.skipped != self.skipped;
+        catalog.skipped = self.skipped;
+        for (path, tags) in self.changes {
+            changed |= catalog.update(&path, tags);
+        }
+        (self.next, changed)
+    }
+}
+impl TagWatch {
+    pub fn refresh(&self, v: &Vault, cancel: impl Fn() -> bool) -> Option<TagDelta> {
+        let mut scan = super::index::Scan::default();
+        let mut next = Vec::with_capacity(v.paths.len());
+        let mut changes = Vec::new();
+        let mut skipped = 0;
+        for (i, path) in v.paths.iter().enumerate() {
+            if cancel() {
+                return None;
+            }
+            let stamp = scan.stamp(&v.root, path);
+            let failed = if stamp.is_some() && self.0.get(i) == Some(&(stamp, false)) {
+                false
+            } else {
+                let tags = v.tags_for_file(path);
+                let failed = tags.is_err();
+                changes.push((path.clone(), tags.unwrap_or_default()));
+                failed
+            };
+            skipped += usize::from(failed);
+            next.push((stamp, failed));
+        }
+        Some(TagDelta {
+            next: TagWatch(next),
+            changes,
+            skipped,
+        })
+    }
+}
 impl Vault {
+    fn tags_for_file(&self, path: &str) -> Result<NoteTags> {
+        let text = fs::read_to_string(self.checked(path)?).map_err(err)?;
+        Ok(NoteTags::parse(
+            &text.trim_start_matches('\u{feff}').replace("\r\n", "\n"),
+        ))
+    }
     pub fn tag_catalog(&self, cancel: impl Fn() -> bool) -> Option<Catalog> {
+        self.scan_tag_catalog(false, cancel)
+            .map(|(catalog, _)| catalog)
+    }
+    pub fn watched_tags(&self, cancel: impl Fn() -> bool) -> Option<(Catalog, TagWatch)> {
+        self.scan_tag_catalog(true, cancel)
+    }
+    fn scan_tag_catalog(
+        &self,
+        watch: bool,
+        cancel: impl Fn() -> bool,
+    ) -> Option<(Catalog, TagWatch)> {
         let mut catalog = Catalog::default();
+        let mut scan = super::index::Scan::default();
+        let mut stamps = TagWatch::default();
         for path in &self.paths {
             if cancel() {
                 return None;
             }
-            match self
-                .checked(path)
-                .and_then(|p| fs::read_to_string(p).map_err(err))
-            {
-                Ok(text) => {
-                    catalog.update(
-                        path,
-                        NoteTags::parse(&text.trim_start_matches('\u{feff}').replace("\r\n", "\n")),
-                    );
+            let stamp = watch.then(|| scan.stamp(&self.root, path)).flatten();
+            let tags = self.tags_for_file(path);
+            if watch {
+                stamps.0.push((stamp, tags.is_err()));
+            }
+            match tags {
+                Ok(tags) => {
+                    catalog.update(path, tags);
                 }
                 Err(_) => catalog.skipped += 1,
             }
         }
-        Some(catalog)
+        Some((catalog, stamps))
     }
 }
 

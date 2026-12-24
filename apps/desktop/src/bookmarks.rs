@@ -137,6 +137,9 @@ impl Desk {
         }
     }
     pub(super) fn visit_mark(&mut self, target: Bookmark, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         match &target {
             Bookmark::Link(url) => self.open_web(url, w, cx),
             Bookmark::Graph(g) => {
@@ -222,221 +225,37 @@ impl Desk {
                     .text_color(self.accent())
                     .child("Закладки"),
             );
-        let mut body = div()
-            .id("mark-items")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
-        let rows = self.workspace.mark_rows();
-        if rows.is_empty() {
-            body = body.child(
-                div()
-                    .p_2()
-                    .text_sm()
-                    .child("Пока нет закладок. Откройте меню файла, папки, заголовка или поиска."),
-            );
-        }
-        let mut hidden = None;
-        for (i, row) in rows.into_iter().enumerate() {
-            if hidden.is_some_and(|depth| row.depth > depth) {
-                continue;
-            }
-            hidden = None;
-            let key = row.item;
-            let group = key.group();
-            let (default_label, open, remove) = match &key {
-                MarkItem::File(p) => (
-                    p.trim_end_matches(".md").to_string(),
-                    Cmd::Open(p.clone()),
-                    Cmd::ManageMark(Action::Remove(key.clone())),
-                ),
-                MarkItem::Group(_) => {
-                    if row.folded {
-                        hidden = Some(row.depth);
-                    }
-                    (
-                        row.title.clone(),
-                        Cmd::ManageMark(Action::Fold(key.clone())),
-                        Cmd::ManageMark(Action::Remove(key.clone())),
-                    )
-                }
-                MarkItem::Target(m) => {
-                    let label = target_label(m);
-                    (
-                        label,
-                        Cmd::VisitMark(m.clone()),
-                        Cmd::ManageMark(Action::Remove(key.clone())),
-                    )
-                }
-            };
-            let label = if group {
-                format!("{}  {}", if row.folded { "▸" } else { "▾" }, row.title)
-            } else if row.title.is_empty() {
-                default_label.clone()
-            } else {
-                row.title
-            };
-            let desk = cx.weak_entity();
-            let rename = key.clone();
-            let delete = remove.clone();
-            let drag = mark_edit::Drag {
-                item: key.clone(),
-                label: label.clone(),
-            };
-            let accent = self.accent();
-            let hover = self.selected();
-            let preview = match &open {
-                Cmd::Open(path) if self.workspace.page_preview && self.v.can_preview(path) => {
-                    Some(vault::PreviewTarget::File(path.clone(), None))
-                }
-                _ => None,
-            };
-            let button = div().id(("bookmark", i));
-            #[cfg(all(test, windows))]
-            let button = button.when(
-                group || matches!(&open,Cmd::Open(path) if path=="План.md"),
-                |d| {
-                    d.relative().child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, _, _| {
-                                let handle = if group {
-                                    &crate::smoke::MARK_GROUP
-                                } else {
-                                    &crate::smoke::MARK_FILE
-                                };
-                                handle.with(|p| p.set(Some(bounds.center())));
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                },
-            );
-            #[cfg(all(test, windows))]
-            let button = button.when(
-                matches!(open, Cmd::VisitMark(Bookmark::Heading { .. })),
-                |d| {
-                    d.relative().child(
-                        canvas(
-                            |_, _, _| (),
-                            |bounds, _, _, _| {
-                                crate::smoke::MARK_POINT.with(|p| p.set(Some(bounds.center())));
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                },
-            );
-            body = body.child(
-                div()
-                    .ml(px(10. * row.depth as f32))
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .hover(move |d| d.bg(hover))
-                    .child(
-                        button
-                            .when_some(preview, |d, t| {
-                                d.on_mouse_move(
-                                    cx.listener(move |s, e, _, cx| {
-                                        s.hover_target(t.clone(), e, cx)
-                                    }),
-                                )
-                            })
-                            .flex_1()
-                            .min_w_0()
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .child(div().truncate().child(label.clone()))
-                            .tooltip(move |w, cx| {
-                                gpui_component::tooltip::Tooltip::new(default_label.clone())
-                                    .build(w, cx)
-                            })
-                            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                            .drag_over::<mark_edit::Drag>(move |d, _, w, _| {
-                                if group && !w.modifiers().shift {
-                                    d.bg(hover).border_1().border_color(accent)
-                                } else {
-                                    d.border_t_2().border_color(accent)
-                                }
-                            })
-                            .on_drop(cx.listener(move |s, drag: &mark_edit::Drag, w, cx| {
-                                if drag.item != key {
-                                    s.organize_marks(
-                                        MarkChange::Move {
-                                            source: drag.item.clone(),
-                                            before: Some(key.clone()),
-                                            inside: group && !w.modifiers().shift,
-                                        },
-                                        cx,
-                                    );
-                                }
-                            }))
-                            .on_click(cx.listener(move |s, _, w, cx| s.action(open.clone(), w, cx)))
-                            .context_menu(move |menu, _, _| {
-                                let owner = desk.clone();
-                                let item = rename.clone();
-                                let owner2 = desk.clone();
-                                let remove = delete.clone();
-                                menu.item(
-                                    PopupMenuItem::new(if group {
-                                        "Изменить название"
-                                    } else {
-                                        "Изменить закладку…"
-                                    })
-                                    .on_click(
-                                        move |_, w, cx| {
-                                            let _ = owner.update(cx, |s, cx| {
-                                                s.action(
-                                                    Cmd::ManageMark(Action::Rename(item.clone())),
-                                                    w,
-                                                    cx,
-                                                )
-                                            });
-                                        },
-                                    ),
-                                )
-                                .item(
-                                    PopupMenuItem::new(if group {
-                                        "Удалить группу…"
-                                    } else {
-                                        "Удалить закладку"
-                                    })
-                                    .on_click(
-                                        move |_, w, cx| {
-                                            let _ = owner2.update(cx, |s, cx| {
-                                                s.action(remove.clone(), w, cx)
-                                            });
-                                        },
-                                    ),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id(("unmark", i))
-                            .flex_none()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(move |d| d.text_color(rgb(0xef6374)))
-                            .child("×")
-                            .tooltip(|w, cx| {
-                                gpui_component::tooltip::Tooltip::new("Удалить закладку")
-                                    .build(w, cx)
-                            })
-                            .on_click(
-                                cx.listener(move |s, _, w, cx| s.action(remove.clone(), w, cx)),
-                            ),
+        let list = list.children(self.transfer_bar(cx.weak_entity()));
+        let snapshot = self.visible_marks();
+        let body =
+            if snapshot.rows.is_empty() {
+                list.child(
+                    div().flex_1().p_2().text_sm().child(
+                        "Пока нет закладок. Откройте меню файла, папки, заголовка или поиска.",
                     ),
-            );
-        }
+                )
+            } else {
+                list.child(
+                    uniform_list(
+                        "mark-items",
+                        snapshot.rows.len(),
+                        cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|index| {
+                                    let (i, row) = snapshot.rows.get(index)?;
+                                    Some(s.mark_row(*i, row.clone(), &snapshot, cx))
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.mark_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+                )
+            };
         let accent = self.accent();
-        body = body.child(
+        body.child(
             div()
                 .id("end-marks")
                 .min_h(px(36.))
@@ -449,6 +268,9 @@ impl Desk {
                 })
                 .drag_over::<mark_edit::Drag>(move |d, _, _, _| d.border_t_2().border_color(accent))
                 .on_drop(cx.listener(|s, drag: &mark_edit::Drag, _, cx| {
+                    if !s.valid_mark_drag(drag) {
+                        return;
+                    }
                     s.organize_marks(
                         MarkChange::Move {
                             source: drag.item.clone(),
@@ -458,8 +280,189 @@ impl Desk {
                         cx,
                     )
                 })),
+        )
+    }
+
+    fn mark_row(
+        &self,
+        i: usize,
+        row: vault::MarkRow,
+        snapshot: &std::rc::Rc<Rows>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let key = row.item;
+        let group = key.group();
+        let (default_label, open, remove) = match &key {
+            MarkItem::File(p) => (
+                p.trim_end_matches(".md").to_string(),
+                Cmd::Open(p.clone()),
+                Cmd::ManageMark(Action::Remove(key.clone())),
+            ),
+            MarkItem::Group(_) => (
+                row.title.clone(),
+                Cmd::ManageMark(Action::Fold(key.clone())),
+                Cmd::ManageMark(Action::Remove(key.clone())),
+            ),
+            MarkItem::Target(m) => {
+                let label = target_label(m);
+                (
+                    label,
+                    Cmd::VisitMark(m.clone()),
+                    Cmd::ManageMark(Action::Remove(key.clone())),
+                )
+            }
+        };
+        let label = if group {
+            format!("{}  {}", if row.folded { "▸" } else { "▾" }, row.title)
+        } else if row.title.is_empty() {
+            default_label.clone()
+        } else {
+            row.title
+        };
+        let desk = cx.weak_entity();
+        let rename = key.clone();
+        let delete = remove.clone();
+        let drag = mark_edit::Drag {
+            snapshot: std::rc::Rc::downgrade(snapshot),
+            item: key.clone(),
+            label: label.clone(),
+        };
+        let accent = self.accent();
+        let hover = self.selected();
+        let preview = match &open {
+            Cmd::Open(path) if self.workspace.page_preview && self.v.can_preview(path) => {
+                Some(vault::PreviewTarget::File(path.clone(), None))
+            }
+            _ => None,
+        };
+        let transfer = drag.clone();
+        let button = div().id(("bookmark", i));
+        #[cfg(all(test, windows))]
+        let button = button.when(
+            group || matches!(&open,Cmd::Open(path) if path=="План.md"),
+            |d| {
+                d.relative().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            let handle = if group {
+                                &crate::smoke::MARK_GROUP
+                            } else {
+                                &crate::smoke::MARK_FILE
+                            };
+                            handle.with(|p| p.set(Some(bounds.center())));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            },
         );
-        list.child(body)
+        #[cfg(all(test, windows))]
+        let button = button.when(
+            matches!(open, Cmd::VisitMark(Bookmark::Heading { .. })),
+            |d| {
+                d.relative().child(
+                    canvas(
+                        |_, _, _| (),
+                        |bounds, _, _, _| {
+                            crate::smoke::MARK_POINT.with(|p| p.set(Some(bounds.center())));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            },
+        );
+        div()
+            .h(px(32.))
+            .ml(px(10. * row.depth as f32))
+            .flex()
+            .items_center()
+            .rounded_md()
+            .hover(move |d| d.bg(hover))
+            .child(
+                button
+                    .when_some(preview, |d, t| {
+                        d.on_mouse_move(
+                            cx.listener(move |s, e, _, cx| s.hover_target(t.clone(), e, cx)),
+                        )
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .cursor_pointer()
+                    .child(div().truncate().child(label.clone()))
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(default_label.clone()).build(w, cx)
+                    })
+                    .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .drag_over::<mark_edit::Drag>(move |d, _, w, _| {
+                        if group && !w.modifiers().shift {
+                            d.bg(hover).border_1().border_color(accent)
+                        } else {
+                            d.border_t_2().border_color(accent)
+                        }
+                    })
+                    .on_drop(cx.listener(move |s, drag: &mark_edit::Drag, w, cx| {
+                        if drag.item != key && s.valid_mark_drag(drag) {
+                            s.organize_marks(
+                                MarkChange::Move {
+                                    source: drag.item.clone(),
+                                    before: Some(key.clone()),
+                                    inside: group && !w.modifiers().shift,
+                                },
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_click(cx.listener(move |s, _, w, cx| s.action(open.clone(), w, cx)))
+                    .context_menu(move |menu, _, cx| {
+                        let menu = transfer_menu(menu, &desk, &transfer, cx);
+                        let owner = desk.clone();
+                        let item = rename.clone();
+                        let owner2 = desk.clone();
+                        let remove = delete.clone();
+                        menu.item(
+                            PopupMenuItem::new(if group {
+                                "Изменить название"
+                            } else {
+                                "Изменить закладку…"
+                            })
+                            .on_click(move |_, w, cx| {
+                                let _ = owner.update(cx, |s, cx| {
+                                    s.action(Cmd::ManageMark(Action::Rename(item.clone())), w, cx)
+                                });
+                            }),
+                        )
+                        .item(
+                            PopupMenuItem::new(if group {
+                                "Удалить группу…"
+                            } else {
+                                "Удалить закладку"
+                            })
+                            .on_click(move |_, w, cx| {
+                                let _ = owner2.update(cx, |s, cx| s.action(remove.clone(), w, cx));
+                            }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id(("unmark", i))
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(move |d| d.text_color(rgb(0xef6374)))
+                    .child("×")
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("Удалить закладку").build(w, cx)
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| s.action(remove.clone(), w, cx))),
+            )
     }
 }
 
@@ -499,4 +502,209 @@ pub(super) fn target_label(m: &Bookmark) -> String {
             format!("{}  {id}", path.trim_end_matches(".md"))
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct Cache(std::cell::RefCell<Option<std::rc::Rc<Rows>>>);
+
+pub(super) struct Rows {
+    epoch: std::sync::Weak<()>,
+    files: std::collections::BTreeSet<String>,
+    targets: std::collections::BTreeSet<Bookmark>,
+    order: Vec<vault::MarkRow>,
+    pub rows: Vec<(usize, vault::MarkRow)>,
+}
+impl Rows {
+    pub fn current(&self, d: &Desk) -> bool {
+        self.epoch.ptr_eq(&Arc::downgrade(&d.window_epoch))
+            && self.files == d.workspace.bookmarks
+            && self.targets == d.workspace.targets
+            && self.order == d.workspace.mark_order
+    }
+}
+impl Desk {
+    pub(super) fn visible_marks(&self) -> std::rc::Rc<Rows> {
+        let mut cache = self.mark_cache.0.borrow_mut();
+        if let Some(rows) = cache.as_ref().filter(|rows| rows.current(self)) {
+            return rows.clone();
+        }
+        let mut hidden = None;
+        let rows = self
+            .workspace
+            .mark_rows()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                if hidden.is_some_and(|depth| row.depth > depth) {
+                    return false;
+                }
+                hidden = row.folded.then_some(row.depth);
+                true
+            })
+            .collect();
+        let data = std::rc::Rc::new(Rows {
+            epoch: Arc::downgrade(&self.window_epoch),
+            files: self.workspace.bookmarks.clone(),
+            targets: self.workspace.targets.clone(),
+            order: self.workspace.mark_order.clone(),
+            rows,
+        });
+        *cache = Some(data.clone());
+        data
+    }
+
+    pub(super) fn valid_mark_drag(&self, drag: &mark_edit::Drag) -> bool {
+        self.workspace.bookmarks_enabled
+            && self.mark_edit.is_none()
+            && self.move_progress.is_none()
+            && drag
+                .snapshot
+                .upgrade()
+                .is_some_and(|rows| rows.current(self))
+    }
+}
+
+// The pending move belongs to this vault, not to the OS clipboard. Closing
+// either panel is harmless. No data changes until a destination is chosen.
+type Transfer = std::rc::Rc<mark_edit::Drag>;
+
+impl Desk {
+    fn finish_mark_transfer(
+        &mut self,
+        source: &Transfer,
+        before: Option<MarkItem>,
+        inside: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .mark_transfer
+            .as_ref()
+            .is_some_and(|active| std::rc::Rc::ptr_eq(active, source))
+            || !self.valid_mark_drag(source)
+        {
+            return;
+        }
+        self.organize_marks(
+            MarkChange::Move {
+                source: source.item.clone(),
+                before,
+                inside,
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn transfer_bar(&self, desk: WeakEntity<Desk>) -> Option<Div> {
+        let moving = self
+            .mark_transfer
+            .as_ref()
+            .filter(|drag| self.valid_mark_drag(drag))?
+            .clone();
+        let other = desk.clone();
+        let cancel = moving.clone();
+        let hover = self.selected();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .p_1()
+                .gap_1()
+                .text_xs()
+                .child(
+                    div()
+                        .truncate()
+                        .child(format!("Перенос · {}", moving.label)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("mark-to-root")
+                                .cursor_pointer()
+                                .rounded_sm()
+                                .px_1()
+                                .hover(move |b| b.bg(hover))
+                                .child("В корень")
+                                .on_click(move |_, _, cx| {
+                                    let _ = desk.update(cx, |d, cx| {
+                                        d.finish_mark_transfer(&moving, None, false, cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("cancel-mark-transfer")
+                                .cursor_pointer()
+                                .rounded_sm()
+                                .px_1()
+                                .hover(move |b| b.bg(hover))
+                                .child("Отмена")
+                                .on_click(move |_, _, cx| {
+                                    let _ = other.update(cx, |d, cx| {
+                                        if d.mark_transfer.as_ref().is_some_and(|active| {
+                                            std::rc::Rc::ptr_eq(active, &cancel)
+                                        }) {
+                                            d.mark_transfer = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        ),
+                ),
+        )
+    }
+}
+
+pub(super) fn transfer_menu(
+    mut menu: PopupMenu,
+    desk: &WeakEntity<Desk>,
+    row: &mark_edit::Drag,
+    cx: &App,
+) -> PopupMenu {
+    let Some(owner) = desk.upgrade() else {
+        return menu;
+    };
+    let d = owner.read(cx);
+    if !d.valid_mark_drag(row) {
+        return menu;
+    }
+    if let Some(source) = d.mark_transfer.as_ref().filter(|x| d.valid_mark_drag(x)) {
+        if source.item != row.item {
+            for (inside, label) in [
+                (true, "Переместить в эту группу"),
+                (false, "Переместить перед этим пунктом"),
+            ] {
+                if inside && !row.item.group() {
+                    continue;
+                }
+                let desk = desk.clone();
+                let source = source.clone();
+                let dest = row.item.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                    let _ = desk.update(cx, |d, cx| {
+                        d.finish_mark_transfer(&source, Some(dest.clone()), inside, cx)
+                    });
+                }));
+            }
+        }
+    }
+    let drag = row.clone();
+    let desk = desk.clone();
+    menu.item(
+        PopupMenuItem::new(if row.item.group() {
+            "Переместить группу…"
+        } else {
+            "Переместить закладку…"
+        })
+        .on_click(move |_, _, cx| {
+            let _ = desk.update(cx, |d, cx| {
+                if d.valid_mark_drag(&drag) {
+                    d.mark_transfer = Some(std::rc::Rc::new(drag.clone()));
+                    cx.notify();
+                }
+            });
+        }),
+    )
 }

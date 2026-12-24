@@ -90,13 +90,7 @@ impl Desk {
         let Some(t) = self.tabs.get(self.active) else {
             return false;
         };
-        let e = t.e.read(cx);
-        if !e.focus_handle(cx).is_focused(w) || e.is_composing() || e.selections().len() != 1 {
-            return false;
-        }
-        let selection = e.selected_range();
-        let text = e.value();
-        let Some(next) = t.live.next_cell(&text, e.text(), selection, back) else {
+        let Some(next) = editor_step(t, back, w, cx) else {
             return false;
         };
         match next {
@@ -105,6 +99,47 @@ impl Desk {
         }
         true
     }
+    pub(super) fn window_table_tab(
+        &mut self,
+        back: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<bool> {
+        if !self.workspace.live || self.review.is_some() || self.move_progress.is_some() {
+            return Ok(false);
+        }
+        let Some(tab) = self.window_tab(w.window_handle()) else {
+            return Ok(false);
+        };
+        let Some(step) = editor_step(tab, back, w, cx) else {
+            return Ok(false);
+        };
+        match step {
+            Step::Select(range) => tab.e.update(cx, |e, cx| e.set_selected_range(range, cx)),
+            Step::Append => self.format_note(
+                tab.e.entity_id(),
+                &Cmd::Table(vault::TableAction::AppendRow),
+                w,
+                cx,
+            )?,
+        }
+        Ok(true)
+    }
+}
+
+fn editor_step(t: &Tab, back: bool, w: &Window, cx: &App) -> Option<Step> {
+    let e = t.e.read(cx);
+    if t.opening
+        || t.conflict.is_some()
+        || !e.is_editable()
+        || !e.focus_handle(cx).is_focused(w)
+        || e.is_composing()
+        || e.selections().len() != 1
+    {
+        return None;
+    }
+    t.live
+        .next_cell(&e.value(), e.text(), e.selected_range(), back)
 }
 
 pub(super) enum Step {

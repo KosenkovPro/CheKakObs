@@ -17,12 +17,20 @@ impl Drop for Browser {
         }
     }
 }
-pub fn start(
+pub(super) const PREVIEW: &str = "https://publication.invalid/index.html";
+#[derive(Clone)]
+pub(super) enum Source {
+    Network(super::SharedFilter),
+    Video(Rc<super::video::Source>),
+    Site(std::sync::Arc<vault::publish::Edition>),
+}
+pub(super) fn start(
     w: &gpui::Window,
     profile: &std::path::Path,
     url: String,
     events: Tx,
     life: &Rc<()>,
+    source: Source,
 ) -> Result<()> {
     let RawWindowHandle::Win32(h) = HasWindowHandle::window_handle(w)
         .map_err(|_| windows::core::Error::from_thread())?
@@ -45,6 +53,7 @@ pub fn start(
                     return Ok(());
                 }
                 let tx = events.clone();
+                let source = source.clone();
                 let result = (|| -> Result<()> {
                     result?;
                     let env: ICoreWebView2Environment10 =
@@ -64,7 +73,9 @@ pub fn start(
                                 if alive.upgrade().is_none() {
                                     return Ok(());
                                 }
-                                match hr.and_then(|_| browser.setup(tx.clone(), &url)) {
+                                match hr
+                                    .and_then(|_| browser.setup(tx.clone(), &url, source.clone()))
+                                {
                                     Ok(()) => {
                                         let _ = tx.send(Event::Ready(browser));
                                     }
@@ -86,7 +97,13 @@ pub fn start(
     }
 }
 impl Browser {
-    fn setup(&self, events: Tx, url: &str) -> Result<()> {
+    fn setup(&self, events: Tx, url: &str, source: Source) -> Result<()> {
+        let site = matches!(source, Source::Site(_));
+        let local = matches!(source, Source::Video(_));
+        let fragment = match &source {
+            Source::Video(v) => v.time.fragment(),
+            _ => String::new(),
+        };
         // SAFETY: register handlers before the first navigation. No host objects,
         // script bridge, file drops or extension hooks are exposed to the page.
         unsafe {
@@ -128,13 +145,30 @@ impl Browser {
                 &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                     if let Some(a) = args {
                         let mut raw = PWSTR::null();
+                        if let Source::Video(source) = &source {
+                            return source.respond(&env, &a);
+                        }
                         a.Request()?.Uri(&mut raw)?;
                         let url = take_pwstr(raw);
                         let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                         a.ResourceContext(&mut context)?;
-                        if context != COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                            && vault::web::blocked_resource(&url)
-                        {
+                        let blocked_request=match &source{
+                            Source::Video(_)=>unreachable!(),
+                            Source::Network(filter)=>context!=COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && filter.borrow().blocks(&url),
+                            Source::Site(edition)=>{
+                                // Respond from the reviewed in-memory edition only. Never
+                                // fall through to a network load for a preview request.
+                                if context==COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                                    && url.split('#').next()==Some(PREVIEW)
+                                    && let Some(stream)=windows::Win32::UI::Shell::SHCreateMemStream(Some(edition.html().as_bytes())){
+                                    let response=env.CreateWebResourceResponse(&stream,200,&HSTRING::from("OK"),
+                                        &HSTRING::from("Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"))?;
+                                    return a.SetResponse(&response)
+                                }
+                                true
+                            }
+                        };
+                        if blocked_request {
                             let response = env.CreateWebResourceResponse(
                                 None,
                                 403,
@@ -203,9 +237,17 @@ impl Browser {
                 &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                     if let Some(a) = args {
                         let mut raw = PWSTR::null();
-                        if a.Uri(&mut raw).is_err()
-                            || vault::web::address(&take_pwstr(raw)).is_err()
-                        {
+                        let allowed = a.Uri(&mut raw).is_ok() && {
+                            let target = take_pwstr(raw);
+                            if site {
+                                target.split('#').next() == Some(PREVIEW)
+                            } else if local {
+                                target == "about:blank"
+                            } else {
+                                vault::web::address(&target).is_ok()
+                            }
+                        };
+                        if !allowed {
                             a.SetCancel(true)?;
                             let _ = tx.send(Event::Failed("Переход заблокирован".into()));
                         } else {
@@ -224,7 +266,9 @@ impl Browser {
                         let mut raw = PWSTR::null();
                         v.Source(&mut raw)?;
                         let source = take_pwstr(raw);
-                        if ok.as_bool() && vault::web::address(&source).is_ok() {
+                        if local && ok.as_bool() {
+                            let _ = events.send(Event::VideoReady);
+                        } else if !local && ok.as_bool() && vault::web::address(&source).is_ok() {
                             v.DocumentTitle(&mut raw)?;
                             let _ = events.send(Event::Loaded(source, take_pwstr(raw)));
                         } else {
@@ -235,9 +279,27 @@ impl Browser {
                 })),
                 &mut token,
             )?;
-            web.Navigate(&HSTRING::from(url))
+            if site {
+                web.Navigate(&HSTRING::from(PREVIEW))
+            } else if local {
+                web.NavigateToString(&HSTRING::from(
+                    super::video::HTML.replace("/stream\"", &format!("/stream{fragment}\"")),
+                ))
+            } else {
+                web.Navigate(&HSTRING::from(url))
+            }
         }
     }
+    pub(super) fn print_preview(&self) -> Result<()> {
+        // SAFETY: invoked on the controller's STA after the offline page loaded.
+        unsafe {
+            self.0
+                .CoreWebView2()?
+                .cast::<ICoreWebView2_16>()?
+                .ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER)
+        }
+    }
+
     #[cfg(test)]
     pub fn visible(&self) -> bool {
         let mut visible = BOOL::default();
@@ -261,6 +323,85 @@ impl Browser {
         }
         visible.as_bool() && rect.right > rect.left && rect.bottom > rect.top
     }
+    pub fn pause_video(&self) {
+        // SAFETY: this command is constant, issued only on the local video controller.
+        unsafe {
+            if let Ok(web) = self.0.CoreWebView2() {
+                let _ = web.ExecuteScript(
+                    &HSTRING::from("document.querySelector('video')?.pause()"),
+                    &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                );
+            }
+        }
+    }
+    pub(super) fn tab_shortcuts(
+        &self,
+        handle: impl Fn(String, bool) -> bool + 'static,
+    ) -> Result<()> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        };
+        let mut token = 0;
+        // SAFETY: the controller owns the callback on the window STA. Key state
+        // is read on that same message thread, for native accelerators.
+        unsafe {
+            self.0.add_AcceleratorKeyPressed(
+                &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let down = |key: u16| GetKeyState(i32::from(key)) < 0;
+                    let modifiers = gpui::Modifiers {
+                        control: down(VK_CONTROL),
+                        alt: down(VK_MENU),
+                        shift: down(VK_SHIFT),
+                        ..Default::default()
+                    };
+                    if down(VK_LWIN) || down(VK_RWIN) {
+                        return Ok(());
+                    }
+                    let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                    args.PhysicalKeyStatus(&mut status)?;
+                    if status.IsKeyReleased.as_bool() {
+                        return Ok(());
+                    }
+                    let mut code = 0;
+                    args.VirtualKey(&mut code)?;
+                    let key = match code {
+                        0x09 => "tab".to_owned(),
+                        0x0d => "enter".to_owned(),
+                        0x25 => "left".to_owned(),
+                        0x26 => "up".to_owned(),
+                        0x27 => "right".to_owned(),
+                        0x28 => "down".to_owned(),
+                        0xbc => "comma".to_owned(),
+                        0xbf => "slash".to_owned(),
+                        0x30..=0x39 | 0x41..=0x5a => (code as u8 as char).to_string(),
+                        0x70..=0x7b => format!("F{}", code - 0x6f),
+                        _ => return Ok(()),
+                    };
+                    if let Some(chord) = crate::hotkeys::named_chord(&key, modifiers)
+                        && handle(chord, status.WasKeyDown.as_bool())
+                    {
+                        args.SetHandled(true)?;
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        }
+    }
+
+    pub fn attach(&self, w: &gpui::Window) -> Result<()> {
+        let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(w)
+            .map_err(|_| windows::core::Error::from_thread())?
+            .as_raw()
+        else {
+            unreachable!()
+        };
+        self.place(None);
+        // SAFETY: both GPUI windows and the controller share the same STA.
+        // Transfer before the previous parent is destroyed.
+        unsafe { self.0.SetParentWindow(HWND(handle.hwnd.get() as _)) }
+    }
     pub fn place(&self, rect: Option<[i32; 4]>) {
         // SAFETY: coordinates are relative to the parent client area in pixels.
         unsafe {
@@ -283,9 +424,9 @@ impl Browser {
                 Op::Back=>web.GoBack(),
                 Op::Forward=>web.GoForward(),
                 Op::Reload=>web.Reload(),
-                Op::Reader=>web.ExecuteScript(&HSTRING::from("(()=>{const n=document.querySelector('article,main,[role=main]')||document.body;return n.innerText.slice(0,500000)})()"),
+                Op::Reader=>web.ExecuteScript(&HSTRING::from("(()=>{const s=window.getSelection()?.toString().trim();const n=document.querySelector('article,main,[role=main]')||document.body;const t=s||n.innerText;return [!!s,t.length>500000,t.length>500000?'':t]})()"),
                     &ExecuteScriptCompletedHandler::create(Box::new(move|hr,json|{
-                        let value=hr.ok().and_then(|_|serde_json::from_str::<String>(&json).ok()).filter(|s|!s.trim().is_empty());
+                        let value=hr.ok().and_then(|_|serde_json::from_str::<(bool,bool,String)>(&json).ok());
                         let _=tx.send(Event::Text(generation,value));
                         Ok(())
                     }))),

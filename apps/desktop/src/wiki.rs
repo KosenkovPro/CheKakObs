@@ -37,6 +37,8 @@ impl Popup {
             || s.manager.is_some()
             || s.slides.is_some()
             || s.pairing.is_some()
+            || s.clip.is_some()
+            || s.proposal.is_some()
             || s.publish.is_some()
         {
             return false;

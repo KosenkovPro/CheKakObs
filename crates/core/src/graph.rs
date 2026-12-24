@@ -1,9 +1,18 @@
 use super::*;
+mod cache;
+mod filter;
+pub use cache::Snapshot;
+pub use filter::{Group, Selection};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(super) fn occurrences(text: &str) -> Vec<(usize, String)> {
-    inline_links(text)
-        .map(|(_, pos, target)| (pos, target.to_owned()))
+    crate::defined_links::occurrences(text)
+        .map(|(r, pos, target)| {
+            (
+                if r.contains(&pos) { pos } else { r.start },
+                references::logical(target),
+            )
+        })
         .collect()
 }
 pub(super) fn inline_links(
@@ -18,6 +27,14 @@ pub(super) fn visible_links<'a>(
     static LINKS: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"\[\[([^\]\n]+)\]\]|\[[^\]\n]*\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+?))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?\)"#).unwrap()
     });
+    let comments = if visible.contains("%%") {
+        crate::delimiters::comments(
+            visible,
+            visible.len() - crate::properties::body(visible).len(),
+        )
+    } else {
+        Vec::new()
+    };
     LINKS
         .captures_iter(visible)
         .filter_map(|c| {
@@ -27,6 +44,10 @@ pub(super) fn visible_links<'a>(
             let m = c.iter().skip(1).flatten().next()?;
             let source = text.get(m.range())?;
             let range = c.get(0)?.range();
+            let i = comments.partition_point(|span| span.end <= range.start);
+            if comments.get(i).is_some_and(|span| span.start < range.end) {
+                return None;
+            }
             (source == m.as_str()).then_some((range, m.start(), source))
         })
         .collect::<Vec<_>>()
@@ -126,7 +147,7 @@ impl Index {
             .is_some_and(|(to, _)| self.nodes[to].path == target)
     }
     fn destination(&self, from: usize, raw: &str, canvas: bool) -> Option<(usize, bool)> {
-        let name = raw.split(['|', '#']).next()?.trim();
+        let name = references::path_part(raw).trim();
         if name.contains(':') || name.starts_with("//") {
             return None;
         }
@@ -140,14 +161,14 @@ impl Index {
             )
         })
     }
-    fn connect(&mut self, from: usize, raw: String, offset: Option<usize>) {
-        let name = raw.split(['|', '#']).next().unwrap().trim();
+    fn connect(&mut self, from: usize, raw: String, offset: Option<usize>, file_card: bool) {
+        let name = references::path_part(&raw).trim();
         if name.contains(':') || name.starts_with("//") {
             return;
         }
         let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
         let (to, ambiguous) = self
-            .destination(from, &raw, offset.is_none())
+            .destination(from, &raw, file_card)
             .unwrap_or_else(|| (self.add(&decoded, Kind::Missing), false));
         self.links.push(Reference {
             from,
@@ -182,10 +203,7 @@ impl Vault {
         self.index_until(|| false)
     }
     pub fn index_until(&self, cancel: impl Fn() -> bool + Sync) -> Result<Index> {
-        let mut index = self.path_index();
-        let mut tag_names = HashMap::new();
-        self.populate_index(&mut index, &mut tag_names, cancel)?;
-        Ok(index)
+        self.build_index(None, None, cancel)
     }
     pub(super) fn path_index(&self) -> Index {
         let mut index = Index::default();
@@ -200,88 +218,20 @@ impl Vault {
         }
         index
     }
-    fn populate_index(
-        &self,
-        index: &mut Index,
-        tag_names: &mut HashMap<String, String>,
-        cancel: impl Fn() -> bool + Sync,
-    ) -> Result<()> {
-        let paths = self.paths.iter().collect::<Vec<_>>();
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(6);
-        for batch in paths.chunks(8192) {
-            let read = |paths: &[&String]| -> Result<Vec<_>> {
-                let mut entries = Vec::with_capacity(paths.len());
-                for &path in paths {
-                    if cancel() {
-                        return Err("Построение отменено".into());
-                    }
-                    let raw = fs::read_to_string(self.checked(path)?).map_err(err)?;
-                    let text = raw
-                        .strip_prefix('\u{feff}')
-                        .unwrap_or(&raw)
-                        .replace("\r\n", "\n");
-                    entries.push((occurrences(&text), tags(&text)));
-                }
-                Ok(entries)
-            };
-            let entries = if batch.len() < 128 || workers == 1 {
-                read(batch)?
-            } else {
-                std::thread::scope(|scope| -> Result<Vec<_>> {
-                    let tasks = batch
-                        .chunks(batch.len().div_ceil(workers))
-                        .map(|slice| scope.spawn(move || read(slice)))
-                        .collect::<Vec<_>>();
-                    let mut entries = Vec::with_capacity(batch.len());
-                    for t in tasks {
-                        entries.extend(t.join().map_err(|_| "Ошибка чтения индекса")??)
-                    }
-                    Ok(entries)
-                })?
-            };
-            for (path, (links, tags)) in batch.iter().zip(entries) {
-                let from = index.ids[*path];
-                for (offset, link) in links {
-                    index.connect(from, link, Some(offset))
-                }
-                for tag in tags {
-                    let name = tag_names
-                        .entry(tag.to_lowercase())
-                        .or_insert_with(|| tag.clone());
-                    let to = index.add(name, Kind::Tag);
-                    index.links.push(Reference {
-                        from,
-                        to,
-                        raw: tag,
-                        offset: None,
-                        ambiguous: false,
-                    });
-                }
-            }
-        }
-        for path in &self.canvases {
-            let from = index.ids[path];
-            let json: serde_json::Value =
-                serde_json::from_slice(&fs::read(self.checked_entry(path)?).map_err(err)?)
-                    .map_err(|e| format!("{path} · {e}"))?;
-            for node in json["nodes"].as_array().into_iter().flatten() {
-                if node["type"] == "file"
-                    && let Some(file) = node["file"].as_str()
-                {
-                    index.connect(from, file.into(), None)
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
     pub local: Option<String>,
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub incoming: bool,
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub outgoing: bool,
+    #[serde(default = "enabled", skip_serializing_if = "is_enabled")]
+    pub neighbor_links: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pins: BTreeMap<String, [f32; 2]>,
     pub depth: usize,
     pub query: String,
     pub tags: bool,
@@ -293,10 +243,21 @@ pub struct Options {
     pub strength: f32,
     pub distance: f32,
 }
+fn enabled() -> bool {
+    true
+}
+fn is_enabled(value: &bool) -> bool {
+    *value
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
             local: None,
+            incoming: true,
+            outgoing: true,
+            neighbor_links: true,
+            pins: BTreeMap::new(),
             depth: 1,
             query: String::new(),
             tags: false,
@@ -310,7 +271,62 @@ impl Default for Options {
         }
     }
 }
+impl Options {
+    pub const MAX_PINS: usize = 1024;
+    fn valid_pin(path: &str, at: [f32; 2]) -> bool {
+        !path.is_empty()
+            && path.len() <= 4096
+            && !path.chars().any(char::is_control)
+            && at.iter().all(|v| v.is_finite() && v.abs() <= 10_000_000.)
+    }
+    pub(crate) fn valid_pins(&self) -> bool {
+        self.pins.len() <= Self::MAX_PINS
+            && self
+                .pins
+                .iter()
+                .all(|(path, &at)| Self::valid_pin(path, at))
+    }
+    pub fn pin(&mut self, path: String, at: [f32; 2]) -> Result<()> {
+        if self.local.as_ref() == Some(&path) {
+            return Err("Центр локального графа закреплён автоматически".into());
+        }
+        if self.pins.len() >= Self::MAX_PINS && !self.pins.contains_key(&path) {
+            return Err("Закреплено 1024 узла. Освободите один из них".into());
+        }
+        if !Self::valid_pin(&path, at) {
+            return Err("Недопустимая позиция узла".into());
+        }
+        self.pins.insert(path, at);
+        Ok(())
+    }
+    pub fn relocate(&mut self, old: &str, new: &str) -> bool {
+        let mut changed = false;
+        if let Some(path) = self
+            .local
+            .as_deref()
+            .and_then(|p| crate::relocated(p, old, new))
+        {
+            self.local = Some(path);
+            changed = true;
+        }
+        let moved = self
+            .pins
+            .keys()
+            .filter_map(|path| crate::relocated(path, old, new).map(|p| (path.clone(), p)))
+            .collect::<Vec<_>>();
+        for (src, dest) in moved {
+            if let Some(at) = self.pins.remove(&src) {
+                if Self::valid_pin(&dest, at) {
+                    self.pins.insert(dest, at);
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+}
 pub struct Vertex {
+    pub pinned: bool,
     pub id: usize,
     pub x: f32,
     pub y: f32,
@@ -335,6 +351,20 @@ impl Index {
     ) -> Layout {
         let query = options.query.to_lowercase();
         let filter = query.strip_prefix("path:").unwrap_or(&query);
+        self.layout_matching(
+            options,
+            excluded,
+            |_, node| filter.is_empty() || node.path.to_lowercase().contains(filter),
+            cancel,
+        )
+    }
+    fn layout_matching(
+        &self,
+        options: &Options,
+        excluded: &crate::Exclusions,
+        matches: impl Fn(usize, &Node) -> bool,
+        cancel: impl Fn() -> bool,
+    ) -> Layout {
         let root = options
             .local
             .as_ref()
@@ -358,43 +388,71 @@ impl Index {
                     Kind::Missing => !options.existing_only,
                     _ => true,
                 };
-                allowed && (filter.is_empty() || n.path.to_lowercase().contains(filter))
+                allowed && matches(i, n)
             })
             .collect::<Vec<_>>();
-        let mut adj = vec![vec![]; self.nodes.len()];
+        let local = options.local.is_some();
+        let mut adj = if local {
+            vec![Vec::new(); self.nodes.len()]
+        } else {
+            Vec::new()
+        };
         let mut counts = BTreeMap::new();
         for r in &self.links {
             if visible[r.from] && visible[r.to] && r.from != r.to {
                 let entry = counts.entry((r.from, r.to)).or_insert(0);
-                if *entry == 0 {
-                    adj[r.from].push(r.to);
-                    adj[r.to].push(r.from)
+                if local && *entry == 0 {
+                    if options.outgoing {
+                        adj[r.from].push(r.to);
+                    }
+                    if options.incoming {
+                        adj[r.to].push(r.from);
+                    }
                 }
                 *entry += 1;
             }
         }
-        if options.local.is_some() {
+        if local {
             visible.fill(false);
+            let mut depth = vec![usize::MAX; visible.len()];
             if let Some(start) = root {
-                let mut queue = VecDeque::from([(start, 0)]);
+                let mut queue = VecDeque::from([start]);
                 visible[start] = true;
-                while let Some((id, d)) = queue.pop_front() {
-                    if d >= options.depth {
+                depth[start] = 0;
+                while let Some(id) = queue.pop_front() {
+                    if depth[id] >= options.depth {
                         continue;
                     }
                     for &other in &adj[id] {
                         if !visible[other] {
                             visible[other] = true;
-                            queue.push_back((other, d + 1))
+                            depth[other] = depth[id] + 1;
+                            queue.push_back(other);
                         }
                     }
                 }
             }
+            // Orient each link relative to the nearest layer of the local graph.
+            counts.retain(|&(a, b), _| {
+                visible[a]
+                    && visible[b]
+                    && match depth[a].cmp(&depth[b]) {
+                        std::cmp::Ordering::Less => options.outgoing,
+                        std::cmp::Ordering::Greater => options.incoming,
+                        std::cmp::Ordering::Equal => options.neighbor_links,
+                    }
+            });
+        }
+        drop(adj);
+        let mut degree = vec![0usize; visible.len()];
+        for &(a, b) in counts.keys() {
+            degree[a] += 1;
+            degree[b] += 1;
         }
         let mut ids = (0..visible.len())
-            .filter(|&i| visible[i] && (options.orphans || !adj[i].is_empty() || root == Some(i)))
+            .filter(|&i| visible[i] && (options.orphans || degree[i] > 0 || root == Some(i)))
             .collect::<Vec<_>>();
-        ids.sort_by_key(|&i| (root != Some(i), std::cmp::Reverse(adj[i].len())));
+        ids.sort_by_key(|&i| (root != Some(i), std::cmp::Reverse(degree[i])));
         let mut map = vec![usize::MAX; visible.len()];
         let mut nodes = ids
             .into_iter()
@@ -403,11 +461,18 @@ impl Index {
                 map[id] = i;
                 let a = i as f32 * 2.399963;
                 let r = (i as f32).sqrt() * 110.;
+                let fixed = options
+                    .pins
+                    .get(&self.nodes[id].path)
+                    .copied()
+                    .filter(|&p| root != Some(id) && Options::valid_pin(&self.nodes[id].path, p));
+                let [x, y] = fixed.unwrap_or([r * a.cos(), r * a.sin()]);
                 Vertex {
                     id,
-                    x: r * a.cos(),
-                    y: r * a.sin(),
-                    degree: adj[id].len(),
+                    pinned: fixed.is_some(),
+                    x,
+                    y,
+                    degree: degree[id],
                 }
             })
             .collect::<Vec<_>>();
@@ -459,7 +524,7 @@ impl Index {
             }
             let cool = 1. - step as f32 / iterations as f32;
             for (p, &(x, y)) in nodes.iter_mut().zip(&forces) {
-                if root == Some(p.id) {
+                if p.pinned || root == Some(p.id) {
                     continue;
                 }
                 let f = 0.032 * options.center;
@@ -491,6 +556,8 @@ fn yaml_comments_are_not_tags() {
 pub(super) fn inline_label(source: &str, target: &str) -> String {
     if source.starts_with("[[") {
         link_label(target)
+    } else if let Some(label) = crate::defined_links::caption(source) {
+        source[label].to_owned()
     } else {
         source[1..]
             .split_once("](")

@@ -341,6 +341,7 @@ impl Probe {
         assert!(self.desk.update(cx, |s, cx| s.sync(w, cx)));
         if self.fixture.steps == CONTINUOUS {
             self.desk.update(cx, |s, cx| verify_races(s, w, cx));
+            return;
         }
         PASSED.store(true, Ordering::SeqCst);
         w.remove_window();
@@ -394,25 +395,31 @@ fn verify_races(s: &mut Desk, w: &mut Window, cx: &mut gpui::Context<Desk>) {
         assert!(s.v.snapshot_text(&t.n.path, draft).unwrap() == t.e.read(cx).value().as_ref());
     }
     s.keep_both(w, cx);
-    let copy = &s.tabs[s.active].n.path;
-    assert_ne!(copy, "Right.md");
-    let local = s.v.read(copy).unwrap();
-    assert!(local.text == format!("ещё Right.md{body}"));
-    assert_eq!(local.format_label(), "UTF-8 BOM · CRLF");
-    assert_eq!(s.v.read("Right.md").unwrap().rev, external);
-    // Start another save, then undo the late prefix to the previous disk
-    // version and immediately close. The closed tab must persist that undo.
-    s.active = 2;
-    assert!(s.periodic(true, w, cx));
-    assert!(s.pending_save.is_some());
-    a.update(cx, |ed, cx| ed.replace_text_in_range(Some(0..6), "", w, cx));
-    assert!(a.read(cx).value().as_ref() == disk.text);
-    s.action(crate::Cmd::Close, w, cx);
-    assert!(s.pending_save.is_none());
-    assert!(s.tabs.iter().all(|t| t.e != a));
-    let after = s.v.read("Left.md").unwrap();
-    assert_eq!(after.rev, disk.rev);
-    assert!(after.text == disk.text);
-    assert_eq!(s.v.read("Right.md").unwrap().rev, external);
-    println!("input_races,late edit,external conflict,reorder,copy,close OK");
+    super::after_copy(cx.entity(), w, 0, move |desk, w, cx| {
+        desk.update(cx, |s, cx| {
+            let copy = &s.tabs[s.active].n.path;
+            assert_ne!(copy, "Right.md");
+            let local = s.v.read(copy).unwrap();
+            assert!(local.text == format!("ещё Right.md{body}"));
+            assert_eq!(local.format_label(), "UTF-8 BOM · CRLF");
+            assert_eq!(s.v.read("Right.md").unwrap().rev, external);
+            // Start another save, then undo the late prefix to the previous disk
+            // version and immediately close. The closed tab must persist that undo.
+            s.active = 2;
+            assert!(s.periodic(true, w, cx));
+            assert!(s.pending_save.is_some());
+            a.update(cx, |ed, cx| ed.replace_text_in_range(Some(0..6), "", w, cx));
+            assert!(a.read(cx).value().as_ref() == disk.text);
+            s.action(crate::Cmd::Close, w, cx);
+            assert!(s.pending_save.is_none());
+            assert!(s.tabs.iter().all(|t| t.e != a));
+            let after = s.v.read("Left.md").unwrap();
+            assert_eq!(after.rev, disk.rev);
+            assert!(after.text == disk.text);
+            assert_eq!(s.v.read("Right.md").unwrap().rev, external);
+            println!("input_races,late edit,external conflict,reorder,copy,close OK");
+        });
+        PASSED.store(true, Ordering::SeqCst);
+        w.remove_window();
+    });
 }

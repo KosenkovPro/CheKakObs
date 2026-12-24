@@ -1,0 +1,244 @@
+use super::*;
+use gpui_component::slider::{Slider, SliderEvent, SliderState};
+use std::time::{Duration, Instant};
+
+pub(super) struct Setting {
+    name: &'static str,
+    min: f32,
+    max: f32,
+    step: f32,
+    button_step: f32,
+}
+
+impl Setting {
+    const fn new(name: &'static str, min: f32, max: f32, step: f32, button_step: f32) -> Self {
+        Self {
+            name,
+            min,
+            max,
+            step,
+            button_step,
+        }
+    }
+}
+
+const SETTINGS: [Setting; 7] = [
+    Setting::new("Размер узла", 0.4, 3., 0.01, 0.2),
+    Setting::new("Толщина линии", 0.3, 4., 0.01, 0.2),
+    Setting::new("Порог подписей", 0., 3., 0.01, 0.2),
+    Setting::new("Притяжение", 0., 2., 0.01, 0.1),
+    Setting::new("Отталкивание", 0., 50., 0.1, 2.),
+    Setting::new("Сила связи", 0., 3., 0.01, 0.2),
+    Setting::new("Расстояние", 25., 700., 1., 25.),
+];
+
+pub(super) struct Sliders {
+    fields: [Entity<SliderState>; 7],
+    _events: Vec<Subscription>,
+    due: Option<Instant>,
+}
+
+impl Sliders {
+    pub(super) fn new(state: &vault::GraphState, cx: &mut Context<Desk>) -> Self {
+        let o = &state.options;
+        let values = [
+            state.radius,
+            state.thickness,
+            state.fade,
+            o.center,
+            o.repel,
+            o.strength,
+            o.distance,
+        ];
+        let mut events = Vec::new();
+        let fields = std::array::from_fn(|i| {
+            let spec = &SETTINGS[i];
+            let field = cx.new(|_| {
+                SliderState::new()
+                    .min(spec.min)
+                    .max(spec.max)
+                    .step(spec.step)
+                    .default_value(values[i])
+            });
+            events.push(
+                cx.subscribe(&field, move |desk, source, event: &SliderEvent, cx| {
+                    let Some(g) = desk.graph.as_mut() else { return };
+                    // A saved layout or another vault can replace all fields between events.
+                    if g.sliders.fields[i] != source {
+                        return;
+                    }
+                    let (value, release) = match event {
+                        SliderEvent::Change(value) => (value.start(), false),
+                        SliderEvent::Release(value) => (value.start(), true),
+                    };
+                    if !value.is_finite() {
+                        return;
+                    }
+                    let changed = g.set_parameter(i, value);
+                    if changed && i >= 3 {
+                        g.sliders.due = Some(Instant::now() + Duration::from_millis(300));
+                    }
+                    if release && i >= 3 && g.sliders.due.is_some() {
+                        desk.build_graph(false, cx);
+                    }
+                    cx.notify();
+                }),
+            );
+            field
+        });
+        Self {
+            fields,
+            _events: events,
+            due: None,
+        }
+    }
+    pub(super) fn due(&self) -> bool {
+        self.due.is_some_and(|time| Instant::now() >= time)
+    }
+    pub(super) fn applied(&mut self) {
+        self.due = None;
+    }
+}
+
+impl Graph {
+    fn parameters(&self) -> [f32; 7] {
+        let o = &self.options;
+        [
+            self.radius,
+            self.thickness,
+            self.fade,
+            o.center,
+            o.repel,
+            o.strength,
+            o.distance,
+        ]
+    }
+
+    fn set_parameter(&mut self, i: usize, value: f32) -> bool {
+        let Some(spec) = SETTINGS.get(i) else {
+            return false;
+        };
+        let slot = match i {
+            0 => &mut self.radius,
+            1 => &mut self.thickness,
+            2 => &mut self.fade,
+            3 => &mut self.options.center,
+            4 => &mut self.options.repel,
+            5 => &mut self.options.strength,
+            _ => &mut self.options.distance,
+        };
+        let next = ((value * 100.).round() / 100.).clamp(spec.min, spec.max);
+        if *slot == next || !next.is_finite() {
+            return false;
+        }
+        *slot = next;
+        true
+    }
+
+    pub(super) fn adjust(
+        &mut self,
+        i: usize,
+        delta: f32,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> bool {
+        let Some(&old) = self.parameters().get(i) else {
+            return false;
+        };
+        if !self.set_parameter(i, old + delta) {
+            return false;
+        }
+        let value = self.parameters()[i];
+        self.sliders.fields[i].update(cx, |field, cx| field.set_value(value, w, cx));
+        true
+    }
+
+    pub(super) fn reset_parameters(
+        &mut self,
+        forces: bool,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> bool {
+        let o = Options::default();
+        let defaults = [1., 1., 0., o.center, o.repel, o.strength, o.distance];
+        if !forces {
+            self.arrows = false;
+        }
+        let mut changed = false;
+        for i in if forces { 3..7 } else { 0..3 } {
+            if self.set_parameter(i, defaults[i]) {
+                changed = true;
+            }
+            self.sliders.fields[i].update(cx, |field, cx| field.set_value(defaults[i], w, cx));
+        }
+        changed
+    }
+
+    pub(super) fn parameter_panel(
+        &self,
+        mut panel: Stateful<Div>,
+        forces: bool,
+        desk: &Desk,
+        cx: &Context<Desk>,
+    ) -> Stateful<Div> {
+        let values = self.parameters();
+        for i in if forces { 3..7 } else { 0..3 } {
+            let spec = &SETTINGS[i];
+            let caption = if i == 6 {
+                format!("{} {:.0}", spec.name, values[i])
+            } else {
+                format!("{} {:.2}", spec.name, values[i])
+            };
+            let button = |positive: bool| {
+                desk.btn(
+                    70030 + 2 * i + usize::from(positive),
+                    if positive { "+" } else { "−" }.into(),
+                    Cmd::GraphControl(Control::Value(
+                        i,
+                        if positive {
+                            spec.button_step
+                        } else {
+                            -spec.button_step
+                        },
+                    )),
+                    cx,
+                )
+            };
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(button(false))
+                            .child(caption)
+                            .child(button(true)),
+                    )
+                    .child(
+                        div().px_3().child(
+                            Slider::new(&self.sliders.fields[i])
+                                .horizontal()
+                                .tab_stop(true)
+                                .accessibility_label(spec.name),
+                        ),
+                    ),
+            );
+        }
+        let label = if forces {
+            "Сбросить силы"
+        } else {
+            "Сбросить отображение"
+        };
+        panel.child(desk.btn(
+            70050 + usize::from(forces),
+            label.into(),
+            Cmd::GraphControl(Control::ResetParameters(forces)),
+            cx,
+        ))
+    }
+}

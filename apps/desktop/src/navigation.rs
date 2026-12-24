@@ -15,7 +15,11 @@ impl VisitMenu {
             if desk.web.active.is_some() {
                 return None;
             }
-            let owner = desk.tabs.get(desk.active)?.e.entity_id();
+            let owner = if let Some(link) = desk.selected_link(false) {
+                link.editor().map_or(link.source, |e| e.entity_id())
+            } else {
+                desk.tabs.get(desk.active)?.e.entity_id()
+            };
             return Some((owner, if back { &desk.back } else { &desk.ahead }));
         }
         let p = pane.pane(desk)?;
@@ -73,8 +77,12 @@ pub(super) fn visit_menu(
         .max_w(px(460.))
         .max_h(px(420.))
         .scrollable(true);
-    let tabs: std::collections::HashMap<_, _> =
-        s.tabs.iter().map(|t| (t.n.path.as_str(), t)).collect();
+    let tabs: std::collections::HashMap<_, _> = s
+        .tabs
+        .iter()
+        .chain(s.linked_sources.values())
+        .map(|t| (t.n.path.as_str(), t))
+        .collect();
     let mut verified = std::collections::HashMap::new();
     for (distance, entry) in entries.iter().rev().enumerate() {
         let path = entry.path().strip_suffix(".md").unwrap_or(entry.path());
@@ -82,7 +90,10 @@ pub(super) fn visit_menu(
         let name = name.to_owned();
         let parent = parent.to_owned();
         let mut label = String::new();
-        if let vault::Visit::At(v) = entry {
+        if matches!(entry, vault::Visit::Linked { .. }) {
+            label.push_str(" · ↗");
+        }
+        if let vault::Visit::At(v) | vault::Visit::Linked { view: v, .. } = entry {
             let at = if v.reading == Some(true) {
                 v.reading_anchor.map(|(at, _)| at).or(Some(0))
             } else {
@@ -155,6 +166,20 @@ pub(super) fn visit_menu(
     menu
 }
 
+impl Cmd {
+    pub(super) fn clicked_link(from: String, target: String, m: Modifiers, editing: bool) -> Self {
+        if m.control || m.platform {
+            if m.alt && m.shift {
+                return Self::WindowLink(from, target);
+            }
+            if m.shift || !editing {
+                return Self::LinkBeside(from, target);
+            }
+        }
+        Self::Link(from, target)
+    }
+}
+
 impl Desk {
     pub(super) fn mode(&mut self, c: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         if matches!(c, Cmd::Palette) && !self.workspace.palette {
@@ -172,29 +197,32 @@ impl Desk {
             );
             return;
         }
-        let selected = self
-            .tabs
-            .get(self.active)
-            .filter(|_| !matches!(c, Cmd::SearchPane))
-            .and_then(|t| {
-                let e = t.e.read(cx);
-                let range = e.selected_range();
-                if !self.preview()
-                    && !self.special_view()
-                    && e.focus_handle(cx).is_focused(w)
-                    && !e.is_composing()
-                    && e.selections().len() == 1
-                    && !range.is_empty()
-                    && range.len() <= 4096
-                {
-                    return e
-                        .value()
-                        .get(range)
-                        .filter(|s| !s.contains(['\n', '\r']))
-                        .map(str::to_owned);
-                }
-                None
-            });
+        let selected = if matches!(c, Cmd::SearchPane) {
+            None
+        } else if let Some(target) = self.focused_link_target(w, cx) {
+            self.pane_link(target).and_then(|link| link.editor())
+        } else if !self.preview() && !self.special_view() {
+            self.tabs.get(self.active).map(|t| t.e.clone())
+        } else {
+            None
+        }
+        .and_then(|editor| {
+            let e = editor.read(cx);
+            let range = e.selected_range();
+            if e.focus_handle(cx).is_focused(w)
+                && !e.is_composing()
+                && e.selections().len() == 1
+                && !range.is_empty()
+                && range.len() <= 4096
+            {
+                return e
+                    .value()
+                    .get(range)
+                    .filter(|s| !s.contains(['\n', '\r']))
+                    .map(str::to_owned);
+            }
+            None
+        });
         let parked = self
             .parked_query
             .take()
@@ -220,7 +248,7 @@ impl Desk {
     }
     fn scroll_to_path(&self, target: Option<&String>) {
         if let Some(target) = target
-            && let Ok(i) = self.paths.binary_search(target)
+            && let Some(i) = self.paths.iter().position(|p| p == target)
         {
             self.tree_scroll
                 .scroll_to_item_strict(i, ScrollStrategy::Center);
@@ -233,6 +261,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.pending_hit = None;
+        self.begin_search_selection();
         self.results = None;
         self.partial_results = None;
         self.cancel_search
@@ -245,11 +274,10 @@ impl Desk {
         self.selection
             .refresh(&v, &self.collapsed, !self.term.is_empty());
         cx.notify();
-        if self
-            .tree_cache
-            .as_ref()
-            .is_some_and(|cache| !cache.matches(&v, &self.collapsed))
-        {
+        if self.tree_cache.as_ref().is_some_and(|cache| {
+            cache.order != self.workspace.tree_order.unwrap_or_default()
+                || !cache.matches(&v, &self.collapsed)
+        }) {
             self.tree_cache = None;
         }
         if self.term.is_empty() && !self.workspace.files_enabled {
@@ -267,24 +295,23 @@ impl Desk {
         self.paths = Default::default();
         let source = Arc::downgrade(&v);
         let (term, offset) = (self.term.clone(), self.offset);
+        let position = self.current_search_position();
         let collapsed = self.collapsed.clone();
         let index = self.search_index.clone();
         let settings = self.workspace.search.clone();
+        let order = self.workspace.tree_order.unwrap_or_default();
         let (tx, rx) = async_channel::bounded(4);
         let task = cx.background_executor().spawn(async move {
             if term.is_empty() {
-                (
-                    v.visible_paths(&collapsed)
-                        .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
-                        .cloned()
-                        .collect(),
-                    None,
-                    collapsed,
-                )
+                let (paths, dates) = v.tree_with_dates(&collapsed, order, || {
+                    cancel.load(std::sync::atomic::Ordering::Relaxed)
+                });
+                (paths, None, collapsed, dates.map(Arc::new))
             } else {
                 let results = index.find_request(
                     &v,
-                    vault::SearchRequest::panel(&term, offset, case, &settings),
+                    vault::SearchRequest::panel(&term, offset, case, &settings)
+                        .with_position(position.as_ref()),
                     || cancel.load(std::sync::atomic::Ordering::Relaxed),
                     |page| {
                         if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -296,6 +323,7 @@ impl Desk {
                     results.groups.iter().map(|g| g.path.clone()).collect(),
                     Some(results),
                     collapsed,
+                    None,
                 )
             }
         });
@@ -307,6 +335,7 @@ impl Desk {
                             return false;
                         }
                         s.partial_results = Some(page);
+                        s.sync_search_selection(cx);
                         #[cfg(test)]
                         smoke::received(id, false);
                         cx.notify();
@@ -318,13 +347,15 @@ impl Desk {
                     return;
                 }
             }
-            let (paths, results, collapsed) = task.await;
+            let (paths, results, collapsed, dates) = task.await;
             let _ = this.update(cx, |s, cx| {
                 if s.query_id == id {
                     s.paths = std::rc::Rc::new(paths);
                     if results.is_none() {
                         s.tree_cache = Some(tree_selection::Snapshot {
                             source,
+                            dates,
+                            order,
                             collapsed,
                             paths: s.paths.clone(),
                         });
@@ -332,6 +363,10 @@ impl Desk {
                     }
                     s.partial_results = None;
                     s.results = results;
+                    if s.follow_search_position(cx) {
+                        return;
+                    }
+                    s.sync_search_selection(cx);
                     #[cfg(test)]
                     smoke::received(id, true);
                     cx.notify()
@@ -340,7 +375,18 @@ impl Desk {
         })
         .detach()
     }
-    fn visit(&self, cx: &App) -> Option<vault::Visit> {
+    pub(super) fn visit(&self, cx: &App) -> Option<vault::Visit> {
+        if let Some(link) = self.selected_link(false) {
+            let mut view = self.duplicate_view(link.source, Some(link), cx)?;
+            view.pinned = link.pinned.get();
+            return Some(vault::Visit::Linked {
+                linked: link.visit_id,
+                view: Box::new(view),
+            });
+        }
+        if self.empty_index().is_some() {
+            return None;
+        }
         let t = self.tabs.get(self.active)?;
         if self
             .split
@@ -412,13 +458,30 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let local = self.at_note(&path);
-        self.dispatch(
-            Cmd::Open(path.clone()),
+        self.finish_search_jump(
+            path,
+            row,
+            selection,
             prepared.map(PreparedOpen::Note),
             w,
             cx,
         );
+    }
+
+    pub(crate) fn finish_search_jump(
+        &mut self,
+        path: String,
+        row: u32,
+        selection: Option<search_navigation::Selection>,
+        prepared: Option<PreparedOpen>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
+        let local = self.at_note(&path);
+        self.dispatch(Cmd::Open(path.clone()), prepared, w, cx);
         if self.at_note(&path) {
             if self.preview() && selection.as_ref().is_some_and(|s| s.preserve_reading) {
                 if local {
@@ -459,24 +522,46 @@ impl Desk {
     }
 
     pub(super) fn navigate(&mut self, p: String, w: &mut Window, cx: &mut Context<Self>) {
-        self.navigate_prepared(p, None, w, cx)
+        self.navigate_prepared(p, false, None, w, cx)
     }
     pub(super) fn navigate_prepared(
         &mut self,
         p: String,
+        separate: bool,
         prepared: Option<Note>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let old = self.visit(cx);
+        // Capture the visible origin before preserving an empty tab.
+        if separate && self.empty_index().is_some() && self.selected_link(false).is_none() {
+            self.empty_tabs.fill(false);
+        }
         self.open_prepared(p.clone(), prepared, w, cx);
+        if separate && self.at_note(&p) {
+            self.ahead.clear();
+        }
         if let Some(old) = old
-            && old.path() != p
-            && self.tabs.get(self.active).is_some_and(|t| t.n.path == p)
+            && (old.path() != p || matches!(old, vault::Visit::Linked { .. }))
+            && self.at_note(&p)
         {
             self.back.push(old);
             self.ahead.clear();
         }
+    }
+
+    pub(super) fn cursor_command(&self, t: &Tab, beside: bool, cx: &App) -> vault::Result<Cmd> {
+        let e = t.e.read(cx);
+        if e.is_composing() || t.opening || t.conflict.is_some() {
+            return Err("Завершите ввод или разрешите конфликт заметки".into());
+        }
+        let link = vault::cursor_link(&e.value(), &e.selections())?;
+        let from = t.n.path.clone();
+        Ok(if beside {
+            Cmd::LinkBeside(from, link)
+        } else {
+            Cmd::Link(from, link)
+        })
     }
 
     pub(super) fn follow_note(
@@ -486,7 +571,24 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.follow_note_position(path, link, true, w, cx);
+    }
+
+    pub(super) fn follow_note_position(
+        &mut self,
+        path: String,
+        link: String,
+        remember: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         let fragment = link.split('|').next().is_some_and(|s| s.contains('#'));
+        if fragment && self.follow_linked_fragment(&path, &link, remember, w, cx) {
+            return;
+        }
         let local = fragment && self.at_note(&path);
         if !local {
             self.navigate(path.clone(), w, cx);
@@ -505,7 +607,7 @@ impl Desk {
             self.status = format!("Фрагмент не найден · {link}");
             return;
         };
-        if local {
+        if local && remember {
             self.remember_jump(row, false, cx);
         }
         self.jump_in_mode(row, w, cx);
@@ -515,6 +617,9 @@ impl Desk {
         self.travel_to(back, 0, w, cx)
     }
     fn travel_to(&mut self, back: bool, distance: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         let stack = if back { &self.back } else { &self.ahead };
         let Some(target) = stack.iter().rev().nth(distance) else {
             return;
@@ -523,16 +628,29 @@ impl Desk {
         if self.tabs.iter().any(|t| t.e.read(cx).is_composing()) {
             return;
         }
-        if let Some(t) = self.tabs.iter().find(|t| t.n.path == path)
+        if let Some(t) = self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .find(|t| t.n.path == path)
             && self.v.changed(&path, &t.n.rev)
         {
             self.status = format!("Файл изменён или недоступен · {path}");
             return;
         }
         let origin = self.visit(cx);
-        self.open(path.clone(), w, cx);
-        if !self.tabs.get(self.active).is_some_and(|t| t.n.path == path) {
-            return;
+        if let vault::Visit::Linked { linked, view } = target {
+            let (serial, view) = (*linked, view.clone());
+            if let Err(message) = self.return_to_link(serial, *view, w, cx) {
+                self.status = message;
+                cx.notify();
+                return;
+            }
+        } else {
+            self.open(path.clone(), w, cx);
+            if !self.at_note(&path) {
+                return;
+            }
         }
         let (from, to) = if back {
             (&mut self.back, &mut self.ahead)
@@ -586,6 +704,17 @@ impl Desk {
         self.save_conflict(false, w, cx)
     }
     pub(super) fn save_conflict(&mut self, merge: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.wait_for_recovery(cx) {
+            return;
+        }
+        let owner = self
+            .review
+            .as_ref()
+            .map(|r| r.id)
+            .or_else(|| self.tabs.get(self.active).map(|t| t.e.entity_id()));
+        if owner.is_some_and(|id| self.pending_save.as_ref().is_some_and(|p| p.contains(id))) {
+            self.finish_periodic(cx);
+        }
         let index = if self.review.is_some() {
             let Some(i) = self.verify_review(w, cx) else {
                 return;
@@ -597,88 +726,67 @@ impl Desk {
         let Some(t) = self.tabs.get_mut(index) else {
             return;
         };
-        if t.conflict.is_none() || t.e.read(cx).is_composing() {
+        if t.conflict.is_none() || t.opening || t.e.read(cx).is_composing() {
             return;
         }
-        let text = t.e.read(cx).value();
-        let target = if merge {
-            let Some(result) = self.review.as_ref().and_then(|r| r.preview.as_deref()) else {
-                return;
-            };
-            if let Err(e) = self.v.preserve_buffer(&t.n, &text, &mut t.draft) {
-                if let Some(r) = &mut self.review {
-                    r.notice = e;
-                }
-                return;
-            }
-            result
+        self.begin_conflict_write(index, merge, w, cx);
+    }
+    pub(super) fn attach_conflict_copy(
+        &mut self,
+        index: usize,
+        copy: Note,
+        merge: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let t = &mut self.tabs[index];
+        let mut mirrored = false;
+        for p in self
+            .split
+            .iter_mut()
+            .chain(self.grid.branches.iter_mut().map(|(_, p)| p))
+        {
+            mirrored |= p.state.selected == t.n.path;
+            p.state.retarget_copy(&t.n.path, &copy);
+        }
+        if let Some(tags) = &mut self.tags {
+            tags.update_note(&copy);
+        }
+        self.status = if merge {
+            format!(
+                "Объединённая копия «{}». Локальная версия в черновиках.",
+                copy.path
+            )
         } else {
-            &text
+            format!(
+                "Локальная версия сохранена в «{}». Исходник не изменён.",
+                copy.path
+            )
         };
-        match Arc::make_mut(&mut self.v).conflict_copy(&t.n, target) {
-            Ok(copy) => {
-                if merge {
-                    t.draft = None;
-                    t.e.update(cx, |ed, cx| {
-                        ed.set_selected_range(0..text.len(), cx);
-                        ed.replace(copy.text.clone(), w, cx);
-                    });
-                } else if let Some(d) = t.draft.take() {
-                    let _ = d.clear();
-                }
-                let mut mirrored = false;
-                for p in self
-                    .split
-                    .iter_mut()
-                    .chain(self.grid.branches.iter_mut().map(|(_, p)| p))
-                {
-                    mirrored |= p.state.selected == t.n.path;
-                    p.state.retarget_copy(&t.n.path, &copy);
-                }
-                if let Some(tags) = &mut self.tags {
-                    tags.update_note(&copy);
-                }
-                self.status = if merge {
-                    format!(
-                        "Объединённая копия «{}». Локальная версия в черновиках.",
-                        copy.path
-                    )
-                } else {
-                    format!(
-                        "Локальная версия сохранена в «{}». Исходник не изменён.",
-                        copy.path
-                    )
-                };
-                let original = t.n.path.clone();
-                let destination = copy.path.clone();
-                t.n = copy;
-                t.conflict = None;
-                self.review = None;
-                if mirrored && merge {
-                    self.sync_mirror(w, cx);
-                }
-                if self.active == index {
-                    self.history = None;
-                    self.backlinks = None;
-                    self.undo_task = None;
-                    self.redo_task = None;
-                    self.wiki = Default::default();
-                }
-                self.refresh_after_copy(&original, &destination, cx);
-                self.build_graph(true, cx);
-                self.refresh(cx);
-                self.focus_document(w, cx);
-            }
-            Err(e) => {
-                if let Some(r) = &mut self.review {
-                    r.notice = e.clone()
-                }
-                self.status = e;
-            }
+        let original = t.n.path.clone();
+        let destination = copy.path.clone();
+        t.local_saves = Default::default();
+        t.n = copy;
+        t.conflict = None;
+        let reviewing = self.review.take().is_some();
+        if mirrored && merge {
+            self.sync_mirror(w, cx);
+        }
+        if self.active == index {
+            self.history = None;
+            self.park_backlinks(cx);
+            self.task_trail = Default::default();
+            self.wiki = Default::default();
+        }
+        self.refresh_after_copy(&original, &destination, cx);
+        self.build_graph(true, cx);
+        self.refresh(cx);
+        if reviewing {
+            self.focus_document(w, cx);
         }
     }
     pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
-        if self.move_progress.is_some() {
+        if self.history_press.suppress_repeat(e) || self.move_progress.is_some() {
             cx.stop_propagation();
             w.prevent_default();
             return;
@@ -696,6 +804,22 @@ impl Desk {
             w.prevent_default();
             if e.keystroke.key == "escape" {
                 self.close_pair(w, cx)
+            }
+            return;
+        }
+        if self.proposal.is_some() {
+            cx.stop_propagation();
+            w.prevent_default();
+            if e.keystroke.key == "escape" {
+                self.finish_proposal(false, w, cx);
+            }
+            return;
+        }
+        if self.clip.is_some() {
+            if e.keystroke.key == "escape" {
+                cx.stop_propagation();
+                w.prevent_default();
+                self.close_clip(w, cx);
             }
             return;
         }
@@ -733,15 +857,7 @@ impl Desk {
                 cx.stop_propagation();
                 w.prevent_default();
                 if !e.is_held {
-                    self.manage(
-                        if e.keystroke.key == "enter" {
-                            Cmd::SaveLayout
-                        } else {
-                            Cmd::DismissLayouts
-                        },
-                        w,
-                        cx,
-                    )
+                    self.manager_key(e.keystroke.key == "enter", w, cx)
                 }
             }
             return;
@@ -749,6 +865,75 @@ impl Desk {
         if self.picker.is_some() {
             self.picker_key(e, w, cx);
             return;
+        }
+        if self.graph_color_key(e, w, cx) {
+            return;
+        }
+        if self.rename.is_none()
+            && self.mark_edit.is_none()
+            && !self.tab_menu
+            && self.graph.is_none()
+            && self.review.is_none()
+            && self.move_progress.is_none()
+            && let Some(key) = hotkeys::chord(&e.keystroke)
+            && match self.resolve_shortcut(&key) {
+                Some(Cmd::FindInNote(false)) => true,
+                None => key == "Ctrl+F",
+                _ => false,
+            }
+        {
+            // Search the focused copy without transferring the writer or its selection.
+            if let Some(target) = self.focused_link_target(w, cx)
+                && let Some(link) = self.pane_link(target)
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {
+                    self.find_linked_note(link, w, cx);
+                }
+                return;
+            }
+            if let Some(pane) = self
+                .split
+                .iter()
+                .chain(self.grid.branches.iter().map(|(_, p)| p))
+                .find(|p| {
+                    !p.state.reading
+                        && p.file.is_none()
+                        && !p.state.empty_tabs.contains(&true)
+                        && p.mirror.read(cx).focus_handle(cx).is_focused(w)
+                })
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held && !pane.mirror.read(cx).is_composing() {
+                    pane.mirror
+                        .update(cx, |editor, cx| editor.open_search(false, cx));
+                }
+                return;
+            }
+        }
+        if self.rename.is_none()
+            && self.mark_edit.is_none()
+            && !self.tab_menu
+            && self.preview()
+            && !self.special_view()
+            && self.graph.is_none()
+            && self.review.is_none()
+        {
+            if reading::find::Host::find_key(self, e, w, cx) {
+                return;
+            }
+            if hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+F")
+                && self.resolve_shortcut("Ctrl+F").is_none()
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {
+                    self.start_reader_find(w, cx);
+                }
+                return;
+            }
         }
         if let Some(edit) = &mut self.mark_edit {
             if !edit.items.is_empty()
@@ -777,6 +962,14 @@ impl Desk {
             }
             return;
         }
+        if self.rename.is_none()
+            && !self.tab_menu
+            && self.sidebar_visible()
+            && (recovery_panel::List::<Snapshot>::key(self, e, w, cx)
+                || recovery_panel::List::<vault::Deleted>::key(self, e, w, cx))
+        {
+            return;
+        }
         let k = &e.keystroke;
         if k.key == "escape"
             && self.left
@@ -791,9 +984,26 @@ impl Desk {
             return;
         }
         if let Some(r) = &self.rename {
+            // Let the input method consume Enter and Escape during preedit.
+            if r.input.read(cx).is_composing() {
+                return;
+            }
             let action = match k.key.as_str() {
                 "escape" => Some(Cmd::Cancel),
-                "enter" if r.plan.is_none() && !r.input.read(cx).is_composing() => {
+                "enter"
+                    if !e.is_held
+                        && k.modifiers.control
+                        && r.inline.is_none()
+                        && r.plan.is_none() =>
+                {
+                    Some(Cmd::BrowseDestination)
+                }
+                "enter"
+                    if !e.is_held
+                        && r.plan.is_none()
+                        && (r.inline.is_none()
+                            || r.input.read(cx).focus_handle(cx).is_focused(w)) =>
+                {
                     Some(Cmd::PlanMove)
                 }
                 _ => None,
@@ -803,6 +1013,15 @@ impl Desk {
                 w.prevent_default();
                 self.action(action, w, cx)
             }
+            return;
+        }
+        if self.outgoing_key(e, w, cx) {
+            return;
+        }
+        if self.property_key(e, w, cx) {
+            return;
+        }
+        if self.footnote_key(e, w, cx) {
             return;
         }
         if let Some(q) = &self.outline_panel
@@ -817,7 +1036,11 @@ impl Desk {
                     } else if k.key == "escape" {
                         self.action(Cmd::Outline, w, cx)
                     } else {
-                        self.outline_enter(w, cx)
+                        if k.modifiers.control || k.modifiers.platform {
+                            self.outline_open(true, w, cx)
+                        } else {
+                            self.outline_enter(w, cx)
+                        }
                     }
                 }
             }
@@ -854,6 +1077,14 @@ impl Desk {
             self.pdf_key(
                 match k.key.as_str() {
                     "f" if k.modifiers.control => "find",
+                    "escape" if self.choosing_pdf_region() => "region",
+                    "c" if k.modifiers.control && self.choosing_pdf_region() => {
+                        if k.modifiers.shift {
+                            "region-embed"
+                        } else {
+                            "region-link"
+                        }
+                    }
                     "escape" if self.pdf.find.is_some() => "close-find",
                     "c" if k.modifiers.control && self.pdf.find.is_some() => "copy-text",
                     "c" if k.modifiers.control => "copy",
@@ -865,10 +1096,63 @@ impl Desk {
             );
             return;
         }
+        if let Some(target) = self.focused_link_target(w, cx)
+            && let Some(
+                cmd @ (Cmd::Read
+                | Cmd::CursorLink(_)
+                | Cmd::Close
+                | Cmd::Rename
+                | Cmd::MoveCurrent
+                | Cmd::Graph(true)
+                | Cmd::Menu
+                | Cmd::Pin
+                | Cmd::LinkedBacklinks
+                | Cmd::CopyUri
+                | Cmd::CopyNoteLink
+                | Cmd::CopyVaultPath
+                | Cmd::CopyPath
+                | Cmd::OpenExternal
+                | Cmd::RevealTree
+                | Cmd::Reveal
+                | Cmd::GoBack
+                | Cmd::GoForward),
+            ) = hotkeys::chord(k).and_then(|key| self.resolve_shortcut(&key))
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !e.is_held && self.module_available(&cmd) {
+                match cmd {
+                    Cmd::CursorLink(beside) => {
+                        self.follow_linked_cursor(target, beside, None, w, cx)
+                    }
+                    Cmd::Read => self.edit_main_link(target, w, cx),
+                    Cmd::Close if target == PaneTarget::Secondary => self.close_other_tab(w, cx),
+                    _ => {
+                        let serial = self.pane_link(target).map(|l| l.visit_id);
+                        if serial.is_some()
+                            && target.focus(self, w, cx)
+                            && self.selected_link(false).map(|l| l.visit_id) == serial
+                            && self.enabled(&cmd)
+                        {
+                            self.action(cmd, w, cx);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if self.tree_key(e, w, cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         if self.wiki_key(e, w, cx) {
             return;
         }
         if self.wiki.popup.is_none() && self.start_slash(e, w, cx) {
+            return;
+        }
+        if self.main_search_key(e, w, cx) {
             return;
         }
         let focused = self.q.read(cx).focus_handle(cx).is_focused(w);
@@ -880,6 +1164,23 @@ impl Desk {
             cx.stop_propagation();
             w.prevent_default();
             view.fit();
+            cx.notify();
+            return;
+        }
+        if k.key == "escape"
+            && self
+                .hover
+                .as_ref()
+                .is_some_and(|h| h.in_window(None) && h.result.is_some())
+        {
+            self.dismiss_hover(cx);
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if k.key == "escape" && self.graph.as_mut().is_some_and(|g| g.cancel_gesture()) {
+            cx.stop_propagation();
+            w.prevent_default();
             cx.notify();
             return;
         }
@@ -895,24 +1196,7 @@ impl Desk {
             {
                 Some(Cmd::Cancel)
             }
-            "enter"
-                if focused
-                    && !self.q.read(cx).is_composing()
-                    && self.q.read(cx).value().as_ref() == self.term =>
-            {
-                self.paths
-                    .iter()
-                    .find(|p| !p.ends_with('/'))
-                    .cloned()
-                    .or_else(|| {
-                        self.partial_results
-                            .as_ref()?
-                            .groups
-                            .first()
-                            .map(|g| g.path.clone())
-                    })
-                    .map(Cmd::Open)
-            }
+            "enter" if focused => return,
             _ => hotkeys::chord(k).and_then(|key| match key.as_str() {
                 "Ctrl+Z" if (self.preview() && !focused) || self.live_task_key(false, w, cx) => {
                     Some(Cmd::TaskHistory(false))
@@ -922,12 +1206,30 @@ impl Desk {
                 {
                     Some(Cmd::TaskHistory(true))
                 }
-                _ => hotkeys::resolve(&self.workspace, &key).filter(|c| self.enabled(c)),
+                _ => self.resolve_shortcut(&key).filter(|c| self.enabled(c)),
             }),
         };
         if matches!(
             action,
-            Some(Cmd::Format(_) | Cmd::Lines(_) | Cmd::Table(_) | Cmd::Cells(_))
+            Some(
+                Cmd::VisitFootnote
+                    | Cmd::InsertCallout
+                    | Cmd::Callout(_)
+                    | Cmd::ToggleComment
+                    | Cmd::ToggleFence
+                    | Cmd::CopyBlockLink(_)
+                    | Cmd::CursorLink(_)
+                    | Cmd::EditLink
+                    | Cmd::RemoveLink
+                    | Cmd::ReorderLines(_)
+                    | Cmd::RenumberList
+                    | Cmd::CodeLanguage
+                    | Cmd::InsertFootnote(_)
+                    | Cmd::Format(_)
+                    | Cmd::Lines(_)
+                    | Cmd::Table(_)
+                    | Cmd::Cells(_)
+            )
         ) && !self
             .tabs
             .get(self.active)
@@ -939,6 +1241,9 @@ impl Desk {
             cx.stop_propagation();
             w.prevent_default();
             if !e.is_held {
+                if matches!(c, Cmd::TaskHistory(_)) {
+                    self.history_press.claim(k);
+                }
                 self.action(c, w, cx)
             }
         }

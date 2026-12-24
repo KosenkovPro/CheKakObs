@@ -180,7 +180,17 @@ pub fn format_lines(
         };
         changes.push((pos..marker_end, prefix));
     }
-    let start = changes.first().unwrap().0.start;
+    apply_prefixes(src, selections, changes, first == 0 && remove)
+}
+
+/// Apply ordered, disjoint Markdown marker edits as one undoable change.
+pub(super) fn apply_prefixes(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    changes: Vec<(Range<usize>, String)>,
+    check_frontmatter: bool,
+) -> Result<FormatEdit> {
+    let start = changes.first().ok_or("Нет изменений")?.0.start;
     let mut cursor = start;
     let mut text = String::new();
     let mut mapping = Vec::new();
@@ -190,7 +200,7 @@ pub fn format_lines(
         cursor = range.end;
         mapping.push((range, text.len() + start));
     }
-    if first == 0 && remove {
+    if check_frontmatter {
         let line = src[..start]
             .chars()
             .chain(text.chars())

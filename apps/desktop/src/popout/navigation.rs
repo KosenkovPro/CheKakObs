@@ -1,0 +1,376 @@
+use super::*;
+use std::rc::Rc;
+
+#[derive(Clone)]
+struct Stop {
+    editor: EntityId,
+    linked: Option<u64>,
+    view: vault::View,
+}
+
+#[derive(Default)]
+pub(super) struct Trail {
+    back: Vec<Rc<Stop>>,
+    forward: Vec<Rc<Stop>>,
+}
+
+impl Trail {
+    pub(super) fn relocate(&mut self, old: &str, new: &str) {
+        for stop in self.back.iter_mut().chain(&mut self.forward) {
+            if let Some(path) = vault::relocated(&stop.view.path, old, new) {
+                Rc::make_mut(stop).view.path = path;
+            }
+        }
+    }
+    fn stack(&self, back: bool) -> &[Rc<Stop>] {
+        if back { &self.back } else { &self.forward }
+    }
+    pub(super) fn available(&self, back: bool) -> bool {
+        !self.stack(back).is_empty()
+    }
+    pub(super) fn retain(&mut self, ids: &[EntityId], row: Option<&tabs::WindowRow>) {
+        // A tab returned to the main window is no longer ours to activate.
+        for stack in [&mut self.back, &mut self.forward] {
+            stack.retain(|stop| match stop.linked {
+                None => ids.contains(&stop.editor),
+                Some(serial) => row.is_some_and(|row| {
+                    row.links
+                        .values()
+                        .any(|l| l.visit_id == serial && l.source == stop.editor)
+                }),
+            });
+        }
+    }
+    fn push(&mut self, stop: Stop) {
+        if !self.back.last().is_some_and(|s| {
+            s.editor == stop.editor && s.linked == stop.linked && s.view == stop.view
+        }) {
+            self.back.push(Rc::new(stop));
+            if self.back.len() > 100 {
+                self.back.remove(0);
+            }
+        }
+        self.forward.clear();
+    }
+    fn commit(&mut self, back: bool, distance: usize, origin: Stop) {
+        let (from, to) = if back {
+            (&mut self.back, &mut self.forward)
+        } else {
+            (&mut self.forward, &mut self.back)
+        };
+        to.push(Rc::new(origin));
+        to.extend(from.drain(from.len() - distance..).rev());
+        from.pop();
+    }
+}
+
+impl Popout {
+    fn position(&self, d: &Desk, h: AnyWindowHandle, cx: &App) -> Option<Stop> {
+        if let Some(i) = self.blank.active {
+            let link = d.linked_tab(h, i)?;
+            if !d.window_blanks.get(&h.window_id())?.get(i).copied()? {
+                return None;
+            }
+            let mut view = d.duplicate_view(link.source, Some(&link), cx)?;
+            view.pinned = link.pinned.get();
+            return Some(Stop {
+                editor: link.source,
+                linked: Some(link.visit_id),
+                view,
+            });
+        }
+        let t = d.window_tab(h)?;
+        let id = t.e.entity_id();
+        let e = t.e.read(cx);
+        if self.id != Some(id) || self.blank.active.is_some() || t.opening || e.is_composing() {
+            return None;
+        }
+        Some(Stop {
+            editor: id,
+            linked: None,
+            view: self.capture_note(d, t, cx)?,
+        })
+    }
+
+    pub(super) fn capture_note(&self, d: &Desk, t: &Tab, cx: &App) -> Option<vault::View> {
+        let id = t.e.entity_id();
+        let e = t.e.read(cx);
+        if t.opening || e.is_composing() {
+            return None;
+        }
+        let reader = self.readers.get(&id);
+        let mut view = t.capture(&t.e, cx);
+        view.pinned = t.window_pinned();
+        view.reading = Some(reader.is_some());
+        view.reading_anchor = reader.and_then(|r| r.scroll.capture(e.text()));
+        view.reading_y = reader.map_or(0, |r| f32::from(r.scroll.offset().y).round() as i32);
+        view.revision = d.v.buffer_revision(&t.n, &e.value()).ok()?;
+        Some(view)
+    }
+
+    pub(super) fn remember_origin(&mut self, d: &Desk, h: AnyWindowHandle, cx: &App) {
+        if let Some(origin) = self.position(d, h, cx) {
+            self.trail.push(origin);
+        }
+    }
+
+    pub(super) fn remember_current(&mut self, w: &Window, cx: &App) {
+        if let Ok(Some(stop)) = self
+            .desk
+            .read_with(cx, |d, cx| self.position(d, w.window_handle(), cx))
+        {
+            self.trail.push(stop);
+        }
+    }
+
+    pub(super) fn remember_destination(
+        &mut self,
+        d: &Desk,
+        h: AnyWindowHandle,
+        id: EntityId,
+        hit: Option<&std::ops::Range<usize>>,
+        edit: bool,
+        cx: &App,
+    ) {
+        if self.blank.active.is_none() && self.id == Some(id) {
+            let Some(range) = hit else { return };
+            if !self.readers.contains_key(&id)
+                && d.window_tab(h)
+                    .is_some_and(|t| t.e.read(cx).selections() == [(range.clone(), false)])
+            {
+                return;
+            }
+            if !edit
+                && self
+                    .readers
+                    .get(&id)
+                    .is_some_and(|r| r.at_position(range.start))
+            {
+                return;
+            }
+        }
+        if let Some(origin) = self.position(d, h, cx) {
+            self.trail.push(origin);
+        }
+    }
+
+    pub(super) fn travel(
+        &mut self,
+        back: bool,
+        distance: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.trail.stack(back).iter().rev().nth(distance).cloned() else {
+            return;
+        };
+        if self.blank.quick.is_some()
+            || self.field_sheet.is_some()
+            || self.palette.is_some()
+            || self.picture.is_some()
+            || self.link_choice.is_some()
+        {
+            return;
+        }
+        let h = w.window_handle();
+        let result = self.desk.update(cx, |d, cx| -> vault::Result<_> {
+            if d.review.is_some()
+                || d.move_progress.is_some()
+                || d.window_slides.contains_key(&h.window_id())
+            {
+                return Err("Завершите текущую операцию перед переходом".into());
+            }
+            let origin = self
+                .position(d, h, cx)
+                .ok_or("Завершите ввод перед переходом")?;
+            if let Some(serial) = target.linked {
+                let (slot, link) = d
+                    .window_rows
+                    .get(&h.window_id())
+                    .and_then(|row| {
+                        row.links
+                            .iter()
+                            .find(|(_, l)| l.visit_id == serial && l.source == target.editor)
+                    })
+                    .map(|(&slot, l)| (slot, l.clone()))
+                    .ok_or("Связанная вкладка перемещена")?;
+                let t = d
+                    .link_source(link.source)
+                    .ok_or("Источник заметки недоступен")?;
+                if t.opening
+                    || t.conflict.is_some()
+                    || t.e.read(cx).is_composing()
+                    || d.v.changed(&t.n.path, &t.n.rev)
+                {
+                    return Err(format!("Заметка изменена или недоступна · {}", t.n.path));
+                }
+                let path = t.n.path.clone();
+                let input = link.prepare(d, cx).ok_or("Связанный вид недоступен")?;
+                let editor = link.sync_editor(input, w, cx);
+                let exact = path == target.view.path
+                    && d.v
+                        .buffer_revision(&t.n, &editor.read(cx).value())
+                        .is_ok_and(|rev| rev == target.view.revision);
+                let blanks = d
+                    .window_blanks
+                    .get_mut(&h.window_id())
+                    .filter(|b| slot < b.len())
+                    .ok_or("Вкладка закрыта")?;
+                blanks.fill(false);
+                blanks[slot] = true;
+                if exact {
+                    groups::restore_editor(&editor, &target.view, cx);
+                }
+                editor.update(cx, |e, cx| e.focus(w, cx));
+                d.visit_document(&path);
+                cx.notify();
+                return Ok((origin, exact, editor, Some(slot)));
+            }
+            let t = d
+                .tabs
+                .iter()
+                .find(|t| t.in_window(h) && t.e.entity_id() == target.editor)
+                .ok_or("Вкладка уже перемещена")?;
+            if t.opening || t.e.read(cx).is_composing() {
+                return Err("Дождитесь открытия заметки и завершите ввод".into());
+            }
+            if t.conflict.is_some() || d.v.changed(&t.n.path, &t.n.rev) {
+                return Err(format!("Файл изменён или недоступен · {}", t.n.path));
+            }
+            let editor = t.e.clone();
+            let path = t.n.path.clone();
+            let exact = t.n.path == target.view.path
+                && d.v
+                    .buffer_revision(&t.n, &editor.read(cx).value())
+                    .ok()
+                    .as_ref()
+                    == Some(&target.view.revision);
+            if let Some(blanks) = d.window_blanks.get_mut(&h.window_id()) {
+                blanks.fill(false);
+            }
+            for tab in d.tabs.iter_mut().filter(|t| t.in_window(h)) {
+                tab.popout_selected = tab.e == editor;
+            }
+            if exact {
+                groups::restore_editor(&editor, &target.view, cx);
+            }
+            editor.update(cx, |e, cx| e.focus(w, cx));
+            d.visit_document(&path);
+            cx.notify();
+            Ok((origin, exact, editor, None))
+        });
+        let (origin, exact, editor, slot) = match result {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(message)) => {
+                self.format_error = Some(message);
+                cx.notify();
+                return;
+            }
+            Err(_) => return,
+        };
+        self.trail.commit(back, distance, origin);
+        self.blank_focus(slot, slot.is_some(), w, cx);
+        if slot.is_none() {
+            self.id = Some(target.editor);
+        }
+        self.card_history = None;
+        self.embed_press = None;
+        self.clear_preview(w, cx);
+        self.format_error = None;
+        if !exact {
+            self.format_error = Some("Заметка изменилась · прежняя позиция пропущена".into());
+        } else if slot.is_some() {
+            self.link_focus = Some(editor.entity_id());
+        } else if target.view.reading == Some(true) {
+            if !self.readers.contains_key(&target.editor) {
+                self.refresh_reader(w, cx);
+            }
+            if let Some(reader) = self.readers.get_mut(&target.editor) {
+                reader.restore_visit(&target.view, editor.read(cx).selected_range().start);
+            }
+        } else {
+            self.readers.remove(&target.editor);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn travel_button(&self, back: bool, d: &Desk, cx: &Context<Self>) -> AnyElement {
+        let (id, icon, cmd) = if back {
+            ("window-back", Icon::Back, Cmd::GoBack)
+        } else {
+            ("window-forward", Icon::Forward, Cmd::GoForward)
+        };
+        let label = hotkeys::Command::lookup(&cmd)
+            .map(|c| c.label(&d.workspace))
+            .unwrap_or_default();
+        let button = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .size(px(30.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .child(d.glyph(icon, 18.))
+            .tooltip(move |w, cx| {
+                gpui_component::tooltip::Tooltip::new(label.clone()).build(w, cx)
+            });
+        if !self.trail.available(back) {
+            return button.opacity(0.35).into_any_element();
+        }
+        let hover = d.selected();
+        let weak = cx.weak_entity();
+        button
+            .cursor_pointer()
+            .hover(move |b| b.bg(hover))
+            .on_click(cx.listener(move |p, _, w, cx| {
+                cx.stop_propagation();
+                p.travel(back, 0, w, cx)
+            }))
+            .context_menu(move |mut menu, _, cx| {
+                let Some(view) = weak.upgrade() else {
+                    return menu;
+                };
+                for (i, stop) in view
+                    .read(cx)
+                    .trail
+                    .stack(back)
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .enumerate()
+                {
+                    let weak = weak.clone();
+                    let expected = Rc::downgrade(stop);
+                    let label = format!(
+                        "{} · {}",
+                        stop.view.path,
+                        if stop.linked.is_some() {
+                            "Связанный вид"
+                        } else if stop.view.reading == Some(true) {
+                            "Чтение"
+                        } else {
+                            "Правка"
+                        }
+                    );
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                        let _ = weak.update(cx, |p, cx| {
+                            if p.trail
+                                .stack(back)
+                                .iter()
+                                .rev()
+                                .nth(i)
+                                .is_some_and(|s| expected.ptr_eq(&Rc::downgrade(s)))
+                            {
+                                p.travel(back, i, w, cx);
+                            }
+                        });
+                    }));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+}

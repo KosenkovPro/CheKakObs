@@ -70,11 +70,12 @@ pub(super) fn destination_taken(source: &Path, dest: &Path) -> Result<bool> {
 
 impl RenamePlan {
     fn current_path(&self, path: &str, moved: &BTreeSet<String>) -> String {
-        if moved.contains(if self.batch.is_empty() {
-            self.from.as_str()
+        let root = if self.batch.is_empty() {
+            Some(self.from.as_str())
         } else {
-            path
-        }) {
+            self.batch_root(path).map(|(from, _)| from)
+        };
+        if root.is_some_and(|from| moved.contains(from)) {
             self.translated(path)
         } else {
             path.to_owned()
@@ -202,45 +203,65 @@ impl Vault {
         self.link_plan(next, plan)
     }
     pub fn plan_move_files(&self, files: &BTreeSet<String>, folder: &str) -> Result<RenamePlan> {
+        self.plan_move_roots(files, folder, false)
+    }
+    fn plan_move_roots(
+        &self,
+        files: &BTreeSet<String>,
+        folder: &str,
+        retain_batch: bool,
+    ) -> Result<RenamePlan> {
         if files.is_empty() {
-            return Err("Выберите файлы".into());
+            return Err("Выберите файлы или папки".into());
         }
         if !folder.is_empty() && !self.folders.contains(folder) {
             return Err("Папка назначения недоступна".into());
         }
         let mut batch = std::collections::BTreeMap::new();
         let mut destinations = BTreeSet::new();
-        let mut next = self.clone();
         let mut snapshot = Snapshot::new();
         for path in files {
-            let Some(name) = path.rsplit('/').next().filter(|n| !n.is_empty()) else {
-                return Err("Для переноса папок выберите одну папку".into());
-            };
-            let to = format!("{folder}{name}");
-            if files.len() == 1 {
-                return self.plan_rename(path, &to);
-            }
-            if !(self.contains_note(path) || self.movable_entry(path))
-                || to.contains(['#', '[', ']', '^', '%'])
-            {
+            if !(self.contains_note(path) || self.movable_entry(path)) {
                 return Err(format!("Перенос не поддерживается · {path}"));
             }
-            if !destinations.insert(to.to_lowercase())
-                || destination_taken(
-                    &self.entry_destination(path)?,
-                    &self.entry_destination(&to)?,
-                )?
+            // In sorted order a selected ancestor precedes its descendants.
+            if path
+                .match_indices('/')
+                .any(|(i, _)| batch.contains_key(&path[..=i]))
             {
-                return Err(format!("Имя занято · {to}"));
+                continue;
             }
-            snapshot.insert(path.clone(), self.file_fingerprint(path)?);
-            let index = if self.contains_note(path) {
-                &mut next.paths
-            } else {
-                &mut next.assets
-            };
-            index.remove(path);
-            index.insert(to.clone());
+            let source_name = path.trim_end_matches('/');
+            let name = source_name
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .ok_or("Недопустимый путь")?;
+            let dir = path.ends_with('/');
+            let to_name = format!("{folder}{name}");
+            let source = self.entry_destination(source_name)?;
+            let dest = self.entry_destination(&to_name)?;
+            if dir
+                && (folder.starts_with(path)
+                    || dest
+                        .parent()
+                        .is_some_and(|parent| parent.starts_with(&source)))
+            {
+                return Err(format!("Нельзя перенести папку внутрь себя · {path}"));
+            }
+            if to_name.contains(['#', '[', ']', '^', '%']) {
+                return Err(format!("Недопустимое имя · {to_name}"));
+            }
+            if !destinations.insert(to_name.to_lowercase()) || destination_taken(&source, &dest)? {
+                return Err(format!("Имя занято · {to_name}"));
+            }
+            let to = if dir { format!("{to_name}/") } else { to_name };
+            if !retain_batch && files.len() == 1 {
+                return self.plan_rename(path, &to);
+            }
+            for (relative, digest) in self.snapshot_tree(path)? {
+                snapshot.insert(format!("{path}{relative}"), digest);
+            }
             batch.insert(path.clone(), to);
         }
         let (from, to) = batch.first_key_value().unwrap();
@@ -255,22 +276,23 @@ impl Vault {
             details: vec![],
             warnings: vec![],
         };
+        let mut next = self.clone();
+        for paths in [&mut next.paths, &mut next.assets, &mut next.folders] {
+            *paths = paths.iter().map(|p| plan.translated(p)).collect();
+        }
         self.link_plan(next, plan)
     }
     pub(super) fn rebuild_plan(&self, p: &RenamePlan) -> Result<RenamePlan> {
         if p.batch.is_empty() {
             return self.plan_rename(&p.from, &p.to);
         }
-        let folder = p.to.rfind('/').map_or("", |i| &p.to[..=i]);
-        self.plan_move_files(&p.batch.keys().cloned().collect(), folder)
+        let dest = p.to.trim_end_matches('/');
+        let folder = dest.rfind('/').map_or("", |i| &dest[..=i]);
+        let roots = p.batch.keys().cloned().collect();
+        self.plan_move_roots(&roots, folder, true)
     }
-    fn file_fingerprint(&self, path: &str) -> Result<String> {
-        self.snapshot_tree(path)?
-            .remove("")
-            .ok_or_else(|| format!("Файл недоступен · {path}"))
-    }
-    // Batch snapshots are keyed by original filename. For a single tree
-    // retain relative keys for compatibility with existing journals.
+    // Keep original full paths as journal keys, including empty directories.
+    // Single-tree journals retain the older relative-key representation.
     fn transfer_snapshot(&self, p: &RenamePlan, moved: &BTreeSet<String>) -> Result<Snapshot> {
         if p.batch.is_empty() {
             return self.snapshot_tree(if moved.contains(&p.from) {
@@ -279,13 +301,14 @@ impl Vault {
                 &p.from
             });
         }
-        p.batch
-            .iter()
-            .map(|(from, to)| {
-                let current = if moved.contains(from) { to } else { from };
-                Ok((from.clone(), self.file_fingerprint(current)?))
-            })
-            .collect()
+        let mut snapshot = Snapshot::new();
+        for (from, to) in &p.batch {
+            let current = if moved.contains(from) { to } else { from };
+            for (relative, digest) in self.snapshot_tree(current)? {
+                snapshot.insert(format!("{from}{relative}"), digest);
+            }
+        }
+        Ok(snapshot)
     }
     // Use original names as keys even after a partial move or a link rewrite.
     // The journal can describe a mixture of source and destination paths.
@@ -456,7 +479,7 @@ impl Vault {
             let key = if p.batch.is_empty() {
                 e.path.strip_prefix(&p.from)
             } else {
-                p.batch.contains_key(&e.path).then_some(e.path.as_str())
+                p.batch_root(&e.path).map(|_| e.path.as_str())
             };
             let path = p.current_path(&e.path, &moved);
             let rev = self.revision(&path, e.after.as_bytes());

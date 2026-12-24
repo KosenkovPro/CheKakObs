@@ -1,5 +1,13 @@
 use super::*;
 use std::time::SystemTime;
+mod browser;
+pub use browser::{RecoveryCatalog, RecoveryPreview, RecoveryVersion};
+
+/// Only verified records can be selected. Skipped files stay untouched on disk.
+pub struct RecoveryListing<T> {
+    pub entries: Vec<T>,
+    pub skipped: usize,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HistoryQuery {
@@ -82,8 +90,48 @@ impl Vault {
         }
         Ok(record)
     }
+    /// Discard only a checkpoint whose original bytes are present in the
+    /// published copy. An interrupted cleanup must leave a discoverable draft.
+    pub fn discard_copied_draft(
+        &self,
+        draft: Draft,
+        original: &str,
+        copy: &str,
+        revision: &str,
+    ) -> Result<()> {
+        let verify = |file: &Path| -> Result<()> {
+            let saved = self.read_draft(file)?;
+            if saved.path != original
+                || blake3::hash(saved.raw.as_bytes()) != draft.digest
+                || self.revision(copy, saved.raw.as_bytes()) != revision
+                || self.changed(copy, revision)
+            {
+                return Err("Копия или черновик изменились".into());
+            }
+            Ok(())
+        };
+        verify(&draft.source)?;
+        let dir = self.draft_dir()?;
+        let (file, isolated) = tempfile::Builder::new()
+            .prefix(&format!("{}-saved-", hash(original.as_bytes())))
+            .suffix(".json")
+            .tempfile_in(dir)
+            .map_err(err)?
+            .keep()
+            .map_err(err)?;
+        drop(file);
+        if let Err(e) = fs::rename(&draft.source, &isolated) {
+            let _ = fs::remove_file(isolated);
+            return Err(err(e));
+        }
+        verify(&isolated)?;
+        fs::remove_file(isolated).map_err(err)
+    }
     pub fn drafts(&self) -> Result<Vec<Snapshot>> {
-        self.list_drafts(None, HistoryQuery::All, &|| false)
+        Ok(self.draft_listing(|| false)?.entries)
+    }
+    pub fn draft_listing(&self, cancelled: impl Fn() -> bool) -> Result<RecoveryListing<Snapshot>> {
+        self.scan_drafts(None, HistoryQuery::All, &cancelled)
     }
     fn list_drafts(
         &self,
@@ -91,12 +139,24 @@ impl Vault {
         query: HistoryQuery,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Vec<Snapshot>> {
+        Ok(self.scan_drafts(filter, query, cancelled)?.entries)
+    }
+    fn scan_drafts(
+        &self,
+        filter: Option<&str>,
+        query: HistoryQuery,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<RecoveryListing<Snapshot>> {
         let dir = self.draft_dir()?;
         if !dir.try_exists().map_err(err)? {
-            return Ok(vec![]);
+            return Ok(RecoveryListing {
+                entries: vec![],
+                skipped: 0,
+            });
         }
         let prefix = filter.map(|p| hash(p.as_bytes())).unwrap_or_default();
         let mut rows = vec![];
+        let mut skipped = 0;
         for item in fs::read_dir(dir).map_err(err)? {
             if cancelled() {
                 return Err("Загрузка отменена".into());
@@ -109,29 +169,41 @@ impl Vault {
                 continue;
             }
             let Ok(r) = self.read_draft(&source) else {
+                skipped += 1;
                 continue;
             };
             if filter.is_some_and(|p| p != r.path) {
                 continue;
             }
+            let modified = match item.metadata().and_then(|m| m.modified()) {
+                Ok(time) => time,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(err(e)),
+            };
             rows.push(Snapshot {
                 path: r.path,
                 source,
                 rev: Some(r.rev),
                 draft: true,
                 bytes: r.raw.len() as u64,
-                modified: item.metadata().map_err(err)?.modified().map_err(err)?,
+                modified,
             });
             if query == HistoryQuery::FirstDraft {
                 break;
             }
+        }
+        if cancelled() {
+            return Err("Загрузка отменена".into());
         }
         rows.sort_by(|a, b| {
             b.modified
                 .cmp(&a.modified)
                 .then_with(|| a.source.cmp(&b.source))
         });
-        Ok(rows)
+        Ok(RecoveryListing {
+            entries: rows,
+            skipped,
+        })
     }
     pub fn recover_draft(&mut self, s: &Snapshot) -> Result<String> {
         let raw = self.draft_bytes(&s.path, s)?;
@@ -234,12 +306,34 @@ impl Vault {
         query: HistoryQuery,
         cancelled: impl Fn() -> bool,
     ) -> Result<(Vec<Snapshot>, bool)> {
-        let mut pending = false;
         if cancelled() {
             return Err("Загрузка отменена".into());
         }
         let dir = self.history_dir(path)?;
-        let mut entries = self.list_drafts(Some(path), query, &cancelled)?;
+        self.scan_history(path, dir, query, cancelled)
+    }
+    fn scan_history(
+        &self,
+        path: &str,
+        dir: PathBuf,
+        query: HistoryQuery,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(Vec<Snapshot>, bool)> {
+        if cancelled() {
+            return Err("Загрузка отменена".into());
+        }
+        let entries = self.list_drafts(Some(path), query, &cancelled)?;
+        self.scan_archive(path, dir, query, cancelled, entries)
+    }
+    fn scan_archive(
+        &self,
+        path: &str,
+        dir: PathBuf,
+        query: HistoryQuery,
+        cancelled: impl Fn() -> bool,
+        mut entries: Vec<Snapshot>,
+    ) -> Result<(Vec<Snapshot>, bool)> {
+        let mut pending = false;
         if (query == HistoryQuery::FirstDraft && !entries.is_empty())
             || !dir.try_exists().map_err(err)?
         {
@@ -292,16 +386,31 @@ impl Vault {
             return Err("Чужой снимок".into());
         }
         let dir = self.history_dir(path)?;
+        self.read_archive_entry(path, s, &dir)
+    }
+    fn read_archive_entry(&self, path: &str, s: &Snapshot, dir: &Path) -> Result<String> {
+        if s.path != path {
+            return Err("Чужой снимок".into());
+        }
         if s.rev.is_some() {
             return self.draft_bytes(path, s);
         }
-        if s.source.parent() != Some(&dir) || s.source.is_symlink() {
+        if s.source.parent() != Some(dir) || !s.source.symlink_metadata().map_err(err)?.is_file() {
             return Err("Чужой снимок".into());
         }
         fs::read_to_string(&s.source).map_err(err)
     }
+    fn verified_archive_entry(&self, path: &str, s: &Snapshot, dir: &Path) -> Result<String> {
+        let raw = self.read_archive_entry(path, s, dir)?;
+        if let Some(expected) = crate::retention::revision_name(s)
+            && self.revision(path, raw.as_bytes()) != expected
+        {
+            return Err("Содержимое снимка не совпадает с исходной версией".into());
+        }
+        Ok(raw)
+    }
     pub fn restore_copy(&mut self, path: &str, s: &Snapshot) -> Result<String> {
-        let raw = self.raw_snapshot(path, s)?;
+        let raw = self.verified_archive_entry(path, s, &self.history_dir(path)?)?;
         self.copy_as_new(path, &raw)
     }
     pub fn snapshot_text(&self, path: &str, s: &Snapshot) -> Result<String> {
@@ -317,7 +426,7 @@ impl Vault {
         }
     }
     pub fn preview_snapshot(&self, path: &str, s: &Snapshot) -> Result<SnapshotPreview> {
-        let raw = self.raw_snapshot(path, s)?;
+        let raw = self.verified_archive_entry(path, s, &self.history_dir(path)?)?;
         Ok(SnapshotPreview {
             source: s.clone(),
             revision: self.revision(path, raw.as_bytes()),
@@ -351,6 +460,15 @@ impl Vault {
         source: Option<&Path>,
         guard: impl FnOnce(&Path) -> Result<T>,
     ) -> Result<T> {
+        self.create_checked(path, text, source, |_, file| guard(file))
+    }
+    fn create_checked<T>(
+        &mut self,
+        path: &str,
+        text: &str,
+        source: Option<&Path>,
+        guard: impl FnOnce(&Self, &Path) -> Result<T>,
+    ) -> Result<T> {
         self.validate_note_path(path)?;
         let claim = self.insert_file(path, text, source, guard)?;
         self.missing.remove(path);
@@ -365,7 +483,7 @@ impl Vault {
             path,
             "views:\n  - type: table\n    name: Таблица\n    order:\n      - file.name\n",
             None,
-            |_| Ok(()),
+            |_, _| Ok(()),
         )?;
         self.assets.insert(path.into());
         self.bases.insert(path.into());
@@ -375,7 +493,7 @@ impl Vault {
         if !path.to_ascii_lowercase().ends_with(".canvas") || self.is_board(path) {
             return Err("Нужен новый путь .canvas".into());
         }
-        self.insert_file(path, "{\"nodes\":[],\"edges\":[]}\n", None, |_| Ok(()))?;
+        self.insert_file(path, "{\"nodes\":[],\"edges\":[]}\n", None, |_, _| Ok(()))?;
         self.canvases.insert(path.into());
         Ok(())
     }
@@ -384,7 +502,7 @@ impl Vault {
         path: &str,
         text: &str,
         source: Option<&Path>,
-        guard: impl FnOnce(&Path) -> Result<T>,
+        guard: impl FnOnce(&Self, &Path) -> Result<T>,
     ) -> Result<T> {
         let dest = self.entry_destination(path)?;
         if text.contains('\0') {
@@ -404,7 +522,7 @@ impl Vault {
         if fs::read(tmp.path()).map_err(err)? != text.as_bytes() {
             return Err("Ошибка записи копии".into());
         }
-        let claim = guard(tmp.path())?;
+        let claim = guard(self, tmp.path())?;
         tmp.persist_noclobber(dest).map_err(err)?;
         self.index_folders(path);
         Ok(claim)
@@ -440,11 +558,44 @@ impl Vault {
     /// Bind the live buffer to the exact bytes created, even if a watcher
     /// immediately replaces the new file before the next autosave.
     pub fn conflict_copy(&mut self, source: &Note, text: &str) -> Result<Note> {
+        self.write_conflict_copy(source, text, |_| Ok(()))
+    }
+
+    /// Check the exact disk state shown in the review, including a missing
+    /// source that may have reappeared. None means a new review is required.
+    pub fn reviewed_copy(
+        &mut self,
+        source: &Note,
+        text: &str,
+        expected: &Result<String>,
+    ) -> Result<Option<Note>> {
+        let mut stale = false;
+        let result = self.write_conflict_copy(source, text, |v| {
+            if &v.review_revision(&source.path) != expected {
+                stale = true;
+                return Err("Версия на диске изменилась".into());
+            }
+            Ok(())
+        });
+        if stale { Ok(None) } else { result.map(Some) }
+    }
+
+    pub fn merged_copy(&mut self, source: &Note, text: &str, disk: &str) -> Result<Note> {
+        self.reviewed_copy(source, text, &Ok(disk.to_owned()))?
+            .ok_or_else(|| "Версия на диске изменилась или недоступна. Обновите сравнение.".into())
+    }
+
+    fn write_conflict_copy(
+        &mut self,
+        source: &Note,
+        text: &str,
+        guard: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<Note> {
         let raw = source.encoded(text)?;
         if text.contains('\r') || (!source.bom && text.starts_with('\u{feff}')) {
             return Err("Текст изменится при повторном открытии копии".into());
         }
-        let path = self.copy_as_new(&source.path, &raw)?;
+        let path = self.copy_checked(&source.path, &raw, guard)?;
         Ok(Note {
             rev: self.revision(&path, raw.as_bytes()),
             path,
@@ -455,12 +606,28 @@ impl Vault {
         })
     }
     pub fn copy_as_new(&mut self, path: &str, text: &str) -> Result<String> {
+        self.copy_checked(path, text, |_| Ok(()))
+    }
+    fn copy_checked(
+        &mut self,
+        path: &str,
+        text: &str,
+        guard: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<String> {
         if !self.paths.contains(path) && !self.missing.contains(path) {
             return Err("Нет такой заметки".into());
         }
-        self.free_copy(path, text)
+        self.free_copy_checked(path, text, guard)
     }
     pub(super) fn free_copy(&mut self, path: &str, text: &str) -> Result<String> {
+        self.free_copy_checked(path, text, |_| Ok(()))
+    }
+    fn free_copy_checked(
+        &mut self,
+        path: &str,
+        text: &str,
+        guard: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<String> {
         let stem = &path[..path.len() - 3];
         for i in 1..=10000 {
             let name = format!("{stem} — копия {i}.md");
@@ -470,7 +637,7 @@ impl Vault {
             {
                 continue;
             }
-            self.create(&name, text)?;
+            self.create_checked(&name, text, None, |v, _| guard(v))?;
             return Ok(name);
         }
         Err("Не удалось подобрать имя".into())

@@ -1,12 +1,8 @@
 use super::*;
 use vault::{Layout, Layouts};
 
-pub(super) struct Manager {
-    pub name: Entity<InputState>,
-    confirm: Option<String>,
-    message: String,
-    search_focus: bool,
-}
+mod manager;
+pub(super) use manager::Manager;
 impl Desk {
     pub(super) fn tab(&self, n: Note, w: &mut Window, cx: &mut Context<Self>) -> Tab {
         let e = cx.new(|cx| {
@@ -33,16 +29,20 @@ impl Desk {
             popout: None,
             popout_selected: false,
             popout_order: 0,
+            popout_pin: None,
+            main_position: None,
             opening: false,
             reading: self.preview(),
             outline: Default::default(),
             reading_scroll: Default::default(),
             live,
             counts: None,
+            window_selection: None,
             pinned: false,
             n,
             e,
             draft: None,
+            local_saves: Default::default(),
             conflict: None,
         }
     }
@@ -104,6 +104,7 @@ impl Desk {
         let mut result = Layout {
             grid: self.capture_grid(cx),
             file_windows: Default::default(),
+            media_windows: self.capture_media_windows(cx),
             window: placement::capture(w, cx),
             stacked: self.stacked,
             split: self.capture_split(cx),
@@ -125,7 +126,105 @@ impl Desk {
                     let window = h
                         .update(cx, |_, other, cx| placement::capture(other, cx))
                         .ok()?;
-                    Some(vault::BlankWindow { window, tabs })
+                    let mirrors = self.snapshot_mirrors(h.window_id(), cx);
+                    Some(vault::BlankWindow {
+                        window,
+                        tabs,
+                        mirrors,
+                        quick_tabs: self.snapshot_quick_tabs(h.window_id()),
+                        search: popout::snapshot_search(*h, cx),
+                        panel: self.snapshot_window_panel(h.window_id(), cx),
+                    })
+                })
+                .collect(),
+            window_pins: self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    t.popout?;
+                    Some((i, t.popout_pin?))
+                })
+                .collect(),
+            main_positions: self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    t.popout?;
+                    let (saved, before) = t.main_position.as_ref()?;
+                    let mut view = saved.clone();
+                    let editor = t.e.read(cx);
+                    if editor.is_composing() || editor.value().as_ref() != t.n.text {
+                        return Some((i, vault::Visit::Path(t.n.path.clone())));
+                    }
+                    groups::track_ranges(&mut view, before, editor.text());
+                    view.path.clone_from(&t.n.path);
+                    view.revision.clone_from(&t.n.rev);
+                    Some((i, vault::Visit::At(Box::new(view))))
+                })
+                .collect(),
+            mirror_sources: Default::default(),
+            group_quick_tabs: [
+                (&self.main_links[0], self.empty_tabs.len()),
+                (
+                    &self.main_links[1],
+                    self.split.as_ref().map_or(0, |p| p.state.empty_tabs.len()),
+                ),
+            ]
+            .into_iter()
+            .chain(
+                self.grid
+                    .branches
+                    .iter()
+                    .map(|(_, p)| (&p.branch_links, p.state.empty_tabs.len())),
+            )
+            .enumerate()
+            .filter_map(|(i, (row, len))| {
+                let saved = Self::snapshot_blank_queries(row, len);
+                (!saved.is_empty()).then_some((i, saved))
+            })
+            .collect(),
+            main_mirrors: self.snapshot_main_links(&self.main_links[0], cx),
+            secondary_mirrors: self.snapshot_main_links(&self.main_links[1], cx),
+            branch_mirrors: self
+                .grid
+                .branches
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, p))| {
+                    let links = self.snapshot_main_links(&p.branch_links, cx);
+                    (!links.is_empty()).then_some((i, links))
+                })
+                .collect(),
+            main_panel: self.snapshot_main_panel(cx),
+            window_quick_tabs: windows
+                .iter()
+                .filter_map(|(id, (leader, _))| {
+                    let quick = self.snapshot_quick_tabs(*id);
+                    (!quick.is_empty()).then_some((*leader, quick))
+                })
+                .collect(),
+            window_searches: windows
+                .values()
+                .filter_map(|(leader, _)| {
+                    Some((
+                        *leader,
+                        popout::snapshot_search(self.tabs[*leader].popout?, cx)?,
+                    ))
+                })
+                .collect(),
+            window_panels: windows
+                .iter()
+                .filter_map(|(id, (leader, _))| {
+                    Some((*leader, self.snapshot_window_panel(*id, cx)?))
+                })
+                .collect(),
+            window_mirrors: windows
+                .iter()
+                .filter_map(|(id, (leader, _))| {
+                    let mirrors = self.snapshot_mirrors(*id, cx);
+                    (!mirrors.is_empty()).then_some((*leader, mirrors))
                 })
                 .collect(),
             window_slots: windows
@@ -176,6 +275,30 @@ impl Desk {
             backlinks: self.backlinks.is_some(),
             right_tab: Some(self.right_tab()),
             link_pin: self.pinned_path(),
+            linked_windows: self
+                .linked_backlinks
+                .iter()
+                .filter_map(|l| {
+                    let anchor = l.anchor?;
+                    let tab = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.e.entity_id() == anchor && t.popout.is_some())?;
+                    let source = self.tabs.iter().find(|t| t.e.entity_id() == l.note)?;
+                    Some((source.n.path.clone(), tab.n.path.clone()))
+                })
+                .collect(),
+            linked_slots: self
+                .linked_backlinks
+                .iter()
+                .filter_map(|l| {
+                    let slot = l.slot.filter(|&s| s < self.linked_slot_count())?;
+                    self.tabs
+                        .iter()
+                        .find(|t| t.e.entity_id() == l.note)
+                        .map(|t| (t.n.path.clone(), slot))
+                })
+                .collect(),
             linked_backlinks: self
                 .linked_backlinks
                 .iter()
@@ -186,8 +309,10 @@ impl Desk {
                         .map(|t| t.n.path.clone())
                 })
                 .collect(),
+            footnote_pin: self.panel_path(RightTab::Footnotes),
             outline_pin: self.panel_path(RightTab::Outline),
             property_pin: self.panel_path(RightTab::Properties),
+            main_search: self.main_search_snapshot(&query),
             query,
             search_open,
             case_sensitive: self.case_sensitive,
@@ -196,6 +321,57 @@ impl Desk {
             back: self.back.clone(),
             ahead: self.ahead.clone(),
         };
+        let displayed: std::collections::HashSet<_> = result
+            .window_mirrors
+            .values()
+            .chain(result.blank_windows.iter().map(|w| &w.mirrors))
+            .chain([&result.main_mirrors, &result.secondary_mirrors])
+            .chain(result.branch_mirrors.values())
+            .flat_map(|slots| slots.values().map(vault::Visit::path))
+            .collect();
+        result.mirror_sources = self
+            .linked_sources
+            .values()
+            .filter(|t| displayed.contains(t.n.path.as_str()))
+            .map(|t| (t.n.path.clone(), t.n.rev.clone()))
+            .collect();
+        for pin in [
+            &mut result.link_pin,
+            &mut result.outline_pin,
+            &mut result.footnote_pin,
+            &mut result.property_pin,
+        ] {
+            if pin.as_ref().is_some_and(|path| {
+                !result.mirror_sources.contains_key(path)
+                    && !result.tabs.iter().any(|t| t.path == *path)
+            }) {
+                *pin = None;
+            }
+        }
+        let saved = |path: &str| {
+            result
+                .tabs
+                .iter()
+                .find(|t| t.path == path)
+                .map(|t| &t.revision)
+                .or_else(|| result.mirror_sources.get(path))
+        };
+        for panel in result.window_panels.values_mut().chain(
+            result
+                .blank_windows
+                .iter_mut()
+                .filter_map(|w| w.panel.as_mut()),
+        ) {
+            if panel.pin.as_ref().is_some_and(|path| saved(path).is_none()) {
+                panel.pin = None;
+            }
+            if panel.outline.as_ref().is_some_and(|o| {
+                saved(&o.path) != Some(&o.revision)
+                    || panel.pin.as_ref().is_some_and(|p| p != &o.path)
+            }) {
+                panel.outline = None;
+            }
+        }
         self.capture_file_windows(&mut result, cx);
         result
     }
@@ -208,8 +384,15 @@ impl Desk {
         Ok(())
     }
 
+    fn layout_ready(&self) -> vault::Result<()> {
+        if std::rc::Rc::weak_count(&self.window_openings) != 0 {
+            return Err("Открываются окна. Повторите действие после их загрузки.".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn save_session(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.sync(w, cx) {
+        if !self.guard_window_fields(cx) || !self.sync(w, cx) {
             return false;
         }
         if self.v.name().is_none()
@@ -217,6 +400,11 @@ impl Desk {
             || std::env::var_os("CK_TABS").is_some()
         {
             return true;
+        }
+        if let Err(message) = self.layout_ready() {
+            self.status = message;
+            cx.notify();
+            return false;
         }
         let mut next = self.layouts.clone();
         next.recent.clone_from(&self.recent_documents);
@@ -291,7 +479,17 @@ impl Desk {
         let mut active = 0;
         let restore_search = self.workspace.search_enabled && data.shows_search();
         for (i, view) in data.tabs.iter().enumerate() {
+            let leader = view.window_tab.unwrap_or(i);
+            let order = view.window_order.unwrap_or(i);
             let Ok(n) = self.v.read(&view.path) else {
+                // Missing editors still occupy an original position, needed to
+                // remap the pathless slots around the remaining notes.
+                if view.detached {
+                    detached
+                        .entry(leader)
+                        .or_insert_with(Vec::new)
+                        .push((order, i, None));
+                }
                 missing += 1;
                 continue;
             };
@@ -305,14 +503,21 @@ impl Desk {
                 t.outline.restore_layout(&t.n, state);
             }
             if view.detached {
-                t.popout_order = view.window_order.unwrap_or(i);
-                let key = view.window_tab.unwrap_or(i);
-                let ids = detached.entry(key).or_insert_with(Vec::new);
-                if key == i {
-                    ids.insert(0, t.e.entity_id());
-                } else {
-                    ids.push(t.e.entity_id());
+                t.popout_pin = data.window_pins.get(&i).copied();
+                if let Some(position) = data.main_positions.get(&i) {
+                    let saved = match position {
+                        vault::Visit::At(v) if v.path == t.n.path && v.revision == t.n.rev => {
+                            (**v).clone()
+                        }
+                        _ => t.capture(&t.e, cx),
+                    };
+                    t.main_position = Some((saved, t.e.read(cx).text().clone()));
                 }
+                t.popout_order = order;
+                detached
+                    .entry(leader)
+                    .or_default()
+                    .push((order, i, Some(t.e.entity_id())));
             }
             if i <= data.active {
                 active = tabs.len()
@@ -326,17 +531,46 @@ impl Desk {
         self.stacked = data.stacked;
         self.tabs = tabs;
         self.window_rows.clear();
+        self.main_links = Default::default();
+        self.linked_sources.clear();
+        for path in data.mirror_sources.keys() {
+            if self.tabs.iter().any(|t| t.n.path == *path) {
+                continue;
+            }
+            if let Ok(note) = self.v.read(path) {
+                let t = self.tab(note, w, cx);
+                self.linked_sources.insert(t.e.entity_id(), t);
+            } else {
+                missing += 1;
+            }
+        }
+        self.window_slides.clear();
+        self.slides = None;
         self.window_blanks.clear();
         self.clear_file_windows(cx);
         self.popouts.clear();
         self.window_epoch = Arc::new(());
+        self.sync_scroll = Default::default();
+        self.window_openings = Default::default();
         self.active = active;
         self.sidebar = Default::default();
+        self.footnote_list.take();
+        self.sidebar.saved = data.main_panel;
         self.linked_backlinks.clear();
+        self.window_mentions.clear();
         if self.workspace.backlinks {
             for path in &data.linked_backlinks {
                 if let Some(t) = self.tabs.iter().find(|t| t.n.path == *path) {
                     self.show_linked(t.e.entity_id(), w, cx);
+                    if let Some(l) = self.linked_backlinks.last_mut() {
+                        l.slot = data.linked_slots.get(path).copied();
+                        l.anchor = data.linked_windows.get(path).and_then(|a| {
+                            self.tabs
+                                .iter()
+                                .find(|t| &t.n.path == a)
+                                .map(|t| t.e.entity_id())
+                        });
+                    }
                 }
             }
         }
@@ -352,14 +586,14 @@ impl Desk {
         self.web.leave();
         self.board = None;
         self.boards.clear();
+        self.canvas_cache = Default::default();
         self.file_slots.clear();
         self.pdf.leave();
         self.pdf.tabs.clear();
         self.trash = None;
         self.drafts = None;
         self.move_log = None;
-        self.undo_task = None;
-        self.redo_task = None;
+        self.task_trail = Default::default();
         self.page.clear();
         self.embeds = Default::default();
         self.back = data
@@ -382,6 +616,7 @@ impl Desk {
         self.case_sensitive = data.case_sensitive;
         self.search_open = restore_search;
         self.parked_query = None;
+        self.restore_main_search(&data.query, data.main_search);
         if restore_search {
             self.term = data.query;
         } else {
@@ -397,19 +632,21 @@ impl Desk {
 
         if let Some(t) = self.tabs.get(active) {
             self.open(t.n.path.clone(), w, cx);
-            let restored = |path: Option<&String>| {
-                self.tabs
-                    .iter()
-                    .find(|t| Some(&t.n.path) == path)
-                    .map(|t| t.e.entity_id())
-            };
-            self.sidebar.pin = restored(data.link_pin.as_ref());
-            self.sidebar.outline_pin = restored(data.outline_pin.as_ref());
-            self.sidebar.property_pin = restored(data.property_pin.as_ref());
         } else {
             self.status = "Нет открытых заметок".into();
             self.focus_document(w, cx)
         }
+        let restored = |path: Option<&String>| {
+            self.tabs
+                .iter()
+                .chain(self.linked_sources.values())
+                .find(|t| Some(&t.n.path) == path)
+                .map(|t| t.e.entity_id())
+        };
+        self.sidebar.pin = restored(data.link_pin.as_ref());
+        self.sidebar.footnote_pin = restored(data.footnote_pin.as_ref());
+        self.sidebar.outline_pin = restored(data.outline_pin.as_ref());
+        self.sidebar.property_pin = restored(data.property_pin.as_ref());
         let kind = data.right_tab.unwrap_or(if data.history {
             RightTab::History
         } else if data.backlinks {
@@ -491,6 +728,27 @@ impl Desk {
         self.file_slots = data.file_slots;
         self.empty_tabs.splice(..0, data.empty_tabs);
         self.empty_slots = data.empty_slots;
+        let mut queries = data.group_quick_tabs;
+        let mut restore_queries = |i: usize, row: &mut tabs::WindowRow, len: usize| {
+            row.quick_tabs = queries
+                .remove(&i)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(slot, _)| *slot < len && !row.links.contains_key(slot))
+                .map(|(slot, q)| (slot, std::rc::Rc::new(std::cell::RefCell::new(q))))
+                .collect();
+        };
+        self.main_links[0].links = self.restore_mirrors(data.main_mirrors, self.empty_tabs.len());
+        self.main_links[1].links = self.restore_mirrors(
+            data.secondary_mirrors,
+            data.split.as_ref().map_or(0, |s| s.empty_tabs.len()),
+        );
+        restore_queries(0, &mut self.main_links[0], self.empty_tabs.len());
+        restore_queries(
+            1,
+            &mut self.main_links[1],
+            data.split.as_ref().map_or(0, |s| s.empty_tabs.len()),
+        );
         if let Some(mut split) = data.split {
             split
                 .file_slots
@@ -498,6 +756,15 @@ impl Desk {
             self.restore_split(split, w, cx);
             if let Some(grid) = data.grid {
                 self.restore_grid(grid, w, cx);
+                for (i, (_, pane)) in self.grid.branches.iter_mut().enumerate() {
+                    restore_queries(i + 2, &mut pane.branch_links, pane.state.empty_tabs.len());
+                }
+                for (i, slots) in data.branch_mirrors {
+                    if let Some((_, pane)) = self.grid.branches.get(i) {
+                        let links = self.restore_mirrors(slots, pane.state.empty_tabs.len());
+                        self.grid.branches[i].1.branch_links.links = links;
+                    }
+                }
             }
             if self
                 .split
@@ -520,22 +787,82 @@ impl Desk {
             self.detach_group(
                 vec![],
                 blank.window.as_ref(),
-                (blank.tabs, Default::default()),
+                popout::WindowLayout {
+                    quick_tabs: blank.quick_tabs,
+                    search: blank.search,
+                    panel: blank.panel,
+                    blanks: blank.tabs,
+                    mirrors: blank.mirrors,
+                    ..Default::default()
+                },
                 w,
                 cx,
             );
         }
-        for (i, ids) in detached {
+        for (leader, mut members) in detached {
+            members.sort_by_key(|&(order, _, _)| order);
+            let mut slots = data.window_slots.get(&leader).cloned().unwrap_or_default();
+            let mut blanks = data.window_blanks.get(&leader).cloned().unwrap_or_default();
+            let mirrors = data
+                .window_mirrors
+                .get(&leader)
+                .cloned()
+                .unwrap_or_default();
+            let selected = members
+                .iter()
+                .position(|&(_, i, _)| i == leader)
+                .unwrap_or(0);
+            let (mut ids, selected) =
+                slots.compact_window(members.into_iter().map(|(_, _, editor)| editor), selected);
+            if ids.is_empty() {
+                if blanks.is_empty() {
+                    continue;
+                }
+                if !blanks.contains(&true) {
+                    let first = mirrors
+                        .iter()
+                        .find_map(|(&slot, visit)| {
+                            self.tabs
+                                .iter()
+                                .chain(self.linked_sources.values())
+                                .any(|t| t.n.path == visit.path())
+                                .then_some(slot)
+                        })
+                        .unwrap_or(0);
+                    blanks[first] = true;
+                }
+            } else {
+                // Creation focuses the first ID; popout_order controls the strip.
+                ids.swap(0, selected.unwrap_or(0));
+            }
             self.detach_group(
                 ids,
-                data.tabs[i].window.as_ref(),
-                (
-                    data.window_blanks.get(&i).cloned().unwrap_or_default(),
-                    data.window_slots.get(&i).cloned().unwrap_or_default(),
-                ),
+                data.tabs[leader].window.as_ref(),
+                popout::WindowLayout {
+                    blanks,
+                    slots,
+                    mirrors,
+                    require_link: false,
+                    panel: data.window_panels.get(&leader).cloned(),
+                    quick_tabs: data
+                        .window_quick_tabs
+                        .get(&leader)
+                        .cloned()
+                        .unwrap_or_default(),
+                    search: data.window_searches.get(&leader).cloned(),
+                },
                 w,
                 cx,
             );
+        }
+        for (path, state) in data.media_windows {
+            if let Some(kind @ (vault::LocalMedia::Picture | vault::LocalMedia::Audio)) =
+                self.v.local_media(&path)
+            {
+                self.open_media_window(path, kind, Some(&state), w, cx);
+            } else {
+                missing += 1;
+            }
         }
         for (path, pos) in data.file_windows {
             if self.file_items().iter().any(|(p, _)| *p == path) {
@@ -543,7 +870,8 @@ impl Desk {
             }
         }
         if missing > 0 {
-            self.status = format!("Недоступных вкладок · {missing}. Проверьте файлы и черновики")
+            self.status =
+                format!("Недоступных вкладок и окон · {missing}. Проверьте файлы и черновики")
         }
         cx.notify()
     }
@@ -622,178 +950,6 @@ impl Desk {
                     cx.stop_propagation();
                     cx.notify()
                 }),
-            )
-    }
-
-    pub(super) fn show_manager(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.v.name().is_none() {
-            self.status = "Сначала откройте папку".into();
-            return;
-        }
-        let name = cx.new(|cx| InputState::new(w, cx).placeholder("Название новой раскладки"));
-        self.manager = Some(Manager {
-            name: name.clone(),
-            confirm: None,
-            message: String::new(),
-            search_focus: self.q.read(cx).focus_handle(cx).is_focused(w),
-        });
-        name.update(cx, |q, cx| q.focus(w, cx));
-        cx.notify()
-    }
-    pub(super) fn manage(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(m) = self.manager.as_mut() else {
-            return;
-        };
-        let mut next = self.layouts.clone();
-        let result = match cmd {
-            Cmd::DismissLayouts => {
-                let search = m.search_focus;
-                self.manager = None;
-                if search && self.workspace.search_enabled {
-                    self.q.update(cx, |q, cx| q.focus(w, cx))
-                } else {
-                    self.focus_document(w, cx)
-                }
-                cx.notify();
-                return;
-            }
-            Cmd::LoadLayout(name) => {
-                if let Some(data) = next.named.remove(&name) {
-                    self.manager = None;
-                    if self.sync(w, cx) {
-                        self.apply_layout(data, w, cx)
-                    } else {
-                        self.focus_document(w, cx)
-                    }
-                }
-                cx.notify();
-                return;
-            }
-            Cmd::RemoveLayout(name) => {
-                if m.confirm.as_ref() != Some(&name) {
-                    m.confirm = Some(name);
-                    m.message =
-                        "Повторите нажатие, чтобы удалить раскладку. Заметки сохранятся.".into();
-                    cx.notify();
-                    return;
-                }
-                next.named.remove(&name);
-                self.commit_layouts(next)
-            }
-            Cmd::SaveLayout => {
-                let name = m.name.read(cx).value().trim().to_owned();
-                match next.named.entry(name) {
-                    std::collections::btree_map::Entry::Occupied(_) => {
-                        Err("Название уже занято".into())
-                    }
-                    std::collections::btree_map::Entry::Vacant(slot) => {
-                        if !self.sync(w, cx) {
-                            Err("Сначала разрешите конфликт сохранения заметки".into())
-                        } else {
-                            slot.insert(self.snapshot(w, cx));
-                            self.commit_layouts(next)
-                        }
-                    }
-                }
-            }
-            _ => return,
-        };
-        let m = self.manager.as_mut().unwrap();
-        m.confirm = None;
-        m.message = match result {
-            Ok(()) => {
-                m.name.update(cx, |q, cx| q.set_value("", w, cx));
-                "Список обновлён".into()
-            }
-            Err(e) => e,
-        };
-        cx.notify()
-    }
-    pub(super) fn manager_view(&self, m: &Manager, cx: &Context<Self>) -> impl IntoElement {
-        let mut rows = div().id("layout-list").max_h(px(280.)).overflow_y_scroll();
-        for (i, (name, data)) in self.layouts.named.iter().enumerate() {
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().min_w_0().flex_1().truncate().child(name.clone()))
-                    .child(format!("{} вклад.", data.tabs.len()))
-                    .child(self.btn(
-                        95000 + i * 2,
-                        "Открыть".into(),
-                        Cmd::LoadLayout(name.clone()),
-                        cx,
-                    ))
-                    .child(
-                        self.btn(
-                            95001 + i * 2,
-                            if m.confirm.as_ref() == Some(name) {
-                                "Подтвердить"
-                            } else {
-                                "Удалить"
-                            }
-                            .into(),
-                            Cmd::RemoveLayout(name.clone()),
-                            cx,
-                        ),
-                    ),
-            )
-        }
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_start()
-            .pt(px(65.))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x08071066))
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, w, cx| {
-                            cx.stop_propagation();
-                            s.manage(Cmd::DismissLayouts, w, cx)
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("layout-manager")
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w(px(600.))
-                    .max_w(relative(0.94))
-                    .max_h_full()
-                    .bg(self.panel())
-                    .border_1()
-                    .border_color(self.selected())
-                    .shadow_lg()
-                    .rounded_lg()
-                    .p_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .child(div().flex_1().text_lg().child("Рабочие пространства"))
-                            .child(self.btn(94000, "Закрыть".into(), Cmd::DismissLayouts, cx)),
-                    )
-                    .child("Сохраните вкладки, панели и поиск для этой папки.")
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().flex_1().child(Input::new(&m.name)))
-                            .child(self.btn(94001, "Сохранить".into(), Cmd::SaveLayout, cx)),
-                    )
-                    .child(div().text_color(self.accent()).child(m.message.clone()))
-                    .child(rows),
             )
     }
 }

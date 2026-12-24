@@ -1,4 +1,5 @@
 use super::*;
+use crate::popout::linked::SlotIdentity;
 
 /// A branch can trade roles while retaining its position. Reject an old
 /// gesture if that happened, even when both headers have the same title.
@@ -9,12 +10,14 @@ pub(crate) struct BranchDrag {
     index: usize,
     key: Pick,
     title: String,
+    identity: SlotIdentity,
 }
 impl BranchDrag {
     pub(super) fn new(branch: usize, p: &Pane, index: usize, key: Pick, title: String) -> Self {
         Self {
             branch,
             mirror: p.mirror.entity_id(),
+            identity: Self::identity(p, &key),
             index,
             key,
             title,
@@ -47,9 +50,17 @@ impl BranchDrag {
             _ => {}
         }
     }
+    fn identity(p: &Pane, key: &Pick) -> SlotIdentity {
+        match key {
+            Pick::Blank(i) => SlotIdentity::at(&p.branch_links, *i),
+            _ => SlotIdentity::default(),
+        }
+    }
+
     fn valid(&self, s: &Desk) -> bool {
         s.grid.branches.get(self.branch).is_some_and(|(_, p)| {
             p.mirror.entity_id() == self.mirror
+                && self.identity == Self::identity(p, &self.key)
                 && Desk::branch_items(&p.state)
                     .get(self.index)
                     .is_some_and(|(_, _, key)| *key == self.key)
@@ -166,6 +177,8 @@ impl Desk {
             .flex_1()
             .overflow_x_scroll()
             .track_scroll(&row.scroll)
+            .capture_any_mouse_up(tabs::outside)
+            .on_mouse_up_out(MouseButton::Left, tabs::outside)
             .on_drop(cx.listener(move |s, d: &BranchDrag, w, cx| {
                 if d.valid(s) {
                     s.drop_on_branch(i, d.branch + 2, d.key.clone(), w, cx);
@@ -187,6 +200,127 @@ impl Desk {
                 }
             }))
     }
+    // Resolve the physical strip before switching groups. Only detach the
+    // source after the receiving group and its original order are confirmed.
+    pub(crate) fn prepare_blank_drop(
+        &mut self,
+        local: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if self.picker.is_some() || !self.guard_file_edit(cx) {
+            return None;
+        }
+        let branch = self
+            .grid
+            .branches
+            .iter()
+            .enumerate()
+            .find_map(|(i, (_, p))| {
+                let count =
+                    p.state.other.len() + p.state.empty_tabs.len() + p.state.file_slots.len();
+                tabs::boundary(&p.branch_strip.scroll, local, count).map(|pos| {
+                    (
+                        PaneTarget::Branch(p.mirror.entity_id()),
+                        i + 2,
+                        p.branch_links.group.clone(),
+                        pos,
+                    )
+                })
+            });
+        let (target, role, group, at) = if let Some(site) = branch {
+            site
+        } else {
+            let site = self.pane_drop(local, false).or_else(|| {
+                self.split
+                    .as_ref()
+                    .and_then(|_| self.pane_drop(local, true))
+            });
+            let Some(site) = site else {
+                return Some(self.pane_row(self.group_tabs().len(), false).order.len());
+            };
+            if !site.other {
+                return Some(site.pos);
+            }
+            let row = self.pane_row(site.notes, true);
+            let at = row
+                .order
+                .iter()
+                .take(site.pos)
+                .filter(|&&key| row.document(key) || row.file(key).is_some())
+                .count();
+            (
+                PaneTarget::Secondary,
+                self.pane_role(true),
+                self.main_links[1].group.clone(),
+                at,
+            )
+        };
+        let expected = self.visual_keys(role);
+        if at > expected.len()
+            || !target.focus(self, w, cx)
+            || !Arc::ptr_eq(&group, &self.main_links[0].group)
+            || self.visual_keys(self.pane_role(false)) != expected
+        {
+            return None;
+        }
+        // The active strip also contains a spacer and possibly web tabs.
+        let row = self.pane_row(self.group_tabs().len(), false);
+        Some(
+            row.order
+                .iter()
+                .enumerate()
+                .filter(|&(_, &key)| row.document(key) || row.file(key).is_some())
+                .nth(at)
+                .map_or(row.order.len(), |(pos, _)| pos),
+        )
+    }
+
+    pub(crate) fn send_branch_blank(
+        &mut self,
+        drag: &BranchDrag,
+        source: AnyWindowHandle,
+        target: AnyWindowHandle,
+        screen: Point<Pixels>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Pick::Blank(slot) = &drag.key else {
+            return;
+        };
+        if source != w.window_handle()
+            || !self.has_window(target)
+            || !drag.valid(self)
+            || self.review.is_some()
+            || self.move_progress.is_some()
+            || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
+        {
+            return;
+        }
+        let side = self.split.as_ref().map(|p| p.state.second_active);
+        self.pick_branch(drag.branch, drag.key.clone(), w, cx);
+        if self
+            .split
+            .as_ref()
+            .is_none_or(|p| Some(p.state.second_active) == side)
+            || self.empty_index() != Some(*slot)
+            || drag.identity != SlotIdentity::at(&self.main_links[0], *slot)
+        {
+            return;
+        }
+        let Some(origin) = self.prepare_window_blank(target, cx) else {
+            return;
+        };
+        let quick = self.main_links[0].quick_tabs.remove(slot);
+        let link = self.main_links[0].remove_link(*slot);
+        if let Some(l) = &link {
+            l.park(&self.v, &self.tabs, &self.linked_sources, cx);
+        }
+        self.receive_window_blank(target, screen - origin, link, quick);
+        self.take_blank(*slot, w, cx);
+        cx.notify();
+    }
+
     fn pane_role(&self, other: bool) -> usize {
         usize::from(other ^ self.split.as_ref().is_some_and(|p| p.state.second_active))
     }
@@ -328,6 +462,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if self.split.is_none()
             || self.grid.branches.is_empty()
             || source >= self.grid.order.len()
@@ -380,6 +517,18 @@ impl Desk {
         let moved = insert(&mut dest, pos, &key, crossing);
         let out = Slots::pack(&dest, Some(&moved));
         let blank = out.blanks.iter().position(|&b| b);
+        // Staging has made the destination active. Slot IDs from the old
+        // strips remain valid until pack's renumbered rows are installed.
+        if let (Pick::Blank(old), Some(new)) = (&key, blank) {
+            let quick = self.main_links[usize::from(crossing)]
+                .quick_tabs
+                .remove(old);
+            let link = self.main_links[usize::from(crossing)].remove_link(*old);
+            self.main_links[0].insert_link(new, link);
+            if let Some(q) = quick {
+                self.main_links[0].quick_tabs.insert(new, q);
+            }
+        }
         if crossing {
             if let Pick::Note(path) = &key
                 && let Some(view) = state.other.iter().find(|t| t.path == *path)

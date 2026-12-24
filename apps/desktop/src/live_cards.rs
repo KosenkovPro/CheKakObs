@@ -20,7 +20,7 @@ struct Block {
 }
 pub(super) enum Action {
     Task(vault::Task),
-    Link(String, String),
+    Link(String, String, Modifiers),
 }
 
 fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
@@ -388,8 +388,8 @@ impl Cards {
         self.held.borrow_mut().take();
         if ev.button != MouseButton::Left
             || ev.click_count != 1
-            || ev.modifiers.alt
-            || ev.modifiers.shift
+            || (ev.modifiers.alt || ev.modifiers.shift)
+                && !(ev.modifiers.shift && (ev.modifiers.control || ev.modifiers.platform))
         {
             return false;
         }
@@ -427,7 +427,7 @@ impl Cards {
         let row = &page.cards[down.card].rows[down.row];
         let action = if let Some(i) = down.link {
             let link = &row.links[i];
-            Action::Link(link.from.clone(), link.target.clone())
+            Action::Link(link.from.clone(), link.target.clone(), modifiers)
         } else {
             Action::Task(row.task.clone()?)
         };

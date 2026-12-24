@@ -53,6 +53,7 @@ pub(super) struct Quote {
     pub header: Option<Callout>,
     pub prefix: usize,
     pub fallback: String,
+    marker: Option<(Range<usize>, Range<usize>)>,
 }
 
 impl Quotes {
@@ -95,6 +96,7 @@ impl Quotes {
         else {
             return q;
         };
+        let id_start = line.len() - rest.len() - 1 - id.len();
         let id = id.split('|').next().unwrap_or("").to_ascii_lowercase();
         if id.is_empty()
             || !id
@@ -108,6 +110,11 @@ impl Quotes {
             Some(b'+') => (Some(false), &rest[1..]),
             _ => (None, rest),
         };
+        let close = line.len() - rest.len();
+        q.marker = Some((
+            id_start..id_start + id.len(),
+            close..close + usize::from(fold.is_some()),
+        ));
         let title = title.trim_start();
         if title.is_empty() {
             q.fallback = id.clone();
@@ -161,4 +168,116 @@ pub fn wrap_callout(
         result.push('\n')
     }
     Ok((result, start..start + 4))
+}
+
+/// Resolve each active caret to the innermost callout via the same stack
+/// used by reading and Live Preview. Only the ID or fold flag is replaced.
+pub fn edit_callouts(
+    source: &str,
+    selections: &[(Range<usize>, bool)],
+    action: &str,
+) -> crate::Result<crate::FormatEdit> {
+    use std::collections::{BTreeMap, BTreeSet};
+    if !matches!(action, "+" | "-" | "" | "select") && kind(action) != action {
+        return Err("Неизвестный тип выноски".into());
+    }
+    let body = crate::properties::body(source);
+    let base = source.len() - body.len();
+    let mut carets = BTreeSet::new();
+    for (r, rev) in selections {
+        source.get(r.clone()).ok_or("Недопустимое выделение")?;
+        let pos = if *rev || r.is_empty() {
+            r.start
+        } else if source[..r.end].ends_with('\n') {
+            r.end - 1
+        } else {
+            r.end
+        };
+        crate::templates::check_body_position(source, pos)?;
+        carets.insert(pos);
+    }
+    let visible = crate::references::mask_code(body);
+    let mut quotes = Quotes::default();
+    let mut headers = BTreeMap::new();
+    let mut targets = BTreeSet::new();
+    let mut offset = base;
+    let mut comment = false;
+    let outside = "Поместите каждый курсор в заголовок или текст выноски";
+    for line in body.split_inclusive('\n') {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        let masked = &visible[offset - base..offset - base + raw.len()];
+        let quote = quotes.parse(
+            if !comment && masked.trim_start().starts_with('>') {
+                raw
+            } else {
+                ""
+            },
+            offset,
+            false,
+        );
+        if masked.matches("%%").count() % 2 == 1 {
+            comment = !comment;
+        }
+        let owner = if let Some((id, flag)) = quote.marker {
+            headers.insert(
+                offset,
+                (
+                    offset + id.start..offset + id.end,
+                    offset + flag.start..offset + flag.end,
+                ),
+            );
+            Some(offset)
+        } else {
+            quote.parent
+        };
+        while carets.first().is_some_and(|&pos| {
+            pos < offset + line.len() || (pos == source.len() && !line.ends_with('\n'))
+        }) {
+            targets.insert(owner.ok_or(outside)?);
+            carets.pop_first();
+        }
+        if carets.is_empty() {
+            break;
+        }
+        offset += line.len();
+    }
+    if targets.is_empty() || !carets.is_empty() {
+        return Err(outside.into());
+    }
+    let mut changes = Vec::new();
+    let mut ids = Vec::new();
+    for at in targets {
+        let (id, flag) = headers.remove(&at).ok_or(outside)?;
+        if action == "select" {
+            ids.push((id, false));
+            continue;
+        }
+        let range = if matches!(action, "+" | "-" | "") {
+            flag
+        } else {
+            id
+        };
+        if &source[range.clone()] != action {
+            // Removing the fold flag must not reinterpret a leading sign
+            // in the original title as a new flag.
+            let value = if action.is_empty() && source[range.end..].starts_with(['+', '-']) {
+                " "
+            } else {
+                action
+            };
+            changes.push((range, value.to_owned()));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(crate::FormatEdit {
+            range: 0..0,
+            text: String::new(),
+            selections: if ids.is_empty() {
+                selections.to_vec()
+            } else {
+                ids
+            },
+        });
+    }
+    crate::lines::apply_prefixes(source, selections, changes, false)
 }

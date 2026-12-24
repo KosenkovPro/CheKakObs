@@ -1,4 +1,5 @@
 use super::*;
+use crate::popout::linked::SlotIdentity;
 
 // Empty tabs never acquire an editor, path, revision or recovery draft.
 // Each group stores its own selection and visual slots.
@@ -12,6 +13,8 @@ pub(super) struct EmptyDrag {
     selected: Option<usize>,
     epoch: Arc<()>,
     input: Option<WeakEntity<InputState>>,
+    identity: SlotIdentity,
+    label: SharedString,
 }
 
 impl EmptyDrag {
@@ -22,6 +25,7 @@ impl EmptyDrag {
         }
         let blanks = s.blank_order(self.other).0;
         (self.input.is_none()
+            && self.identity == SlotIdentity::at(&s.main_links[self.other as usize], self.index)
             && self.side == side
             && Arc::ptr_eq(&self.epoch, &s.window_epoch)
             && self.len == blanks.len()
@@ -37,11 +41,15 @@ impl EmptyDrag {
         index: usize,
         len: usize,
         selected: Option<usize>,
+        identity: SlotIdentity,
+        label: SharedString,
     ) -> Self {
         Self {
             source,
             epoch,
             input: Some(input.downgrade()),
+            identity,
+            label,
             index,
             len,
             selected,
@@ -58,7 +66,7 @@ impl Render for EmptyDrag {
             .px_3()
             .bg(rgb(0x513b74))
             .text_color(rgb(0xffffff))
-            .child("Новая вкладка")
+            .child(self.label.clone())
     }
 }
 
@@ -73,6 +81,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if index.is_some_and(|i| i >= self.empty_tabs.len())
             || self
                 .tabs
@@ -97,7 +108,12 @@ impl Desk {
         } else {
             self.empty_tabs.push(true);
         }
-        self.status = "Новая вкладка".into();
+        self.status = self
+            .selected_link(false)
+            .map_or_else(|| stack::EMPTY_TITLE.into(), |l| l.path(self).to_owned());
+        if self.history.is_some() {
+            self.load_history(true, cx);
+        }
         self.view_focus.focus(w, cx);
         cx.notify();
     }
@@ -106,13 +122,14 @@ impl Desk {
         if self.empty_index() != Some(i) {
             return;
         }
+        let visual = self.remember_link_or_empty(false, i, cx);
         self.forget_blank_rank(i);
         self.empty_tabs.remove(i);
         self.empty_slots.remove(i);
-        self.remember_closed(reopen::Closed::Empty);
-        if !self.empty_tabs.is_empty() {
-            self.show_empty(Some(i.min(self.empty_tabs.len() - 1)), w, cx);
-        } else if self
+        if self.select_neighbor(visual, w, cx) {
+            return;
+        }
+        if self
             .split
             .as_ref()
             .is_some_and(|p| p.state.current.is_empty())
@@ -202,6 +219,7 @@ impl Desk {
                 .as_ref()
                 .and_then(WeakEntity::upgrade)
                 .is_none_or(|q| q.read(cx).is_composing())
+            || drag.identity != SlotIdentity::at(row, drag.index)
             || drag.len != tabs.len()
             || drag.index >= tabs.len()
             || drag.selected != tabs.iter().position(|&b| b)
@@ -220,8 +238,14 @@ impl Desk {
             pos -= 1;
         }
         tabs.remove(drag.index);
+        let quick = row.quick_tabs.remove(&drag.index);
+        let link = row.remove_link(drag.index);
         row.slots.remove(drag.index);
         let i = row.slots.insert_visual(pos, notes, 0, tabs.len());
+        row.insert_link(i, link);
+        if let Some(q) = quick {
+            row.quick_tabs.insert(i, q);
+        }
         tabs.fill(false);
         tabs.insert(i, true);
         cx.notify();
@@ -275,34 +299,76 @@ impl Desk {
         if current.len() != drag.len || current.iter().position(|&b| b) != drag.selected {
             return;
         }
+        let identity = if from_main {
+            SlotIdentity::at(&self.main_links[drag.other as usize], drag.index)
+        } else {
+            SlotIdentity::detached(self, source, drag.index)
+        };
+        if drag.identity != identity {
+            return;
+        }
+        let mut link = None;
+        let mut quick = None;
         let local = if to_main {
             screen - w.bounds().origin
         } else {
-            if !self.has_window(target) {
-                return;
-            }
-            let Ok(origin) = target.update(cx, |_, other, _| {
-                other.activate_window();
-                other.bounds().origin
-            }) else {
+            let Some(origin) = self.prepare_window_blank(target, cx) else {
                 return;
             };
             screen - origin
         };
+        let main_pos = if to_main {
+            let Some(pos) = self.prepare_blank_drop(local, w, cx) else {
+                return;
+            };
+            if !self.has_window(source)
+                || drag.identity != SlotIdentity::detached(self, source, drag.index)
+                || self
+                    .window_blanks
+                    .get(&source.window_id())
+                    .is_none_or(|tabs| {
+                        tabs.len() != drag.len || tabs.iter().position(|&b| b) != drag.selected
+                    })
+            {
+                return;
+            }
+            Some(pos)
+        } else {
+            None
+        };
         if from_main {
+            let row = &mut self.main_links[drag.other as usize];
+            if drag.identity != SlotIdentity::at(row, drag.index) {
+                return;
+            }
+            quick = row.quick_tabs.remove(&drag.index);
+            link = row.remove_link(drag.index);
+            if let Some(l) = &link {
+                l.park(&self.v, &self.tabs, &self.linked_sources, cx);
+            }
             if drag.other {
+                self.forget_secondary_blank(drag.index);
                 let p = &mut self.split.as_mut().unwrap().state;
-                p.empty_tabs.remove(drag.index);
+                if p.empty_tabs.remove(drag.index) && !p.empty_tabs.is_empty() {
+                    let next = drag.index.min(p.empty_tabs.len() - 1);
+                    p.empty_tabs[next] = true;
+                }
                 p.empty_slots.remove(drag.index);
                 self.settle_groups(w, cx);
             } else if drag.selected == Some(drag.index) {
                 self.take_blank(drag.index, w, cx);
             } else {
+                self.forget_blank_rank(drag.index);
                 self.empty_tabs.remove(drag.index);
                 self.empty_slots.remove(drag.index);
             }
         } else {
             if let Some(row) = self.window_rows.get_mut(&source.window_id()) {
+                quick = row.quick_tabs.remove(&drag.index);
+                link = row.remove_link(drag.index);
+                if let Some(l) = &link {
+                    l.park(&self.v, &self.tabs, &self.linked_sources, cx);
+                }
                 row.slots.remove(drag.index);
             }
             let tabs = self.window_blanks.get_mut(&source.window_id()).unwrap();
@@ -314,54 +380,100 @@ impl Desk {
                 tabs[next] = true;
             }
         }
-        if to_main {
-            self.insert_main_blank(local, w, cx);
+        if let Some(pos) = main_pos {
+            self.insert_main_blank(pos, link, quick, w, cx);
             w.activate_window();
         } else {
-            let notes = self.window_tabs(target).len();
-            let tabs = self.window_blanks.entry(target.window_id()).or_default();
-            let i = self
-                .window_rows
-                .get_mut(&target.window_id())
-                .and_then(|row| {
-                    let pos = tabs::boundary(&row.scroll, local, notes + tabs.len())?;
-                    Some(row.slots.insert_visual(pos, notes, 0, tabs.len()))
-                })
-                .unwrap_or(tabs.len());
-            tabs.fill(false);
-            tabs.insert(i, true);
+            self.receive_window_blank(target, local, link, quick);
         }
         cx.notify();
     }
 
-    fn insert_main_blank(&mut self, local: Point<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tabs::DropSite {
-            other,
-            pos,
-            notes,
-            count,
-            extra,
-        }) = self.main_drop(local)
-        {
-            if other {
-                let p = &mut self.split.as_mut().unwrap().state;
-                let i = p.empty_slots.insert_visual(pos, notes, extra, count);
-                p.empty_tabs.fill(false);
-                p.empty_tabs.insert(i, true);
-                self.activate_other_empty(Some(i), w, cx);
-            } else {
-                let (pos, extra) = if self.mixed_files() {
-                    (self.position_document(notes, pos, None), 0)
-                } else {
-                    (pos, extra)
-                };
-                let i = self.empty_slots.insert_visual(pos, notes, extra, count);
-                self.empty_tabs.insert(i, false);
-                self.show_empty(Some(i), w, cx);
-            }
-            return;
+    pub(crate) fn receive_window_blank(
+        &mut self,
+        target: AnyWindowHandle,
+        local: Point<Pixels>,
+        link: Option<std::rc::Rc<popout::linked::Linked>>,
+        quick: Option<tabs::QuickTab>,
+    ) {
+        let notes = self.window_tabs(target).len();
+        let tabs = self.window_blanks.entry(target.window_id()).or_default();
+        let i = self
+            .window_rows
+            .get_mut(&target.window_id())
+            .and_then(|row| {
+                let pos = tabs::boundary(&row.scroll, local, notes + tabs.len())?;
+                Some(row.slots.insert_visual(pos, notes, 0, tabs.len()))
+            })
+            .unwrap_or(tabs.len());
+        let row = self.window_rows.entry(target.window_id()).or_default();
+        row.insert_link(i, link);
+        if let Some(q) = quick {
+            row.quick_tabs.insert(i, q);
         }
-        self.show_empty(None, w, cx);
+        tabs.fill(false);
+        tabs.insert(i, true);
+    }
+
+    pub(super) fn forget_secondary_blank(&mut self, i: usize) {
+        let Some(p) = self.split.as_mut() else { return };
+        let notes = p.state.other.len();
+        let rank = p.state.empty_slots.visual(notes + i, notes, 0);
+        for (_, position) in &mut p.state.file_slots {
+            *position -= usize::from(*position > rank);
+        }
+    }
+
+    // Work in the strip's visible order, including attachments. Only convert
+    // to the document rank after removing the old position of a local drag.
+    pub(super) fn blank_boundary(
+        &mut self,
+        other: bool,
+        notes: usize,
+        pos: usize,
+        from: Option<usize>,
+    ) -> usize {
+        let row = self.pane_row(notes, other);
+        let mut order = (*row.order).clone();
+        let mut at = pos.min(order.len());
+        if let Some(i) = from.and_then(|k| order.iter().position(|&id| id == row.blank_start() + k))
+        {
+            order.remove(i);
+            at -= usize::from(i < at);
+        }
+        let rank = order[..at].iter().filter(|&&id| row.document(id)).count();
+        order.insert(at, usize::MAX);
+        let files = row.slots(&order);
+        if other {
+            self.split.as_mut().unwrap().state.file_slots = files;
+        } else {
+            self.file_slots = files;
+        }
+        rank
+    }
+
+    fn insert_main_blank(
+        &mut self,
+        pos: usize,
+        link: Option<std::rc::Rc<popout::linked::Linked>>,
+        quick: Option<tabs::QuickTab>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let notes = self.group_tabs().len();
+        let rank = self.blank_boundary(false, notes, pos, None);
+        let i = self
+            .empty_slots
+            .insert_visual(rank, notes, 0, self.empty_tabs.len());
+        self.empty_tabs.insert(i, false);
+        self.main_links[0].insert_link(i, link);
+        if let Some(q) = &quick {
+            self.main_links[0].quick_tabs.insert(i, q.clone());
+        }
+        self.show_empty(Some(i), w, cx);
+        if self.empty_index() == Some(i) {
+            self.resume_quick_tab(quick, w, cx);
+        }
     }
 
     pub(super) fn drop_empty(
@@ -372,6 +484,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if drag.input.is_some()
             || !Arc::ptr_eq(&drag.epoch, &self.window_epoch)
             || self.review.is_some()
@@ -379,36 +494,41 @@ impl Desk {
             || drag.source.entity_id() != cx.entity_id()
             || drag.side != self.split.as_ref().map(|p| p.state.second_active)
             || (self.split.is_none() && (drag.other || other))
+            || self.move_progress.is_some()
+            || drag.selected != self.blank_order(drag.other).0.iter().position(|&b| b)
             || drag.len != self.blank_order(drag.other).0.len()
             || drag.index >= drag.len
         {
             return;
         }
-        if !other
-            && !drag.other
-            && (self.mixed_files() || self.is_stack(false))
-            && let Some(site) = self.local_drop(w.mouse_position())
-        {
-            let notes = site.notes;
-            let old = self.empty_slots.visual(notes + drag.index, notes, 0);
-            let row = self.file_row(notes);
-            let logical = row.blank_start() + drag.index;
-            let boundary = before
-                .filter(|_| !self.is_stack(false))
-                .and_then(|note| row.order.iter().position(|&id| id == note))
-                .unwrap_or(site.pos);
-            let rank = self.position_document(notes, boundary, Some(logical));
-            self.empty_slots.remove(drag.index);
-            self.empty_tabs.remove(drag.index);
-            let i = self.empty_slots.insert_visual(
-                rank - usize::from(old < rank),
-                notes,
-                0,
-                self.empty_tabs.len(),
-            );
-            self.empty_tabs.insert(i, false);
-            self.show_empty(Some(i), w, cx);
+        let row = &mut self.main_links[drag.other as usize];
+        if drag.identity != SlotIdentity::at(row, drag.index) {
             return;
+        }
+        let quick = row.quick_tabs.remove(&drag.index);
+        let link = row.remove_link(drag.index);
+        let notes = self.strip_tabs(other).len();
+        let row = self.pane_row(notes, other);
+        let boundary = before
+            .filter(|_| !self.is_stack(other))
+            .and_then(|note| row.order.iter().position(|&id| id == note))
+            .or_else(|| {
+                self.pane_drop(w.mouse_position(), other)
+                    .map(|site| site.pos)
+            })
+            .unwrap_or(row.order.len());
+        let rank = self.blank_boundary(
+            other,
+            notes,
+            boundary,
+            (other == drag.other).then_some(drag.index),
+        );
+        if drag.other != other {
+            if drag.other {
+                self.forget_secondary_blank(drag.index);
+            } else {
+                self.forget_blank_rank(drag.index);
+            }
         }
         let (source, slots) = if drag.other {
             let p = &mut self.split.as_mut().unwrap().state;
@@ -417,6 +537,10 @@ impl Desk {
             (&mut self.empty_tabs, &mut self.empty_slots)
         };
         let active = source.remove(drag.index);
+        if active && drag.other && !other && !source.is_empty() {
+            let next = drag.index.min(source.len() - 1);
+            source[next] = true;
+        }
         slots.remove(drag.index);
         let (target, slots) = if other {
             let p = &mut self.split.as_mut().unwrap().state;
@@ -424,9 +548,17 @@ impl Desk {
         } else {
             (&mut self.empty_tabs, &mut self.empty_slots)
         };
-        let i = before.map_or(target.len(), |n| slots.insert(n));
+        let i = slots.insert_visual(rank, notes, 0, target.len());
         target.fill(false);
         target.insert(i, true);
+        self.main_links[other as usize].insert_link(i, link);
+        if let Some(q) = quick {
+            self.main_links[other as usize].quick_tabs.insert(i, q);
+        }
+        if other && let Some(pane) = self.split.as_mut() {
+            pane.state.selected_file = None;
+            pane.file = None;
+        }
         if !other {
             self.show_empty(Some(i), w, cx);
         } else if !drag.other && active {
@@ -466,6 +598,22 @@ impl Desk {
         let selected = tabs.iter().position(|&b| b);
         for i in range {
             let active = tabs[i];
+            let link = self.main_links[other as usize].links.get(&i);
+            let label = link.map_or_else(
+                || stack::EMPTY_TITLE.to_owned(),
+                |l| {
+                    format!(
+                        "{}↗ {}",
+                        if l.pinned.get() { "◆ " } else { "" },
+                        l.path(self)
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or_default()
+                            .trim_end_matches(".md")
+                    )
+                },
+            );
+            let tooltip = link.map_or(stack::EMPTY_TITLE, |l| l.path(self)).to_owned();
             nav = nav.child(
                 div()
                     .id((
@@ -500,6 +648,8 @@ impl Desk {
                             selected,
                             epoch: self.window_epoch.clone(),
                             input: None,
+                            identity: SlotIdentity::at(&self.main_links[other as usize], i),
+                            label: label.clone().into(),
                         },
                         |drag, _, w, cx| {
                             tabs::begin_drag(drag, drag.source.clone(), w.window_handle(), w, cx)
@@ -518,10 +668,9 @@ impl Desk {
                             .border_r_1()
                             .border_color(hover)
                             .overflow_hidden()
-                            .child(self.labels.title(stack::EMPTY_TITLE, position))
-                            .tooltip(|w, cx| {
-                                gpui_component::tooltip::Tooltip::new(stack::EMPTY_TITLE)
-                                    .build(w, cx)
+                            .child(self.labels.title(&label, position))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
                             })
                     })
                     .when(spine.is_none(), |d| {
@@ -531,7 +680,7 @@ impl Desk {
                             .px_2()
                             .gap_2()
                             .rounded_t_md()
-                            .child(div().min_w_0().truncate().child(stack::EMPTY_TITLE))
+                            .child(div().min_w_0().truncate().child(label))
                     })
                     .when(active && spine.is_none(), |d| {
                         d.bg(rgb(if self.appearance.light {
@@ -582,6 +731,9 @@ impl Desk {
     pub(super) fn empty_view(&self, target: PaneTarget, cx: &Context<Self>) -> Div {
         let accent = self.accent();
         let hover = self.selected();
+        if let Some(link) = self.pane_link(target) {
+            return self.main_link_view(link, target, cx);
+        }
         let loaded = self.v.name().is_some();
         let mut list = div()
             .flex()

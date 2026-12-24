@@ -135,7 +135,7 @@ fn nested_group_moves_once_including_boundaries_but_not_partial_intersections() 
     let draft = board.geometry_draft(PATH, "frame").unwrap();
     let plan = v.plan_card_geometry(&draft, draft.moved(23, -7)).unwrap();
     assert_eq!(plan.fields().len(), 3);
-    assert!(plan.token().contains("Узлов внутри группы · 3"));
+    assert!(plan.token().contains("Дополнительно перемещаются · 3"));
     assert!(!plan.token().contains("partial"));
     assert!(v.apply_card(&plan, false).is_err());
     let mut resized = draft.geometry();

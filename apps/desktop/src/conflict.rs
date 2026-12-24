@@ -1,5 +1,7 @@
 mod history;
+mod pages;
 use super::*;
+use pages::{Start, fragments, page_starts, text_page};
 use vault::comparison::{Comparison, compare};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -14,6 +16,7 @@ pub(super) enum Action {
     Show(EntityId),
     HistoryText(bool),
     RestoreHistory,
+    OpenRestored,
     Compare(Mode),
     Refresh,
     Close,
@@ -26,27 +29,38 @@ pub(super) enum Action {
     Merge,
 }
 pub(super) struct Snapshot {
-    base: String,
-    local: String,
-    disk: vault::Result<String>,
+    base: Arc<Note>,
+    local: SharedString,
+    pub(super) disk: vault::Result<String>,
     disk_format: vault::Result<&'static str>,
     pub diff: Comparison,
+    pages: Vec<Start>,
 }
 pub(super) struct Review {
     pub id: EntityId,
     mode: Mode,
     history: Option<history::History>,
     pub data: Option<Snapshot>,
-    request: Arc<()>,
+    pub(super) request: Arc<()>,
     pub page: usize,
-    pub preview: Option<String>,
+    pub preview: Option<SharedString>,
+    pub(super) saving: bool,
+    written: bool,
+    preparing: bool,
     previous_page: usize,
+    preview_pages: Vec<Start>,
     pub notice: String,
 }
 const PAGE: usize = 80;
+
+mod merge;
+
 impl Desk {
     pub(super) fn review_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         cx.notify();
+        if !matches!(action, Action::Close) && self.review.as_ref().is_some_and(|r| r.saving) {
+            return;
+        }
         if !matches!(action, Action::Close)
             && self.review.as_ref().is_some_and(|r| r.history.is_some())
         {
@@ -73,19 +87,16 @@ impl Desk {
                         if r.preview.is_none()
                             && let Some(data) = &r.data
                         {
-                            let pending = |line: &&vault::comparison::Line| {
-                                line.block.is_some_and(|i| data.diff.pending(i))
-                            };
-                            if let Some(i) = data
-                                .diff
-                                .lines
-                                .iter()
-                                .enumerate()
-                                .find(|(i, l)| *i >= (r.page + 1) * PAGE && pending(l))
-                                .map(|(i, _)| i)
-                                .or_else(|| data.diff.lines.iter().position(|l| pending(&l)))
+                            let count = data.pages.len();
+                            if let Some(page) = (1..=count)
+                                .map(|step| (r.page + step) % count)
+                                .find(|&page| {
+                                    fragments(&data.diff, &data.pages, page).any(|(line, _, _)| {
+                                        line.block.is_some_and(|i| data.diff.pending(i))
+                                    })
+                                })
                             {
-                                r.page = i / PAGE;
+                                r.page = page;
                             }
                         }
                         return;
@@ -95,6 +106,8 @@ impl Desk {
                             && r.preview.is_none()
                             && let Some(data) = &mut r.data
                         {
+                            r.preparing = false;
+                            r.request = Arc::new(());
                             if matches!(action, Action::KeepLocal(_)) {
                                 data.diff.keep_local(i)
                             } else {
@@ -104,35 +117,98 @@ impl Desk {
                         return;
                     }
                     Action::Preview => {
-                        if matches!(r.mode, Mode::DiskLocal | Mode::ThreeWay)
-                            && r.preview.is_none()
-                            && let Some(data) = &r.data
-                            && data.diff.chosen() > 0
-                            && data.diff.remaining() == 0
+                        if !matches!(r.mode, Mode::DiskLocal | Mode::ThreeWay)
+                            || r.preview.is_some()
+                            || r.preparing
                         {
-                            r.preview = data.diff.preview(&data.local);
-                            r.previous_page = r.page;
-                            r.page = 0;
+                            return;
                         }
+                        let Some(data) = &r.data else { return };
+                        if data.diff.chosen() == 0 || data.diff.remaining() > 0 {
+                            return;
+                        }
+                        let plan = data.diff.preview_plan();
+                        let local = data.local.clone();
+                        r.preparing = true;
+                        r.request = Arc::new(());
+                        let token = Arc::downgrade(&r.request);
+                        let cancel = token.clone();
+                        let task = cx.background_executor().spawn(async move {
+                            let cancelled = || cancel.strong_count() == 0;
+                            let text = plan.render(&local, cancelled)?;
+                            let pages =
+                                pages::index_pages(text.split_inclusive('\n'), true, cancelled)?;
+                            Some((text, pages))
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let result = task.await;
+                            let _ = this.update(cx, |s, cx| {
+                                let Some(r) = s.review.as_mut().filter(|r| {
+                                    r.preparing && token.ptr_eq(&Arc::downgrade(&r.request))
+                                }) else {
+                                    return;
+                                };
+                                r.preparing = false;
+                                r.request = Arc::new(());
+                                cx.notify();
+                                let Some((text, pages)) = result else {
+                                    r.notice =
+                                        "Не удалось собрать копию. Обновите сравнение.".into();
+                                    return;
+                                };
+                                let Some(data) = &r.data else { return };
+                                if !s.tabs.iter().any(|t| {
+                                    t.e.entity_id() == r.id
+                                        && t.n.rev == data.base.rev
+                                        && !t.e.read(cx).is_composing()
+                                        && t.e.read(cx).value().as_ref() == data.local.as_ref()
+                                }) {
+                                    r.notice =
+                                        "Текст редактора изменился. Обновите сравнение.".into();
+                                    return;
+                                }
+                                r.preview_pages = pages;
+                                r.preview = Some(text.into());
+                                r.previous_page = r.page;
+                                r.page = 0;
+                            });
+                        })
+                        .detach();
                         return;
                     }
                     Action::Back => {
-                        r.preview = None;
-                        r.page = r.previous_page;
+                        if r.preparing || r.preview.is_some() {
+                            r.request = Arc::new(());
+                            r.preparing = false;
+                            if r.preview.take().is_some() {
+                                r.preview_pages.clear();
+                                r.page = r.previous_page;
+                            }
+                        }
                         return;
                     }
                     Action::Compare(mode) => (r.id, mode),
                     Action::Page(page) => {
-                        r.page = page;
+                        let count = if r.preview.is_some() {
+                            r.preview_pages.len()
+                        } else {
+                            r.data.as_ref().map_or(0, |d| d.pages.len())
+                        };
+                        if page < count {
+                            r.page = page;
+                        }
                         return;
                     }
                     _ => (r.id, r.mode),
                 }
             }
         };
+        if self.pending_save.as_ref().is_some_and(|p| p.contains(id)) {
+            self.finish_periodic(cx);
+        }
         let Some(tab) = self
             .tabs
-            .iter()
+            .iter_mut()
             .find(|t| t.e.entity_id() == id && t.conflict.is_some())
         else {
             self.review = None;
@@ -144,23 +220,46 @@ impl Desk {
             return;
         }
         let base = tab.n.clone();
-        let local = tab.e.read(cx).value().to_string();
+        let local = tab.e.read(cx).value();
+        let mut notice = String::new();
+        // Keep comparison and saving a separate copy available even if the
+        // recovery directory is full. Merging still requires a verified draft.
+        if (local.as_ref() != base.text || tab.draft.is_some())
+            && let Err(e) = self.v.preserve_buffer(&base, &local, &mut tab.draft)
+        {
+            notice = format!(
+                "Не удалось подтвердить черновик · {e}. Сохраните локальную версию отдельной копией."
+            );
+        }
         let v = self.v.clone();
-        let request = Arc::new(());
+        let owner = Arc::new(());
+        let request = Arc::downgrade(&owner);
+        let cancel = request.clone();
         self.review = Some(Review {
             id,
             mode,
             history: None,
             data: None,
-            request: request.clone(),
+            request: owner,
             page: 0,
             preview: None,
+            preparing: false,
+            saving: false,
+            written: false,
             previous_page: 0,
-            notice: String::new(),
+            preview_pages: Vec::new(),
+            notice,
         });
         self.view_focus.focus(w, cx);
         let task = cx.background_executor().spawn(async move {
+            let cancelled = || cancel.strong_count() == 0;
+            if cancelled() {
+                return None;
+            }
             let (revision, disk) = v.review_source(&base.path);
+            if cancelled() {
+                return None;
+            }
             if disk.is_err() {
                 mode = Mode::BaseLocal
             }
@@ -174,19 +273,26 @@ impl Desk {
             };
             let disk_format = disk.map(|n| n.format_label());
             let data = Snapshot {
-                base: base.rev,
+                base: Arc::new(base),
                 local,
                 disk: revision,
                 disk_format,
+                pages: pages::index_pages(
+                    changes.lines.iter().map(|l| l.text.as_str()),
+                    false,
+                    cancelled,
+                )?,
                 diff: changes,
             };
-            (mode, data)
+            Some((mode, data))
         });
         cx.spawn(async move |this, cx| {
-            let (mode, data) = task.await;
+            let Some((mode, data)) = task.await else {
+                return;
+            };
             let _ = this.update(cx, |s, cx| {
                 if let Some(r) = &mut s.review
-                    && Arc::ptr_eq(&r.request, &request)
+                    && request.ptr_eq(&Arc::downgrade(&r.request))
                 {
                     r.mode = mode;
                     r.data = Some(data);
@@ -208,25 +314,36 @@ impl Desk {
         if tab.e.read(cx).is_composing() {
             return None;
         }
-        if tab.n.rev != data.base
-            || tab.e.read(cx).value().as_ref() != data.local
-            || self.v.review_revision(&tab.n.path) != data.disk
+        if tab.n.rev != data.base.rev
+            || tab.e.read(cx).value().as_ref() != data.local.as_ref()
+            || tab.n.path != data.base.path
         {
-            let refresh = if data.disk_format.is_err() {
-                Action::Show(r.id)
-            } else {
-                Action::Refresh
-            };
-            self.review_action(refresh, w, cx);
-            if let Some(review) = &mut self.review {
-                review.notice =
-                    "Версия изменилась. Сравнение обновлено. Проверьте изменения перед сохранением."
-                        .into()
-            }
+            self.refresh_stale_review(w, cx);
             return None;
         }
         Some(index)
     }
+
+    fn refresh_stale_review(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = &self.review else { return };
+        let refresh = if r
+            .data
+            .as_ref()
+            .is_some_and(|data| data.disk_format.is_err())
+        {
+            Action::Show(r.id)
+        } else {
+            Action::Refresh
+        };
+        self.review_action(refresh, w, cx);
+        if let Some(review) = &mut self.review {
+            review.notice.insert_str(
+                0,
+                "Версия изменилась. Сравнение обновлено. Проверьте изменения перед сохранением. ",
+            );
+        }
+    }
+
     pub(super) fn conflict_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let issues = self
             .tabs
@@ -321,7 +438,17 @@ impl Desk {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().child("Сравнение версий"))
+                    .child(
+                        div()
+                            .text_lg()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child("Сравнение версий"),
+                    )
+                    .when(!r.saving, |d| {
+                        d.child(button(155031, "Обновить сравнение", Action::Refresh))
+                    })
                     .child(button(155000, "Закрыть  Esc", Action::Close)),
             )
             .child(files)
@@ -352,26 +479,20 @@ impl Desk {
                 Ok(label) => (*label).into(),
                 Err(e) => format!("недоступен · {e}"),
             };
-            if let Some(text) = &r.preview {
+            if r.saving {
+                panel = panel
+                    .child("Сохраняем копию… Если закрыть сравнение, копия сохранится отдельно.");
+            } else if r.written {
+                panel =
+                    panel.child("Чтобы продолжить работу с текущей версией, обновите сравнение.");
+            } else if let Some(text) = &r.preview {
                 let mut rows = div()
                     .id(("merge-preview", r.page))
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
                     .font_family("Consolas");
-                let start = r.page * PAGE;
-                let mut lines = text.split_inclusive('\n').enumerate().skip(start);
-                for (i, line) in lines.by_ref().take(PAGE) {
-                    let label = line
-                        .strip_suffix('\n')
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("{line}  ⟨нет перевода строки⟩"));
-                    rows = rows.child(
-                        div()
-                            .whitespace_nowrap()
-                            .child(format!("{:>5}  {label}", i + 1)),
-                    );
-                }
+                rows = text_page(rows, text, &r.preview_pages, r.page);
                 if text.is_empty() {
                     rows = rows.child("Пустой файл");
                 }
@@ -379,8 +500,8 @@ impl Desk {
                     .child(rows)
                     .child(div().flex().gap_2()
                         .when(r.page>0,|d|d.child(button(155020,"←",Action::Page(r.page-1))))
-                        .child(format!("Страница {}",r.page+1))
-                        .when(lines.next().is_some(),|d|d.child(button(155021,"→",Action::Page(r.page+1)))))
+                        .child(format!("{} / {}", r.page + 1, r.preview_pages.len()))
+                        .when(r.page + 1 < r.preview_pages.len(),|d|d.child(button(155021,"→",Action::Page(r.page+1)))))
                     .child("Откроется новая копия. Полный текст редактора останется в черновиках исходной заметки. Файл на диске не изменится.")
                     .child(div().flex().flex_wrap().gap_2()
                         .child(button(155033,"К выбору блоков",Action::Back))
@@ -399,7 +520,6 @@ impl Desk {
                 if r.mode == Mode::ThreeWay {
                     panel=panel.child("Независимые изменения выбраны автоматически. Проверьте блоки с диска и из редактора.");
                 }
-                let start = r.page * PAGE;
                 let mut rows = div()
                     .id(("comparison", r.page))
                     .overflow_scroll()
@@ -410,7 +530,7 @@ impl Desk {
                         d.child("Текст совпадает. Проверьте формат файла и состояние записи.")
                     });
                 let mut last = None;
-                for line in diff.lines.iter().skip(start).take(PAGE) {
+                for (line, from, to) in fragments(diff, &data.pages, r.page) {
                     if matches!(r.mode, Mode::DiskLocal | Mode::ThreeWay)
                         && let Some(i) = line.block
                         && last != Some(i)
@@ -453,10 +573,10 @@ impl Desk {
                         );
                         last = Some(i);
                     }
-                    rows = rows.child(diff_row(line))
+                    rows = rows.child(diff_fragment(line, from, to))
                 }
                 panel = panel.child(rows);
-                if diff.lines.len() > PAGE {
+                if data.pages.len() > 1 {
                     panel = panel.child(
                         div()
                             .flex()
@@ -465,12 +585,8 @@ impl Desk {
                             .when(r.page > 0, |d| {
                                 d.child(button(155020, "←", Action::Page(r.page - 1)))
                             })
-                            .child(format!(
-                                "{} / {}",
-                                r.page + 1,
-                                diff.lines.len().div_ceil(PAGE)
-                            ))
-                            .when(start + PAGE < diff.lines.len(), |d| {
+                            .child(format!("{} / {}", r.page + 1, data.pages.len()))
+                            .when(r.page + 1 < data.pages.len(), |d| {
                                 d.child(button(155021, "→", Action::Page(r.page + 1)))
                             }),
                     )
@@ -487,14 +603,23 @@ impl Desk {
                             ))
                             .child(button(155035, "К конфликту", Action::NextConflict)),
                     );
+                } else if r.preparing {
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child("Готовим предпросмотр объединения…")
+                            .child(button(155036, "Отменить", Action::Back)),
+                    );
                 } else if diff.chosen() > 0 {
                     panel=panel.child(format!("Блоков с диска — {}. Остальной текст из редактора. Обновление или смена сравнения сбросит выбор.",diff.chosen()))
                     .child(div().flex().child(button(155032,"Предпросмотр объединения",Action::Preview)));
                 } else {
                     panel=panel.child("Копия сохранит содержимое редактора в новом файле. Исходный файл останется без изменений.")
-                .child(div().flex().flex_wrap().gap_2()
-                    .child(div().rounded_md().bg(self.selected()).child(self.btn(155030,"Сохранить обе версии".into(),Cmd::KeepBoth,cx)))
-                    .child(button(155031,"Обновить сравнение",Action::Refresh)));
+                    .child(div().flex().child(div().rounded_md().bg(self.selected()).child(
+                        self.btn(155030, "Сохранить обе версии".into(), Cmd::KeepBoth, cx)
+                    )));
                 }
             }
         } else {
@@ -511,7 +636,7 @@ impl Desk {
     }
 }
 
-fn diff_row(line: &vault::comparison::Line) -> impl IntoElement {
+fn diff_fragment(line: &vault::comparison::Line, from: usize, to: usize) -> impl IntoElement {
     let (prefix, color) = match (line.left, line.right) {
         (Some(_), None) => ("−", 0xe0526238),
         (None, Some(_)) => ("+", 0x35b87d36),
@@ -525,9 +650,11 @@ fn diff_row(line: &vault::comparison::Line) -> impl IntoElement {
         .py_1()
         .whitespace_nowrap()
         .child(format!(
-            "{:>5} {:>5}  {prefix}  {}",
+            "{:>5} {:>5}  {prefix}  {}{}{}",
             number(line.left),
             number(line.right),
-            line.text
+            if from > 0 { "↳ " } else { "" },
+            &line.text[from..to],
+            if to < line.text.len() { " ↪" } else { "" }
         ))
 }

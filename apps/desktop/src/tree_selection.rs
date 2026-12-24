@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 // strong owner. A rescanned vault or an in-place index edit invalidates rows.
 pub(super) struct Snapshot {
     pub source: std::sync::Weak<Vault>,
+    pub dates: Option<Arc<vault::TreeDates>>,
+    pub order: vault::TreeOrder,
     pub collapsed: BTreeSet<String>,
     pub paths: std::rc::Rc<Vec<String>>,
 }
@@ -17,23 +19,46 @@ impl Snapshot {
 #[derive(Default)]
 pub(super) struct Selection {
     pub files: BTreeSet<String>,
+    pub revealed_folder: Option<String>,
     anchor: Option<String>,
 }
+pub(super) fn selectable(v: &Vault, path: &str, collapsed: &BTreeSet<String>) -> bool {
+    if let Some(dir) = path.strip_suffix('/') {
+        v.all_folder_paths().contains(path)
+            && !dir
+                .match_indices('/')
+                .any(|(i, _)| collapsed.contains(&dir[..=i]))
+    } else {
+        v.visible_file(path, collapsed)
+    }
+}
 impl Selection {
+    pub(super) fn set_anchor_if_missing(&mut self, path: String) {
+        self.anchor.get_or_insert(path);
+    }
     pub fn refresh(&mut self, v: &Vault, collapsed: &BTreeSet<String>, searching: bool) {
         if searching {
             *self = Self::default();
             return;
         }
-        self.files.retain(|p| v.visible_file(p, collapsed));
+        if self.revealed_folder.as_ref().is_some_and(|path| {
+            !v.movable_entry(path)
+                || path
+                    .match_indices('/')
+                    .any(|(i, _)| collapsed.contains(&path[..=i]))
+        }) {
+            self.revealed_folder = None;
+        }
+        self.files.retain(|p| selectable(v, p, collapsed));
         if self
             .anchor
             .as_ref()
-            .is_some_and(|p| !v.visible_file(p, collapsed))
+            .is_some_and(|p| !selectable(v, p, collapsed))
         {
             self.anchor = None;
         }
     }
+    #[cfg(test)]
     fn select(
         &mut self,
         v: &Vault,
@@ -41,13 +66,25 @@ impl Selection {
         path: &str,
         m: Modifiers,
     ) -> bool {
+        let rows: Vec<_> = v.visible_paths(collapsed).cloned().collect();
+        self.select_rows(&rows, v, collapsed, path, m)
+    }
+    fn select_rows(
+        &mut self,
+        rows: &[String],
+        v: &Vault,
+        collapsed: &BTreeSet<String>,
+        path: &str,
+        m: Modifiers,
+    ) -> bool {
+        self.revealed_folder = None;
         let toggle = m.alt || m.control;
         if !toggle && !m.shift {
             self.files.clear();
             self.anchor = Some(path.into());
             return false;
         }
-        if !v.visible_file(path, collapsed) {
+        if !selectable(v, path, collapsed) {
             return true;
         }
         if m.shift {
@@ -55,7 +92,42 @@ impl Selection {
                 self.files.clear();
             }
             let anchor = self.anchor.get_or_insert_with(|| path.into());
-            self.files.extend(v.tree_range(anchor, path, collapsed));
+            if let (Some(a), Some(b)) = (
+                rows.iter().position(|p| p == anchor),
+                rows.iter().position(|p| p == path),
+            ) {
+                // A file range must never select an intervening directory and
+                // implicitly move its hidden children. Folder ranges select peers.
+                let range = &rows[a.min(b)..=a.max(b)];
+                let parent = |p: &str| p.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+                if anchor.ends_with('/')
+                    && path.ends_with('/')
+                    && anchor[..parent(anchor)] == path[..parent(path)]
+                {
+                    self.files.extend(
+                        range
+                            .iter()
+                            .filter(|p| {
+                                p.ends_with('/')
+                                    && p[..parent(p)] == path[..parent(path)]
+                                    && selectable(v, p, collapsed)
+                            })
+                            .cloned(),
+                    );
+                } else {
+                    self.files.extend(
+                        range
+                            .iter()
+                            .filter(|p| v.visible_file(p, collapsed))
+                            .cloned(),
+                    );
+                    for p in [anchor.as_str(), path] {
+                        if p.ends_with('/') {
+                            self.files.insert(p.to_owned());
+                        }
+                    }
+                }
+            }
         } else {
             self.anchor = Some(path.into());
             if !self.files.remove(path) {
@@ -156,6 +228,9 @@ impl Render for FileDrag {
 }
 impl Desk {
     pub(super) fn active_tree_path(&self) -> Option<&str> {
+        if let Some(link) = self.selected_link(false) {
+            return Some(link.path(self));
+        }
         if self.empty_index().is_some() || self.graph.is_some() || self.web.active.is_some() {
             return None;
         }
@@ -187,17 +262,13 @@ impl Desk {
         }
         self.bookmarks = false;
         self.left = true;
-        self.offset = 0;
         self.selection = Default::default();
-        self.search_panel = Default::default();
-        let query = self.q.read(cx).value();
-        if !query.is_empty() {
-            self.parked_query = Some(query.to_string());
+        if path.ends_with('/') {
+            self.selection.revealed_folder = Some(path.clone());
         }
-        self.search_open = false;
-        self.term.clear();
-        self.q.update(cx, |q, cx| q.set_value("", w, cx));
+        self.park_main_search(w, cx);
         self.focus_document(w, cx);
+        self.tree_cursor = Some(path.clone());
         self.refresh_at(self.v.clone(), Some(path), cx);
     }
     pub(super) fn tree_drag(&self, path: &str) -> FileDrag {
@@ -210,6 +281,30 @@ impl Desk {
                 1
             },
         }
+    }
+    pub(super) fn canvas_drop_paths(
+        &self,
+        drag: &FileDrag,
+        cx: &Context<Self>,
+    ) -> Option<Vec<String>> {
+        let session = cx.try_global::<Session>()?;
+        if !self.workspace.files_enabled
+            || !self.workspace.canvas
+            || !self.term.is_empty()
+            || !drag.vault.ptr_eq(&Arc::downgrade(&self.v))
+            || session.desk.upgrade()?.entity_id() != cx.entity_id()
+            || session.paths.iter().any(|p| p.ends_with('/'))
+            || !session.paths.contains(&drag.source)
+            || session.paths.len() != drag.count
+            || (drag.count > 1 && session.paths != self.selection.files)
+        {
+            return None;
+        }
+        Some(
+            std::iter::once(drag.source.clone())
+                .chain(session.paths.iter().filter(|p| **p != drag.source).cloned())
+                .collect(),
+        )
     }
     fn accept_tree_drag(&self, drag: &FileDrag) -> bool {
         self.workspace.files_enabled
@@ -272,23 +367,34 @@ impl Desk {
         if self.term.is_empty()
             && self
                 .selection
-                .select(&self.v, &self.collapsed, path, modifiers)
+                .select_rows(&self.paths, &self.v, &self.collapsed, path, modifiers)
         {
             self.dismiss_hover(cx);
-            self.status = format!("Выбрано файлов · {}", self.selection.files.len());
+            self.status = format!("Выбрано объектов · {}", self.selection.files.len());
             cx.notify();
             return true;
         }
         false
     }
     pub(super) fn mark_selection(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let items = self
-            .selection
-            .files
+        let items: Vec<_> = self
+            .paths
             .iter()
+            .filter(|p| self.selection.files.contains(*p))
             .cloned()
-            .map(vault::MarkItem::File)
+            .map(|p| {
+                if p.ends_with('/') {
+                    vault::MarkItem::Target(vault::Bookmark::Folder(p))
+                } else {
+                    vault::MarkItem::File(p)
+                }
+            })
             .collect();
+        if items.is_empty() || items.len() != self.selection.files.len() {
+            self.status = "Дождитесь обновления проводника".into();
+            cx.notify();
+            return;
+        }
         self.place_marks(items, w, cx);
     }
 }
@@ -306,6 +412,8 @@ mod tests {
         let mut v = Arc::new(Vault::open(root).unwrap());
         let folds = BTreeSet::new();
         let old = Snapshot {
+            dates: None,
+            order: Default::default(),
             source: Arc::downgrade(&v),
             collapsed: folds.clone(),
             paths: std::rc::Rc::new(v.tree(&folds, 0)),

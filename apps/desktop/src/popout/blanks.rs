@@ -1,8 +1,22 @@
 use super::*;
 
+use crate::picker::QuickTarget;
+
+const PAGE: usize = vault::QuickTab::PAGE;
+
 pub(super) struct Start {
+    slot: Option<tabs::QuickTab>,
+    window: Option<WindowId>,
+    enter: Option<sidebar::Enter<QuickTarget>>,
     pub(super) input: Entity<InputState>,
     pub(super) active: Option<usize>,
+    pub(super) quick: Option<EntityId>,
+    scroll: ScrollHandle,
+    query: String,
+    context: Option<picker::QuickContext>,
+    restoring: Option<String>,
+    offset: usize,
+    more: bool,
     hits: Vec<vault::quick::Hit>,
     selected: usize,
     token: Arc<()>,
@@ -10,14 +24,26 @@ pub(super) struct Start {
     error: Option<String>,
 }
 impl Start {
+    pub(super) fn dismiss_quick(&mut self) {
+        if self.quick.take().is_some() {
+            self.enter = None;
+            self.token = Arc::new(());
+            self.hits.clear();
+            self.restoring = None;
+            self.pending = false;
+            self.context = None;
+            self.error = None;
+        }
+    }
+
     pub(super) fn new(w: &mut Window, cx: &mut Context<Popout>) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(w, cx).placeholder("Название или псевдоним заметки"));
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Название, путь или псевдоним"));
         cx.subscribe(
             &input,
             |s, _, ev: &gpui_component::input::InputEvent, cx| {
                 if matches!(ev, gpui_component::input::InputEvent::Change)
-                    && s.blank.active.is_some()
+                    && (s.blank.slot.is_some() || s.blank.quick.is_some())
+                    && s.blank.input.read(cx).value().as_ref() != s.blank.query
                 {
                     s.search(cx);
                 }
@@ -26,7 +52,17 @@ impl Start {
         .detach();
         Self {
             input,
+            slot: None,
+            window: None,
+            enter: None,
             active: None,
+            quick: None,
+            scroll: ScrollHandle::new(),
+            query: String::new(),
+            context: None,
+            restoring: None,
+            offset: 0,
+            more: false,
             hits: vec![],
             selected: 0,
             token: Arc::new(()),
@@ -36,21 +72,68 @@ impl Start {
     }
 }
 impl Desk {
+    pub(crate) fn snapshot_quick_tabs(
+        &self,
+        id: WindowId,
+    ) -> std::collections::BTreeMap<usize, vault::QuickTab> {
+        let Some(row) = self.window_rows.get(&id) else {
+            return Default::default();
+        };
+        let len = self.window_blanks.get(&id).map_or(0, Vec::len);
+        Self::snapshot_blank_queries(row, len)
+    }
+    pub(crate) fn snapshot_blank_queries(
+        row: &tabs::WindowRow,
+        len: usize,
+    ) -> std::collections::BTreeMap<usize, vault::QuickTab> {
+        row.quick_tabs
+            .iter()
+            .filter_map(|(&i, state)| {
+                let state = state.borrow();
+                (i < len
+                    && !row.links.contains_key(&i)
+                    && state.valid()
+                    && *state != vault::QuickTab::default())
+                .then(|| (i, state.clone()))
+            })
+            .collect()
+    }
     pub(crate) fn has_window(&self, h: AnyWindowHandle) -> bool {
         self.popouts
             .iter()
             .any(|other| other.window_id() == h.window_id())
     }
     pub(super) fn forget_window(&mut self, h: AnyWindowHandle) {
+        self.sync_scroll.forget(h.window_id());
+        self.window_mentions.remove(&h.window_id());
+        self.window_blocks.retain(|_, v| v.window != h);
+        self.close_window_video(h);
+        if self.audio.window.as_ref().is_some_and(|a| a.in_window(h)) {
+            self.audio.window = None;
+        }
+        self.pdf.windows.remove(&h.window_id());
+        self.figures.windows.remove(&h.window_id());
+        self.pictures.window_paths.remove(&h.window_id());
+        self.pictures.window_zoom.remove(&h.window_id());
         self.window_rows.remove(&h.window_id());
+        self.prune_linked_sources();
+        self.window_slides.remove(&h.window_id());
+        if let Some(message) = self.audio.stop_window_capture(h) {
+            self.audio.notice = message.clone();
+            self.status = message;
+        }
         self.popouts
             .retain(|other| other.window_id() != h.window_id());
         self.window_blanks.remove(&h.window_id());
     }
     pub(crate) fn take_blank(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.forget_blank_rank(i);
-        self.empty_tabs.remove(i);
+        let selected = self.empty_tabs.remove(i);
         self.empty_slots.remove(i);
+        if selected && !self.empty_tabs.is_empty() {
+            self.show_empty(Some(i.min(self.empty_tabs.len() - 1)), w, cx);
+            return;
+        }
         if self
             .split
             .as_ref()
@@ -67,6 +150,49 @@ impl Desk {
         self.focus_document(w, cx);
         cx.notify();
     }
+    pub(crate) fn prepare_window_blank(
+        &self,
+        h: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> Option<Point<Pixels>> {
+        if !self.has_window(h)
+            || self
+                .window_tab(h)
+                .is_some_and(|t| t.e.read(cx).is_composing())
+            || self.window_mentions.get(&h.window_id()).is_some_and(|r| {
+                r.visible
+                    && (r.panel.filter.read(cx).is_composing()
+                        || r.index.input.read(cx).is_composing())
+            })
+        {
+            return None;
+        }
+        h.update(cx, |_, other, cx| {
+            let view = Root::read(other, cx)
+                .view()
+                .clone()
+                .downcast::<Popout>()
+                .ok()?;
+            let ready = view.update(cx, |p, cx| {
+                if p.blank.input.read(cx).is_composing()
+                    || p.search.input.read(cx).is_composing()
+                    || !p.guard_field_close(cx)
+                {
+                    return false;
+                }
+                p.blank.dismiss_quick();
+                true
+            });
+            if !ready {
+                return None;
+            }
+            other.activate_window();
+            Some(other.bounds().origin)
+        })
+        .ok()
+        .flatten()
+    }
+
     pub(crate) fn send_blank(
         &mut self,
         h: AnyWindowHandle,
@@ -74,73 +200,314 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let Some(i) = self.empty_index() else { return };
-        if !self.has_window(h)
-            || self
-                .window_tab(h)
-                .is_some_and(|t| t.e.read(cx).is_composing())
-            || h.update(cx, |_, other, _| other.activate_window()).is_err()
-        {
+        if self.prepare_window_blank(h, cx).is_none() {
             return;
+        }
+        let quick = self.main_links[0].quick_tabs.remove(&i);
+        let link = self.main_links[0].remove_link(i);
+        if let Some(l) = &link {
+            l.park(&self.v, &self.tabs, &self.linked_sources, cx);
         }
         self.take_blank(i, w, cx);
         let blanks = self.window_blanks.entry(h.window_id()).or_default();
+        let row = self.window_rows.entry(h.window_id()).or_default();
+        row.insert_link(blanks.len(), link);
+        if let Some(q) = quick {
+            row.quick_tabs.insert(blanks.len(), q);
+        }
         blanks.fill(false);
         blanks.push(true);
     }
 }
 
 impl Popout {
+    pub(super) fn show_quick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let source = if let Some(i) = self.blank.active {
+            self.desk
+                .read_with(cx, |d, _| {
+                    d.linked_tab(w.window_handle(), i).map(|l| l.source)
+                })
+                .ok()
+                .flatten()
+        } else {
+            self.id
+        };
+        let Some(id) = source else { return };
+        self.clear_preview(w, cx);
+        self.blank.quick = Some(id);
+        self.blank.input.update(cx, |q, cx| {
+            q.set_value("", w, cx);
+            q.focus(w, cx);
+        });
+        self.search(cx);
+    }
+
+    fn cancel_quick(&mut self, cx: &mut Context<Self>) {
+        if self.blank.input.read(cx).is_composing() {
+            return;
+        }
+        self.blank.dismiss_quick();
+        self.link_focus = None;
+        self.resume_editor = true;
+        cx.notify();
+    }
+
     fn search(&mut self, cx: &mut Context<Self>) {
+        self.search_page(0, cx);
+    }
+
+    pub(super) fn sync_quick_results(&mut self, parent: &Entity<Desk>, cx: &mut Context<Self>) {
+        if (self.blank.quick.is_some() || self.blank.active.is_some())
+            && self
+                .blank
+                .context
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.current(parent.read(cx)))
+            && !self.blank.input.read(cx).is_composing()
+        {
+            self.search_page(self.blank.offset, cx);
+        }
+    }
+
+    fn forget_recent(
+        &mut self,
+        path: Option<&str>,
+        token: &std::sync::Weak<()>,
+        cx: &mut Context<Self>,
+    ) {
+        if token.upgrade().is_none()
+            || self.blank.input.read(cx).is_composing()
+            || (self.blank.quick.is_none() && self.blank.active.is_none())
+        {
+            return;
+        }
+        let Some(snapshot) = &self.blank.context else {
+            return;
+        };
+        let result = self.desk.update(cx, |d, cx| {
+            if !snapshot.current(d)
+                || d.move_progress.is_some()
+                || path.is_some_and(|target| !d.recent_documents.iter().any(|p| p == target))
+            {
+                return Err("Список недавних документов изменился. Повторите действие".into());
+            }
+            d.remove_recent(path, cx)
+        });
+        if let Ok(Err(message)) = result {
+            self.blank.error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn turn_page(&mut self, next: bool, cx: &mut Context<Self>) {
+        if self.blank.pending
+            || self.blank.input.read(cx).is_composing()
+            || self.blank.input.read(cx).value().as_ref() != self.blank.query
+        {
+            return;
+        }
+        let offset = self.blank.offset;
+        if next && self.blank.more {
+            self.search_page(offset + PAGE, cx);
+        } else if !next && offset > 0 {
+            self.search_page(offset.saturating_sub(PAGE), cx);
+        }
+    }
+
+    fn search_page(&mut self, offset: usize, cx: &mut Context<Self>) {
         let Some(desk) = self.desk.upgrade() else {
             return;
         };
         let d = desk.read(cx);
-        let index = d.quick_index.clone();
         let v = d.v.clone();
-        let recent = d.recent_documents.clone();
+        let mut recent = d.recent_documents.clone();
+        let canvas = d.workspace.canvas;
+        let bases = d.workspace.bases;
+        let attachments = d.workspace.quick_attachments;
         let excluded = vault::Exclusions::parse(&d.workspace.search.excluded).unwrap_or_default();
         let query = self.blank.input.read(cx).value().to_string();
+        let index = d.quick_snapshot(&query, cx);
+        self.blank.context = Some(picker::QuickContext::capture(d, &query));
+        if query.trim().is_empty()
+            && let Some(id) = self.blank.quick
+            && let Some(t) = d.link_source(id)
+        {
+            recent.retain(|p| *p != t.n.path);
+        }
+        self.blank.enter = None;
         self.blank.token = Arc::new(());
         #[cfg(test)]
         {
             smoke::WINDOW_SEARCH.with_borrow_mut(|q| *q = Some(self.blank.input.clone()));
             smoke::WINDOW_FIRST.with_borrow_mut(|p| *p = None);
         }
+        let mut restore = if self.blank.offset == offset && self.blank.query == query {
+            self.blank
+                .hits
+                .get(self.blank.selected)
+                .map(|h| h.path.clone())
+                .or_else(|| self.blank.restoring.take())
+        } else {
+            None
+        };
+        let saved_selection = if self.blank.quick.is_none()
+            && let Some(slot) = &self.blank.slot
+        {
+            let mut state = slot.borrow_mut();
+            if state.query != query || state.offset != offset {
+                *state = vault::QuickTab {
+                    query: query.clone(),
+                    offset,
+                    selected: 0,
+                    path: None,
+                };
+            } else if state.path.is_some() {
+                // A move may already have updated the slot while hits still show the old path.
+                restore = state.path.clone();
+            }
+            state.selected
+        } else {
+            0
+        };
+        let refreshing = restore.is_some() || saved_selection > 0;
+        self.blank.offset = offset;
+        self.blank.more = false;
+        self.blank.query = query.clone();
+        self.blank.scroll = ScrollHandle::new();
         self.blank.pending = true;
         self.blank.error = None;
         self.blank.selected = 0;
         self.blank.hits.clear();
+        self.blank.restoring = restore.clone();
+        let anchor = restore.clone();
         let token = Arc::downgrade(&self.blank.token);
+        let (tx, rx) = async_channel::bounded(2);
+        let task = token.clone();
+        let worker = cx.background_executor().spawn(async move {
+            let (page, hits) = index().switcher_page(
+                &v,
+                &vault::quick::Request {
+                    query: &query,
+                    recent: &recent,
+                    excluded: &excluded,
+                    canvas,
+                    bases,
+                    attachments,
+                    offset,
+                    limit: PAGE + 1,
+                },
+                anchor.as_deref(),
+                || task.strong_count() == 0,
+                |partial| {
+                    if !refreshing && !partial.is_empty() {
+                        let _ = tx.try_send((partial, false, offset));
+                    }
+                },
+            );
+            let _ = tx.send((hits, true, page)).await;
+        });
         cx.spawn(async move |this, cx| {
-            let task = token.clone();
-            let hits = cx
-                .background_executor()
-                .spawn(async move {
-                    index.find_notes(
-                        &v,
-                        &vault::quick::Request {
-                            query: &query,
-                            recent: &recent,
-                            excluded: &excluded,
-                            canvas: false,
-                            bases: false,
-                            offset: 0,
-                            limit: 100,
-                        },
-                        || task.strong_count() == 0,
-                    )
-                })
-                .await;
-            if token.upgrade().is_some() {
+            while let Ok((mut hits, done, offset)) = rx.recv().await {
+                if token.upgrade().is_none() {
+                    break;
+                }
                 let _ = this.update(cx, |s, cx| {
-                    s.blank.pending = false;
+                    if !token.ptr_eq(&Arc::downgrade(&s.blank.token)) {
+                        return;
+                    }
+                    // A drag can move this slot before the next render resets
+                    // the worker. Never publish its old ranking into another window.
+                    if s.blank.quick.is_none()
+                        && let (Some(h), Some(slot)) = (s.blank.window, &s.blank.slot)
+                        && !s
+                            .desk
+                            .read_with(cx, |d, _| {
+                                let active = d.window_blanks.get(&h)?.iter().position(|&b| b)?;
+                                let current = d.window_rows.get(&h)?.quick_tabs.get(&active)?;
+                                Some(std::rc::Rc::ptr_eq(current, slot))
+                            })
+                            .ok()
+                            .flatten()
+                            .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    // A queued Enter must not select a transient alias match.
+                    if !done && s.blank.enter.is_some() {
+                        return;
+                    }
+                    if done && hits.is_empty() && offset > 0 {
+                        s.search_page(0, cx);
+                        return;
+                    }
+                    let state = &mut s.blank;
+                    state.pending = false;
+                    state.offset = offset;
+                    if done {
+                        state.restoring = None;
+                    }
+                    state.more = hits.len() > PAGE;
+                    hits.truncate(PAGE);
+                    // Preserve the selected path when alias matches rerank the list.
+                    let previous = restore.take().or_else(|| {
+                        state
+                            .hits
+                            .get(state.selected)
+                            .filter(|_| state.selected > 0)
+                            .map(|hit| hit.path.clone())
+                    });
+                    let found = previous
+                        .as_ref()
+                        .and_then(|old| hits.iter().position(|h| &h.path == old));
+                    let lost = done && refreshing && previous.is_some() && found.is_none();
+                    let selected = if lost {
+                        state.enter = None;
+                        state.error = Some(
+                            "Выбранный файл исчез из результатов. Выберите другой файл.".into(),
+                        );
+                        0
+                    } else {
+                        found.unwrap_or_else(|| saved_selection.min(hits.len().saturating_sub(1)))
+                    };
+                    if selected != state.selected {
+                        state.selected = selected;
+                        state.scroll.scroll_to_item(selected);
+                    }
                     #[cfg(test)]
                     smoke::WINDOW_FIRST
                         .with_borrow_mut(|p| *p = hits.first().map(|h| h.path.clone()));
-                    s.blank.hits = hits;
+                    state.hits = hits;
+                    if done
+                        && state.quick.is_none()
+                        && let Some(slot) = &state.slot
+                    {
+                        slot.borrow_mut().remember(
+                            offset,
+                            selected,
+                            state.hits.get(selected).map(|h| h.path.as_str()),
+                        );
+                    }
+                    if done
+                        && let Some(enter) = state.enter.take()
+                        && let Some(target) = state.hits.get(selected).map(|h| h.path.clone())
+                    {
+                        let stamp = token.clone();
+                        enter.dispatch(cx, move |p, _, local, w, cx| {
+                            if stamp.ptr_eq(&Arc::downgrade(&p.blank.token))
+                                && p.blank
+                                    .hits
+                                    .get(p.blank.selected)
+                                    .is_some_and(|h| h.path == target)
+                            {
+                                p.submit_note(Some(target), false, local, w, cx);
+                            }
+                        });
+                    }
                     cx.notify();
                 });
             }
+            drop(rx);
+            worker.await;
         })
         .detach();
         cx.notify();
@@ -149,21 +516,58 @@ impl Popout {
     pub(super) fn blank_focus(
         &mut self,
         active: Option<usize>,
+        linked: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.blank.active == active {
+        let h = w.window_handle().window_id();
+        self.blank.window = Some(h);
+        let slot = active.filter(|_| !linked).and_then(|i| {
+            let current = self
+                .desk
+                .read_with(cx, |d, _| {
+                    d.window_rows.get(&h)?.quick_tabs.get(&i).cloned()
+                })
+                .ok()
+                .flatten();
+            current.or_else(|| {
+                self.desk
+                    .update(cx, |d, _| {
+                        let row = d.window_rows.get_mut(&h)?;
+                        Some(row.quick_tabs.entry(i).or_default().clone())
+                    })
+                    .ok()
+                    .flatten()
+            })
+        });
+        // Slot numbers move when a neighbour closes. A replacement at the
+        // same index must still get its own input, selection and worker.
+        let same = match (&self.blank.slot, &slot) {
+            (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+            (None, None) => self.blank.active == active,
+            _ => false,
+        };
+        self.blank.active = active;
+        if same {
             return;
         }
-        self.blank.active = active;
+        self.blank.slot = slot;
+        self.blank.enter = None;
         self.blank.token = Arc::new(());
         self.blank.hits.clear();
-        if active.is_some() {
+        self.blank.restoring = None;
+        self.blank.context = None;
+        self.blank.pending = false;
+        self.blank.error = None;
+        if let Some(slot) = &self.blank.slot {
+            let saved = slot.borrow().clone();
             self.blank.input.update(cx, |q, cx| {
-                q.set_value("", w, cx);
+                if q.value().as_ref() != saved.query {
+                    q.set_value(saved.query, w, cx);
+                }
                 q.focus(w, cx);
             });
-            self.search(cx);
+            self.search_page(saved.offset, cx);
         }
     }
 
@@ -177,9 +581,12 @@ impl Popout {
         if self.blank.input.read(cx).is_composing() {
             return;
         }
-        let _ = self.desk.update(cx, |d, cx| {
+        let _ = self.desk.clone().update(cx, |d, cx| {
             if !d.has_window(h) || d.window_tab(h).is_some_and(|t| t.e.read(cx).is_composing()) {
                 return;
+            }
+            if index != self.blank.active && index.is_some_and(|i| d.linked_tab(h, i).is_some()) {
+                self.remember_origin(d, h, cx);
             }
             let tabs = d.window_blanks.entry(h.window_id()).or_default();
             if index.is_some_and(|i| i >= tabs.len()) {
@@ -196,23 +603,105 @@ impl Popout {
     }
 
     pub(super) fn close_blank(&mut self, send_back: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.close_blank_at(None, send_back, w, cx);
+    }
+
+    pub(super) fn close_blank_at(
+        &mut self,
+        target: Option<(usize, usize, linked::SlotIdentity)>,
+        send_back: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.blank.input.read(cx).is_composing() {
             return;
         }
         let h = w.window_handle();
         let owner = self.owner;
         let desk = self.desk.clone();
-        let _ = self.desk.update(cx, |d, cx| {
+        let change = |d: &mut Desk, main: Option<&mut Window>, cx: &mut Context<Desk>| {
+            if !d.has_window(h) {
+                return;
+            }
+            let note_count = d.window_tabs(h).len();
+            let Some(tabs) = d.window_blanks.get(&h.window_id()) else {
+                return;
+            };
+            let i = match target {
+                Some((i, count, identity))
+                    if tabs.len() == count
+                        && i < count
+                        && identity == linked::SlotIdentity::detached(d, h, i) =>
+                {
+                    i
+                }
+                Some(_) => return,
+                None => match tabs.iter().position(|&b| b) {
+                    Some(i) => i,
+                    None => return,
+                },
+            };
+            let active = tabs[i];
+            let quick = d
+                .window_rows
+                .get(&h.window_id())
+                .and_then(|r| r.quick_tabs.get(&i))
+                .cloned();
+            if let Some(main) = main {
+                // Keep the source intact until the destination actually exists.
+                if !active
+                    || d.linked_tab(h, i).is_some()
+                    || d.move_progress.is_some()
+                    || d.review.is_some()
+                    || d.picker.is_some()
+                {
+                    return;
+                }
+                let count = d.empty_tabs.len();
+                d.action(Cmd::NewTab, main, cx);
+                if d.empty_tabs.len() != count + 1 || d.empty_index() != Some(count) {
+                    return;
+                }
+                d.resume_quick_tab(quick, main, cx);
+                main.activate_window();
+            } else {
+                let visual = d
+                    .window_rows
+                    .get(&h.window_id())
+                    .map_or(note_count + i, |row| {
+                        row.slots.visual(note_count + i, note_count, 0)
+                    });
+                let link = d
+                    .window_rows
+                    .get(&h.window_id())
+                    .and_then(|row| row.links.get(&i).cloned());
+                if let Some(l) = &link {
+                    l.park(&d.v, &d.tabs, &d.linked_sources, cx);
+                }
+                self.closed.blank(visual, link, quick);
+            }
+            if let Some(row) = d.window_rows.get_mut(&h.window_id()) {
+                row.remove_link(i);
+                row.slots.remove(i);
+            }
             let Some(tabs) = d.window_blanks.get_mut(&h.window_id()) else {
                 return;
             };
-            let Some(i) = tabs.iter().position(|&b| b) else {
-                return;
-            };
-            if let Some(row) = d.window_rows.get_mut(&h.window_id()) {
-                row.slots.remove(i);
-            }
             tabs.remove(i);
+            if !active {
+                self.blank.active = tabs.iter().position(|&b| b);
+                if tabs.is_empty() {
+                    d.window_blanks.remove(&h.window_id());
+                }
+                d.prune_linked_sources();
+                cx.notify();
+                return;
+            }
+            // Outstanding search results belong to the old slot, even if a
+            // neighbour now occupies exactly the same index.
+            self.blank.token = Arc::new(());
+            self.blank.enter = None;
+            self.blank.context = None;
             self.blank.active = None;
             if !tabs.is_empty() {
                 let next = i.min(tabs.len() - 1);
@@ -221,21 +710,33 @@ impl Popout {
                 d.window_blanks.remove(&h.window_id());
                 self.resume_editor = true;
             }
-            if send_back {
-                cx.defer(move |cx| {
-                    let _ = owner.update(cx, |_, main, cx| {
-                        let _ = desk.update(cx, |s, cx| {
-                            s.action(Cmd::NewTab, main, cx);
-                            main.activate_window();
-                        });
-                    });
-                });
-            }
+            d.prune_linked_sources();
             cx.notify();
-        });
+        };
+        if send_back {
+            let _ = owner.update(cx, |_, main, cx| {
+                let _ = desk.update(cx, |d, cx| change(d, Some(main), cx));
+            });
+        } else {
+            let _ = desk.update(cx, |d, cx| change(d, None, cx));
+        }
     }
 
     pub(super) fn open_from_blank(&self, path: Option<String>, w: &Window, cx: &mut Context<Self>) {
+        if self.blank.input.read(cx).is_composing() {
+            return;
+        }
+        self.submit_note(path, false, QuickTarget::Current, w, cx);
+    }
+
+    fn submit_note(
+        &self,
+        path: Option<String>,
+        create: bool,
+        target: QuickTarget,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.blank.input.read(cx).is_composing() {
             return;
         }
@@ -243,43 +744,184 @@ impl Popout {
         let desk = self.desk.clone();
         let owner = self.owner;
         let weak = cx.weak_entity();
+        let token = Arc::downgrade(&self.blank.token);
+        let source = self.blank.quick;
+        let active = self.blank.active;
+        let draft = self.blank.slot.clone();
+        let query = self.blank.input.read(cx).value().to_string();
+        if path.is_some() && (self.blank.pending || query != self.blank.query) {
+            return;
+        }
         cx.defer(move |cx| {
             let _ = owner.update(cx, |_, main, cx| {
                 let _ = desk.update(cx, |d, cx| {
-                    let Some(i) = d
+                    let slot = d
                         .window_blanks
                         .get(&h.window_id())
-                        .and_then(|tabs| tabs.iter().position(|&b| b))
-                    else {
-                        return;
-                    };
-                    if !d.has_window(h)
+                        .and_then(|tabs| tabs.iter().position(|&b| b));
+                    if token.upgrade().is_none()
+                        || (create && d.workspace.quick_existing_only)
+                        || slot != active
+                        || draft.as_ref().is_some_and(|q| {
+                            !slot
+                                .and_then(|i| d.window_rows.get(&h.window_id())?.quick_tabs.get(&i))
+                                .is_some_and(|current| std::rc::Rc::ptr_eq(q, current))
+                        })
+                        || !d.has_window(h)
+                        || source.is_some_and(|id| {
+                            !d.workspace.quick_switcher
+                                || if let Some(i) = slot {
+                                    d.linked_tab(h, i).is_none_or(|l| l.source != id)
+                                } else {
+                                    d.window_tab(h).is_none_or(|t| {
+                                        t.e.entity_id() != id || t.e.read(cx).is_composing()
+                                    })
+                                }
+                        })
+                        || (slot.is_none() && source.is_none())
                         || d.review.is_some()
                         || d.move_progress.is_some()
-                        || !d.sync(main, cx)
+                        || !weak
+                            .read_with(cx, |p, cx| {
+                                p.blank
+                                    .context
+                                    .as_ref()
+                                    .is_some_and(|snapshot| snapshot.current(d))
+                                    && path.as_ref().is_none_or(|target| {
+                                        p.blank.hits.iter().any(|hit| hit.path == *target)
+                                    })
+                                    && p.blank.quick == source
+                                    && !p.blank.input.read(cx).is_composing()
+                                    && p.blank.input.read(cx).value().as_ref() == query
+                            })
+                            .unwrap_or(false)
                     {
+                        return;
+                    }
+                    let linked_slot = slot.is_some_and(|i| d.linked_tab(h, i).is_some());
+                    let local = target != QuickTarget::Current;
+                    if let Some(file) = path
+                        .as_deref()
+                        .filter(|file| target == QuickTarget::Right || !d.v.contains_note(file))
+                    {
+                        let outcome = if d.v.contains_note(file) {
+                            if d.picker.is_some() || d.rename.is_some() || d.deleting.is_some() {
+                                Err("Завершите действие в главном окне".into())
+                            } else {
+                                d.note_to_right(file, main, cx)
+                                    .map(|_| main.activate_window())
+                            }
+                        } else {
+                            d.open_quick_file(file, local, main, cx)
+                        };
+                        let _ = weak.update(cx, |p, cx| {
+                            match outcome {
+                                Ok(()) if source.is_some() => p.cancel_quick(cx),
+                                Ok(()) => p.blank.error = None,
+                                Err(e) => p.blank.error = Some(e),
+                            }
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    if local
+                        && let Some(path) = &path
+                        && let Some(t) = d
+                            .tabs
+                            .iter()
+                            .chain(d.linked_sources.values())
+                            .find(|t| t.n.path == *path && !t.opening)
+                    {
+                        let id = t.e.entity_id();
+                        let _ = weak.update(cx, |p, cx| p.remember_origin(d, h, cx));
+                        d.open_linked_tab(h, id, cx);
+                        let _ = weak.update(cx, |p, cx| {
+                            p.blank.dismiss_quick();
+                            p.format_error = None;
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    let busy = path.as_ref().is_some_and(|path| {
+                        d.tabs.iter().any(|t| {
+                            t.n.path == *path
+                                && (t.opening
+                                    || t.e.read(cx).is_composing()
+                                    || (t.conflict.is_some() && (local || source.is_none())))
+                        })
+                    });
+                    if busy || !d.sync(main, cx) {
+                        let _ = weak.update(cx, |p, cx| {
+                            p.blank.error = Some(if busy {
+                                "Завершите ввод, загрузку или разрешите конфликт в открытой заметке"
+                                    .into()
+                            } else {
+                                format!("Переход отложен · {}", d.status)
+                            });
+                            cx.notify();
+                        });
                         return;
                     }
                     let result = match path {
                         Some(path) => Ok(path),
+                        None if create => {
+                            let mut name = query.trim().replace('\\', "/");
+                            if name.is_empty() || name.ends_with('/') {
+                                Err("Введите название заметки".to_string())
+                            } else {
+                                if !name.to_ascii_lowercase().ends_with(".md") {
+                                    name.push_str(".md");
+                                }
+                                Arc::make_mut(&mut d.v).create(&name, "").map(|_| {
+                                    d.refresh(cx);
+                                    name
+                                })
+                            }
+                        }
                         None => Arc::make_mut(&mut d.v)
                             .untitled()
                             .inspect(|_| d.refresh(cx)),
                     };
                     let error = match result {
                         Ok(path) => {
+                            // A note has one writer. Enter follows it, Ctrl+Enter brings it here.
+                            if source.is_some()
+                                && !local
+                                && !create
+                                && let Some(t) =
+                                    d.tabs.iter().find(|t| t.n.path == path && !t.in_window(h))
+                            {
+                                let target = t.popout;
+                                let id = t.e.entity_id();
+                                let _ = weak.update(cx, |s, cx| s.cancel_quick(cx));
+                                if let Some(other) = target {
+                                    d.select_window(other, id, cx);
+                                    if d.window_tab(other).is_some_and(|t| t.e.entity_id() == id) {
+                                        d.visit_document(&path);
+                                    }
+                                } else {
+                                    d.action(Cmd::Open(path), main, cx);
+                                    main.activate_window();
+                                }
+                                return;
+                            }
                             let already = d.window_tabs(h).iter().any(|t| t.n.path == path);
                             d.send_tree_notes(&[path.clone()].into(), &path, h, main, cx);
                             if d.window_tab(h).is_some_and(|t| t.n.path == path)
+                                && source.is_none()
+                                && !linked_slot
+                                && !local
+                                && let Some(i) = slot
                                 && let Some(tabs) = d.window_blanks.get_mut(&h.window_id())
-                                && !tabs[i]
+                                && tabs.get(i) == Some(&false)
                             {
                                 if !already {
                                     tabs.remove(i);
-                                    if let Some(at) = d
-                                        .window_rows
-                                        .get_mut(&h.window_id())
-                                        .and_then(|r| r.slots.replace_with_note(i))
+                                    if let Some(at) =
+                                        d.window_rows.get_mut(&h.window_id()).and_then(|r| {
+                                            r.remove_link(i);
+                                            r.slots.replace_with_note(i)
+                                        })
                                     {
                                         let id = d.window_tab(h).unwrap().e.entity_id();
                                         let before =
@@ -288,6 +930,12 @@ impl Popout {
                                     }
                                 }
                                 cx.notify();
+                                return;
+                            }
+                            if (source.is_some() || local || linked_slot)
+                                && d.window_tab(h).is_some_and(|t| t.n.path == path)
+                            {
+                                let _ = weak.update(cx, |s, cx| s.cancel_quick(cx));
                                 return;
                             }
                             format!("Не удалось открыть «{path}». {}", d.status)
@@ -312,19 +960,60 @@ impl Popout {
         if self.blank.input.read(cx).is_composing() {
             return true;
         }
+        if !e.is_held {
+            self.blank.enter = None;
+        }
         let n = self.blank.hits.len();
         match e.keystroke.key.as_str() {
-            "enter" => {
-                if !e.is_held
-                    && let Some(hit) = self.blank.hits.get(self.blank.selected)
-                {
-                    self.open_from_blank(Some(hit.path.clone()), w, cx);
+            "pageup" | "pagedown"
+                if e.keystroke.modifiers.control || e.keystroke.modifiers.platform =>
+            {
+                if !e.is_held {
+                    self.turn_page(e.keystroke.key == "pagedown", cx);
                 }
             }
+            "enter" if e.keystroke.modifiers.shift => {
+                if !e.is_held {
+                    self.submit_note(None, true, QuickTarget::Tab, w, cx);
+                }
+            }
+            "enter" => {
+                if !e.is_held {
+                    let m = e.keystroke.modifiers;
+                    let local = QuickTarget::from_keys(m.control || m.platform, m.alt);
+                    if self.blank.input.read(cx).value().as_ref() != self.blank.query {
+                        self.search(cx);
+                    }
+                    if self.blank.pending {
+                        self.blank.enter =
+                            Some(sidebar::Enter::new(&self.blank.input, local, w, cx));
+                    } else if let Some(hit) = self.blank.hits.get(self.blank.selected) {
+                        self.submit_note(Some(hit.path.clone()), false, local, w, cx);
+                    }
+                }
+            }
+            "escape" if self.blank.quick.is_some() => self.cancel_quick(cx),
+            "pageup" if n > 0 => self.blank.selected = self.blank.selected.saturating_sub(8),
+            "pagedown" if n > 0 => self.blank.selected = (self.blank.selected + 8).min(n - 1),
             "escape" => self.close_blank(false, w, cx),
             "up" if n > 0 => self.blank.selected = (self.blank.selected + n - 1) % n,
             "down" if n > 0 => self.blank.selected = (self.blank.selected + 1) % n,
             _ => return false,
+        }
+        if !self.blank.hits.is_empty() {
+            if self.blank.quick.is_none()
+                && let Some(slot) = &self.blank.slot
+            {
+                slot.borrow_mut().remember(
+                    self.blank.offset,
+                    self.blank.selected,
+                    self.blank
+                        .hits
+                        .get(self.blank.selected)
+                        .map(|h| h.path.as_str()),
+                );
+            }
+            self.blank.scroll.scroll_to_item(self.blank.selected);
         }
         cx.stop_propagation();
         w.prevent_default();
@@ -332,69 +1021,213 @@ impl Popout {
         true
     }
 
+    pub(super) fn quick_view(&self, d: &Desk, cx: &Context<Self>) -> Option<Div> {
+        self.blank.quick?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000066))
+                .flex()
+                .flex_col()
+                .items_center()
+                .p_3()
+                .pt_8()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|s, _, _, cx| {
+                        cx.stop_propagation();
+                        s.cancel_quick(cx);
+                    }),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(580.))
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .bg(d.panel())
+                        .rounded_lg()
+                        .shadow_lg()
+                        .p_3()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(self.start_page(d, cx)),
+                ),
+        )
+    }
+
     pub(super) fn start_page(&self, d: &Desk, cx: &Context<Self>) -> Div {
         let hover = d.selected();
         let accent = d.accent();
-        let start = self.blank.selected.saturating_sub(6);
+        let overlay = self.blank.quick.is_some();
+        let file = self
+            .blank
+            .hits
+            .get(self.blank.selected)
+            .is_some_and(|h| !d.v.contains_note(&h.path));
         let message = if let Some(error) = &self.blank.error {
             error.as_str()
         } else if self.blank.pending {
             "Поиск…"
         } else if self.blank.hits.is_empty() {
-            "Заметки не найдены"
+            "Файлы не найдены"
         } else {
             "Быстрый переход"
         };
-        div().flex_1().min_h_0().flex().justify_center().child(
+        let page_button = |next: bool| {
             div()
-                .id("window-start")
-                .w_full()
-                .max_w(px(540.))
-                .p_6()
-                .overflow_y_scroll()
-                .child(div().text_xl().py_3().child(stack::EMPTY_TITLE))
-                .child(
-                    div()
-                        .id("new-note")
-                        .py_2()
-                        .px_3()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_color(accent)
-                        .hover(move |d| d.bg(hover))
-                        .child("+ Новая заметка")
-                        .on_click(cx.listener(|s, _, w, cx| s.open_from_blank(None, w, cx))),
-                )
-                .child(div().py_2().child(Input::new(&self.blank.input)))
-                .child(
-                    div()
-                        .text_xs()
-                        .py_2()
-                        .text_color(accent)
-                        .child(message.to_owned()),
-                )
-                .children(self.blank.hits.iter().enumerate().skip(start).take(12).map(
-                    |(i, hit)| {
-                        let path = hit.path.clone();
-                        let text = match &hit.alias {
-                            Some(a) => format!("{a}   ·   {path}"),
-                            None => path.trim_end_matches(".md").replace('/', "  /  "),
-                        };
+                .id(if next {
+                    "window-next-page"
+                } else {
+                    "window-prev-page"
+                })
+                .px_2()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(move |r| r.bg(hover))
+                .child(if next {
+                    "Далее →"
+                } else {
+                    "← Назад"
+                })
+                .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |p, _, _, cx| p.turn_page(next, cx)))
+        };
+        let results = div()
+            .id("window-note-results")
+            .min_h_0()
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .track_scroll(&self.blank.scroll)
+            .children(self.blank.hits.iter().enumerate().map(|(i, hit)| {
+                let path = hit.path.clone();
+                let stamp = Arc::downgrade(&self.blank.token);
+                let recent = hit.recent && self.blank.query.trim().is_empty();
+                let text = picker::quick_label(&path, hit.alias.as_deref(), recent);
+                let (title, details) = text.split_once("   ").unwrap_or((&text, ""));
+                let icon = if recent {
+                    Icon::Clock
+                } else if d.v.is_board(&path) {
+                    Icon::Canvas
+                } else if d.v.is_base(&path) {
+                    Icon::Table
+                } else {
+                    Icon::File
+                };
+                let remove = path.clone();
+                let token = Arc::downgrade(&self.blank.token);
+                div()
+                    .id(("window-hit", i))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_2()
+                    .cursor_pointer()
+                    .rounded_md()
+                    .when(i == self.blank.selected, |d| d.bg(hover))
+                    .hover(move |d| d.bg(hover))
+                    .child(d.glyph(icon, 16.))
+                    .child(div().min_w_0().flex_1().truncate().child(title.to_owned()))
+                    .child(
                         div()
-                            .id(("window-hit", i))
-                            .px_3()
-                            .py_2()
+                            .max_w(relative(0.52))
                             .truncate()
-                            .cursor_pointer()
-                            .rounded_md()
-                            .when(i == self.blank.selected, |d| d.bg(hover))
-                            .hover(move |d| d.bg(hover))
-                            .child(text)
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.open_from_blank(Some(path.clone()), w, cx)
-                            }))
-                    },
-                )),
+                            .text_xs()
+                            .text_color(accent)
+                            .child(details.to_owned()),
+                    )
+                    .when(recent, |row| {
+                        row.child(
+                            div()
+                                .id(("window-forget", i))
+                                .size(px(21.))
+                                .flex_none()
+                                .role(Role::Button)
+                                .aria_label("Убрать из недавних")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_sm()
+                                .hover(|item| item.bg(rgba(0x98989a44)))
+                                .child(d.glyph(Icon::Close, 13.))
+                                .tooltip(|w, cx| {
+                                    gpui_component::tooltip::Tooltip::new("Убрать из недавних")
+                                        .build(w, cx)
+                                })
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    cx.stop_propagation();
+                                    s.forget_recent(Some(&remove), &token, cx)
+                                })),
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                        w.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                        if !stamp.ptr_eq(&Arc::downgrade(&s.blank.token))
+                            || !s.blank.hits.get(i).is_some_and(|hit| hit.path == path)
+                        {
+                            return;
+                        }
+                        s.blank.enter = None;
+                        let modifiers = event.modifiers();
+                        s.submit_note(
+                            Some(path.clone()),
+                            false,
+                            QuickTarget::from_keys(
+                                modifiers.control || modifiers.platform,
+                                modifiers.alt,
+                            ),
+                            w,
+                            cx,
+                        )
+                    }))
+            }));
+        let token = Arc::downgrade(&self.blank.token);
+        div().when(!overlay, |row| row.flex_1()).w_full().min_h_0().flex().justify_center().child(
+            div().w_full().min_h_0().max_w(px(540.)).flex().flex_col()
+                .when(!overlay, |panel| panel.p_6()
+                    .child(div().text_xl().py_3().child(stack::EMPTY_TITLE))
+                    .child(div().id("new-note").py_2().px_3().rounded_md()
+                        .cursor_pointer().text_color(accent).hover(move |d|d.bg(hover))
+                        .child("+ Новая заметка")
+                        .on_click(cx.listener(|s,_,w,cx|s.open_from_blank(None,w,cx)))))
+                .child(div().py_2().child(Input::new(&self.blank.input)))
+                .child(div().flex().items_center().gap_2().text_xs().py_2().text_color(accent)
+                    .child(div().flex_1().min_w_0().child(message.to_owned()))
+                    .when(!d.recent_documents.is_empty(), |row| row.child(
+                        div().id("window-clear-recent").cursor_pointer().rounded_md().px_2().py_1()
+                            .hover(move|item| item.bg(hover)).child("Очистить недавние")
+                            .on_mouse_down(MouseButton::Left, |_,w,cx|{ w.prevent_default();cx.stop_propagation(); })
+                            .on_click(cx.listener(move|p,_,_,cx|p.forget_recent(None,&token,cx)))
+                    )))
+                .child(results)
+                .when(!self.blank.pending && (self.blank.more || self.blank.offset > 0), |panel|
+                    panel.child(div().flex().gap_2().text_xs().py_2().text_color(accent)
+                        .when(self.blank.offset>0,|row|row.child(page_button(false)))
+                        .child(format!("Страница {}", self.blank.offset/PAGE+1))
+                        .when(self.blank.more,|row|row.child(page_button(true)))))
+                .when(!file && !self.blank.hits.is_empty(), |row| row.child(
+                    div().text_xs().child("Ctrl+Alt+Enter  Справа в главном окне")
+                ))
+                .child(div().text_xs().py_2().child(if file {
+                    "Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть"
+                } else if d.workspace.quick_existing_only && overlay {
+                    "Enter  Открыть    Ctrl+Enter  Новая вкладка    Esc  Закрыть"
+                } else if d.workspace.quick_existing_only {
+                    "Enter  Открыть    Esc  Закрыть"
+                } else if overlay {
+                    "Enter  Открыть    Ctrl+Enter  Новая вкладка    Shift+Enter  Создать    Esc  Закрыть"
+                } else {"Enter  Открыть    Shift+Enter  Создать заметку    Esc  Закрыть"}))
         )
     }
 }

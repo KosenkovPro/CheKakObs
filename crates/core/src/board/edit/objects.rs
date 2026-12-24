@@ -1,4 +1,5 @@
 use super::*;
+use crate::board::Side;
 use serde_json::json;
 use std::fmt::Write;
 
@@ -11,9 +12,19 @@ pub enum NewCard {
 }
 enum Operation {
     Insert(Geometry),
+    Wrap(Geometry, usize, usize),
+    Files(Geometry, Vec<String>),
     Remove { edge: bool },
 }
+struct Incoming {
+    source: String,
+    from: Side,
+    to: Side,
+    edge_id: String,
+}
 pub struct ObjectDraft {
+    incoming: Option<Incoming>,
+    removal: HashSet<String>,
     rev: String,
     path: String,
     id: String,
@@ -22,6 +33,18 @@ pub struct ObjectDraft {
 impl ObjectDraft {
     pub fn id(&self) -> &str {
         &self.id
+    }
+    pub fn wrapped_extra(&self) -> Option<usize> {
+        match self.op {
+            Operation::Wrap(_, _, count) => Some(count),
+            _ => None,
+        }
+    }
+    pub fn files(&self) -> bool {
+        matches!(self.op, Operation::Files(..))
+    }
+    pub fn connected(&self) -> bool {
+        self.incoming.is_some()
     }
     pub fn removing(&self) -> bool {
         matches!(self.op, Operation::Remove { .. })
@@ -51,8 +74,101 @@ impl Board {
             rev: self.revision.clone(),
             path: path.into(),
             id,
+            incoming: None,
+            removal: Default::default(),
             op: Operation::Insert(g),
         })
+    }
+    pub fn group_selection(
+        &self,
+        path: &str,
+        selected: &std::collections::BTreeSet<usize>,
+    ) -> Result<ObjectDraft> {
+        let mut left = i64::MAX;
+        let mut top = i64::MAX;
+        let mut right = i64::MIN;
+        let mut bottom = i64::MIN;
+        if selected.is_empty() {
+            return Err("Выберите карточки".into());
+        }
+        for &i in selected {
+            let g = Geometry::from(self.nodes.get(i).ok_or("Карточка недоступна")?);
+            left = left.min(i64::from(g.x));
+            top = top.min(i64::from(g.y));
+            right = right.max(i64::from(g.x) + i64::from(g.width));
+            bottom = bottom.max(i64::from(g.y) + i64::from(g.height));
+        }
+        let limit = "Группа выходит за пределы холста";
+        let g = Geometry {
+            x: (left - 24).try_into().map_err(|_| limit)?,
+            y: (top - 48).try_into().map_err(|_| limit)?,
+            width: (right - left + 48).try_into().map_err(|_| limit)?,
+            height: (bottom - top + 72).try_into().map_err(|_| limit)?,
+        };
+        let mut draft = self.new_card(path, g)?;
+        // Canvas membership is spatial. Put the new layer below all enclosed cards.
+        let mut enclosed = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| g.contains((*n).into()))
+            .map(|(i, _)| i);
+        let first = enclosed.next().ok_or("Нет карточек внутри рамки")?;
+        let extra = (1 + enclosed.count())
+            .checked_sub(selected.len())
+            .ok_or(limit)?;
+        draft.op = Operation::Wrap(g, first, extra);
+        Ok(draft)
+    }
+    pub fn file_cards(&self, path: &str, g: Geometry, paths: Vec<String>) -> Result<ObjectDraft> {
+        if paths.is_empty() || paths.len() > 3000usize.saturating_sub(self.nodes.len()) {
+            return Err("Проверьте число карточек. На холсте допускается до 3000".into());
+        }
+        let mut d = self.new_card(path, g)?;
+        d.op = Operation::Files(g, paths);
+        Ok(d)
+    }
+    pub fn connected_card(
+        &self,
+        path: &str,
+        geometry: Geometry,
+        source: &str,
+        from: Side,
+        to: Side,
+    ) -> Result<ObjectDraft> {
+        if self.edges.len() >= 6000 || !self.index.contains_key(source) {
+            return Err("Проверьте исходную карточку и количество связей".into());
+        }
+        let mut draft = self.new_card(path, geometry)?;
+        let edge_id = (0..)
+            .map(|i| {
+                blake3::hash(format!("edge-{}-{i}", draft.id).as_bytes()).to_hex()[..16].to_owned()
+            })
+            .find(|id| {
+                id != &draft.id
+                    && !self.index.contains_key(id)
+                    && !self.edges.iter().any(|e| &e.id == id)
+            })
+            .ok_or("Нет свободного ID связи")?;
+        draft.incoming = Some(Incoming {
+            source: source.into(),
+            from,
+            to,
+            edge_id,
+        });
+        Ok(draft)
+    }
+    pub fn remove_selection(
+        &self,
+        path: &str,
+        selection: &std::collections::BTreeSet<usize>,
+    ) -> Option<ObjectDraft> {
+        let first = &self.nodes.get(*selection.first()?)?.id;
+        let mut d = self.remove_object(path, first, false)?;
+        for &i in selection {
+            d.removal.insert(self.nodes.get(i)?.id.clone());
+        }
+        Some(d)
     }
     pub fn remove_object(&self, path: &str, id: &str, edge: bool) -> Option<ObjectDraft> {
         let found = if edge {
@@ -64,14 +180,88 @@ impl Board {
             rev: self.revision.clone(),
             path: path.into(),
             id: id.into(),
+            incoming: None,
+            removal: Default::default(),
             op: Operation::Remove { edge },
         })
     }
 }
 impl Vault {
+    pub fn plan_file_cards(&self, d: &ObjectDraft) -> Result<CardPlan> {
+        let Operation::Files(g, paths) = &d.op else {
+            return Err("Нет списка файлов".into());
+        };
+        let raw = self.read_canvas_revision(&d.path, &d.rev)?;
+        let (cursor, mut expected) = Cursor::parse(&raw, "objects", HashSet::new())?;
+        let mut used: HashSet<String> = ["nodes", "edges"]
+            .into_iter()
+            .flat_map(|k| expected[k].as_array().into_iter().flatten())
+            .filter_map(|obj| obj["id"].as_str().map(str::to_owned))
+            .collect();
+        let columns = (paths.len() as f64).sqrt().ceil() as i32;
+        let mut batch = Vec::new();
+        for (i, path) in paths.iter().enumerate() {
+            if path == &d.path
+                || !(self.paths.contains(path)
+                    || self.assets.contains(path)
+                    || self.canvases.contains(path)
+                    || self.bases.contains(path))
+            {
+                return Err(format!("Нельзя добавить файл на этот холст · {path}"));
+            }
+            self.canonical_file(path)?;
+            let id = (0..)
+                .map(|salt| {
+                    if i == 0 && salt == 0 {
+                        return d.id.clone();
+                    }
+                    blake3::hash(format!("{}-{i}-{salt}", d.id).as_bytes()).to_hex()[..16]
+                        .to_owned()
+                })
+                .find(|id| used.insert(id.clone()))
+                .ok_or("Нет свободного ID")?;
+            let x = i64::from(g.x) + i64::from(i as i32 % columns) * (i64::from(g.width) + 28);
+            let y = i64::from(g.y) + i64::from(i as i32 / columns) * (i64::from(g.height) + 28);
+            if x.abs() > 8_000_000 || y.abs() > 8_000_000 {
+                return Err("Карточки выходят за границы холста".into());
+            }
+            batch.push(json!({"id":id,"type":"file","file":path,"x":x,"y":y,"width":g.width,"height":g.height}));
+        }
+        let token = batch
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let payload = token.replace(",\n", ",");
+        let (end, insert) = if let Some(end) = cursor.nodes_end {
+            let nodes = expected["nodes"]
+                .as_array_mut()
+                .ok_or("Нет массива карточек")?;
+            if nodes.len() + batch.len() > 3000 {
+                return Err("Слишком много карточек".into());
+            }
+            let sep = if nodes.is_empty() { "" } else { "," };
+            nodes.extend(batch);
+            (end, format!("{sep}{payload}"))
+        } else {
+            let obj = expected.as_object_mut().ok_or("Нет корня холста")?;
+            if obj.contains_key("nodes") {
+                return Err("Проверьте массив карточек".into());
+            }
+            let sep = if obj.is_empty() { "" } else { "," };
+            obj.insert("nodes".into(), Value::Array(batch));
+            (
+                cursor.root_end.ok_or("Нет границы холста")?,
+                format!("{sep}\"nodes\":[{payload}]"),
+            )
+        };
+        cursor.finish(&d.path, &d.rev, vec![(end..end, insert)], expected, token)
+    }
     pub fn plan_new_card(&self, d: &ObjectDraft, kind: NewCard, input: &str) -> Result<CardPlan> {
-        let Operation::Insert(g) = d.op else {
-            return Err("Нет новой карточки".into());
+        let (g, before) = match d.op {
+            Operation::Insert(g) => (g, None),
+            Operation::Wrap(g, index, _) if kind == NewCard::Group => (g, Some(index)),
+            _ => return Err("Нет новой карточки".into()),
         };
         let raw = self.read_canvas_revision(&d.path, &d.rev)?;
         let (cursor, mut expected) = Cursor::parse(&raw, "objects", HashSet::new())?;
@@ -125,9 +315,15 @@ impl Vault {
             if nodes.len() >= 3000 || nodes.iter().any(|n| n["id"] == d.id) {
                 return Err("Не удалось добавить карточку".into());
             }
-            let sep = if nodes.is_empty() { "" } else { "," };
-            nodes.push(node);
-            (end, format!("{sep}{token}"))
+            if let Some(i) = before {
+                let start = cursor.objects[0].get(i).ok_or("Нет слоя для группы")?.start;
+                nodes.insert(i, node);
+                (start, format!("{token},"))
+            } else {
+                let sep = if nodes.is_empty() { "" } else { "," };
+                nodes.push(node);
+                (end, format!("{sep}{token}"))
+            }
         } else {
             let object = expected.as_object_mut().ok_or("Нет корня холста")?;
             if object.contains_key("nodes") {
@@ -140,7 +336,22 @@ impl Vault {
                 format!("{sep}\"nodes\":[{token}]"),
             )
         };
-        cursor.finish(&d.path, &d.rev, vec![(end..end, insert)], expected, token)
+        let mut edits = vec![(end..end, insert)];
+        let mut token = token;
+        if let Some(link) = &d.incoming {
+            let nodes = expected["nodes"].as_array().ok_or("Нет массива карточек")?;
+            if !nodes.iter().any(|n| n["id"] == link.source)
+                || nodes.iter().any(|n| n["id"] == link.edge_id)
+            {
+                return Err("Проверьте исходную карточку и ID связи".into());
+            }
+            let edge = json!({"id":link.edge_id,"fromNode":link.source,"fromSide":link.from,"toNode":d.id,"toSide":link.to});
+            let value = edge.to_string();
+            cursor.append_edge(&mut expected, edge, &value, &mut edits)?;
+            token.push('\n');
+            token.push_str(&value);
+        }
+        cursor.finish(&d.path, &d.rev, edits, expected, token)
     }
     pub fn plan_remove_object(&self, d: &ObjectDraft) -> Result<CardPlan> {
         let Operation::Remove { edge } = d.op else {
@@ -150,7 +361,11 @@ impl Vault {
         let (cursor, mut expected) = Cursor::parse(&raw, "objects", HashSet::new())?;
         let mut edits = Vec::new();
         let mut token = String::new();
-        let mut selected = false;
+        let selected_id = |v: &Value| {
+            v.as_str()
+                .is_some_and(|id| id == d.id || d.removal.contains(id))
+        };
+        let mut selected = 0usize;
         for (i, key) in ["nodes", "edges"].into_iter().enumerate() {
             let Some(items) = expected.get_mut(key).and_then(|v| v.as_array_mut()) else {
                 continue;
@@ -161,10 +376,12 @@ impl Vault {
             }
             let mut retained = Vec::new();
             for (j, item) in items.drain(..).enumerate() {
-                let direct = (i == 1) == edge && item["id"] == d.id;
-                selected |= direct;
+                let direct = (i == 1) == edge && selected_id(&item["id"]);
+                selected += usize::from(direct);
                 let remove = direct
-                    || (!edge && i == 1 && (item["fromNode"] == d.id || item["toNode"] == d.id));
+                    || (!edge
+                        && i == 1
+                        && (selected_id(&item["fromNode"]) || selected_id(&item["toNode"])));
                 // Keep one separator before each retained item except the first.
                 if j > 0 && (remove || retained.is_empty()) {
                     let start = ranges[j - 1].end;
@@ -184,7 +401,7 @@ impl Vault {
             }
             *items = retained;
         }
-        if !selected {
+        if selected != d.removal.len().max(1) {
             return Err("Объект не найден".into());
         }
         cursor.finish(&d.path, &d.rev, edits, expected, token)

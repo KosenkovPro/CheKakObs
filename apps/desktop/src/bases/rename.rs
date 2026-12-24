@@ -1,18 +1,135 @@
 use super::*;
 use vault::bases::RenamePlan;
 
+mod appearance;
+mod chooser;
+mod columns;
+mod filters;
+mod formulas;
+mod grouping;
+mod preview;
+pub(super) mod reorder;
+mod rows;
+pub(super) mod summaries;
+mod titles;
+pub(super) mod width;
+#[derive(Clone, Copy, PartialEq)]
+enum Adding {
+    Empty(&'static str),
+    Duplicate,
+}
+
+fn duplicate_title(views: &[String], index: usize) -> Option<String> {
+    let source = views.get(index)?.trim();
+    let used: std::collections::BTreeSet<_> =
+        views.iter().map(|s| s.trim().to_lowercase()).collect();
+    for n in 1..=views.len() + 1 {
+        let suffix = if n == 1 {
+            " (копия)".to_owned()
+        } else {
+            format!(" (копия {n})")
+        };
+        let prefix: String = source.chars().take(128 - suffix.chars().count()).collect();
+        let name = format!("{}{suffix}", prefix.trim_end());
+        if !used.contains(&name.trim().to_lowercase()) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 pub(super) struct Edit {
+    search: bool,
+    moving: Option<usize>,
+    rows: Option<rows::Found>,
+    columns: Option<vault::bases::Columns>,
+    titles: Option<titles::Editor>,
+    descending: Option<std::collections::BTreeSet<String>>,
+    filters: Option<filters::Editor>,
+    formula: Option<formulas::Editor>,
+    grouping: Option<grouping::Editor>,
+    appearance: Option<appearance::Editor>,
+    width: Option<usize>,
+    summaries: Option<summaries::Editor>,
+    preview: Option<preview::Preview>,
+    choice: usize,
+    scroll: ScrollHandle,
+    _watch: Option<Subscription>,
+    adding: Option<Adding>,
     pub(super) input: Entity<InputState>,
     plan: Option<RenamePlan>,
+    stage: Arc<()>,
+    submitted: Option<SharedString>,
     scan: Arc<()>,
     links: Option<vault::Result<vault::bases::ViewLinks>>,
     loading: bool,
-    reviewed: bool,
+    pub(super) reviewed: bool,
     error: Option<String>,
+}
+impl Edit {
+    fn removing(&self) -> bool {
+        self.plan
+            .as_ref()
+            .is_some_and(|p| p.removed_view().is_some())
+    }
+    fn signature(&self, cx: &App) -> SharedString {
+        let text = self.input.read(cx).value();
+        if let (Some(t), Some(cols)) = (&self.titles, &self.columns) {
+            return t.signature(cols, &text, cx);
+        }
+        if let Some(f) = &self.formula {
+            return f.signature(&text, cx);
+        }
+        if let Some(s) = &self.summaries {
+            return s.signature(cx);
+        }
+        if let Some(a) = &self.appearance {
+            return a.signature(&text, cx);
+        }
+        if let Some(g) = &self.grouping {
+            g.signature(&text, cx)
+        } else {
+            text
+        }
+    }
+    fn composing(&self, cx: &App) -> bool {
+        self.input.read(cx).is_composing()
+            || self.summaries.as_ref().is_some_and(|s| s.composing(cx))
+            || self.titles.as_ref().is_some_and(|t| t.composing(cx))
+            || self
+                .formula
+                .as_ref()
+                .is_some_and(|f| f.expression.read(cx).is_composing())
+            || self.appearance.as_ref().is_some_and(|a| a.composing(cx))
+            || self.grouping.as_ref().is_some_and(|g| g.composing(cx))
+    }
+    fn needs_preview(&self) -> bool {
+        self.formula.is_some()
+            || self.filters.is_some()
+            || self.descending.is_some()
+            || self.grouping.is_some()
+            || self.appearance.is_some()
+            || self.summaries.is_some()
+    }
 }
 #[derive(Clone, Copy)]
 pub(super) enum Step {
+    Search,
+    Columns,
+    Sort,
+    Grouping,
+    Formula,
+    Appearance,
+    Width(usize, Option<u16>),
+    Summaries,
+    Filters,
+    Rows,
+    Add,
+    Duplicate,
+    Move(usize, usize),
+    Type(&'static str),
     Start,
+    Remove,
     Preview,
     Review,
     Save,
@@ -38,10 +155,41 @@ impl View {
 }
 
 impl Desk {
-    fn refresh_renamed_base(&mut self, path: &str, plan: &RenamePlan, cx: &mut Context<Self>) {
+    pub(crate) fn guard_base_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(v) = &mut self.base {
+            v.cell_load = None;
+        }
+        if let Some(cell) = self.base.as_mut().and_then(|v| v.cell.as_mut()) {
+            cell.error = Some("Сохраните правку ячейки или нажмите Esc".into());
+            cx.notify();
+            return false;
+        }
+        let Some(edit) = self.base.as_mut().and_then(|v| v.edit.as_mut()) else {
+            return true;
+        };
+        edit.error.get_or_insert_with(|| {
+            "Завершите работу с представлением или закройте окно клавишей Esc.".into()
+        });
+        cx.notify();
+        false
+    }
+
+    fn refresh_renamed_base(
+        &mut self,
+        path: &str,
+        plan: &RenamePlan,
+        added: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         self.bases = self.base_states();
         for state in &mut self.bases {
-            plan.migrate_position(state)
+            plan.migrate_position(state);
+            if state.path == path
+                && let Some(index) = added
+            {
+                state.view = index;
+                state.position = None;
+            }
         }
         if let Some(state) = self.bases.iter().find(|state| state.path == path) {
             self.base = Some(self.load_base(state, cx));
@@ -53,11 +201,6 @@ impl Desk {
             .iter_mut()
             .chain(self.grid.branches.iter_mut().map(|(_, p)| p))
         {
-            for file in &mut pane.state.shared {
-                if let vault::FileView::Base(state) = file {
-                    plan.migrate_position(state)
-                }
-            }
             if let Some(pane_file::Preview::Base(view)) = &mut pane.file
                 && view.path == path
             {
@@ -76,6 +219,11 @@ impl Desk {
                 next.source = view.source;
                 **view = next;
             }
+            for file in &mut pane.state.shared {
+                if let vault::FileView::Base(state) = file {
+                    plan.migrate_position(state)
+                }
+            }
         }
     }
 
@@ -86,71 +234,392 @@ impl Desk {
         let Some(view) = self.base.as_mut() else {
             return;
         };
+        if view.cell.is_some() || view.empty.is_some() {
+            return;
+        }
         let Some(Ok(doc)) = &view.data else { return };
-        if doc.table.is_err() {
+        if doc.table.is_err() && !matches!(step, Step::Search | Step::Cancel) {
+            return;
+        }
+        if view.edit.as_ref().is_some_and(|e| e.composing(cx)) {
             return;
         }
         match step {
-            Step::Start => {
-                let Some(name) = doc.views.get(view.index) else {
+            Step::Start
+            | Step::Remove
+            | Step::Search
+            | Step::Add
+            | Step::Duplicate
+            | Step::Move(..)
+            | Step::Columns
+            | Step::Sort
+            | Step::Formula
+            | Step::Grouping
+            | Step::Appearance
+            | Step::Width(..)
+            | Step::Summaries
+            | Step::Filters
+            | Step::Rows => {
+                let summaries = if matches!(step, Step::Summaries) {
+                    match doc.summary_options() {
+                        Ok((rules, custom)) => Some(summaries::Editor::new(rules, custom)),
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let appearance = if matches!(step, Step::Appearance) {
+                    match doc
+                        .appearance()
+                        .and_then(|a| appearance::Editor::new(a, w, cx))
+                    {
+                        Ok(a) => Some(a),
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let formula = if matches!(step, Step::Formula) {
+                    match doc.base_formulas() {
+                        Ok(saved) => Some(formulas::Editor::new(saved, w, cx)),
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let grouping = if matches!(step, Step::Grouping) {
+                    match doc.grouping() {
+                        Ok(value) => Some(grouping::Editor::new(value, w, cx)),
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let filters = if matches!(step, Step::Filters) {
+                    match doc.filters() {
+                        Ok(data) => Some(filters::Editor::new(data)),
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut descending = None;
+                let columns = if matches!(step, Step::Sort) {
+                    match doc.sorting() {
+                        Ok((cols, dirs)) => {
+                            descending = Some(dirs);
+                            Some(cols)
+                        }
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else if matches!(
+                    step,
+                    Step::Columns
+                        | Step::Formula
+                        | Step::Grouping
+                        | Step::Appearance
+                        | Step::Summaries
+                        | Step::Width(..)
+                ) {
+                    match doc.columns() {
+                        Ok(data) => Some(data),
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let rows = matches!(step, Step::Rows).then(|| rows::Found::new(doc, ""));
+                let search = matches!(step, Step::Search | Step::Rows);
+                let adding = match step {
+                    Step::Add => Some(Adding::Empty("table")),
+                    Step::Duplicate => Some(Adding::Duplicate),
+                    _ => None,
+                };
+                if view
+                    .edit
+                    .as_ref()
+                    .is_some_and(|e| !e.search || adding.is_none())
+                    || view.external.is_some()
+                {
                     return;
+                }
+                let removal = if matches!(step, Step::Remove) {
+                    match self.v.plan_base_remove_view(&view.path, doc) {
+                        Ok(plan) => Some(plan),
+                        Err(error) => {
+                            self.status = error;
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let moving = if let Step::Move(from, to) = step {
+                    if from >= doc.views.len() || to >= doc.views.len() {
+                        return;
+                    }
+                    Some(from)
+                } else {
+                    None
+                };
+                let width = if let Step::Width(column, _) = step {
+                    Some(column)
+                } else {
+                    None
+                };
+                let name = if let Step::Move(_, to) = step {
+                    (to + 1).to_string()
+                } else if let Step::Width(column, pixels) = step {
+                    let Some(current) = doc.table.as_ref().ok().and_then(|t| t.widths.get(column))
+                    else {
+                        return;
+                    };
+                    pixels.unwrap_or(current.round() as u16).to_string()
+                } else if let Some(a) = &appearance {
+                    a.text.clone()
+                } else if let Some(g) = &grouping {
+                    g.property.clone()
+                } else if search || columns.is_some() || filters.is_some() {
+                    String::new()
+                } else if adding == Some(Adding::Duplicate) {
+                    let Some(name) = duplicate_title(&doc.views, view.index) else {
+                        return;
+                    };
+                    name
+                } else if adding.is_some() {
+                    view.edit
+                        .as_ref()
+                        .map(|e| e.input.read(cx).value().to_string())
+                        .unwrap_or_default()
+                } else {
+                    let Some(name) = doc.views.get(view.index) else {
+                        return;
+                    };
+                    name.clone()
                 };
                 let input = cx.new(|cx| {
                     InputState::new(w, cx)
                         .default_value(name.clone())
-                        .placeholder("Название представления")
+                        .placeholder(if formula.is_some() {
+                            "Имя новой формулы без formula."
+                        } else if moving.is_some() {
+                            "Новый номер представления"
+                        } else if width.is_some() {
+                            "48–4096 пикселей или пусто для сброса"
+                        } else if summaries.is_some() {
+                            "Найти столбец по ключу или заголовку"
+                        } else if let Some(a) = &appearance {
+                            if a.cards() {
+                                "Ключ свойства обложки, например cover"
+                            } else {
+                                "Разделитель между свойствами"
+                            }
+                        } else if grouping.is_some() {
+                            "Ключ группировки, например file.folder"
+                        } else if filters.is_some() {
+                            "Например, file.ext == \"md\""
+                        } else if columns.is_some() {
+                            "Найти свойство или ввести ключ, например status"
+                        } else if rows.is_some() {
+                            "Поиск по пути, группе и значениям ячеек"
+                        } else if search {
+                            "Поиск представлений"
+                        } else {
+                            "Название представления"
+                        })
                 });
-                input.update(cx, |i, cx| i.focus(w, cx));
+                let submitted = removal.as_ref().map(|_| input.read(cx).value());
+                if removal.is_some() {
+                    self.view_focus.focus(w, cx)
+                } else {
+                    input.update(cx, |i, cx| i.focus(w, cx));
+                }
                 let scan = Arc::new(());
-                let token = Arc::downgrade(&scan);
-                let vault = self.v.clone();
-                let path = view.path.clone();
-                let title = name.clone();
-                let task = cx.background_executor().spawn(async move {
-                    let result = vault.base_view_links(&path, &title, || token.strong_count() == 0);
-                    (token, result)
+                let watch = (search || moving.is_some() || columns.is_some()).then(|| {
+                    cx.subscribe(
+                        &input,
+                        |s, field, event: &gpui_component::input::InputEvent, cx| {
+                            if matches!(event, gpui_component::input::InputEvent::Change)
+                                && let Some(view) = &mut s.base
+                                && let Some(edit) = &mut view.edit
+                                && (edit.search || edit.moving.is_some() || edit.columns.is_some())
+                                && edit.input == field
+                            {
+                                if edit.rows.is_some()
+                                    && let Some(Ok(doc)) = &view.data
+                                {
+                                    edit.rows =
+                                        Some(rows::Found::new(doc, &field.read(cx).value()));
+                                }
+                                if let (Some(s), Some(cols)) = (&mut edit.summaries, &edit.columns)
+                                {
+                                    s.search(cols, &field.read(cx).value());
+                                    edit.stage = Arc::new(());
+                                }
+                                edit.choice = 0;
+                                edit.scroll.scroll_to_item(0);
+                                cx.notify();
+                            }
+                        },
+                    )
                 });
-                cx.spawn(async move |this, cx| {
-                    let (token, result) = task.await;
-                    let _ = this.update(cx, |s, cx| {
-                        if let Some(edit) = s.base.as_mut().and_then(|v| v.edit.as_mut())
-                            && token.ptr_eq(&Arc::downgrade(&edit.scan))
-                        {
-                            edit.links = Some(result);
-                            cx.notify()
-                        }
+                if !search
+                    && moving.is_none()
+                    && adding.is_none()
+                    && columns.is_none()
+                    && filters.is_none()
+                {
+                    let token = Arc::downgrade(&scan);
+                    let vault = self.v.clone();
+                    let path = view.path.clone();
+                    let title = name.clone();
+                    let include_default = removal.is_some() && view.index == 0;
+                    let task = cx.background_executor().spawn(async move {
+                        let result =
+                            vault.base_view_references(&path, &title, include_default, || {
+                                token.strong_count() == 0
+                            });
+                        (token, result)
                     });
-                })
-                .detach();
+                    cx.spawn(async move |this, cx| {
+                        let (token, result) = task.await;
+                        let _ = this.update(cx, |s, cx| {
+                            if let Some(edit) = s.base.as_mut().and_then(|v| v.edit.as_mut())
+                                && token.ptr_eq(&Arc::downgrade(&edit.scan))
+                            {
+                                edit.links = Some(result);
+                                cx.notify()
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                view.cell_load = None;
                 view.edit = Some(Edit {
+                    search,
+                    moving,
+                    rows,
+                    columns,
+                    titles: matches!(step, Step::Columns).then(titles::Editor::default),
+                    descending,
+                    formula,
+                    grouping,
+                    appearance,
+                    width,
+                    summaries,
+                    filters,
+                    preview: None,
+                    adding,
+                    choice: 0,
+                    scroll: Default::default(),
+                    _watch: watch,
                     scan,
                     links: None,
                     input,
-                    plan: None,
+                    plan: removal,
+                    stage: Arc::new(()),
+                    submitted,
                     loading: false,
                     reviewed: false,
                     error: None,
                 });
             }
             Step::Cancel => {
+                let restore = view.edit.as_ref().is_some_and(|e| e.appearance.is_some());
                 view.edit = None;
+                if restore {
+                    view.refresh_images();
+                }
                 self.view_focus.focus(w, cx)
             }
             _ => {
                 let Some(edit) = &mut view.edit else { return };
-                if edit.input.read(cx).is_composing() {
+                if edit.removing()
+                    && (!matches!(step, Step::Review | Step::Save)
+                        || !matches!(&edit.links, Some(Ok(_))))
+                {
                     return;
                 }
                 if edit.loading {
                     return;
                 }
+                if matches!(step, Step::Review | Step::Save)
+                    && edit.needs_preview()
+                    && !edit.preview.as_ref().is_some_and(|p| p.ready(&self.v))
+                {
+                    return;
+                }
+                if matches!(step, Step::Review | Step::Save)
+                    && edit.plan.is_some()
+                    && edit.submitted.as_ref() != Some(&edit.signature(cx))
+                {
+                    edit.preview = None;
+                    edit.plan = None;
+                    edit.submitted = None;
+                    edit.stage = Arc::new(());
+                    edit.reviewed = false;
+                    edit.error = Some("Ввод изменился. Повторите проверку.".into());
+                    if let Some(draft) = edit.summaries.as_ref().and_then(|s| s.draft.as_ref()) {
+                        draft.expression.update(cx, |i, cx| i.focus(w, cx));
+                    } else {
+                        edit.input.update(cx, |i, cx| i.focus(w, cx));
+                    }
+                    cx.notify();
+                    return;
+                }
                 match step {
-                    Step::Previous if self.workspace.recovery_enabled && edit.plan.is_none() => {
+                    Step::Type(kind)
+                        if matches!(edit.adding, Some(Adding::Empty(_))) && edit.plan.is_none() =>
+                    {
+                        edit.adding = Some(Adding::Empty(kind));
+                        edit.error = None;
+                        edit.input.update(cx, |input, cx| input.focus(w, cx));
+                    }
+                    Step::Type(_) => return,
+                    Step::Previous
+                        if edit.moving.is_none()
+                            && edit.adding.is_none()
+                            && edit.columns.is_none()
+                            && edit.filters.is_none()
+                            && self.workspace.recovery_enabled
+                            && edit.plan.is_none() =>
+                    {
                         let vault = self.v.clone();
                         let path = view.path.clone();
                         let index = view.index;
                         let source = doc.source.clone();
-                        let id = edit.input.entity_id();
+                        edit.stage = Arc::new(());
+                        let id = Arc::downgrade(&edit.stage);
+                        edit.submitted = Some(edit.input.read(cx).value());
                         edit.loading = true;
                         edit.error = None;
                         self.view_focus.focus(w, cx);
@@ -162,10 +631,21 @@ impl Desk {
                             let _ = this.update(cx, |s, cx| {
                                 let Some(view) = &mut s.base else { return };
                                 let Some(edit) = &mut view.edit else { return };
-                                if edit.input.entity_id() != id || !edit.loading {
+                                if !id.ptr_eq(&Arc::downgrade(&edit.stage)) || !edit.loading {
                                     return;
                                 }
                                 edit.loading = false;
+                                edit.stage = Arc::new(());
+                                if edit.input.read(cx).is_composing()
+                                    || edit.submitted.as_ref() != Some(&edit.signature(cx))
+                                {
+                                    edit.submitted = None;
+                                    edit.error = Some(
+                                        "Введённое имя изменилось. Повторите проверку.".into(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                }
                                 let Some(Ok(doc)) = &view.data else { return };
                                 match result
                                     .and_then(|n| {
@@ -190,9 +670,107 @@ impl Desk {
                     Step::Previous => return,
                     Step::Preview => {
                         let name = edit.input.read(cx).value();
-                        match self.v.plan_base_rename(&view.path, doc, &name) {
+                        let result = if let Some(f) = &edit.formula {
+                            self.v.plan_base_formula(
+                                &view.path,
+                                doc,
+                                f.name(&name),
+                                &f.expression.read(cx).value(),
+                                f.selected.is_none(),
+                                f.show,
+                            )
+                        } else if let Some(from) = edit.moving {
+                            name.trim()
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|n| n.checked_sub(1))
+                                .ok_or_else(|| {
+                                    format!("Укажите позицию от 1 до {}", doc.views.len())
+                                })
+                                .and_then(|to| {
+                                    self.v.plan_base_move_view(&view.path, doc, from, to)
+                                })
+                        } else if let Some(column) = edit.width {
+                            let pixels = if name.trim().is_empty() {
+                                Ok(None)
+                            } else {
+                                name.trim()
+                                    .parse::<u16>()
+                                    .map(Some)
+                                    .map_err(|_| "Введите целую ширину от 48 до 4096".to_owned())
+                            };
+                            pixels.and_then(|n| self.v.plan_base_width(&view.path, doc, column, n))
+                        } else if let Some(s) = &edit.summaries {
+                            s.plan(&self.v, &view.path, doc, cx)
+                        } else if let Some(a) = &edit.appearance {
+                            a.settings(&name, cx).and_then(|next| {
+                                self.v.plan_base_appearance(&view.path, doc, &next)
+                            })
+                        } else if let Some(g) = &edit.grouping {
+                            g.settings(&name, cx)
+                                .and_then(|next| self.v.plan_base_grouping(&view.path, doc, &next))
+                        } else if let Some(filters) = &edit.filters {
+                            if !name.trim().is_empty() {
+                                Err("Примените введённое выражение или очистите поле".into())
+                            } else {
+                                self.v.plan_base_filters(&view.path, doc, &filters.data)
+                            }
+                        } else if let Some(cols) = &edit.columns {
+                            if let Some(dirs) = &edit.descending {
+                                self.v.plan_base_sort(&view.path, doc, &cols.order, dirs)
+                            } else if let Some(t) = &edit.titles {
+                                if t.active.is_some() {
+                                    return;
+                                }
+                                self.v.plan_base_columns_and_titles(
+                                    &view.path,
+                                    doc,
+                                    &cols.order,
+                                    &t.changes,
+                                )
+                            } else {
+                                self.v.plan_base_columns(&view.path, doc, &cols.order)
+                            }
+                        } else if edit.adding == Some(Adding::Duplicate) {
+                            self.v.plan_base_duplicate_view(&view.path, doc, &name)
+                        } else if let Some(Adding::Empty(kind)) = edit.adding {
+                            self.v.plan_base_add_view(&view.path, doc, &name, kind)
+                        } else {
+                            self.v.plan_base_rename(&view.path, doc, &name)
+                        };
+                        match result {
                             Ok(plan) => {
+                                if edit.needs_preview() {
+                                    let temporary = if edit.descending.is_some() {
+                                        None
+                                    } else {
+                                        view.sort
+                                    };
+                                    let key = edit
+                                        .formula
+                                        .as_ref()
+                                        .map(|f| format!("formula.{}", f.name(&name)));
+                                    match preview::Preview::start(
+                                        self.v.clone(),
+                                        doc,
+                                        &plan,
+                                        temporary,
+                                        edit.appearance.is_some(),
+                                        key,
+                                        edit.summaries.as_ref().and_then(|s| s.name(cx)),
+                                        cx,
+                                    ) {
+                                        Ok(preview) => edit.preview = Some(preview),
+                                        Err(message) => {
+                                            edit.error = Some(message);
+                                            cx.notify();
+                                            return;
+                                        }
+                                    }
+                                }
                                 edit.plan = Some(plan);
+                                edit.stage = Arc::new(());
+                                edit.submitted = Some(edit.signature(cx));
                                 edit.error = None;
                                 edit.reviewed = false;
                                 self.view_focus.focus(w, cx)
@@ -201,19 +779,40 @@ impl Desk {
                         }
                     }
                     Step::Back => {
+                        edit.preview = None;
+                        edit.stage = Arc::new(());
+                        edit.submitted = None;
                         edit.plan = None;
                         edit.error = None;
                         edit.reviewed = false;
-                        edit.input.update(cx, |i, cx| i.focus(w, cx));
+                        if let Some(f) = &edit.formula {
+                            f.expression.update(cx, |i, cx| i.focus(w, cx));
+                        } else if let Some(draft) =
+                            edit.summaries.as_ref().and_then(|s| s.draft.as_ref())
+                        {
+                            draft.expression.update(cx, |i, cx| i.focus(w, cx));
+                        } else {
+                            edit.input.update(cx, |i, cx| i.focus(w, cx));
+                        }
+                        if edit.appearance.is_some() {
+                            view.refresh_images();
+                        }
                     }
                     Step::Review => {
-                        if edit.links.is_some() && edit.plan.is_some() {
+                        if (edit.moving.is_some()
+                            || edit.filters.is_some()
+                            || edit.columns.is_some()
+                            || edit.adding.is_some()
+                            || edit.links.is_some())
+                            && edit.plan.is_some()
+                            && view.external.is_none()
+                        {
                             edit.reviewed = !edit.reviewed
                         }
                     }
                     Step::Save => {
                         let Some(plan) = &edit.plan else { return };
-                        if !edit.reviewed {
+                        if !edit.reviewed || view.external.is_some() {
                             return;
                         }
                         if let Err(e) = self.v.apply_base_rename(plan, edit.reviewed) {
@@ -222,9 +821,48 @@ impl Desk {
                         } else {
                             let path = view.path.clone();
                             let plan = edit.plan.take().unwrap();
-                            self.refresh_renamed_base(&path, &plan, cx);
+                            let removed = plan.removed_view().is_some();
+                            let moved = edit.moving.is_some();
+                            let changed_filters = edit.filters.is_some();
+                            let changed_width = edit.width.is_some();
+                            let changed_summaries = edit.summaries.is_some();
+                            let changed_appearance = edit.appearance.is_some();
+                            let changed_formula = edit.formula.is_some();
+                            let changed_group = edit.grouping.is_some();
+                            let changed_sort = edit.descending.is_some();
+                            let changed_order = edit.columns.is_some();
+                            let duplicated = edit.adding == Some(Adding::Duplicate);
+                            let added = edit.adding.map(|_| doc.views.len());
+                            self.refresh_renamed_base(&path, &plan, added, cx);
                             self.view_focus.focus(w, cx);
-                            self.status = "Название представления сохранено".into();
+                            self.status = if removed {
+                                "Представление удалено. Заметки сохранены без изменений"
+                            } else if moved {
+                                "Порядок представлений сохранён"
+                            } else if changed_filters {
+                                "Фильтры сохранены"
+                            } else if changed_width {
+                                "Ширина столбца сохранена"
+                            } else if changed_summaries {
+                                "Сводки таблицы сохранены"
+                            } else if changed_appearance {
+                                "Оформление сохранено"
+                            } else if changed_formula {
+                                "Формула сохранена"
+                            } else if changed_group {
+                                "Группировка и лимит сохранены"
+                            } else if changed_sort {
+                                "Сортировка сохранена"
+                            } else if changed_order {
+                                "Настройки свойств сохранены"
+                            } else if duplicated {
+                                "Копия представления создана"
+                            } else if added.is_some() {
+                                "Представление добавлено"
+                            } else {
+                                "Название представления сохранено"
+                            }
+                            .into();
                         }
                     }
                     _ => unreachable!(),
@@ -239,13 +877,79 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if e.keystroke.key == "escape" && self.base.as_mut().and_then(|v| v.resize.take()).is_some()
+        {
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        if self.empty_key(e, w, cx) || self.base_cell_key(e, w, cx) {
+            return true;
+        }
         let Some(edit) = self.base.as_ref().and_then(|v| v.edit.as_ref()) else {
+            let mods = e.keystroke.modifiers;
+            if e.keystroke.key == "f"
+                && (mods.control || mods.platform)
+                && !mods.shift
+                && !mods.alt
+                && self.view_focus.is_focused(w)
+                && self.base.as_ref().is_some_and(|v| {
+                    !v.source
+                        && v.data
+                            .as_ref()
+                            .is_some_and(|d| d.as_ref().is_ok_and(|doc| doc.table.is_ok()))
+                })
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {
+                    self.rename_step(Step::Rows, w, cx)
+                }
+                return true;
+            }
             return false;
         };
-        if edit.input.read(cx).is_composing() {
+        if edit.composing(cx) {
+            return true;
+        }
+        if edit.titles.as_ref().is_some_and(|t| t.active.is_some()) {
+            if matches!(e.keystroke.key.as_str(), "enter" | "escape") {
+                let stage = edit.stage.clone();
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {
+                    self.finish_title(&stage, e.keystroke.key == "enter", w, cx)
+                }
+            }
+            return true;
+        }
+        if edit.rows.is_some() && e.keystroke.key != "escape" {
+            return self.row_search_key(e, w, cx);
+        }
+        if edit.search && e.keystroke.key != "escape" {
+            return self.base_search_key(e, w, cx);
+        }
+        if edit.columns.is_some()
+            && edit.formula.is_none()
+            && edit.grouping.is_none()
+            && edit.appearance.is_none()
+            && edit.summaries.is_none()
+            && edit.width.is_none()
+            && edit.plan.is_none()
+            && e.keystroke.key == "enter"
+            && !edit.input.read(cx).value().trim().is_empty()
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !e.is_held {
+                let id = edit.stage.clone();
+                let key = edit.input.read(cx).value().trim().to_owned();
+                self.change_column(&id, key, columns::Change::Add, w, cx);
+            }
             return true;
         }
         let action = match e.keystroke.key.as_str() {
+            "escape" if edit.preview.is_some() => Step::Back,
             "escape" => Step::Cancel,
             "enter" if edit.plan.is_none() => Step::Preview,
             _ => return true,
@@ -264,7 +968,30 @@ impl Desk {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let (id, label) = match step {
+            Step::Move(..) => (145135, "Переместить"),
+            Step::Rows => (145126, "Найти"),
+            Step::Filters => (145127, "Фильтры"),
+            Step::Sort => (145129, "Сортировка"),
+            Step::Formula => (145138, "Формулы"),
+            Step::Grouping => (145130, "Группы и лимит"),
+            Step::Appearance => (145131, "Оформление"),
+            Step::Width(..) => (145133, "Ширина"),
+            Step::Summaries => (145132, "Сводки"),
+            Step::Columns => (145125, "Свойства"),
+            Step::Search => (145120, "Представления ▾"),
+            Step::Duplicate if v.edit.as_ref().is_some_and(|e| e.search) => {
+                (145134, "Дублировать открытое")
+            }
+            Step::Duplicate => (145134, "Дублировать"),
+            Step::Add => (145121, "+ Добавить"),
+            Step::Type("table") => (145122, "Таблица"),
+            Step::Type("cards") => (145123, "Карточки"),
+            Step::Type(_) => (145124, "Список"),
+            Step::Remove => (145136, "Удалить представление…"),
             Step::Start => (145010, "Переименовать"),
+            Step::Preview if v.edit.as_ref().is_some_and(|e| e.preview.is_some()) => {
+                (145128, "Пересчитать строки")
+            }
             Step::Preview => (145011, "Проверить"),
             Step::Review => (
                 145012,
@@ -274,12 +1001,16 @@ impl Desk {
                     "☐ Исходник и поля проверены"
                 },
             ),
+            Step::Save if v.edit.as_ref().is_some_and(Edit::removing) => {
+                (145137, "Удалить представление")
+            }
             Step::Save => (145013, "Сохранить"),
             Step::Cancel => (145014, "Отмена"),
             Step::Previous => (145016, "Вернуть прежнее имя"),
             Step::Back => (145015, "Назад"),
         };
         let token = Arc::downgrade(&v.generation);
+        let stage = v.edit.as_ref().map(|edit| Arc::downgrade(&edit.stage));
         let tint = self.selected();
         let d = div()
             .id(id)
@@ -290,10 +1021,14 @@ impl Desk {
             .hover(move |d| d.bg(tint))
             .child(label)
             .on_click(cx.listener(move |s, _, w, cx| {
-                if s.base
-                    .as_ref()
-                    .is_some_and(|v| token.ptr_eq(&Arc::downgrade(&v.generation)))
-                {
+                if s.base.as_ref().is_some_and(|v| {
+                    token.ptr_eq(&Arc::downgrade(&v.generation))
+                        && match (&stage, &v.edit) {
+                            (None, None) => true,
+                            (Some(id), Some(edit)) => id.ptr_eq(&Arc::downgrade(&edit.stage)),
+                            _ => false,
+                        }
+                }) {
                     s.rename_step(step, w, cx)
                 }
             }));
@@ -311,6 +1046,12 @@ impl Desk {
     }
     pub(crate) fn base_rename_overlay(&self, cx: &Context<Self>) -> Option<Div> {
         let view = self.base.as_ref()?;
+        if let Some(p) = &view.empty {
+            return Some(self.empty_form(p, cx));
+        }
+        if let Some(cell) = &view.cell {
+            return Some(self.base_cell_form(cell, cx));
+        }
         let edit = view.edit.as_ref()?;
         let form = div()
             .flex()
@@ -318,7 +1059,14 @@ impl Desk {
             .w_full()
             .max_w(px(760.))
             .max_h_full()
-            .when(edit.plan.is_some(), |d| d.h_full())
+            .when(
+                edit.plan.is_some()
+                    || edit.moving.is_some()
+                    || edit.search
+                    || edit.columns.is_some()
+                    || edit.filters.is_some(),
+                |d| d.h_full(),
+            )
             .rounded_lg()
             .shadow_lg()
             .border_1()
@@ -340,19 +1088,141 @@ impl Desk {
         )
     }
     fn rename_form(&self, mut area: Div, view: &View, edit: &Edit, cx: &Context<Self>) -> Div {
+        if let Some(found) = &edit.rows {
+            return self.row_search_form(area, view, edit, found, cx);
+        }
+        if edit.search {
+            return self.base_search_form(area, view, edit, cx);
+        }
         let button = |step| self.rename_button(view, step, cx);
-        area = area.child(
-            div()
-                .truncate()
-                .child(format!("{} · Переименование представления", view.path)),
-        );
+        area = area.child(div().truncate().child(format!(
+            "{} · {}",
+            view.path,
+            if edit.removing() {
+                "Удаление представления"
+            } else if edit.moving.is_some() {
+                "Позиция представления"
+            } else if edit.filters.is_some() {
+                "Фильтры базы"
+            } else if edit.width.is_some() {
+                "Ширина столбца · пиксели"
+            } else if edit.summaries.is_some() {
+                "Сводки таблицы"
+            } else if let Some(a) = &edit.appearance {
+                if a.cards() {
+                    "Карточки · свойство обложки"
+                } else {
+                    "Список · разделитель свойств"
+                }
+            } else if edit.formula.is_some() {
+                "Вычисляемые свойства"
+            } else if edit.grouping.is_some() {
+                "Группы и лимит · свойство группировки"
+            } else if edit.descending.is_some() {
+                "Сортировка представления"
+            } else if edit.columns.is_some() {
+                "Свойства представления"
+            } else if edit.adding == Some(Adding::Duplicate) {
+                "Дублирование представления"
+            } else if edit.adding.is_some() {
+                "Добавление представления"
+            } else {
+                "Переименование представления"
+            }
+        )));
+        if let Some(message) = &view.external {
+            let input = edit.input.clone();
+            let group = (edit.titles.is_some()
+                || edit.formula.is_some()
+                || edit.grouping.is_some()
+                || edit.appearance.is_some()
+                || edit.summaries.is_some())
+            .then(|| edit.signature(cx));
+            let sorting=edit.descending.as_ref().zip(edit.columns.as_ref()).map(|(dirs,cols)|cols.order.iter().map(|key|serde_json::json!({"property":key,"direction":if dirs.contains(key){"DESC"}else{"ASC"}})).collect::<Vec<_>>());
+            let filters = edit
+                .filters
+                .as_ref()
+                .map(|f| serde_json::json!({"common":f.data.common,"local":f.data.local}));
+            area = area
+                .child(div().text_color(self.accent()).child(message.clone()))
+                .child(
+                    div()
+                        .id("copy-base-draft")
+                        .cursor_pointer()
+                        .child(if group.is_some() {
+                            "Скопировать настройки"
+                        } else if filters.is_some() {
+                            "Скопировать оба фильтра и ввод"
+                        } else if sorting.is_some() {
+                            "Скопировать сортировку и ввод"
+                        } else {
+                            "Скопировать ввод"
+                        })
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if !input.read(cx).is_composing() {
+                                let text = input.read(cx).value().to_string();
+                                let text = if let Some(g) = &group {
+                                    g.to_string()
+                                } else if let Some(filters) = &filters {
+                                    serde_json::json!({"filters":filters,"input":text}).to_string()
+                                } else if let Some(sort) = &sorting {
+                                    serde_json::json!({"sort":sort,"input":text}).to_string()
+                                } else {
+                                    text
+                                };
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                s.status = "Ввод скопирован".into();
+                                cx.notify()
+                            }
+                        })),
+                );
+        }
         if let Some(error) = &edit.error {
             area = area.child(div().text_color(self.accent()).child(error.clone()))
         }
         let mut actions = div().flex().flex_wrap().gap_1().child(button(Step::Cancel));
         if let Some(plan) = &edit.plan {
-            area=area.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("«{}» → «{}»",plan.before(),plan.after())))
+            if edit.removing() {
+                area=area.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Удалить «{}»? Затем откроется «{}».",plan.before(),plan.after())))
+                    .child("Заметки и ссылки останутся без изменений. Ссылки на удалённый вид могут перестать работать.");
+                if view.index == 0 {
+                    area = area.child(
+                        "Ссылки без имени представления могут открыть другое представление.",
+                    );
+                }
+            } else if edit.moving.is_some() {
+                area=area.child(format!("{} → {}",plan.before(),plan.after()))
+                    .child("Проверьте порядок и поля YAML. При смене первого представления ссылки без имени могут открывать другой вид.");
+            } else if edit.filters.is_some() {
+                area=area.child("Проверьте оба фильтра и дополнительные поля YAML. Заметки останутся без изменений.");
+            } else if edit.width.is_some() {
+                area = area.child("Проверьте ширину и остальные поля YAML текущей таблицы.");
+            } else if let Some(s) = &edit.summaries {
+                area=area.child(if s.draft.is_some(){
+                    "Формула общая для всей базы. Пересчитываются все затронутые представления. Ниже показаны итоги текущей таблицы и список представлений."
+                }else{"Проверьте итоги и дополнительные поля YAML. Изменения затронут только сводки текущей таблицы."});
+            } else if edit.appearance.is_some() {
+                area = area
+                    .child("Проверьте образец, настройки оформления и дополнительные поля YAML.");
+            } else if edit.formula.is_some() {
+                area=area.child("Проверьте результаты и поля YAML. Формула изменится во всей базе. Ниже показано только текущее представление.");
+            } else if edit.grouping.is_some() {
+                area=area.child("Проверьте состав групп, лимит и дополнительные поля YAML. Лимит может обрезать последнюю группу.");
+            } else if edit.descending.is_some() {
+                area=area.child("Проверьте порядок строк и дополнительные поля YAML. После сохранения временная сортировка сбросится.");
+            } else if edit.columns.is_some() {
+                area = area.child("Подписи общие для всей базы. Порядок свойств относится к текущему представлению. Проверьте изменения и дополнительные поля YAML.");
+            } else if edit.adding == Some(Adding::Duplicate) {
+                area = area.child(format!("Копия «{}» появится в конце списка. Проверьте настройки и дополнительные поля YAML.",plan.after()));
+            } else if edit.adding.is_some() {
+                area = area.child(format!(
+                    "Новое представление «{}» · проверьте YAML и дополнительные поля",
+                    plan.after()
+                ));
+            } else {
+                area=area.child(div().font_weight(FontWeight::SEMIBOLD).child(format!("«{}» → «{}»",plan.before(),plan.after())))
                 .child("Проверьте YAML перед записью. Изменится только название. Ссылки на старое имя останутся прежними.");
+            }
             let mut source = div()
                 .id("base-review")
                 .flex_1()
@@ -362,48 +1232,154 @@ impl Desk {
                 .bg(self.panel())
                 .font_family("Consolas")
                 .whitespace_nowrap();
-            let Some(result) = &edit.links else {
-                return area
-                    .child("Ищем ссылки в заметках и на холстах…")
-                    .child(actions);
-            };
-            let report = match result {
-                Err(e) => format!("Не удалось проверить ссылки · {e}"),
-                Ok(links) => {
-                    let mut text = format!(
-                        "Сохранённые файлы · ссылок на прежнее имя {} · неоднозначных {} · файлов пропущено {}",
-                        links.count, links.ambiguous, links.skipped
-                    );
-                    for location in &links.locations {
-                        text.push('\n');
-                        text.push_str(location)
+            if let Some(preview) = &edit.preview {
+                source = source.child(self.filter_report(preview, cx));
+            }
+            if edit.needs_preview() || edit.width.is_some() || edit.titles.is_some() {
+                source = source.child(
+                    div()
+                        .child(format!(
+                            "Было\n{}\nСтанет\n{}\n",
+                            plan.before(),
+                            plan.after()
+                        ))
+                        .pb_2(),
+                );
+            }
+            if edit.moving.is_none()
+                && edit.adding.is_none()
+                && edit.columns.is_none()
+                && edit.filters.is_none()
+            {
+                let Some(result) = &edit.links else {
+                    return area
+                        .child("Ищем ссылки в заметках и на холстах…")
+                        .child(actions);
+                };
+                let report = match result {
+                    Err(e) => format!("Не удалось проверить ссылки · {e}"),
+                    Ok(links) => {
+                        let mut text = format!(
+                            "Сохранённые файлы · ссылок на прежнее имя {} · неоднозначных {} · файлов пропущено {}",
+                            links.count, links.ambiguous, links.skipped
+                        );
+                        if edit.removing() {
+                            text = format!(
+                                "Сохранённые файлы · ссылок по имени {} · неоднозначных {} · файлов пропущено {}",
+                                links.count, links.ambiguous, links.skipped
+                            );
+                            if view.index == 0 {
+                                text.push_str(&format!(" · без имени {}", links.unqualified));
+                            }
+                            if links.skipped > 0 {
+                                text.push_str("\nПроверка неполная. В пропущенных файлах могут остаться ссылки.");
+                            }
+                        }
+                        for location in &links.locations {
+                            text.push('\n');
+                            text.push_str(location)
+                        }
+                        if links.count + links.ambiguous + links.unqualified > links.locations.len()
+                        {
+                            text.push_str("\nПоказаны первые 100 совпадений")
+                        }
+                        text
                     }
-                    if links.count + links.ambiguous > links.locations.len() {
-                        text.push_str("\nПоказаны первые 100 совпадений")
-                    }
-                    text
-                }
-            };
-            source = source.child(div().child(report).pb_2());
+                };
+                source = source.child(div().child(report).pb_2());
+            }
             if !plan.fields().is_empty() {
                 source = source.child(div().text_color(self.accent()).child(format!(
                     "Дополнительные поля · {}\n",
                     plan.fields().join(", ")
                 )));
             }
-            area = area
-                .child(source.child(plan.preview().to_owned()))
-                .child(button(Step::Review));
-            actions = actions.child(button(Step::Back));
-            if edit.reviewed {
+            if let Some(removed) = plan.removed_view() {
+                source = source
+                    .child(
+                        div()
+                            .child("Удаляемый фрагмент YAML")
+                            .text_color(self.accent()),
+                    )
+                    .child(div().child(removed.to_owned()).pb_2())
+                    .child(div().child("После удаления").text_color(self.accent()));
+            }
+            area = area.child(source.child(plan.preview().to_owned()));
+            let ready = (!edit.removing() || matches!(&edit.links, Some(Ok(_))))
+                && (!edit.needs_preview()
+                    || edit.preview.as_ref().is_some_and(|p| p.ready(&self.v)));
+            if ready && view.external.is_none() {
+                area = area.child(button(Step::Review));
+            }
+            if !edit.removing() {
+                actions = actions.child(button(Step::Back));
+            }
+            if view.external.is_none()
+                && edit
+                    .preview
+                    .as_ref()
+                    .is_some_and(preview::Preview::finished)
+            {
+                actions = actions.child(button(Step::Preview));
+            }
+            if ready && edit.reviewed && view.external.is_none() {
                 actions = actions.child(button(Step::Save))
             }
         } else {
             if edit.loading {
                 return area.child("Поиск в локальной истории…").child(actions);
             }
+            if let Some(active) = edit.titles.as_ref().and_then(|t| t.active.as_ref()) {
+                return area.child(self.title_form(edit, active, cx));
+            }
+            if let (Some(f), Some(cols)) = (&edit.formula, &edit.columns) {
+                return area
+                    .child(self.formula_form(edit, f, cols, cx))
+                    .child(actions.child(button(Step::Preview)));
+            }
+            if let Some(draft) = edit.summaries.as_ref().and_then(|s| s.draft.as_ref()) {
+                return area
+                    .child(self.summary_draft(edit, draft, cx))
+                    .child(actions.child(button(Step::Preview)));
+            }
             area = area.child(Input::new(&edit.input));
-            if self.workspace.recovery_enabled {
+            if let Some(from) = edit.moving {
+                area = area.child(self.move_view_form(view, edit, from, cx));
+            } else if let Some(filters) = &edit.filters {
+                area = area.child(self.filters_form(edit, filters, cx));
+            } else if let Some(column) = edit.width {
+                area = area.child(self.width_form(view, edit, column, cx));
+            } else if let (Some(s), Some(cols)) = (&edit.summaries, &edit.columns) {
+                area = area.child(self.summaries_form(edit, s, cols, cx));
+            } else if let (Some(a), Some(cols)) = (&edit.appearance, &edit.columns) {
+                area = area.child(self.appearance_form(edit, a, cols, cx));
+            } else if let (Some(g), Some(cols)) = (&edit.grouping, &edit.columns) {
+                area = area.child(self.grouping_form(edit, g, cols, cx));
+            } else if let Some(cols) = &edit.columns {
+                area = area.child(self.columns_form(view, edit, cols, cx));
+            } else if edit.adding == Some(Adding::Duplicate) {
+                let source = view
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.as_ref().ok())
+                    .and_then(|d| d.views.get(view.index))
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                area = area.child(format!("Копируются сохранённые настройки «{source}». Заметки и ссылки останутся прежними."));
+            } else if let Some(Adding::Empty(active)) = edit.adding {
+                let mut kinds = div().flex().flex_wrap().gap_1();
+                for kind in ["table", "cards", "list"] {
+                    kinds = kinds.child(
+                        div()
+                            .rounded_md()
+                            .when(kind == active, |d| d.bg(self.selected()))
+                            .child(button(Step::Type(kind))),
+                    );
+                }
+                area = area.child(kinds).child(
+                    "Новое представление использует общие фильтры базы и показывает имена файлов.",
+                );
+            } else if self.workspace.recovery_enabled {
                 actions = actions.child(button(Step::Previous))
             }
             actions = actions.child(button(Step::Preview))

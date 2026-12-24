@@ -73,6 +73,7 @@ impl Desk {
                     .as_ref()
                     .is_some_and(|p| p.state.file_slots.iter().any(|(p, _)| p == path))
         };
+        self.file_openings.retain(|path, _| outside(path));
         self.boards.retain(|v| outside(&v.path));
         self.bases.retain(|v| outside(&v.path));
         self.pdf.tabs.retain(|v| outside(&v.path));
@@ -84,17 +85,19 @@ impl Desk {
             .cloned()
             .collect::<Vec<_>>();
         for path in closed {
-            if let Some(link) = self.files_out.remove(&path) {
-                let h = link.window;
-                drop(link);
-                let _ = h.update(cx, |_, w, _| w.remove_window());
-            }
+            self.dismiss_file_window(&path, cx);
         }
     }
-    pub(super) fn close_shared(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn close_shared(
+        &mut self,
+        visual: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(path) = self.active_file_path() else {
             return false;
         };
+        self.file_openings.remove(&path);
         let Some(p) = &mut self.split else {
             return false;
         };
@@ -109,7 +112,7 @@ impl Desk {
         self.leave_base();
         remaining.put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
         self.file_slots.retain(|(file, _)| file != &path);
-        self.after_file_close(w, cx);
+        self.after_file_close(visual, w, cx);
         true
     }
     pub(super) fn preview_file(

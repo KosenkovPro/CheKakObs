@@ -1,7 +1,61 @@
 use crate::{FormatEdit, Result, cell_content, markdown_rows};
 use std::ops::Range;
 mod area;
+pub(crate) use area::escape_pipes;
 pub use area::{CellSelection, copy_cells, in_cell, replace_cells, selected_cells};
+
+/// Paste a single line into one or more cells without creating columns.
+/// Multiline/TSV input remains the responsibility of the range editor.
+pub fn paste_cell_text(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    text: &str,
+) -> Option<FormatEdit> {
+    if !text.contains('|')
+        || text.contains(['\n', '\r', '\t', '\0'])
+        || text.len() > 8192
+        || !src.contains('|')
+    {
+        return None;
+    }
+    let rows = markdown_rows(src);
+    let mut patches = Vec::new();
+    for (i, (r, _)) in selections.iter().enumerate() {
+        src.get(r.clone())?;
+        let row = rows.get(rows.partition_point(|row| row.source.end < r.start))?;
+        if !row.contains_span(r) {
+            return None;
+        }
+        let mut inserted = escape_pipes(text);
+        // A backslash immediately before the insertion may already escape
+        // the first separator. Preserve the existing source bytes.
+        if src[..r.start]
+            .bytes()
+            .rev()
+            .take_while(|&b| b == b'\\')
+            .count()
+            % 2
+            == 1
+        {
+            let slashes = text.bytes().take_while(|&b| b == b'\\').count();
+            if text.as_bytes().get(slashes) == Some(&b'|') {
+                if slashes % 2 == 0 {
+                    inserted.remove(0);
+                } else {
+                    inserted.insert(0, '\\');
+                }
+            }
+        }
+        if src[r.end..].starts_with('|')
+            && inserted.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+        {
+            inserted.push('\\');
+        }
+        let end = inserted.len();
+        patches.push((r.clone(), inserted, end..end, i));
+    }
+    crate::formatting::combine(src, selections, patches).ok()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableAction {

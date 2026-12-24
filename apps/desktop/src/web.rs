@@ -1,7 +1,19 @@
 use super::*;
 use std::{rc::Rc, sync::mpsc};
+mod detached;
+mod inline;
+#[cfg(windows)]
+mod keyboard;
+mod portable;
+#[cfg(windows)]
+mod site;
+#[cfg(windows)]
+pub(super) use site::Preview;
 #[cfg(windows)]
 mod native;
+pub(super) use inline::{Anchor, WindowAnchor};
+#[cfg(windows)]
+mod video;
 #[cfg(windows)]
 use native::Browser;
 #[cfg(not(windows))]
@@ -14,23 +26,40 @@ pub(super) enum Op {
     Reload,
     Reader,
     Save,
+    Clip,
     Close,
+    Dock,
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Event {
     Ready(Browser),
+    VideoReady,
     Blocked,
     Loading,
     Loaded(String, String),
     Failed(String),
-    Text(u64, Option<String>),
+    Text(u64, Option<(bool, bool, String)>),
 }
 #[derive(Default)]
 pub(super) struct Tabs {
     pub items: Vec<Page>,
     pub active: Option<usize>,
+    inline: Option<inline::Player>,
+    windows: std::collections::HashMap<WindowId, inline::Player<WindowAnchor>>,
+    #[cfg(windows)]
+    shortcuts: keyboard::Bindings,
+    previous_peers: Vec<std::rc::Weak<()>>,
 }
 impl Tabs {
+    pub(super) fn key(&self, index: usize) -> Option<std::rc::Weak<()>> {
+        Some(Rc::downgrade(&self.items.get(index)?.life))
+    }
+
+    pub fn update_filter(&self, filter: vault::web::Filter) {
+        for page in self.items.iter().filter(|p| p.video.is_none()) {
+            page.filter.replace(filter.clone());
+        }
+    }
     pub fn leave(&mut self) {
         if let Some(i) = self.active.take()
             && let Some(p) = self.items.get(i)
@@ -39,8 +68,12 @@ impl Tabs {
         }
     }
 }
+type SharedFilter = Rc<std::cell::RefCell<vault::web::Filter>>;
 pub(super) struct Page {
+    filter: SharedFilter,
     pub url: String,
+    pub video: Option<String>,
+    time: vault::MediaTime,
     pub title: String,
     pub message: String,
     pub text: Option<String>,
@@ -48,28 +81,62 @@ pub(super) struct Page {
     pub blocked: usize,
     generation: u64,
     browser: Option<Rc<Browser>>,
+    portable: Option<portable::Player>,
     events: mpsc::Receiver<Event>,
     #[cfg(windows)]
     tx: mpsc::Sender<Event>,
     life: Rc<()>,
+    pub(super) host: Option<AnyWindowHandle>,
+    #[cfg(windows)]
+    shortcuts: Option<Rc<std::cell::Cell<Option<AnyWindowHandle>>>>,
+    opening: bool,
+    detach_when_ready: Option<AnyWindowHandle>,
+    failed: bool,
 }
+fn history_op(cmd: &Cmd) -> Option<Op> {
+    match cmd {
+        Cmd::GoBack => Some(Op::Back),
+        Cmd::GoForward => Some(Op::Forward),
+        _ => None,
+    }
+}
+
 impl Page {
+    pub(super) fn closed(&self) -> reopen::Closed {
+        match &self.video {
+            Some(path) => reopen::Closed::Video(path.clone(), self.time),
+            None => reopen::Closed::Web(self.url.clone()),
+        }
+    }
     #[cfg(all(test, windows))]
     pub fn visible(&self) -> bool {
         self.browser.as_ref().is_some_and(|b| b.visible())
     }
     fn hide(&self) {
+        if self.host.is_some() {
+            return;
+        }
+        if let Some(player) = &self.portable {
+            player.pause()
+        }
         #[cfg(windows)]
         if let Some(view) = &self.browser {
+            if self.video.is_some() {
+                view.pause_video();
+            }
             view.place(None)
         }
     }
-    fn poll(&mut self) -> bool {
+    fn poll(&mut self, v: &Arc<Vault>, markdown: bool, cx: &mut Context<Desk>) -> bool {
+        if let (Some(player), Some(path)) = (&mut self.portable, &self.video) {
+            return player.poll(v, path, self.time, markdown, cx);
+        }
         let mut dirty = false;
         while let Ok(event) = self.events.try_recv() {
             dirty = true;
             match event {
                 Event::Ready(browser) => self.browser = Some(Rc::new(browser)),
+                Event::VideoReady => self.message.clear(),
                 Event::Blocked => self.blocked += 1,
                 Event::Loading => {
                     self.blocked = 0;
@@ -89,14 +156,22 @@ impl Page {
                     self.message.clear()
                 }
                 Event::Failed(s) => {
+                    self.detach_when_ready = None;
+                    self.failed = true;
                     self.loaded = false;
                     self.message = s;
                     self.text = None;
                 }
                 Event::Text(g, text) if g == self.generation && self.loaded => {
-                    self.text = text;
-                    self.message = if self.text.is_none() {
+                    let (selection, too_long, body) = text.unwrap_or_default();
+                    self.text = (!body.trim().is_empty()).then_some(body);
+                    self.message = if too_long {
+                        "Текст слишком большой. Выделите нужный фрагмент и откройте чтение снова."
+                            .into()
+                    } else if self.text.is_none() {
                         "Нет текста для чтения".into()
+                    } else if selection {
+                        "В копию войдёт только выделенный фрагмент".into()
                     } else {
                         String::new()
                     };
@@ -108,6 +183,106 @@ impl Page {
     }
 }
 impl Desk {
+    pub(super) fn row_web(&self, row: &tabs::WindowRow) -> Option<usize> {
+        self.web.locate(row.web.as_ref()?)
+    }
+
+    pub(super) fn peer_web(&self) -> Option<usize> {
+        self.split.as_ref()?;
+        self.row_web(&self.main_links[1])
+    }
+
+    pub(super) fn parked_pages(&self) -> impl Iterator<Item = usize> + '_ {
+        self.peer_web().into_iter().chain(
+            self.grid
+                .branches
+                .iter()
+                .filter_map(|(_, pane)| self.row_web(&pane.branch_links)),
+        )
+    }
+
+    fn unpark_page(&mut self, i: usize) {
+        let key = Rc::downgrade(&self.web.items[i].life);
+        for row in std::iter::once(&mut self.main_links[1]).chain(
+            self.grid
+                .branches
+                .iter_mut()
+                .map(|(_, p)| &mut p.branch_links),
+        ) {
+            if row.web.as_ref().is_some_and(|k| k.ptr_eq(&key)) {
+                row.web = None;
+            }
+        }
+    }
+
+    pub(super) fn current_web_key(&self) -> Option<std::rc::Weak<()>> {
+        self.web.key(self.web.active?)
+    }
+    pub(super) fn update_web_visibility(&mut self) {
+        let now: Vec<_> = self
+            .parked_pages()
+            .filter(|_| self.graph.is_none())
+            .collect();
+        for key in std::mem::take(&mut self.web.previous_peers) {
+            if let Some(old) = self.web.locate(&key)
+                && Some(old) != self.web.active
+                && !now.contains(&old)
+            {
+                self.web.items[old].hide();
+            }
+        }
+        self.web.previous_peers = now
+            .into_iter()
+            .map(|i| Rc::downgrade(&self.web.items[i].life))
+            .collect();
+    }
+    pub(super) fn peer_web_view(&self, i: usize, target: PaneTarget, cx: &Context<Self>) -> Div {
+        let p = &self.web.items[i];
+        let title = if p.title.is_empty() { &p.url } else { &p.title };
+        let key = Rc::downgrade(&p.life);
+        let area = div().flex().flex_col().flex_1().min_h_0().min_w_0().child(
+            div()
+                .id(("web-group", i))
+                .px_3()
+                .py_1()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(0x88888835)))
+                .child(format!("↗  {}", title.chars().take(55).collect::<String>()))
+                .on_click(cx.listener(move |desk, _, w, cx| {
+                    let shown = match target {
+                        PaneTarget::Secondary => desk.peer_web(),
+                        PaneTarget::Branch(_) => target
+                            .pane(desk)
+                            .and_then(|pane| desk.row_web(&pane.branch_links)),
+                        PaneTarget::Active => None,
+                    };
+                    if shown.is_some() && shown == desk.web.locate(&key) {
+                        target.focus(desk, w, cx);
+                    }
+                })),
+        );
+        if p.host.is_some() {
+            return area.child("Открыто в отдельном окне");
+        }
+        p.content(area, i, self.web_obscured(), &self.workspace.web_folder)
+    }
+    pub(super) fn web_obscured(&self) -> bool {
+        self.tab_menu
+            || self.picker.is_some()
+            || self.manager.is_some()
+            || self.zoom.is_some()
+            || self.mark_edit.is_some()
+            || self.rename.is_some()
+            || self.drafts.is_some()
+            || self.trash.is_some()
+            || self.pairing.is_some()
+            || self.clip.is_some()
+            || self.proposal.is_some()
+            || self.publish.is_some()
+            || self.slides.is_some()
+            || self.wiki.popup.is_some()
+            || self.hover.is_some()
+    }
     pub(super) fn open_web(&mut self, raw: &str, w: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace.web {
             self.status = "Веб-просмотр выключен".into();
@@ -122,29 +297,191 @@ impl Desk {
                 return;
             }
         };
+        #[cfg(windows)]
+        self.open_view(url, None, Default::default(), w, cx);
+        #[cfg(not(windows))]
+        {
+            let _ = w;
+            match vault::web::Filter::parse(&self.workspace.web_domains) {
+                Ok(filter) if filter.blocks(&url) => self.status="Домен заблокирован в настройках".into(),
+                Err(e) => self.status=e,
+                Ok(_) => {
+                    if rfd::MessageDialog::new()
+                        .set_title("Внешний браузер")
+                        .set_description(format!("Открыть в браузере системы?\n{url}\nФильтр вложенных ресурсов CheKakObs в нём не действует."))
+                        .set_buttons(rfd::MessageButtons::OkCancel).show()==rfd::MessageDialogResult::Ok{
+                        cx.open_url(&url);
+                    }
+                }
+            }
+            cx.notify();
+        }
+    }
+    pub(super) fn video_window(&self, path: &str) -> Option<AnyWindowHandle> {
+        self.web
+            .items
+            .iter()
+            .find(|page| {
+                page.video.as_deref() == Some(path) && page.time == vault::MediaTime::default()
+            })
+            .and_then(|page| page.host)
+    }
+
+    pub(super) fn video_in_window(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
+        let time = vault::MediaTime::default();
+        let index = if let Some(i) = self
+            .web
+            .items
+            .iter()
+            .position(|p| p.video.as_ref() == Some(&path) && p.time == time)
+        {
+            i
+        } else {
+            self.open_video(path.clone(), time, w, cx);
+            let Some(i) = self
+                .web
+                .items
+                .iter()
+                .position(|p| p.video.as_ref() == Some(&path) && p.time == time)
+            else {
+                return;
+            };
+            i
+        };
+        let page = &mut self.web.items[index];
+        if page.browser.is_some() || page.portable.is_some() {
+            self.detach_page(index, w, cx);
+        } else if !page.failed {
+            page.detach_when_ready = Some(w.window_handle());
+        } else {
+            self.status = page.message.clone();
+            cx.notify();
+        }
+    }
+    pub(super) fn open_video(
+        &mut self,
+        path: String,
+        time: vault::MediaTime,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self
+            .web
+            .items
+            .iter()
+            .position(|p| p.video.as_ref() == Some(&path) && p.time == time)
+        {
+            self.focus_web_tab(i, w, cx);
+            return;
+        }
+        self.open_view(String::new(), Some(path), time, w, cx)
+    }
+    fn open_view(
+        &mut self,
+        url: String,
+        video: Option<String>,
+        time: vault::MediaTime,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if !self.sync(w, cx) {
             return;
         }
+        let page = self.start_page(url, video, time, w, cx);
+        let id = self.web.items.len();
+        self.web.items.push(page);
+        self.select_web(id, w, cx);
+    }
+    fn start_page(
+        &self,
+        url: String,
+        video: Option<String>,
+        time: vault::MediaTime,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Page {
         let (tx, events) = mpsc::channel();
+        let portable =
+            video.is_some() && (!cfg!(windows) || std::env::var_os("CK_FFMPEG").is_some());
         let life = Rc::new(());
+        let filter = SharedFilter::default();
         #[cfg(windows)]
-        let result = self.v.web_profile().and_then(|path| {
-            native::start(w, &path, url.clone(), tx.clone(), &life)
+        let network = filter.clone();
+        #[cfg(windows)]
+        if !portable {
+            if let Some(file) = video.clone() {
+                let v = self.v.clone();
+                let alive = Rc::downgrade(&life);
+                let window = w.window_handle();
+                let sender = tx.clone();
+                let job = cx
+                    .background_executor()
+                    .spawn(async move { video::Prepared::open(&v, &file) });
+                cx.spawn_in(w, async move |_, cx| {
+                    let result = job.await;
+                    let Some(life) = alive.upgrade() else { return };
+                    let _ = window.update(cx, |_, w, cx| {
+                        let launch = result.and_then(|prepared| {
+                            let profile = prepared.profile.clone();
+                            let source = prepared.attach(time, cx);
+                            native::start(
+                                w,
+                                &profile,
+                                String::new(),
+                                sender.clone(),
+                                &life,
+                                native::Source::Video(Rc::new(source)),
+                            )
+                            .map_err(|e| format!("WebView2 · {e}"))
+                        });
+                        if let Err(message) = launch {
+                            let _ = sender.send(Event::Failed(message));
+                        }
+                    });
+                })
+                .detach();
+            } else if let Err(message) = self.v.web_profile().and_then(|path| {
+                filter.replace(vault::web::Filter::parse(&self.workspace.web_domains)?);
+                native::start(
+                    w,
+                    &path,
+                    url.clone(),
+                    tx.clone(),
+                    &life,
+                    native::Source::Network(network),
+                )
                 .map_err(|e| format!("WebView2 · {e}"))
-        });
+            }) {
+                let _ = tx.send(Event::Failed(message));
+            }
+        }
         #[cfg(not(windows))]
-        let result: Result<(), String> = Err("Веб-просмотр пока доступен только на Windows".into());
-        if let Err(e) = result {
-            self.status = e;
-            cx.notify();
-            return;
+        if !portable {
+            let _ = tx.send(Event::Failed(
+                "Веб-просмотр пока доступен только на Windows".into(),
+            ));
         }
         let weak = Rc::downgrade(&life);
-        let id = self.web.items.len();
-        self.web.items.push(Page {
-            title: String::new(),
+        let (wake, commands) = async_channel::bounded(1);
+        let page = Page {
+            filter,
+            title: video
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .unwrap_or_default()
+                .into(),
+            video,
+            time,
             url,
-            message: "Открытие…".into(),
+            portable: portable.then(|| portable::Player::new(wake, time)),
+            message: if portable {
+                String::new()
+            } else {
+                "Открытие…".into()
+            },
             loaded: false,
             blocked: 0,
             text: None,
@@ -154,20 +491,61 @@ impl Desk {
             #[cfg(windows)]
             tx,
             life,
-        });
-        self.select_web(id, w, cx);
+            host: None,
+            #[cfg(windows)]
+            shortcuts: None,
+            opening: false,
+            detach_when_ready: None,
+            failed: false,
+        };
         cx.spawn(async move |this, cx| {
+            let mut running = false;
             loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
-                    .await;
+                if portable && !running {
+                    if commands.recv().await.is_err() {
+                        break;
+                    }
+                } else {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(if portable {
+                            24
+                        } else {
+                            100
+                        }))
+                        .await;
+                }
                 let Some(life) = weak.upgrade() else { break };
                 if this
                     .update(cx, |s, cx| {
-                        if let Some(p) = s.web.items.iter_mut().find(|p| Rc::ptr_eq(&life, &p.life))
-                            && p.poll()
+                        if let Some(p) = s
+                            .web
+                            .items
+                            .iter_mut()
+                            .chain(s.web.inline.iter_mut().map(|i| &mut i.page))
+                            .chain(s.web.windows.values_mut().map(|i| &mut i.page))
+                            .find(|p| Rc::ptr_eq(&life, &p.life))
                         {
-                            cx.notify()
+                            if p.poll(&s.v, s.workspace.links.markdown, cx) {
+                                cx.notify()
+                            }
+                            running = p.portable.as_ref().is_some_and(portable::Player::running);
+                            if p.browser.is_some()
+                                && let Some(owner) = p.detach_when_ready.take()
+                            {
+                                let key = Rc::downgrade(&life);
+                                cx.spawn(async move |desk, cx| {
+                                    let _ = owner.update(cx, |_, w, cx| {
+                                        let _ = desk.update(cx, |s, cx| {
+                                            if let Some(i) = s.web.locate(&key) {
+                                                s.detach_page(i, w, cx);
+                                            }
+                                        });
+                                    });
+                                })
+                                .detach();
+                            }
+                        } else {
+                            running = false
                         }
                     })
                     .is_err()
@@ -176,9 +554,25 @@ impl Desk {
                 }
             }
         })
-        .detach()
+        .detach();
+        page
     }
+    pub(super) fn focus_web_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.peer_web() == Some(i) {
+            self.action(Cmd::SwitchGroup, w, cx);
+        } else if let Some(id) = self.grid.branches.iter().find_map(|(_, pane)| {
+            (self.row_web(&pane.branch_links) == Some(i)).then_some(pane.mirror.entity_id())
+        }) {
+            PaneTarget::Branch(id).focus(self, w, cx);
+        } else {
+            self.select_web(i, w, cx);
+        }
+    }
+
     pub(super) fn select_web(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if i >= self.web.items.len() || !self.sync(w, cx) {
             return;
         }
@@ -186,33 +580,83 @@ impl Desk {
         self.leave_board();
         self.leave_base();
         self.leave_graph();
+        self.unpark_page(i);
         self.web.active = Some(i);
+        if let Some(path) = self.web.items[i].video.clone() {
+            self.visit_document(&path);
+        }
         self.view_focus.focus(w, cx);
         cx.notify()
     }
     pub(super) fn web_op(&mut self, op: Op, w: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.web.active else { return };
+        self.page_op(i, op, w, cx)
+    }
+    fn page_op(&mut self, i: usize, op: Op, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.web.items[i];
         match op {
+            Op::Dock => {
+                self.dock_web(i, w, cx);
+                return;
+            }
             Op::Close => {
-                let url = p.url.clone();
-                self.remember_closed(reopen::Closed::Web(url));
+                if let Some(host) = p.host.take() {
+                    cx.defer(move |cx| {
+                        let _ = host.update(cx, |_, w, _| w.remove_window());
+                    });
+                }
+                let closed = p.closed();
+                self.remember_closed(closed);
+                self.unpark_page(i);
+                if self.web.active != Some(i) {
+                    self.web.items.remove(i);
+                    if let Some(active) = &mut self.web.active {
+                        *active -= usize::from(*active > i);
+                    }
+                    cx.notify();
+                    return;
+                }
                 self.web.leave();
                 self.web.items.remove(i);
-                if self.web.items.is_empty() {
+                let next = (i..self.web.items.len())
+                    .chain((0..i).rev())
+                    .find(|&n| !self.parked_pages().any(|page| page == n));
+                if let Some(next) = next {
+                    self.select_web(next, w, cx)
+                } else if self.split.is_some() {
+                    self.settle_groups(w, cx);
                     self.focus_document(w, cx)
                 } else {
-                    self.select_web(i.min(self.web.items.len() - 1), w, cx)
+                    self.focus_document(w, cx)
                 }
             }
+            _ if p.video.is_some() => return,
             Op::Reader if p.text.is_some() => {
                 p.text = None;
                 p.message.clear()
             }
+            Op::Clip => {
+                if let Some(text) = &p.text {
+                    match vault::web::Clip::from_reader(&p.url, &p.title, text) {
+                        Ok(clip) => self.show_clip(clip, w, cx),
+                        Err(error) => p.message = error,
+                    }
+                }
+            }
             Op::Save => {
                 if let Some(text) = &p.text {
-                    match Arc::make_mut(&mut self.v).save_page(&p.url, &p.title, text) {
-                        Ok(path) => self.open(path, w, cx),
+                    match Arc::make_mut(&mut self.v).save_page_in(
+                        &self.workspace.web_folder,
+                        &p.url,
+                        &p.title,
+                        text,
+                    ) {
+                        Ok(path) => {
+                            p.message = format!("Копия сохранена · {path}");
+                            if p.host.is_none() {
+                                self.open(path, w, cx);
+                            }
+                        }
                         Err(e) => p.message = e,
                     }
                 }
@@ -235,31 +679,52 @@ impl Desk {
     }
     pub(super) fn web_view(&self, i: usize, cx: &Context<Self>) -> Div {
         let p = &self.web.items[i];
+        if p.host.is_some() {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(p.title.clone())
+                .child(self.btn(140008, "Перейти в отдельное окно ↗".into(), Cmd::Popout, cx))
+                .child(self.btn(140009, "Вернуть вкладку".into(), Cmd::WebOp(Op::Dock), cx));
+        }
         let mut bar = div().flex().items_center().gap_1().px_2().bg(self.panel());
         let button = |id, label: &str, op| self.btn(id, label.to_owned(), Cmd::WebOp(op), cx);
-        bar = bar
-            .child(button(140001, "←", Op::Back))
-            .child(button(140002, "→", Op::Forward))
-            .child(button(140003, "↻", Op::Reload))
-            .child(
+        if let Some(path) = &p.video {
+            bar = bar.child(
                 div()
-                    .id("web-url")
-                    .min_w_0()
                     .flex_1()
+                    .min_w_0()
                     .truncate()
-                    .cursor_pointer()
-                    .child(p.url.clone())
-                    .on_click(cx.listener(|s, _, w, cx| s.action(Cmd::Web, w, cx))),
-            )
-            .child(button(
-                140004,
-                if p.text.is_some() {
-                    "Страница"
-                } else {
-                    "Чтение"
-                },
-                Op::Reader,
-            ));
+                    .child(format!("Видео · {path}{}", p.time.fragment())),
+            );
+        } else {
+            bar = bar
+                .child(button(140001, "←", Op::Back))
+                .child(button(140002, "→", Op::Forward))
+                .child(button(140003, "↻", Op::Reload))
+                .child(
+                    div()
+                        .id("web-url")
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .cursor_pointer()
+                        .child(p.url.clone())
+                        .on_click(cx.listener(|s, _, w, cx| s.action(Cmd::Web, w, cx))),
+                )
+                .child(button(
+                    140004,
+                    if p.text.is_some() {
+                        "Страница"
+                    } else {
+                        "Чтение"
+                    },
+                    Op::Reader,
+                ));
+        }
         if self.workspace.bookmarks_enabled && p.loaded {
             let button = self.tool(140007, Icon::Bookmark, Cmd::Bookmark, cx);
             #[cfg(all(test, windows))]
@@ -276,7 +741,9 @@ impl Desk {
             bar = bar.child(button);
         }
         if p.text.is_some() {
-            bar = bar.child(button(140005, "Сохранить копию", Op::Save))
+            bar = bar
+                .child(button(140005, "Сохранить копию", Op::Save))
+                .child(button(140008, "Вырезка…", Op::Clip))
         }
         if p.blocked > 0 {
             bar = bar.child(
@@ -286,24 +753,59 @@ impl Desk {
             )
         }
         bar = bar.child(button(140006, "×", Op::Close));
-        let mut area = div()
+        let area = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(bar);
+        p.content(area, i, self.web_obscured(), &self.workspace.web_folder)
+    }
+}
+impl Page {
+    fn content(&self, mut area: Div, i: usize, hidden: bool, folder: &str) -> Div {
+        let p = self;
         if !p.message.is_empty() {
             area = area.child(div().px_4().py_2().child(p.message.clone()))
         }
-        let hidden = self.mark_edit.is_some()
-            || self.picker.is_some()
-            || self.manager.is_some()
-            || self.zoom.is_some();
         if hidden || p.text.is_some() {
-            p.hide()
+            #[cfg(windows)]
+            if let Some(view) = &p.browser {
+                if hidden && p.video.is_some() {
+                    view.pause_video()
+                }
+                view.place(None)
+            }
+        }
+        if let Some(player) = &p.portable {
+            if hidden {
+                player.pause();
+                return area;
+            }
+            return area.child(
+                div()
+                    .id(("portable-video", i))
+                    .min_h_0()
+                    .flex_1()
+                    .child(player.view()),
+            );
         }
         if let Some(text) = &p.text {
+            let destination = if folder.is_empty() {
+                "Корень хранилища"
+            } else {
+                folder
+            };
+            area = area.child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .text_xs()
+                    .truncate()
+                    .child(format!("Папка для копии · {destination}")),
+            );
             area = area.child(
                 div()
                     .id(("web-text", i))
@@ -322,30 +824,31 @@ impl Desk {
             && p.text.is_none()
             && let Some(view) = p.browser.clone()
         {
-            area = area.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, w, _| {
-                        let scale = |v: Pixels| (f32::from(v) * w.scale_factor()).round() as i32;
-                        view.place(
-                            (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then(
-                                || {
-                                    [
-                                        scale(bounds.left()),
-                                        scale(bounds.top()),
-                                        scale(bounds.right()),
-                                        scale(bounds.bottom()),
-                                    ]
-                                },
-                            ),
-                        )
-                    },
-                )
-                .flex_1()
-                .min_h_0()
-                .w_full(),
-            )
+            area = area.child(browser_surface(view));
         }
         area
     }
+}
+
+#[cfg(windows)]
+fn browser_surface(view: Rc<Browser>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, w, _| {
+            let scale = |v: Pixels| (f32::from(v) * w.scale_factor()).round() as i32;
+            view.place(
+                (bounds.size.width > px(0.) && bounds.size.height > px(0.)).then(|| {
+                    [
+                        scale(bounds.left()),
+                        scale(bounds.top()),
+                        scale(bounds.right()),
+                        scale(bounds.bottom()),
+                    ]
+                }),
+            )
+        },
+    )
+    .flex_1()
+    .min_h_0()
+    .w_full()
 }

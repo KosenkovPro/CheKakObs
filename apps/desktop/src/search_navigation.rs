@@ -37,6 +37,47 @@ pub(super) struct Selection {
     pub preserve_reading: bool,
 }
 
+// The visible mirror owns its selection even when the writer is in another
+// window. A late search response must never move a different mirror.
+struct MirrorOrigin {
+    serial: u64,
+    writer: Buffer,
+    editor: EntityId,
+    text: Rope,
+    selections: Vec<(Range<usize>, bool)>,
+}
+
+impl MirrorOrigin {
+    fn capture(d: &Desk, cx: &App) -> Option<Self> {
+        let link = d.selected_link(false)?;
+        let t = d.link_source(link.source)?;
+        let editor = link.editor()?;
+        let e = editor.read(cx);
+        Some(Self {
+            serial: link.visit_id,
+            writer: Buffer::capture(t, cx),
+            editor: editor.entity_id(),
+            text: e.text().clone(),
+            selections: e.selections(),
+        })
+    }
+
+    fn current(&self, d: &Desk, cx: &App) -> bool {
+        let Some(link) = d.selected_link(false) else {
+            return false;
+        };
+        let Some(editor) = link.editor() else {
+            return false;
+        };
+        self.serial == link.visit_id
+            && self.editor == editor.entity_id()
+            && d.link_source(link.source)
+                .is_some_and(|t| self.writer.current(t, cx))
+            && ropes_are_instances(&self.text, editor.read(cx).text())
+            && self.selections == editor.read(cx).selections()
+    }
+}
+
 struct Request {
     path: String,
     hit: vault::SearchHit,
@@ -46,6 +87,48 @@ struct Request {
 struct Checked {
     note: Option<Note>,
     range: Range<usize>,
+}
+
+pub(crate) enum Destination {
+    Existing(EntityId),
+    Fresh(Note),
+}
+pub(crate) struct WindowHit {
+    request: Request,
+    result: vault::Result<Checked>,
+}
+impl WindowHit {
+    pub(crate) fn start(d: &Desk, path: String, hit: vault::SearchHit, cx: &App) -> Task<Self> {
+        let target = d
+            .tabs
+            .iter()
+            .chain(d.linked_sources.values())
+            .find(|t| t.n.path == path)
+            .map(|t| Buffer::capture(t, cx));
+        let request = Request { path, hit, target };
+        let vault = d.v.clone();
+        cx.background_executor().spawn(async move {
+            let result = request.check(&vault);
+            Self { request, result }
+        })
+    }
+
+    pub(crate) fn resolve(self, d: &Desk, cx: &App) -> vault::Result<(Destination, Range<usize>)> {
+        let checked = self.result?;
+        let current = d
+            .tabs
+            .iter()
+            .chain(d.linked_sources.values())
+            .find(|t| t.n.path == self.request.path);
+        let target = match (self.request.target, current, checked.note) {
+            (Some(snapshot), Some(t), None) if snapshot.current(t, cx) && t.conflict.is_none() => {
+                Destination::Existing(t.e.entity_id())
+            }
+            (None, None, Some(note)) => Destination::Fresh(note),
+            _ => return Err(STALE.into()),
+        };
+        Ok((target, checked.range))
+    }
 }
 
 impl Request {
@@ -81,7 +164,7 @@ impl Request {
         if desk.jump_busy(cx) {
             return;
         }
-        let current = desk.tabs.iter().find(|t| t.n.path == self.path);
+        let current = desk.hit_target(&self.path);
         let same = match (&self.target, current) {
             (Some(snapshot), Some(t)) => snapshot.current(t, cx),
             (None, None) => true,
@@ -100,7 +183,25 @@ impl Request {
                 return;
             }
         };
-        if let Some(t) = current
+        if let Some(link) = desk
+            .selected_link(false)
+            .filter(|l| l.path(desk) == self.path)
+        {
+            let owner = link.source;
+            let Ok((_, editor)) = desk.linked_input(link, cx) else {
+                desk.status = STALE.into();
+                cx.notify();
+                return;
+            };
+            if editor.read(cx).selections() != [(checked.range.clone(), false)]
+                && let Some(origin) = desk.visit(cx)
+            {
+                desk.back.push(origin);
+                desk.ahead.clear();
+            }
+            desk.reveal_link_range(owner, checked.range, w, cx);
+            cx.notify();
+        } else if let Some(t) = current
             && let Some(h) = t.popout
         {
             desk.select_window_at(h, t.e.entity_id(), Some((self.hit.row, checked.range)), cx);
@@ -127,18 +228,55 @@ impl Desk {
             || self.q.read(cx).is_composing()
             || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
     }
+    fn hit_target(&self, path: &str) -> Option<&Tab> {
+        if let Some(link) = self.selected_link(false).filter(|l| l.path(self) == path) {
+            return self.link_source(link.source);
+        }
+        self.tabs.iter().find(|t| t.n.path == path)
+    }
+
     fn request_hit(&self, path: String, hit: vault::SearchHit, cx: &App) -> Request {
         Request {
-            target: self
-                .tabs
-                .iter()
-                .find(|t| t.n.path == path)
-                .map(|t| Buffer::capture(t, cx)),
+            target: self.hit_target(&path).map(|t| Buffer::capture(t, cx)),
             path,
             hit,
         }
     }
 
+    pub(crate) fn duplicate_search_hit(
+        &mut self,
+        path: String,
+        hit: vault::SearchHit,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = WindowHit::start(self, path.clone(), hit.clone(), cx);
+        self.defer_hit(task, w, cx, move |checked, d, w, cx| {
+            match checked.resolve(d, cx) {
+                Ok((Destination::Existing(id), range)) => {
+                    if let Some(t) = d.link_source(id) {
+                        let text = t.e.read(cx).committed_text().clone();
+                        d.duplicate_range(id, text, range, w, cx);
+                    }
+                }
+                Ok((Destination::Fresh(note), range)) => d.finish_search_jump(
+                    path,
+                    hit.row,
+                    Some(Selection {
+                        range,
+                        preserve_reading: false,
+                    }),
+                    Some(PreparedOpen::NewTab(note)),
+                    w,
+                    cx,
+                ),
+                Err(message) => {
+                    d.status = message;
+                    cx.notify();
+                }
+            }
+        });
+    }
     pub(super) fn open_hit(
         &mut self,
         path: String,
@@ -148,6 +286,30 @@ impl Desk {
     ) {
         self.open_checked_hit(path, hit, false, w, cx)
     }
+    // Ctrl+click and Ctrl+Enter open an independent viewer. A normal click
+    // returns to an existing viewer without toggling audio or duplicating it.
+    pub(crate) fn search_viewer(
+        &mut self,
+        path: &str,
+        separate: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.v.local_media(path).is_none()
+            || !(separate
+                || self.media_out.contains_key(path)
+                || self.files_out.contains_key(path)
+                || self.video_window(path).is_some())
+        {
+            return false;
+        }
+        if let Err(message) = self.open_quick_file(path, separate, w, cx) {
+            self.status = message;
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn open_checked_hit(
         &mut self,
         path: String,
@@ -158,6 +320,10 @@ impl Desk {
     ) {
         self.pending_hit = None;
         if self.jump_busy(cx) {
+            return;
+        }
+        if hit.canvas.is_some() && self.v.is_board(&path) {
+            self.open_card_match(path, &hit, None, false, w, cx);
             return;
         }
         if !self.v.contains_note(&path) {
@@ -192,8 +358,13 @@ impl Desk {
         apply: impl FnOnce(T, &mut Desk, &mut Window, &mut Context<Desk>) + 'static,
     ) {
         let query = self.query_id;
+        let input = self.q.read(cx).value();
         let owner = w.window_handle();
         let focus = w.focused(cx);
+        let mirror = MirrorOrigin::capture(self, cx);
+        if self.selected_link(false).is_some() && mirror.is_none() {
+            return;
+        }
         let origin = self
             .tabs
             .get(self.active)
@@ -209,17 +380,24 @@ impl Desk {
                     if let Some(done) = s.pending_hit.take() {
                         done.detach();
                     }
-                    let unchanged = match (origin, s.tabs.get(s.active)) {
-                        (Some((before, selections)), Some(t)) => {
-                            before.current(t, cx) && selections == t.e.read(cx).selections()
+                    let unchanged = if let Some(mirror) = mirror {
+                        mirror.current(s, cx)
+                    } else if s.selected_link(false).is_some() {
+                        false
+                    } else {
+                        match (origin, s.tabs.get(s.active)) {
+                            (Some((before, selections)), Some(t)) => {
+                                before.current(t, cx) && selections == t.e.read(cx).selections()
+                            }
+                            (None, None) => true,
+                            _ => false,
                         }
-                        (None, None) => true,
-                        _ => false,
                     };
                     if unchanged
                         && !s.jump_busy(cx)
                         && side == s.split.as_ref().map(|p| p.state.second_active)
                         && s.query_id == query
+                        && s.q.read(cx).value() == input
                         && focus == w.focused(cx)
                         && source.ptr_eq(&Arc::downgrade(&s.v))
                     {

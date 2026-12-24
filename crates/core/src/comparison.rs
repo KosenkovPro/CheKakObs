@@ -1,7 +1,7 @@
 //! Read-only line comparison. Saving is always a separate user action.
 mod three_way;
 use similar::{ChangeTag, TextDiff};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 pub use three_way::three_way;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,12 +16,12 @@ pub struct Comparison {
     pub lines: Vec<Line>,
     pub added: usize,
     pub removed: usize,
-    blocks: Vec<Block>,
+    blocks: Arc<Vec<Block>>,
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Block {
     local: std::ops::Range<usize>,
-    disk: String,
+    disk: Arc<String>,
     chosen: bool,
     pending: bool,
 }
@@ -30,7 +30,7 @@ impl Comparison {
         self.blocks.get(index).is_some_and(|b| b.chosen)
     }
     pub fn toggle(&mut self, index: usize) {
-        if let Some(b) = self.blocks.get_mut(index) {
+        if let Some(b) = Arc::make_mut(&mut self.blocks).get_mut(index) {
             b.chosen = !b.chosen;
             b.pending = false;
         }
@@ -42,7 +42,7 @@ impl Comparison {
         self.blocks.get(i).is_some_and(|b| b.pending)
     }
     pub fn keep_local(&mut self, i: usize) {
-        if let Some(b) = self.blocks.get_mut(i) {
+        if let Some(b) = Arc::make_mut(&mut self.blocks).get_mut(i) {
             b.pending = false;
             b.chosen = false;
         }
@@ -50,18 +50,43 @@ impl Comparison {
     pub fn chosen(&self) -> usize {
         self.blocks.iter().filter(|b| b.chosen).count()
     }
+    pub fn preview_plan(&self) -> PreviewPlan {
+        PreviewPlan(self.blocks.clone())
+    }
     pub fn preview(&self, local: &str) -> Option<String> {
-        if self.remaining() > 0 {
-            return None;
-        }
+        self.preview_plan().render(local, || false)
+    }
+}
+
+/// A stable selection for a background reader. Edits detach the block metadata
+/// while the original disk fragments remain shared.
+pub struct PreviewPlan(Arc<Vec<Block>>);
+impl PreviewPlan {
+    pub fn render(&self, local: &str, cancelled: impl Fn() -> bool) -> Option<String> {
         let mut out = String::new();
+        let mut append = |mut text: &str| {
+            while !text.is_empty() {
+                if cancelled() {
+                    return None;
+                }
+                let n = text.floor_char_boundary(text.len().min(64 * 1024));
+                out.push_str(&text[..n]);
+                text = &text[n..];
+            }
+            Some(())
+        };
         let mut cursor = 0;
-        for b in self.blocks.iter().filter(|b| b.chosen) {
-            out.push_str(local.get(cursor..b.local.start)?);
-            out.push_str(&b.disk);
-            cursor = b.local.end;
+        for block in self.0.iter() {
+            if cancelled() || block.pending {
+                return None;
+            }
+            if block.chosen {
+                append(local.get(cursor..block.local.start)?)?;
+                append(&block.disk)?;
+                cursor = block.local.end;
+            }
         }
-        out.push_str(local.get(cursor..)?);
+        append(local.get(cursor..)?)?;
         Some(out)
     }
 }
@@ -100,17 +125,17 @@ pub fn compare(left: &str, right: &str) -> Comparison {
                             change.old_index().unwrap() + result.added - result.removed
                         });
                         let at = offsets[pos];
-                        result.blocks.push(Block {
+                        Arc::make_mut(&mut result.blocks).push(Block {
                             local: at..at,
-                            disk: String::new(),
+                            disk: Arc::default(),
                             chosen: false,
                             pending: false,
                         });
                         result.blocks.len() - 1
                     });
-                    let b = &mut result.blocks[i];
+                    let b = &mut Arc::make_mut(&mut result.blocks)[i];
                     if change.tag() == ChangeTag::Delete {
-                        b.disk.push_str(text)
+                        Arc::make_mut(&mut b.disk).push_str(text)
                     } else {
                         b.local.end += text.len()
                     }

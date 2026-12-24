@@ -19,6 +19,7 @@ fn quick_switch_latency() {
             excluded: &Exclusions::default(),
             canvas: true,
             bases: true,
+            attachments: true,
             offset: 0,
             limit: 201,
         };
@@ -53,6 +54,7 @@ fn streamed_aliases_are_ranked_without_duplicates_and_cancel_cleanly() {
         excluded: &Exclusions::default(),
         canvas: true,
         bases: true,
+        attachments: true,
         offset: 0,
         limit: 201,
     };

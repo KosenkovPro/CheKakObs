@@ -221,6 +221,14 @@ pub fn toggle_format(
         }
         edits.push((outer, replacement, selection, index));
     }
+    combine(src, selections, edits)
+}
+pub(super) type Patch = (Range<usize>, String, Range<usize>, usize);
+pub(super) fn combine(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    mut edits: Vec<Patch>,
+) -> Result<FormatEdit> {
     edits.sort_by_key(|(r, ..)| r.start);
     let start = edits.first().ok_or("Нет курсора")?.0.start;
     let mut cursor = start;

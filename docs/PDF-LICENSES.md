@@ -246,3 +246,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
+
+## Portable PDF rendering
+
+[Hayro 0.10.0](https://docs.rs/hayro/0.10.0/hayro/) is used for CPU rendering. The candidate packaging script collects the license files from the locked packages. The Windows inventory includes hayro 0.10.0, color 0.3.3, guillotiere 0.7.0, linebender_resource_handle 0.1.1, peniko 0.6.1, vello_common 0.4.0 and vello_cpu 0.4.0 under MIT or Apache-2.0, ab_glyph_rasterizer 0.1.10 under Apache-2.0 and pic-scale 0.7.18 under BSD-3-Clause or Apache-2.0. See licenses/dependencies.json in the candidate for the platform-specific inventory and bundled notices. Review embedded resources before distribution.

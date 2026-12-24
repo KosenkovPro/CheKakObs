@@ -3,6 +3,8 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
     Search,
+    Globe,
+    Confirm,
     New,
     Graph,
     Bookmark,
@@ -35,6 +37,7 @@ pub(super) enum Icon {
     Outgoing,
     Outline,
     Mention,
+    TabList,
     Footnote,
 }
 
@@ -64,6 +67,21 @@ impl Desk {
                 use Icon::*;
                 let rays: &[&[(i8, i8)]] = match icon {
                     Search => &[&[(15, 15), (21, 21)]],
+                    Confirm => &[&[(4, 12), (9, 17), (20, 6)]],
+                    Globe => &[
+                        &[(3, 12), (21, 12)],
+                        &[
+                            (12, 3),
+                            (9, 7),
+                            (8, 12),
+                            (9, 17),
+                            (12, 21),
+                            (15, 17),
+                            (16, 12),
+                            (15, 7),
+                            (12, 3),
+                        ],
+                    ],
                     New => &[
                         &[(12, 4), (4, 4), (4, 20), (20, 20), (20, 12)],
                         &[(10, 14), (11, 10), (19, 2), (22, 5), (14, 13), (10, 14)],
@@ -236,6 +254,7 @@ impl Desk {
                         (12, 21),
                         (16, 20),
                     ]],
+                    TabList => &[&[(5, 9), (12, 16), (19, 9)]],
                     Footnote => &[
                         &[(6, 4), (3, 4), (3, 20), (6, 20)],
                         &[(18, 4), (21, 4), (21, 20), (18, 20)],
@@ -254,6 +273,7 @@ impl Desk {
                 }
                 let circles: &[(i8, i8, f32)] = match icon {
                     Search => &[(10, 10, 7.)],
+                    Globe => &[(12, 12, 9.)],
                     Graph => &[(5, 6, 3.), (19, 8, 3.), (12, 19, 3.)],
                     Tag => &[(8, 8, 1.3)],
                     Mention => &[(12, 12, 4.)],
@@ -317,8 +337,11 @@ impl Desk {
             {
                 Some("Перейти в отдельное окно".into())
             }
+            Cmd::Popout if self.web.active.is_some() => Some("Открыть в отдельном окне".into()),
             Cmd::Popout if self.special_view() => Some("Вынести файл в отдельное окно".into()),
             Cmd::NewOtherTab => Some("Новая вкладка в соседней группе".into()),
+            Cmd::PlanMove => Some("Продолжить переименование".into()),
+            Cmd::Cancel if id == 4131 => Some("Отменить переименование".into()),
             Cmd::FilesPane => Some("Файлы".into()),
             Cmd::SearchPane => Some("Поиск по хранилищу".into()),
             Cmd::OtherRead => Some(
@@ -329,6 +352,7 @@ impl Desk {
                 }
                 .into(),
             ),
+            Cmd::Read if self.selected_link(false).is_some() => Some("Редактировать здесь".into()),
             Cmd::Read
                 if self
                     .tabs

@@ -30,6 +30,7 @@ pub enum LocalMedia {
     Pdf,
     Picture,
     Audio,
+    Video,
 }
 impl Vault {
     /// A path supplied by the file index is already resolved. Never parse #, | or
@@ -38,18 +39,82 @@ impl Vault {
         if !self.assets.contains(path) {
             return None;
         }
+        Self::indexed_media_kind(path)
+    }
+
+    // Only classify paths already obtained from the asset index.
+    pub(crate) fn indexed_media_kind(path: &str) -> Option<LocalMedia> {
         if is_image(path) {
             Some(LocalMedia::Picture)
         } else if path.to_ascii_lowercase().ends_with(".pdf") {
             Some(LocalMedia::Pdf)
+        } else if video_type(path).is_some() {
+            Some(LocalMedia::Video)
         } else if playback::supported(path) {
             Some(LocalMedia::Audio)
         } else {
             None
         }
     }
+    pub fn video_target(&self, from: &str, link: &str) -> Option<Result<String>> {
+        let name = video_link(link)?;
+        self.attachment_target(from, name).map(|p| {
+            p.and_then(|path| {
+                if self.local_media(&path) == Some(LocalMedia::Video) {
+                    Ok(path)
+                } else {
+                    Err("Неподдерживаемый тип видео".into())
+                }
+            })
+        })
+    }
+    pub fn video_source(&self, path: &str) -> Result<(std::fs::File, &'static str)> {
+        let mime = match self.local_media(path) {
+            Some(LocalMedia::Video) => video_type(path).ok_or("Неподдерживаемый тип видео")?,
+            Some(LocalMedia::Audio) if crate::mixed_container(path) => {
+                if path.to_ascii_lowercase().ends_with(".webm") {
+                    "video/webm"
+                } else {
+                    "video/3gpp"
+                }
+            }
+            _ => return Err("Видео недоступно".into()),
+        };
+        let source = self.search_attachment(path)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(1 | 4);
+        }
+        let file = options.open(&source).map_err(err)?;
+        if !file.metadata().map_err(err)?.is_file()
+            || source.canonicalize().map_err(err)? != source
+            || same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)?
+                != same_file::Handle::from_path(&source).map_err(err)?
+        {
+            return Err("Видео недоступно".into());
+        }
+        Ok((file, mime))
+    }
+    /// Two independent cursors over the same file, for separate audio and video demuxers.
+    pub fn video_streams(
+        &self,
+        path: &str,
+    ) -> Result<(std::fs::File, std::fs::File, &'static str)> {
+        let (video, mime) = self.video_source(path)?;
+        let (audio, _) = self.video_source(path)?;
+        if video.metadata().map_err(err)?.len() == 0
+            || same_file::Handle::from_file(video.try_clone().map_err(err)?).map_err(err)?
+                != same_file::Handle::from_file(audio.try_clone().map_err(err)?).map_err(err)?
+        {
+            return Err("Пустое или изменившееся видео".into());
+        }
+        Ok((video, audio, mime))
+    }
     pub fn picture_target(&self, from: &str, link: &str) -> Option<Result<String>> {
-        let name = link.split(['|', '#']).next()?.trim();
+        let name = crate::references::path_part(link).trim();
         if !is_image(name)
             && !is_image(
                 &percent_encoding::percent_decode_str(name)
@@ -207,5 +272,28 @@ impl Vault {
             return Err("Слишком большой файл изображения".into());
         }
         Ok(bytes)
+    }
+}
+
+pub(super) fn video_link(link: &str) -> Option<&str> {
+    let name = crate::references::path_part(link).trim();
+    if name.contains(':') || name.starts_with("//") {
+        return None;
+    }
+    video_type(
+        &percent_encoding::percent_decode_str(name)
+            .decode_utf8()
+            .ok()?,
+    )?;
+    Some(name)
+}
+
+fn video_type(path: &str) -> Option<&'static str> {
+    match path.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "mp4" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "mkv" => Some("video/x-matroska"),
+        "ogv" => Some("video/ogg"),
+        _ => None,
     }
 }

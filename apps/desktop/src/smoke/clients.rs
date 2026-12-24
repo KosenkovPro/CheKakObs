@@ -257,16 +257,30 @@ fn check_second(
             assert!(!s.v.contains_note(FILES[3]));
             fs::write(&path, raw("Файл вернулся")).unwrap();
             s.action(Cmd::KeepBoth, w, cx);
-            assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
-            assert_eq!(fs::read(path).unwrap(), raw("Файл вернулся").as_bytes());
+            assert!(s.recovery_in_progress());
+        }
+        3..=6 if s.recovery_in_progress() || s.review.as_ref().is_some_and(|r| r.saving) => {
+            return false;
         }
         3..=6 if reviewed => {
+            if *phase == 3 {
+                assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
+                assert_eq!(
+                    fs::read(dir.join(FILES[3])).unwrap(),
+                    raw("Файл вернулся").as_bytes()
+                );
+            }
             let index = 6 - *phase;
             assert_eq!(
                 s.review.as_ref().unwrap().id,
                 tab(s, FILES[index]).e.entity_id()
             );
             s.action(Cmd::KeepBoth, w, cx);
+            assert!(s.recovery_in_progress(), "{}", s.status);
+            return false;
+        }
+        3..=6 if s.review.is_none() => {
+            let index = 6 - *phase;
             assert!(s.review.is_none(), "{}", s.status);
             assert_eq!(
                 s.tabs.iter().filter(|t| t.conflict.is_some()).count(),

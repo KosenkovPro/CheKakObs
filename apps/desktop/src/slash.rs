@@ -5,10 +5,11 @@ pub(super) struct Target {
     pub anchor: Point<Pixels>,
     editor: EntityId,
     source: Rope,
+    path: String,
     at: usize,
 }
 
-fn slash_key(k: &Keystroke) -> bool {
+pub(super) fn slash_key(k: &Keystroke) -> bool {
     let m = k.modifiers;
     !m.control
         && !m.alt
@@ -19,7 +20,127 @@ fn slash_key(k: &Keystroke) -> bool {
         }
 }
 
+pub(super) enum Special {
+    Dismiss,
+    Literal(&'static str),
+}
+pub(super) fn special(k: &Keystroke, empty: bool, no_matches: bool) -> Option<Special> {
+    if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
+        return None;
+    }
+    match k.key.as_str() {
+        "backspace" if empty => Some(Special::Dismiss),
+        "space" | " " => Some(Special::Literal(" ")),
+        "enter" if no_matches => Some(Special::Literal("\n")),
+        _ if slash_key(k) => Some(Special::Literal("/")),
+        _ => None,
+    }
+}
+
+impl Target {
+    pub(super) fn capture(t: &Tab, w: &Window, cx: &App) -> Option<Self> {
+        let editor = t.e.read(cx);
+        if t.opening
+            || !editor.is_editable()
+            || !editor.focus_handle(cx).is_focused(w)
+            || editor.is_composing()
+            || t.conflict.is_some()
+            || editor.selections().len() != 1
+        {
+            return None;
+        }
+        let r = editor.selected_range();
+        if !r.is_empty() || !vault::slash_position(&editor.value(), r.start) {
+            return None;
+        }
+        let anchor = editor.range_to_bounds(&r).map_or_else(
+            || {
+                point(
+                    w.viewport_size().width * 0.4,
+                    w.viewport_size().height * 0.4,
+                )
+            },
+            |b| b.bottom_left(),
+        );
+        Some(Self {
+            editor: t.e.entity_id(),
+            at: r.start,
+            source: editor.text().clone(),
+            anchor,
+            path: t.n.path.clone(),
+        })
+    }
+    pub(super) fn valid(&self, d: &Desk, t: &Tab, cx: &App) -> bool {
+        let e = t.e.read(cx);
+        d.workspace.slash
+            && d.move_progress.is_none()
+            && !t.opening
+            && e.is_editable()
+            && t.n.path == self.path
+            && t.e.entity_id() == self.editor
+            && t.conflict.is_none()
+            && !e.is_composing()
+            && e.selections().len() == 1
+            && e.selected_range() == (self.at..self.at)
+            && ropey::extra::esoterica::ropes_are_instances(e.text(), &self.source)
+            && !d.v.changed(&t.n.path, &t.n.rev)
+    }
+}
+
 impl Desk {
+    pub(super) fn slash_popup(
+        &self,
+        target: &Target,
+        input: &Entity<InputState>,
+        error: &str,
+        list: Stateful<Div>,
+        backdrop: Div,
+    ) -> Div {
+        let selected = self.selected();
+        let accent = self.accent();
+        let popup = div()
+            .id("slash-picker")
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .w(px(388.))
+            .max_h(px(320.))
+            .bg(self.panel())
+            .border_1()
+            .border_color(selected)
+            .shadow_lg()
+            .rounded_lg()
+            .p_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .child(div().text_lg().text_color(accent).child("/"))
+                    .child(div().min_w_0().flex_1().child(Input::new(input))),
+            )
+            .when(!error.is_empty(), |d| {
+                d.child(div().text_color(rgb(0xdf647b)).child(error.to_owned()))
+            })
+            .child(list)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(accent)
+                    .p_1()
+                    .child("Enter  Выполнить    Пробел  Вставить текст    Esc  Отмена")
+                    .child(div().child("Ctrl+Enter  Закрепить / открепить")),
+            );
+        div().absolute().inset_0().child(backdrop).child(
+            anchored()
+                .position(target.anchor + point(px(0.), px(3.)))
+                .snap_to_window_with_margin(px(6.))
+                .child(popup),
+        )
+    }
+
     pub(super) fn start_slash(
         &mut self,
         ev: &KeyDownEvent,
@@ -38,32 +159,8 @@ impl Desk {
         let Some(t) = self.tabs.get(self.active) else {
             return false;
         };
-        let editor = t.e.read(cx);
-        if !editor.focus_handle(cx).is_focused(w)
-            || editor.is_composing()
-            || t.conflict.is_some()
-            || editor.selections().len() != 1
-        {
+        let Some(target) = Target::capture(t, w, cx) else {
             return false;
-        }
-        let r = editor.selected_range();
-        if !r.is_empty() || !vault::slash_position(&editor.value(), r.start) {
-            return false;
-        }
-        let anchor = editor.range_to_bounds(&r).map_or_else(
-            || {
-                point(
-                    w.viewport_size().width * 0.4,
-                    w.viewport_size().height * 0.4,
-                )
-            },
-            |b| b.bottom_left(),
-        );
-        let target = Target {
-            editor: t.e.entity_id(),
-            at: r.start,
-            source: editor.text().clone(),
-            anchor,
         };
         self.dismiss_hover(cx);
         self.start_picker(picker::Mode::Slash(target), w, cx);
@@ -79,14 +176,7 @@ impl Desk {
         let Some(t) = self.tabs.get(self.active) else {
             return false;
         };
-        let e = t.e.read(cx);
-        t.e.entity_id() == target.editor
-            && t.conflict.is_none()
-            && !e.is_composing()
-            && e.selections().len() == 1
-            && e.selected_range() == (target.at..target.at)
-            && ropey::extra::esoterica::ropes_are_instances(e.text(), &target.source)
-            && !self.v.changed(&t.n.path, &t.n.rev)
+        target.valid(self, t, cx)
     }
     pub(super) fn slash_literal(&mut self, suffix: &str, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.picker else { return };
@@ -120,16 +210,14 @@ impl Desk {
         if !matches!(p.mode, picker::Mode::Slash(_)) || p.input.read(cx).is_composing() {
             return false;
         }
-        let k = &ev.keystroke;
-        if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
-            return false;
-        }
-        match k.key.as_str() {
-            "backspace" if p.input.read(cx).value().is_empty() => self.dismiss_picker(w, cx),
-            "space" | " " => self.slash_literal(" ", w, cx),
-            "enter" if p.rows.is_empty() => self.slash_literal("\n", w, cx),
-            _ if slash_key(k) => self.slash_literal("/", w, cx),
-            _ => return false,
+        match special(
+            &ev.keystroke,
+            p.input.read(cx).value().is_empty(),
+            p.rows.is_empty(),
+        ) {
+            Some(Special::Dismiss) => self.dismiss_picker(w, cx),
+            Some(Special::Literal(suffix)) => self.slash_literal(suffix, w, cx),
+            None => return false,
         }
         cx.stop_propagation();
         w.prevent_default();

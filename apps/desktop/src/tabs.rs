@@ -23,8 +23,15 @@ fn active<T: 'static>(w: &Window, cx: &App) -> bool {
     })
 }
 
+pub(crate) type QuickTab = Rc<std::cell::RefCell<vault::QuickTab>>;
+
 #[derive(Default)]
 pub(super) struct WindowRow {
+    // Session-only. The row survives mirror rebuilds and follows its grid slot.
+    pub web: Option<std::rc::Weak<()>>,
+    pub quick_tabs: std::collections::BTreeMap<usize, QuickTab>,
+    pub group: Arc<()>,
+    pub links: std::collections::BTreeMap<usize, std::rc::Rc<crate::popout::linked::Linked>>,
     pub scroll: ScrollHandle,
     pub slots: vault::EmptySlots,
 }
@@ -220,6 +227,8 @@ pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
     }
     if active::<empty_tabs::EmptyDrag>(w, cx) {
         release(event, w, cx, Desk::transfer_empty)
+    } else if active::<grid::BranchDrag>(w, cx) {
+        release(event, w, cx, Desk::send_branch_blank)
     } else if active::<file_window::ReturnDrag>(w, cx) {
         release(event, w, cx, Desk::transfer_file)
     } else {
@@ -273,7 +282,6 @@ pub(super) struct DropSite {
     pub pos: usize,
     pub notes: usize,
     pub count: usize,
-    pub extra: usize,
 }
 impl Desk {
     pub(super) fn main_drop(&self, local: Point<Pixels>) -> Option<DropSite> {
@@ -298,7 +306,6 @@ impl Desk {
                 pos,
                 notes,
                 count,
-                extra,
             });
         }
         None
@@ -326,7 +333,6 @@ impl Desk {
             other,
             notes,
             count: self.blank_order(other).0.len(),
-            extra: 0,
             pos: index + usize::from(point.x >= rect.center().x),
         })
     }
@@ -338,35 +344,30 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let from = self.group_tabs().iter().position(|t| t.n.path == path);
-        let at = if !site.other && self.mixed_files() {
-            let rank = self.position_document(site.notes, site.pos, from);
-            self.empty_slots
-                .place_note(from, rank, site.notes, 0, site.count)
-        } else {
-            self.empty_slots
-                .place_note(from, site.pos, site.notes, site.extra, site.count)
+        let Some(from) = self.group_tabs().iter().position(|t| t.n.path == path) else {
+            // The editor's placeholder belongs to the opposite group. Resolve
+            // both strips before changing either one.
+            self.move_note_to_boundary(index, true, false, site.pos, w, cx);
+            return;
         };
-        if let Some(from) = from {
-            if let Some(p) = &mut self.split {
-                let moved = p.state.current.remove(from);
-                p.state.current.insert(at, moved);
-            } else {
-                let active = self.tabs[self.active].e.entity_id();
-                let moved = self.tabs.remove(from);
-                self.tabs.insert(at, moved);
-                self.active = self
-                    .tabs
-                    .iter()
-                    .position(|t| t.e.entity_id() == active)
-                    .unwrap();
-            }
-            self.navigate(path, w, cx);
+        let rank = self.position_document(site.notes, site.pos, Some(from));
+        let at = self
+            .empty_slots
+            .place_note(Some(from), rank, site.notes, 0, site.count);
+        if let Some(p) = &mut self.split {
+            let moved = p.state.current.remove(from);
+            p.state.current.insert(at, moved);
         } else {
-            // The editor's placeholder belongs to the opposite group.
-            let before = self.group_tabs().get(at).map(|t| t.n.path.clone());
-            self.move_tab(index, true, false, before.as_deref(), w, cx);
+            let active = self.tabs[self.active].e.entity_id();
+            let moved = self.tabs.remove(from);
+            self.tabs.insert(at, moved);
+            self.active = self
+                .tabs
+                .iter()
+                .position(|t| t.e.entity_id() == active)
+                .unwrap();
         }
+        self.navigate(path, w, cx);
     }
 
     pub(super) fn transfer_tab(
@@ -378,6 +379,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         let Some(index) = self
             .tabs
             .iter()
@@ -429,8 +433,7 @@ impl Desk {
             if t.popout_selected {
                 let _ = source.update(cx, |_, child, cx| child.blur(cx));
             }
-            t.popout = None;
-            t.popout_selected = false;
+            t.clear_popout();
             t.reading = false;
             if let Some(site) = site {
                 self.place_returned_note(site, index, drag.path.clone(), w, cx);
@@ -525,13 +528,6 @@ impl Render for DragTab {
     }
 }
 
-fn insert_at<T>(list: &mut Vec<T>, item: T, before: Option<&str>, key: impl Fn(&T) -> &str) {
-    let target = before
-        .and_then(|path| list.iter().position(|v| key(v) == path))
-        .unwrap_or(list.len());
-    list.insert(target, item);
-}
-
 impl Desk {
     pub(super) fn order_tabs(&mut self, paths: impl IntoIterator<Item = String>) {
         let Some(active) = self.tabs.get(self.active).map(|t| t.e.entity_id()) else {
@@ -550,29 +546,86 @@ impl Desk {
             .unwrap();
     }
     pub(super) fn merge_groups(&mut self, cx: &mut Context<Self>) {
-        let Some(state) = self.capture_split(cx) else {
+        if self.split.is_none() {
+            return;
+        }
+        if self.tabs.iter().any(|t| t.e.read(cx).is_composing()) {
+            self.status = "Завершите ввод перед объединением групп".into();
+            return;
+        }
+        // Capture every mirror before dropping any pane, including the hidden
+        // views whose selections may have moved since the last editor event.
+        let Some(secondary) = self.capture_split(cx) else {
+            self.status = "Не удалось получить позиции второй группы".into();
             return;
         };
-        self.split = None;
-        for (_, pane) in std::mem::take(&mut self.grid).branches {
-            self.empty_tabs
-                .extend(pane.state.empty_tabs.iter().map(|_| false));
+        let Some(branches) = self
+            .grid
+            .branches
+            .iter()
+            .map(|(_, pane)| self.capture_pane(pane, cx))
+            .collect::<Option<Vec<_>>>()
+        else {
+            self.status = "Не удалось получить позиции дополнительных групп".into();
+            return;
+        };
+        let mut files = self.group_file_slots(false);
+        let mut seen_files: std::collections::HashSet<_> =
+            files.iter().map(|(path, _)| path.clone()).collect();
+        let mut paths = secondary.current.clone();
+        let mut seen: std::collections::HashSet<_> = paths.iter().cloned().collect();
+        self.empty_slots.retain_notes(paths.len());
+        // The active strip's trailing slots become explicit before more notes
+        // are appended. Otherwise they would move past all incoming groups.
+        for _ in self.empty_slots.tail(paths.len())..self.empty_tabs.len() {
+            self.empty_slots.insert(paths.len());
         }
-        self.empty_tabs
-            .extend(state.empty_tabs.iter().map(|_| false));
-        for v in &state.other {
-            if !state.current.contains(&v.path)
-                && let Some(t) = self.tabs.iter_mut().find(|t| t.n.path == v.path)
-            {
-                t.restore_view(v, cx);
+        self.split = None;
+        let secondary_row = std::mem::take(&mut self.main_links[1]);
+        let rows = std::mem::take(&mut self.grid)
+            .branches
+            .into_iter()
+            .map(|(_, pane)| pane.branch_links);
+        for (state, row) in
+            std::iter::once((secondary, secondary_row)).chain(branches.into_iter().zip(rows))
+        {
+            let offset = self.empty_tabs.len();
+            self.main_links[0]
+                .quick_tabs
+                .extend(row.quick_tabs.into_iter().map(|(i, q)| (i + offset, q)));
+            self.main_links[0]
+                .links
+                .extend(row.links.into_iter().map(|(i, l)| (i + offset, l)));
+
+            // A shared note only survives once. Map each old file boundary
+            // to the count of surviving documents before it, including blanks.
+            let notes = state.other.len();
+            let total = notes + state.empty_tabs.len();
+            let mut ranks = Vec::with_capacity(total + 1);
+            let mut views = state.other.into_iter();
+            for rank in 0..total {
+                ranks.push(paths.len() + self.empty_tabs.len());
+                if state.empty_slots.logical(rank, notes, 0) >= notes {
+                    self.empty_slots.insert(paths.len());
+                    self.empty_tabs.push(false);
+                } else if let Some(view) = views.next()
+                    && seen.insert(view.path.clone())
+                    && let Some(t) = self.tabs.iter_mut().find(|t| t.n.path == view.path)
+                {
+                    paths.push(view.path.clone());
+                    t.restore_group_view(view, cx);
+                }
+            }
+            ranks.push(paths.len() + self.empty_tabs.len());
+            for (file, rank) in state.file_slots {
+                if seen_files.insert(file.clone()) {
+                    files.push((file, ranks[rank.min(total)]));
+                }
             }
         }
-        self.order_tabs(
-            state
-                .current
-                .into_iter()
-                .chain(state.other.into_iter().map(|v| v.path)),
-        );
+        self.file_slots = files;
+        self.empty_slots.retain_notes(paths.len());
+        self.order_tabs(paths);
     }
     pub(super) fn group_tabs(&self) -> Vec<&Tab> {
         if let Some(p) = &self.split {
@@ -826,7 +879,8 @@ impl Desk {
                 continue;
             };
             let active = if other {
-                self.other_file_path().is_none()
+                self.peer_web().is_none()
+                    && self.other_file_path().is_none()
                     && self.split.as_ref().unwrap().state.selected == t.n.path
                     && !self
                         .split
@@ -911,7 +965,17 @@ impl Desk {
                         })
                     })
                     .when(!active, |d| d.hover(move |d| d.bg(hover)))
-                    .when(t.pinned, |d| d.child("◆ "))
+                    .when(
+                        if other {
+                            self.split
+                                .as_ref()
+                                .and_then(|p| p.state.other.iter().find(|v| v.path == t.n.path))
+                                .is_some_and(|v| v.pinned)
+                        } else {
+                            t.pinned
+                        },
+                        |d| d.child("◆ "),
+                    )
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                     })
@@ -1046,6 +1110,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if drag.side != self.split.as_ref().map(|p| p.state.second_active)
             || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
         {
@@ -1092,53 +1159,130 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if to_other && self.split.is_none() {
+            return;
+        }
+        let tabs = self.strip_tabs(to_other);
+        let target = match before {
+            Some(path) => {
+                let Some(i) = tabs.iter().position(|t| t.n.path == path) else {
+                    return;
+                };
+                i
+            }
+            None => tabs.len(), // drop spacer
+        };
+        let row = self.pane_row(tabs.len(), to_other);
+        let Some(boundary) = row.order.iter().position(|&i| i == target) else {
+            return;
+        };
+        self.move_note_to_boundary(index, from_other, to_other, boundary, w, cx);
+    }
+
+    fn move_note_to_boundary(
+        &mut self,
+        index: usize,
+        from_other: bool,
+        to_other: bool,
+        boundary: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(t) = self.tabs.get(index) else {
             return;
         };
-        let path = t.n.path.clone();
-        if from_other == to_other && before == Some(&path) {
+        if (from_other || to_other) && self.split.is_none() {
             return;
         }
+        let path = t.n.path.clone();
         let active = self.tabs[self.active].n.path.clone();
-        self.sync_mirror(w, cx);
-        let Some(mut state) = self.capture_split(cx) else {
-            if from_other || to_other {
-                return;
-            }
+        let source = self.strip_tabs(from_other);
+        let Some(src) = source.iter().position(|v| v.n.path == path) else {
+            return;
+        };
+        let dest = self.strip_tabs(to_other);
+        let existing = dest.iter().position(|v| v.n.path == path);
+        let notes = dest.len();
+        let row = self.pane_row(notes, to_other);
+        if boundary > row.order.len()
+            || (from_other == to_other && row.order.get(boundary) == Some(&src))
+        {
+            return;
+        }
+        let (rank, files) = row.place_document(boundary, existing);
+        let (blanks, slots) = self.blank_order(to_other);
+        let mut slots = slots.clone();
+        let at = slots.place_note(existing, rank, notes, 0, blanks.len());
+
+        if self.split.is_none() {
+            self.empty_slots = slots;
+            self.file_slots = files;
             let tab = self.tabs.remove(index);
-            insert_at(&mut self.tabs, tab, before, |t| &t.n.path);
+            self.tabs.insert(at, tab);
             self.active = self.tabs.iter().position(|t| t.n.path == active).unwrap();
             cx.notify();
             return;
+        }
+        self.sync_mirror(w, cx);
+        let Some(mut state) = self.capture_split(cx) else {
+            return;
         };
-        let view = if from_other {
-            let Some(i) = state.other.iter().position(|v| v.path == path) else {
+        let mut neighbor = None;
+        let outgoing = (from_other != to_other).then(|| self.pane_row(source.len(), from_other));
+        if let Some(row) = &outgoing {
+            let Some(pos) = row.order.iter().position(|&i| i == src) else {
                 return;
             };
-            if !to_other {
-                state.empty_slots.close_note(i);
+            if from_other {
+                if state.selected == path
+                    && state.selected_file.is_none()
+                    && !state.empty_tabs.contains(&true)
+                    && self.peer_web().is_none()
+                {
+                    row.select_peer_neighbor(&mut state, pos);
+                }
+            } else if active == path && !self.special_view() {
+                neighbor = Some(row.order[..pos].iter().filter(|&&i| i != row.notes).count());
             }
-            state.other.remove(i)
+        }
+        let view = if from_other {
+            state.other.remove(src)
         } else {
-            let Some(i) = state.current.iter().position(|v| v == &path) else {
-                return;
-            };
-            state.current.remove(i);
-            t.capture(&t.e, cx)
+            state.current.remove(src);
+            t.capture_main(cx)
         };
+        if let Some(row) = outgoing {
+            // Remove only the source occurrence. A duplicate in the destination
+            // has already been accounted for by place_document and place_note.
+            let order: Vec<_> = row.order.iter().copied().filter(|&i| i != src).collect();
+            if from_other {
+                state.file_slots = row.slots(&order);
+                state.empty_slots.close_note(src);
+                state.empty_slots.retain_notes(state.other.len());
+            } else {
+                self.file_slots = row.slots(&order);
+                self.empty_slots.close_note(src);
+                self.empty_slots.retain_notes(state.current.len());
+            }
+        }
         if to_other {
+            state.file_slots = files;
+            state.empty_slots = slots;
             state.other.retain(|v| v.path != path);
-            insert_at(&mut state.other, view, before, |v| &v.path);
+            state.other.insert(at, view);
             if !from_other {
+                self.main_links[1].web = None;
                 state.empty_tabs.fill(false);
                 state.selected_file = None;
                 state.selected = path.clone();
             }
         } else {
+            self.file_slots = files;
+            self.empty_slots = slots;
             state.current.retain(|v| v != &path);
-            insert_at(&mut state.current, path.clone(), before, String::as_str);
+            state.current.insert(at, path.clone());
             if from_other {
-                self.tabs[index].restore_view(&view, cx)
+                self.tabs[index].restore_group_view(view, cx);
             }
         }
         let mut focus = if from_other && !to_other {
@@ -1146,35 +1290,36 @@ impl Desk {
         } else {
             active
         };
-        if state.current.is_empty() && !self.group_file_slots(false).is_empty() {
-            self.empty_slots.retain_notes(0);
+        if let Some(visual) = neighbor {
+            if let Some(i) = state
+                .current
+                .get(src)
+                .or_else(|| state.current.last())
+                .and_then(|next| self.tabs.iter().position(|t| t.n.path == *next))
+            {
+                self.active = i;
+            }
+            self.split = None;
+            self.restore_split(state, w, cx);
+            if !self.select_neighbor(visual, w, cx) {
+                self.settle_groups(w, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if state.current.is_empty() {
+            // Reuse group activation so links, quick tabs, file views and
+            // navigation history follow the surviving strip during collapse.
             self.split = None;
             self.restore_split(state, w, cx);
             self.settle_groups(w, cx);
             return;
         }
-        if state.current.is_empty() && !self.empty_tabs.is_empty() {
-            self.split = None;
-            self.show_empty(self.empty_index().or(Some(0)), w, cx);
-            self.restore_split(state, w, cx);
-            return;
-        }
-        if state.current.is_empty() {
-            self.stacked = state.stacked;
-            for v in &state.other {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.n.path == v.path) {
-                    t.restore_view(v, cx)
-                }
-            }
-            self.back = std::mem::take(&mut state.back);
-            self.ahead = std::mem::take(&mut state.ahead);
-            state.current = state.other.drain(..).map(|v| v.path).collect();
-        }
         if !state.current.contains(&focus) {
             focus = state.current.last().unwrap().clone();
         }
         self.split = None;
-        if self.tabs[self.active].n.path != focus || from_other != to_other {
+        if self.tabs[self.active].n.path != focus || (from_other && !to_other) {
             self.open(focus, w, cx);
         }
         self.restore_split(state, w, cx);

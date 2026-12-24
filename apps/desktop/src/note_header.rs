@@ -57,8 +57,7 @@ impl Desk {
         reading: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let title = path.trim_end_matches(".md").replace('/', "  /  ");
-        let tip = path.to_owned();
+        let breadcrumb = note_path::NotePath::group(self, target, path, cx);
         div()
             .flex()
             .w_full()
@@ -68,20 +67,7 @@ impl Desk {
             .mb_2()
             .child(self.pane_tool(target, 12, Icon::Back, Cmd::GoBack, cx))
             .child(self.pane_tool(target, 13, Icon::Forward, Cmd::GoForward, cx))
-            .child(
-                div()
-                    .id("note-breadcrumb")
-                    .min_w_0()
-                    .flex_1()
-                    .text_center()
-                    .text_color(self.accent())
-                    .text_sm()
-                    .truncate()
-                    .child(title)
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                    }),
-            )
+            .child(breadcrumb.trail())
             .child(self.note_actions(target, reading, cx))
     }
 
@@ -107,6 +93,10 @@ impl Desk {
             .when(self.workspace.header, |d| {
                 d.child(self.note_header(target, &p.state.selected, p.state.reading, cx))
             })
+            .when(self.workspace.show_title(), |d| {
+                let path = note_path::NotePath::group(self, target, &p.state.selected, cx);
+                d.child(path.title(self, Some(cx)))
+            })
             .child(
                 div()
                     .id(("mirror-editor", id))
@@ -115,7 +105,9 @@ impl Desk {
                     .w_full()
                     .font_family(font)
                     .text_size(size)
-                    .when(self.workspace.readable, |d| d.max_w(px(760.)))
+                    .when(self.workspace.readable, |d| {
+                        d.max_w(px(self.workspace.readable_width() as f32))
+                    })
                     .when(p.state.reading, |d| d.child(self.reading_view(target, cx)))
                     .when(!p.state.reading, |d| {
                         self.card_events(d, id, cx)

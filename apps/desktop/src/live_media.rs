@@ -9,31 +9,56 @@ use std::{
 #[derive(Default)]
 pub(super) struct Sources {
     pub bases: Vec<vault::bases::LiveBase>,
+    pub queries: Arc<Vec<vault::bases::LiveQuery>>,
     pub(super) figures: Vec<vault::FigureSpan>,
     pub standalone: std::collections::HashSet<usize>,
+    resolved_embeds: std::collections::BTreeMap<usize, String>,
     pub(super) embeds: Arc<Vec<(usize, Range<usize>, String)>>,
     pub(super) notes: Option<Arc<vault::LiveNotes>>,
     pub(super) checking: bool,
     pub(super) rebuild: bool,
     vault: Weak<vault::Vault>,
     from: String,
+    pub(super) hidden_pages: std::collections::BTreeMap<usize, u32>,
+    pub(super) pdfs: Vec<(usize, Range<usize>, vault::Result<vault::PdfTarget>)>,
     pub(super) pictures: Vec<(usize, Range<usize>, vault::Picture)>,
 }
 impl Sources {
     pub(super) fn parse(text: &str, spans: &[(Range<usize>, vault::LiveStyle)]) -> Self {
         let embeds = vault::live_embeds(text, spans);
+        let hidden: Vec<_> = spans
+            .iter()
+            .filter_map(|(r, style)| matches!(style, vault::LiveStyle::Comment).then_some(r))
+            .collect();
+        let visible = |r: &Range<usize>| {
+            hidden
+                .get(hidden.partition_point(|c| c.end <= r.start))
+                .is_none_or(|c| c.start >= r.end)
+        };
         let standalone = embeds
             .iter()
             .filter(|(_, r)| {
-                (r.start == 0 || text.as_bytes()[r.start - 1] == b'\n')
-                    && (r.end == text.len() || text.as_bytes()[r.end] == b'\n')
+                let before = text[..r.start].trim_end_matches([' ', '\t']);
+                let after = text[r.end..].trim_start_matches([' ', '\t', '\r']);
+                (before.is_empty() || before.ends_with('\n'))
+                    && (after.is_empty() || after.starts_with('\n'))
             })
             .map(|(_, r)| r.start)
             .collect();
+        let (bases, queries) = vault::bases::live_blocks(text);
         Self {
             standalone,
-            bases: vault::bases::live_bases(text),
-            figures: vault::figures(text),
+            queries: Arc::new(queries.into_iter().filter(|q| visible(&q.range)).collect()),
+            bases: bases.into_iter().filter(|b| visible(&b.range)).collect(),
+            figures: vault::figures(text)
+                .into_iter()
+                .filter(|f| visible(&f.range))
+                .collect(),
+            resolved_embeds: if embeds.is_empty() {
+                Default::default()
+            } else {
+                vault::reference_embeds(text)
+            },
             embeds: Arc::new(
                 embeds
                     .into_iter()
@@ -56,6 +81,19 @@ impl Sources {
         self.notes = None;
         self.vault = key;
         self.from = from.into();
+        self.hidden_pages.clear();
+        self.pdfs = self
+            .embeds
+            .iter()
+            .filter(|(_, r, _)| self.standalone.contains(&r.start))
+            .filter_map(|(row, r, raw)| {
+                Some((
+                    *row,
+                    r.clone(),
+                    v.pdf_embed(from, self.resolved_embeds.get(&r.start).unwrap_or(raw))?,
+                ))
+            })
+            .collect();
         self.pictures = self
             .embeds
             .iter()
@@ -64,7 +102,14 @@ impl Sources {
                     .binary_search_by_key(line, |row| row.row)
                     .ok()
                     .map(|i| &tables[i]);
-                let picture = v.picture_at(from, raw, r, row)?.ok()?;
+                let picture = v
+                    .picture_at(
+                        from,
+                        self.resolved_embeds.get(&r.start).unwrap_or(raw),
+                        r,
+                        row,
+                    )?
+                    .ok()?;
                 Some((*line, r.clone(), picture))
             })
             .take(256)
@@ -158,10 +203,20 @@ struct PicturePress {
     pos: Point<Pixels>,
     target: (Bounds<Pixels>, Arc<str>),
 }
+#[derive(Clone, Copy)]
+pub(super) enum PlayerHost {
+    Pane(PaneTarget),
+    Window(AnyWindowHandle),
+}
 #[derive(Default)]
 pub(super) struct Media {
+    pub pdfs: RefCell<Vec<std::rc::Rc<live::pdfs::Slot>>>,
+    pub media_press: RefCell<Option<live::video::Press>>,
+    pub audio_row: Cell<Option<usize>>,
+    pub video: Cell<Option<(usize, u32, u32)>>,
+    pub player_owner: RefCell<Option<(WeakEntity<Desk>, PlayerHost)>>,
     pub footer: RefCell<Option<(usize, WeakEntity<Desk>, EntityId)>>,
-    pub bases: RefCell<Vec<(usize, WeakEntity<Desk>, PaneTarget)>>,
+    pub bases: RefCell<Vec<(usize, WeakEntity<Desk>, bases::Host)>>,
     pub pictures: PictureHits,
     picture_press: RefCell<Option<PicturePress>>,
     pub(super) cards: live_cards::Cards,
@@ -224,9 +279,17 @@ impl Media {
             .find(|(b, _)| b.contains(&pos))
             .map(|(_, at)| *at)
     }
-    pub fn reset_blocks(&self) {
+    pub fn reset_source(&self) {
+        self.pdfs.borrow_mut().clear();
+        self.reset_blocks();
+    }
+    fn reset_blocks(&self) {
         self.blocks.borrow_mut().clear();
         self.bases.borrow_mut().clear();
+        self.media_press.borrow_mut().take();
+        self.video.set(None);
+        self.audio_row.set(None);
+        self.player_owner.borrow_mut().take();
         self.hits.borrow_mut().clear();
         self.pressed.set(None);
         self.picture_press.borrow_mut().take();
@@ -306,6 +369,17 @@ impl SpacerProvider for Media {
         for (row, _, _) in self.bases.borrow().iter() {
             heights.insert(*row, 374.);
         }
+        for slot in self.pdfs.borrow().iter() {
+            heights.insert(slot.row, slot.height());
+        }
+        if let Some(row) = self.audio_row.get() {
+            heights.insert(row, 48.);
+        }
+        if let Some((row, w, h)) = self.video.get() {
+            let available = (f32::from(width) - 16.).max(1.).min(w as f32);
+            let height = (available * h as f32 / w as f32).clamp(90., 720.);
+            heights.insert(row, height + 60.);
+        }
         if let Some((line, _, _)) = self.footer.borrow().as_ref() {
             *heights.entry(*line).or_default() += backlinks::FOOTER_HEIGHT + 10.;
         }
@@ -316,14 +390,40 @@ impl SpacerProvider for Media {
             .collect()
     }
     fn element_below(&self, line: usize, cx: &mut App) -> Option<AnyElement> {
+        let player = self
+            .video
+            .get()
+            .map(|(row, _, _)| row)
+            .filter(|r| *r == line)
+            .or_else(|| self.audio_row.get().filter(|r| *r == line))
+            .and_then(|_| {
+                let (desk, host) = self.player_owner.borrow().clone()?;
+                desk.update(cx, |s, cx| match host {
+                    PlayerHost::Pane(pane) => s.editor_media_panel(pane, line, cx),
+                    PlayerHost::Window(h) => s.window_editor_panel(h, line, cx),
+                })
+                .ok()
+                .flatten()
+            });
+        let pdf = {
+            let slots = self.pdfs.borrow();
+            slots
+                .binary_search_by_key(&line, |s| s.row)
+                .ok()
+                .map(|i| slots[i].clone())
+        };
         let bases = self.bases.borrow();
-        let base = bases
-            .iter()
-            .find(|(r, _, _)| *r == line)
-            .and_then(|(_, desk, pane)| {
-                desk.update(cx, |s, cx| s.live_panel(*pane, line, cx))
-                    .ok()
-                    .flatten()
+        let base = player
+            .or_else(|| pdf.and_then(|slot| slot.panel(cx)))
+            .or_else(|| {
+                bases
+                    .iter()
+                    .find(|(r, _, _)| *r == line)
+                    .and_then(|(_, desk, pane)| {
+                        desk.update(cx, |s, cx| s.live_panel(*pane, line, cx))
+                            .ok()
+                            .flatten()
+                    })
             });
         if let Some((_, desk, owner)) = self.footer.borrow().as_ref().filter(|(r, _, _)| *r == line)
             && let Some(panel) = desk

@@ -1,0 +1,67 @@
+{
+  "api": 1,
+  "id": "review-tools",
+  "name": "Рецензирование",
+  "version": "1.0.0",
+  "author": "CheKakObs",
+  "commands": [
+    {
+      "id": "find-drafts",
+      "name": "Найти черновики",
+      "action": {
+        "type": "search",
+        "query": "tag:draft"
+      }
+    },
+    {
+      "id": "open-index",
+      "name": "Открыть оглавление",
+      "action": {
+        "type": "open",
+        "path": "Index.md"
+      }
+    },
+    {
+      "id": "outline",
+      "name": "Структура заметки",
+      "action": {
+        "type": "outline"
+      }
+    },
+    {
+      "id": "references",
+      "name": "Кто ссылается сюда",
+      "action": {
+        "type": "backlinks"
+      }
+    },
+    {
+      "id": "links",
+      "name": "Ссылки из заметки",
+      "action": {
+        "type": "outgoing"
+      }
+    },
+    {
+      "id": "fields",
+      "name": "Свойства заметки",
+      "action": {
+        "type": "properties"
+      }
+    },
+    {
+      "id": "neighbors",
+      "name": "Соседние заметки",
+      "action": {
+        "type": "localGraph"
+      }
+    },
+    {
+      "id": "tags",
+      "name": "Обзор тегов",
+      "action": {
+        "type": "tags"
+      }
+    }
+  ]
+}

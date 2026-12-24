@@ -34,10 +34,7 @@ impl SearchOrder {
             Self::CreatedOldest => "Созданы · старые сверху",
         }
     }
-    pub(crate) fn paths<'a>(self, v: &'a Vault, cancel: &impl Fn() -> bool) -> Vec<&'a str> {
-        self.sorted(v, v.paths.iter(), cancel)
-    }
-    pub(super) fn sorted<'a>(
+    pub(crate) fn sorted<'a>(
         self,
         v: &'a Vault,
         paths: impl Iterator<Item = &'a String>,
@@ -113,6 +110,7 @@ pub struct SearchRequest<'a> {
     pub extended: bool,
     pub embedded: bool,
     pub excluded: &'a str,
+    pub position: Option<&'a super::SearchPosition>,
 }
 impl<'a> SearchRequest<'a> {
     pub fn new(query: &'a str, offset: usize, case: bool) -> Self {
@@ -124,7 +122,12 @@ impl<'a> SearchRequest<'a> {
             extended: false,
             embedded: false,
             excluded: "",
+            position: None,
         }
+    }
+    pub fn with_position(mut self, position: Option<&'a super::SearchPosition>) -> Self {
+        self.position = position;
+        self
     }
     pub const BLOCK_SIZE: usize = 10;
     pub fn block(query: &'a str, offset: usize) -> Self {
@@ -148,6 +151,7 @@ impl<'a> SearchRequest<'a> {
             extended: settings.extended,
             embedded: false,
             excluded: &settings.excluded,
+            position: None,
         }
     }
 }
@@ -214,6 +218,23 @@ impl Expr {
                     Some(v) => format!("свойство {key} со значением {}", v.describe()),
                     None => format!("есть свойство {key}"),
                 }
+            }
+            Self::Wiki {
+                target,
+                embed,
+                case,
+            } => {
+                let kind = if *embed {
+                    "вложение"
+                } else {
+                    "ссылка"
+                };
+                let suffix = if *case {
+                    " с учётом регистра"
+                } else {
+                    ""
+                };
+                format!("{kind} [[{target}]]{suffix}")
             }
             Self::Pattern { literal, re, case } => {
                 let text = literal.as_ref().map_or_else(

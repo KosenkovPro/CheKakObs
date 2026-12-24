@@ -31,7 +31,7 @@ pub struct LinkFormat {
     pub path: LinkPath,
     pub markdown: bool,
 }
-fn encode_url(raw: &str) -> String {
+pub(crate) fn encode_url(raw: &str) -> String {
     use percent_encoding::{AsciiSet, CONTROLS};
     const ESCAPE: &AsciiSet = &CONTROLS
         .add(b' ')
@@ -56,13 +56,225 @@ fn encode_url(raw: &str) -> String {
     }
     result
 }
+pub(super) fn encode_trail<'a>(parts: impl IntoIterator<Item = &'a str>, markdown: bool) -> String {
+    parts
+        .into_iter()
+        .map(|part| {
+            let escaped = if markdown {
+                encode_url(part)
+            } else {
+                part.replace('%', "%25")
+            };
+            escaped.replace('#', "%23")
+        })
+        .collect::<Vec<_>>()
+        .join("#")
+}
+
 impl Vault {
+    /// The destination of a paste is unknown. A document-relative fallback
+    /// or a path shadowed by a nested note would silently change its target.
+    pub fn clipboard_link(&self, path: &str, markdown: bool) -> Result<String> {
+        self.clipboard_links(&[path], markdown)
+    }
+
+    /// Check all possible vault-relative targets together. Each existing file
+    /// contributes its component suffixes once, regardless of selection size.
+    pub fn clipboard_links(&self, paths: &[&str], markdown: bool) -> Result<String> {
+        use std::collections::{HashMap, HashSet};
+        let ambiguous = "Путь неоднозначен. Скопируйте путь от корня хранилища";
+        let mut notes = HashMap::new();
+        let mut attachments = HashSet::new();
+        let mut text = String::new();
+        for &path in paths {
+            if !self.paths.contains(path) || path.contains(['#', '|', '[', ']', '\r', '\n']) {
+                return Err(format!("Невозможно создать ссылку · {path}"));
+            }
+            let name = path.rsplit('/').next().unwrap();
+            let title = &name[..name.len() - 3];
+            let short = path
+                .strip_suffix(".md")
+                .filter(|p| !p.to_ascii_lowercase().ends_with(".md") && !title.is_empty())
+                .unwrap_or(path);
+            let link = if markdown {
+                format!("[{title}]({})", encode_url(path))
+            } else {
+                format!("[[{short}]]")
+            };
+            let (_, _, raw) = graph::inline_links(&link)
+                .find(|(r, _, _)| *r == (0..link.len()))
+                .ok_or_else(|| format!("Не удалось разобрать ссылку · {path}"))?;
+            if self.resolve(path, raw).as_deref() != Some(path) {
+                return Err(format!("{ambiguous} · {path}"));
+            }
+            let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+            for candidate in [raw, decoded.as_ref()] {
+                if candidate.split('/').any(|p| matches!(p, "." | ".."))
+                    || candidate.starts_with('/')
+                {
+                    return Err(ambiguous.into());
+                }
+                let key = if candidate.to_ascii_lowercase().ends_with(".md") {
+                    candidate.to_owned()
+                } else {
+                    format!("{candidate}.md")
+                };
+                if notes.insert(key, path).is_some_and(|other| other != path) {
+                    return Err(format!("{ambiguous} · {path}"));
+                }
+                if candidate.contains('.') {
+                    attachments.insert(candidate.to_owned());
+                }
+            }
+            if !text.is_empty() {
+                text.push('\n')
+            }
+            text.push_str(&link);
+        }
+        fn suffixes(p: &str) -> impl Iterator<Item = usize> + '_ {
+            std::iter::once(0).chain(p.match_indices('/').map(|(i, _)| i + 1))
+        }
+        for file in &self.paths {
+            for i in suffixes(file) {
+                if let Some(target) = notes.get(&file[i..])
+                    && *target != file.as_str()
+                {
+                    return Err(format!("{ambiguous} · {target}"));
+                }
+            }
+        }
+        if !attachments.is_empty() {
+            for file in self.assets.iter().chain(&self.canvases) {
+                if suffixes(file).any(|i| attachments.contains(&file[i..])) {
+                    return Err(format!("{ambiguous} · {file}"));
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    /// The paste destination is unknown, so reject paths shadowed in any subfolder.
+    pub fn clipboard_audio_time(
+        &self,
+        path: &str,
+        frame: u32,
+        rate: u32,
+        markdown: bool,
+    ) -> Result<String> {
+        if self.local_media(path) != Some(LocalMedia::Audio) || rate == 0 {
+            return Err("Аудиозапись недоступна".into());
+        }
+        let ms = u64::from(frame) * 1000 / u64::from(rate);
+        self.media_link_at(path, ms, markdown, false)
+    }
+    pub fn clipboard_video_time(&self, path: &str, ms: u64, markdown: bool) -> Result<String> {
+        match self.local_media(path) {
+            Some(LocalMedia::Video) => self.media_link_at(path, ms, markdown, true),
+            Some(LocalMedia::Audio) if crate::mixed_container(path) => {
+                self.media_link_at(path, ms, markdown, false)
+            }
+            _ => Err("Видео недоступно".into()),
+        }
+    }
+    fn media_link_at(&self, path: &str, ms: u64, markdown: bool, video: bool) -> Result<String> {
+        let stamp = format!("{}.{:03}", ms / 1000, ms % 1000);
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let label = format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
+        let invalid = "Не удалось однозначно записать ссылку на медиа";
+        for candidate in [name, path] {
+            let raw = if markdown || candidate.contains(['#', '[', ']', '|', '%']) {
+                encode_url(candidate).replace('#', "%23")
+            } else {
+                candidate.to_owned()
+            };
+            if self.assets.iter().chain(&self.canvases).any(|p| {
+                p != path
+                    && [candidate, raw.as_str()].iter().any(|suffix| {
+                        p == suffix || p.strip_suffix(*suffix).is_some_and(|s| s.ends_with('/'))
+                    })
+            }) {
+                continue;
+            }
+            let link = if markdown {
+                format!("[{label}]({raw}#t={stamp})")
+            } else {
+                format!("[[{raw}#t={stamp}|{label}]]")
+            };
+            if graph::inline_links(&link).any(|(span, _, target)| {
+                span == (0..link.len())
+                    && target
+                        .split('|')
+                        .next()
+                        .is_some_and(|s| s.ends_with(&format!("#t={stamp}")))
+                    && (if video {
+                        self.video_target("", target)
+                    } else {
+                        self.audio_target("", target)
+                    })
+                    .is_some_and(|r| r.as_deref() == Ok(path))
+            }) {
+                return Ok(link);
+            }
+        }
+        Err(invalid.into())
+    }
+
+    /// A link copied out of a reading page must work outside that note.
+    pub fn clipboard_fragment(
+        &self,
+        mark: &Bookmark,
+        text: &str,
+        markdown: bool,
+    ) -> Result<String> {
+        let (path, fragment) = match mark {
+            Bookmark::Block { path, id } => (path, encode_trail([id.as_str()], markdown)),
+            Bookmark::Heading { path, trail, .. } => {
+                if trail.iter().any(|part| {
+                    part.trim().is_empty() || part.contains(['|', '[', ']', '\n', '\r'])
+                }) {
+                    return Err("Заголовок нельзя однозначно записать в ссылке".into());
+                }
+                (
+                    path,
+                    encode_trail(trail.iter().map(String::as_str), markdown),
+                )
+            }
+            _ => return Err("Нужен раздел или блок".into()),
+        };
+        let row = mark.row(text)?;
+        let mut link = self.clipboard_link(path, markdown)?;
+        let at = link.len() - if markdown { 1 } else { 2 };
+        link.insert_str(at, &format!("#{fragment}"));
+        let valid = graph::inline_links(&link).any(|(span, _, target)| {
+            span == (0..link.len())
+                && self.resolve(path, target).as_ref() == Some(path)
+                && fragment_row(text, target) == Some(row)
+        });
+        if !valid {
+            return Err("Ссылка не ведёт к выбранному разделу или блоку".into());
+        }
+        Ok(link)
+    }
+
     /// The caller inserts the leading exclamation mark for an embed.
     pub fn new_link(
         &self,
         from: &str,
         to: &str,
         fragment: &str,
+        caption: Option<&str>,
+        format: LinkFormat,
+    ) -> Result<String> {
+        let encoded = encode_trail(fragment.split('#'), format.markdown);
+        self.link_with_fragment(from, to, fragment, &encoded, caption, format)
+    }
+
+    pub(super) fn link_with_fragment(
+        &self,
+        from: &str,
+        to: &str,
+        fragment: &str,
+        encoded: &str,
         caption: Option<&str>,
         format: LinkFormat,
     ) -> Result<String> {
@@ -144,9 +356,9 @@ impl Vault {
                 continue;
             }
             let raw = if format.markdown {
-                encode_url(&format!("{path}{fragment}"))
+                format!("{}{encoded}", encode_url(&path))
             } else {
-                format!("{path}{}", fragment.replace('%', "%25"))
+                format!("{path}{encoded}")
             };
             if !matches(&raw) {
                 continue;

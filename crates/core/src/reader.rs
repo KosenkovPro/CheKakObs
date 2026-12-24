@@ -1,7 +1,7 @@
 //! Read-only boundary for local integrations. No profile, settings or history access.
 use super::*;
 use same_file::Handle;
-use std::io::Read;
+use std::{collections::BTreeMap, io::Read};
 
 const LIMIT: u64 = 8 << 20;
 const UNAVAILABLE: &str = "Заметка недоступна";
@@ -159,6 +159,52 @@ impl VaultReader {
         }
         self.check()?;
         Ok(f)
+    }
+    /// Resolve within the Markdown index. Never return an unchecked file.
+    pub fn note_links(&self, source: &str) -> Result<BTreeMap<String, usize>> {
+        let (body, _) = self.read(source)?;
+        let mut targets = BTreeMap::new();
+        for (_, _, raw) in crate::defined_links::occurrences(&body) {
+            if let Some(target) = self.index.resolve(source, raw)
+                && target != source
+                && (targets.contains_key(&target) || self.file(&target).is_ok())
+            {
+                *targets.entry(target).or_default() += 1;
+            }
+        }
+        Ok(targets)
+    }
+
+    /// Report note names only. Do not query the filesystem for missing destinations.
+    pub fn unresolved_notes(&self, source: &str) -> Result<BTreeMap<String, usize>> {
+        let (body, _) = self.read(source)?;
+        let mut missing = BTreeMap::new();
+        for (_, _, raw) in crate::defined_links::occurrences(&body) {
+            let path = crate::references::path_part(raw);
+            let Ok(path) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+                continue;
+            };
+            let leaf = path.rsplit('/').next().unwrap_or_default();
+            if leaf.is_empty()
+                || path.starts_with('/')
+                || path.contains([':', '?', '\\', '#', '|'])
+                || path.chars().any(char::is_control)
+                || (leaf.contains('.') && !leaf.to_ascii_lowercase().ends_with(".md"))
+                || self.index.resolve(source, raw).is_some()
+            {
+                continue;
+            }
+            *missing.entry(path.into_owned()).or_default() += 1;
+        }
+        Ok(missing)
+    }
+
+    pub fn resolve_note(&self, name: &str) -> Result<String> {
+        let (path, fragment) = self.index.launch_target(name, false)?;
+        if !fragment.is_empty() {
+            return Err("Для чтения укажите заметку без заголовка или блока".into());
+        }
+        Ok(path)
     }
     pub fn paths(&self) -> impl Iterator<Item = &str> {
         self.index

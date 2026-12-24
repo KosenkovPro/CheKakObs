@@ -113,9 +113,9 @@ pub fn three_way(base: &str, disk: &str, local: &str) -> Comparison {
                 });
             }
             let block = Some(out.blocks.len());
-            out.blocks.push(Block {
+            std::sync::Arc::make_mut(&mut out.blocks).push(Block {
                 local: l..le,
-                disk: a.into(),
+                disk: std::sync::Arc::new(a.to_owned()),
                 chosen: b == old,
                 pending: a != old && b != old,
             });

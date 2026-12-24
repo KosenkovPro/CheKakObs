@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "CheKakObs Web Clipper",
+  "version": "0.3.0",
+  "description": "Сохраните статью, выделение или ссылку в CheKakObs через буфер обмена.",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Вырезка для CheKakObs"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      }
+    }
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"
+  }
+}

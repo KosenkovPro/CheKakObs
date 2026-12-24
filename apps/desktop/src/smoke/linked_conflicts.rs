@@ -126,26 +126,26 @@ pub(super) fn advance(
         102 => {
             fs::write(dir.join(FILES[0].0), raw("Новее А")).unwrap();
             s.action(Cmd::KeepBoth, w, cx);
-            assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
             assert_eq!(s.tabs.iter().filter(|t| t.conflict.is_some()).count(), 2);
             check_readers(s, "Правка А", "Правка Б");
         }
         103 => {
+            assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
             s.action(Cmd::KeepBoth, w, cx);
+        }
+        104 => {
             assert!(s.review.is_none());
             check_readers(s, "Новее А", "Правка Б");
             assert_eq!(s.tabs.iter().filter(|t| t.conflict.is_some()).count(), 1);
-        }
-        104 => {
             assert!(!s.grid.branches[0].1.live.card_text_contains("Правка А"));
             review(s, 1, w, cx);
         }
         105 => {
             s.action(Cmd::KeepBoth, w, cx);
-            assert!(s.review.is_none());
-            check_readers(s, "Новее А", "Снаружи Б");
         }
         106 => {
+            assert!(s.review.is_none());
+            check_readers(s, "Новее А", "Снаружи Б");
             assert!(!s.grid.branches[0].1.live.card_text_contains("Правка Б"));
             for (i, (name, local, external)) in FILES.into_iter().enumerate() {
                 assert_eq!(

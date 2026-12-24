@@ -10,7 +10,7 @@ use std::{
 
 const MAX_FILES: usize = 200_000;
 const MAX_INPUT: usize = 1 << 20;
-const LIFETIME: Duration = Duration::from_secs(300);
+pub(crate) const LIFETIME: Duration = Duration::from_secs(300);
 
 #[derive(Default, Clone)]
 pub struct SearchIndex(Arc<Mutex<State>>);
@@ -37,14 +37,14 @@ struct Document {
 }
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub(super) struct Stamp {
-    modified: SystemTime,
-    created: Option<SystemTime>,
-    size: u64,
+    pub(super) modified: SystemTime,
+    pub(super) created: Option<SystemTime>,
+    pub(super) size: u64,
     #[cfg(unix)]
     change: (i64, i64, u64),
 }
 impl Stamp {
-    fn new(m: fs::Metadata) -> Option<Self> {
+    pub(super) fn new(m: fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Some(Self {
@@ -104,6 +104,9 @@ pub struct QueryWatch {
     created: Instant,
 }
 impl QueryWatch {
+    pub(crate) fn stamp_at(&self, i: usize) -> Option<Stamp> {
+        self.stamps.get(i).copied().flatten()
+    }
     pub fn capture(v: &Vault, cancel: impl Fn() -> bool) -> Option<Self> {
         let mut scan = Scan::default();
         let mut stamps = Vec::with_capacity(v.paths.len());

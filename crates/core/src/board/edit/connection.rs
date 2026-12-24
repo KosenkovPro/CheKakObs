@@ -23,6 +23,35 @@ enum Change {
         side: Side,
     },
 }
+impl Cursor<'_> {
+    pub(super) fn append_edge(
+        &self,
+        expected: &mut Value,
+        edge: Value,
+        value: &str,
+        edits: &mut Vec<(std::ops::Range<usize>, String)>,
+    ) -> Result<()> {
+        if let Some(end) = self.edges_end {
+            let edges = expected["edges"]
+                .as_array_mut()
+                .ok_or("Нет массива связей")?;
+            if edges.len() >= 6000 || edges.iter().any(|e| e["id"] == edge["id"]) {
+                return Err("Не удалось добавить связь".into());
+            }
+            let prefix = if edges.is_empty() { "" } else { "," };
+            edits.push((end..end, format!("{prefix}{value}")));
+            edges.push(edge)
+        } else {
+            if expected.get("edges").is_some() {
+                return Err("Проверьте массив связей".into());
+            }
+            let end = self.root_end.ok_or("Нет границы холста")?;
+            edits.push((end..end, format!(",\"edges\":[{value}]")));
+            expected["edges"] = Value::Array(vec![edge]);
+        }
+        Ok(())
+    }
+}
 impl Connection {
     pub fn id(&self) -> &str {
         &self.id
@@ -113,24 +142,7 @@ impl Vault {
                 }
                 let edge = json!({"id":c.id,"fromNode":from,"fromSide":from_side,"toNode":to,"toSide":to_side});
                 let value = edge.to_string();
-                if let Some(end) = cursor.edges_end {
-                    let edges = expected["edges"]
-                        .as_array_mut()
-                        .ok_or("Нет массива связей")?;
-                    if edges.len() >= 6000 || edges.iter().any(|e| e["id"] == c.id) {
-                        return Err("Не удалось добавить связь".into());
-                    }
-                    let prefix = if edges.is_empty() { "" } else { "," };
-                    edits.push((end..end, format!("{prefix}{value}")));
-                    edges.push(edge)
-                } else {
-                    if expected.get("edges").is_some() {
-                        return Err("Проверьте массив связей".into());
-                    }
-                    let end = cursor.root_end.ok_or("Нет границы холста")?;
-                    edits.push((end..end, format!(",\"edges\":[{value}]")));
-                    expected["edges"] = Value::Array(vec![edge]);
-                }
+                cursor.append_edge(&mut expected, edge, &value, &mut edits)?;
                 value
             }
             Change::Redirect {

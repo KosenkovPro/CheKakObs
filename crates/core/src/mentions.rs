@@ -1,5 +1,7 @@
 //! Backlink contexts and explicit conversion of one plain-text occurrence.
 use super::*;
+mod outgoing;
+pub use outgoing::Suggestions;
 use pulldown_cmark::{Event, Parser, Tag};
 use regex::{Regex, RegexBuilder};
 use std::ops::Range;
@@ -15,9 +17,50 @@ pub struct Source {
     pub path: String,
     pub count: usize,
     pub hits: Vec<Mention>,
+    pub offset: usize,
+    revision: Option<blake3::Hash>,
+}
+
+pub const PAGE_SIZE: usize = 64;
+
+/// Binds a continuation to one source projection, including the case where
+/// the report's shared excerpt budget ran out before this file.
+pub struct PageRequest {
+    path: String,
+    revision: blake3::Hash,
+    count: usize,
+    plain: bool,
+    offset: usize,
+}
+
+impl Source {
+    pub fn same_source(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.count == other.count
+            && self.revision.is_some()
+            && self.revision == other.revision
+    }
+
+    pub fn navigable(&self) -> bool {
+        self.revision.is_some()
+    }
+
+    pub fn page(&self, plain: bool, offset: usize) -> Option<PageRequest> {
+        if offset >= self.count {
+            return None;
+        }
+        Some(PageRequest {
+            path: self.path.clone(),
+            revision: self.revision?,
+            count: self.count,
+            plain,
+            offset,
+        })
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Mention {
+    canvas: Option<(CanvasMatch, usize, u32)>,
     span: Range<usize>,
     revision: blake3::Hash,
     pub row: u32,
@@ -38,14 +81,19 @@ impl Mention {
     /// Resolve clicks against the exact normalized text used for the report.
     pub fn navigation(&self) -> crate::SearchHit {
         crate::SearchHit {
+            line_offset: 0,
             span: self.span.clone(),
             revision: self.revision,
             row: self.row,
-            canvas: None,
+            canvas: self.canvas.as_ref().map(|(target, ..)| target.clone()),
             before: self.before.clone(),
             matched: self.text.clone(),
             after: self.after.clone(),
         }
+    }
+
+    pub fn card_position(&self) -> Option<(usize, u32)> {
+        self.canvas.as_ref().map(|(_, number, row)| (*number, *row))
     }
 
     pub fn can_link(&self) -> bool {
@@ -67,14 +115,7 @@ fn names(n: &Note) -> Result<Regex> {
             .map_or(filename, |(stem, _)| stem)
             .to_owned(),
     ];
-    if let Ok(fields) = properties::fields(&n.text) {
-        for field in fields
-            .into_iter()
-            .filter(|f| matches!(f.key.as_str(), "aliases" | "alias"))
-        {
-            names.extend(field.values.into_iter().map(|v| v.text.trim().to_owned()))
-        }
-    }
+    names.extend(properties::aliases(&n.text));
     names.retain(|name| !name.is_empty() && !name.contains(['\n', '\r']));
     names.sort_by_key(|s| std::cmp::Reverse(s.len()));
     if names.is_empty() || names.iter().map(String::len).sum::<usize>() > 65536 {
@@ -159,12 +200,15 @@ fn source(
     ranges: Vec<Range<usize>>,
     plain: bool,
     expanded: bool,
+    offset: usize,
     budget: &mut usize,
 ) -> Source {
     let revision = blake3::hash(n.text.as_bytes());
     let mut source = Source {
         path: n.path.clone(),
         count: ranges.len(),
+        offset,
+        revision: Some(revision),
         hits: Vec::new(),
     };
     let mut row = 0;
@@ -183,7 +227,7 @@ fn source(
             }
         }
     }
-    for range in ranges.into_iter().take(64.min(*budget)) {
+    for range in ranges.into_iter().skip(offset).take(PAGE_SIZE.min(*budget)) {
         *budget -= 1;
         row += n.text[pos..range.start]
             .bytes()
@@ -204,6 +248,7 @@ fn source(
             && !text.contains(['|', '[', ']', '\n'])
             && !target.path.contains(['|', '[', ']', '#', '\n']);
         source.hits.push(Mention {
+            canvas: None,
             span: range.clone(),
             revision,
             row,
@@ -221,6 +266,46 @@ fn source(
     }
     source
 }
+impl Source {
+    fn canvas_hits(
+        &mut self,
+        doc: &search::SearchDocument,
+        anchor: &(u32, CanvasMatch, Range<usize>),
+        number: usize,
+        ranges: Vec<Range<usize>>,
+        expanded: bool,
+        budget: &mut usize,
+    ) {
+        let (first, card, block) = anchor;
+        let text = &doc.text[block.clone()];
+        self.revision = doc.canvas_revision;
+        let skip = self.offset.saturating_sub(self.count);
+        self.count += ranges.len();
+        let limit = (PAGE_SIZE.saturating_sub(self.hits.len())).min(*budget);
+        let width = if expanded { 1024 } else { 72 };
+        let delimiter = if expanded { "\n\n" } else { "\n" };
+        let mut row = *first;
+        let mut last = 0;
+        for r in ranges.into_iter().skip(skip).take(limit) {
+            row += text[last..r.start].bytes().filter(|&b| b == b'\n').count() as u32;
+            last = r.start;
+            let left = &text[..r.start];
+            let at = left.char_indices().rev().nth(width).map_or(0, |(i, _)| i);
+            let right = text[r.end..].chars().take(width).collect::<String>();
+            self.hits.push(Mention {
+                canvas: Some((card.clone(), number, row - *first + 1)),
+                span: block.start + r.start..block.start + r.end,
+                revision: doc.canvas_revision.expect("canvas projection"),
+                row,
+                before: left[at..].rsplit(delimiter).next().unwrap().into(),
+                text: text[r].chars().take(512).collect(),
+                after: right.split(delimiter).next().unwrap().into(),
+                edit: None,
+            });
+            *budget -= 1;
+        }
+    }
+}
 impl Vault {
     pub fn mentions(
         &self,
@@ -228,6 +313,43 @@ impl Vault {
         options: &Options,
         cancel: impl Fn() -> bool,
     ) -> Result<Report> {
+        self.scan_mentions(path, options, None, cancel)
+    }
+
+    pub fn mention_page(
+        &self,
+        path: &str,
+        options: &Options,
+        request: PageRequest,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Source> {
+        let report = self.scan_mentions(path, options, Some(&request), cancel)?;
+        let groups = if request.plain {
+            report.plain
+        } else {
+            report.linked
+        };
+        groups
+            .into_iter()
+            .find(|source| {
+                source.path == request.path
+                    && source.revision == Some(request.revision)
+                    && source.count == request.count
+                    && !source.hits.is_empty()
+            })
+            .ok_or_else(|| "Источник изменился · обновите упоминания".into())
+    }
+
+    fn scan_mentions(
+        &self,
+        path: &str,
+        options: &Options,
+        request: Option<&PageRequest>,
+        cancel: impl Fn() -> bool,
+    ) -> Result<Report> {
+        if cancel() {
+            return Err("Поиск упоминаний отменён".into());
+        }
         let target = self.read(path)?;
         let re = names(&target)?;
         let excluded = Exclusions::parse(&options.excluded)?;
@@ -235,85 +357,197 @@ impl Vault {
         let mut report = Report::default();
         let index = self.path_index();
         let mut budget = 5000;
-        for from in options.order.paths(self, &cancel) {
+        let offset = request.map_or(0, |p| p.offset);
+        let include_links = request.is_none_or(|p| !p.plain);
+        let include_plain = request.is_none_or(|p| p.plain);
+        let ordered = match request {
+            Some(p) if self.paths.contains(&p.path) || self.is_board(&p.path) => {
+                vec![p.path.as_str()]
+            }
+            Some(_) => return Err("Источник недоступен".into()),
+            None => {
+                options
+                    .order
+                    .sorted(self, self.paths.iter().chain(self.canvases.iter()), &cancel)
+            }
+        };
+        for from in ordered {
             if cancel() {
                 return Err("Поиск упоминаний отменён".into());
             }
             if from == path {
                 continue;
             }
-            let Ok(n) = self.read(from) else {
-                report.skipped += 1;
-                continue;
-            };
-            if !filter(from, &n.text) {
-                continue;
-            }
-            let mut linked = Vec::new();
-            let mut blocked = Vec::new();
-            for (r, _, raw) in graph::inline_links(&n.text) {
-                if index.links_to(from, raw, path, false) {
-                    linked.push(r.clone())
+            if !self.is_board(from) {
+                let Ok(n) = self.read(from) else {
+                    report.skipped += 1;
+                    continue;
+                };
+                if !filter(from, &n.text) {
+                    continue;
                 }
-                blocked.push(r)
-            }
-            if !linked.is_empty() {
-                report.linked.push(source(
-                    &n,
-                    &target,
-                    linked,
-                    false,
-                    options.expanded,
-                    &mut budget,
-                ))
-            }
-            if !excluded.matches(from) {
-                let plain = plain_ranges(&n.text, &re, blocked);
-                if !plain.is_empty() {
-                    report.plain.push(source(
+                let mut linked = Vec::new();
+                let mut blocked = Vec::new();
+                for (r, _, raw) in crate::defined_links::occurrences(&n.text) {
+                    if include_links && index.links_to(from, raw, path, false) {
+                        linked.push(r.clone())
+                    }
+                    blocked.push(r)
+                }
+                if !linked.is_empty() {
+                    report.linked.push(source(
                         &n,
                         &target,
-                        plain,
-                        true,
+                        linked,
+                        false,
                         options.expanded,
+                        offset,
                         &mut budget,
                     ))
                 }
+                if include_plain && !excluded.matches(from) {
+                    let plain = plain_ranges(&n.text, &re, blocked);
+                    if !plain.is_empty() {
+                        report.plain.push(source(
+                            &n,
+                            &target,
+                            plain,
+                            true,
+                            options.expanded,
+                            offset,
+                            &mut budget,
+                        ))
+                    }
+                }
+                continue;
             }
-        }
-        for from in &self.canvases {
-            if cancel() {
-                return Err("Поиск упоминаний отменён".into());
-            }
-            let Some(json) = self
-                .checked_entry(from)
-                .ok()
-                .and_then(|p| fs::read(p).ok())
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            else {
+            let Ok(bytes) = self.board_bytes(from) else {
                 report.skipped += 1;
                 continue;
             };
-            if !filter(from, "") {
-                continue;
+            let mut linked = Source {
+                path: from.to_owned(),
+                count: 0,
+                offset,
+                revision: None,
+                hits: vec![],
+            };
+            let mut plain = Source {
+                path: from.to_owned(),
+                count: 0,
+                offset,
+                revision: None,
+                hits: vec![],
+            };
+            if let Ok(board) = self.decode_board(from, &bytes) {
+                let doc = self.canvas_document(from, &board, true);
+                if !filter(from, &doc.text) {
+                    continue;
+                }
+                let include_plain = include_plain && !excluded.matches(from);
+                for anchor in &doc.anchors {
+                    if cancel() {
+                        return Err("Поиск упоминаний отменён".into());
+                    }
+                    let (_, CanvasMatch::Node(id), span) = anchor else {
+                        continue;
+                    };
+                    let index_in_board = board.index[id];
+                    let number = index_in_board + 1;
+                    let kind = &board.nodes[index_in_board].kind;
+                    match kind {
+                        board::Kind::File { file, .. }
+                            if include_links && index.links_to(from, file, path, true) =>
+                        {
+                            linked.canvas_hits(
+                                &doc,
+                                anchor,
+                                number,
+                                vec![0..span.len()],
+                                options.expanded,
+                                &mut budget,
+                            );
+                        }
+                        board::Kind::Text { text } => {
+                            let mut marked = Vec::new();
+                            let mut blocked = Vec::new();
+                            for (r, _, target) in crate::defined_links::occurrences(text) {
+                                if include_links && index.links_to(from, target, path, false) {
+                                    marked.push(r.clone())
+                                }
+                                blocked.push(r)
+                            }
+                            linked.canvas_hits(
+                                &doc,
+                                anchor,
+                                number,
+                                marked,
+                                options.expanded,
+                                &mut budget,
+                            );
+                            if include_plain {
+                                plain.canvas_hits(
+                                    &doc,
+                                    anchor,
+                                    number,
+                                    plain_ranges(text, &re, blocked),
+                                    options.expanded,
+                                    &mut budget,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                // Older or unsupported canvases can still contain file references.
+                // Never assign a navigable node without a validated board.
+                let Ok(json) = serde_json::from_slice::<serde_json::Value>(
+                    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes),
+                ) else {
+                    report.skipped += 1;
+                    continue;
+                };
+                if !filter(from, "") {
+                    continue;
+                }
+                for node in json["nodes"].as_array().into_iter().flatten() {
+                    match node["type"].as_str() {
+                        Some("file")
+                            if node["file"]
+                                .as_str()
+                                .is_some_and(|s| index.links_to(from, s, path, true)) =>
+                        {
+                            linked.count += 1
+                        }
+                        Some("text") => {
+                            if let Some(text) = node["text"].as_str() {
+                                linked.count += crate::defined_links::occurrences(text)
+                                    .filter(|(_, _, s)| index.links_to(from, s, path, false))
+                                    .count()
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
-            let count = json["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|node| {
-                    node["type"] == "file"
-                        && node["file"]
-                            .as_str()
-                            .is_some_and(|raw| index.links_to(from, raw, path, true))
-                })
-                .count();
-            if count != 0 {
-                report.linked.push(Source {
-                    path: from.clone(),
-                    count,
-                    hits: vec![],
-                })
+            if linked.count > 0 {
+                report.linked.push(linked)
+            }
+            if plain.count > 0 {
+                report.plain.push(plain)
+            }
+        }
+        if cancel() {
+            return Err("Поиск упоминаний отменён".into());
+        }
+        // A shared budget can end in the middle of a page. Fetch that page
+        // from its first occurrence on demand so the boundaries stay stable.
+        if request.is_none() && budget == 0 {
+            for group in report.linked.iter_mut().chain(&mut report.plain) {
+                if group.hits.len() < PAGE_SIZE.min(group.count) {
+                    group.hits.clear();
+                }
             }
         }
         if self.changed(path, &target.rev) {

@@ -14,14 +14,46 @@ pub(super) struct Host {
     epoch: Arc<()>,
 }
 impl Host {
+    pub(super) fn canvas_owner(&self, cx: &App) -> Option<Entity<Desk>> {
+        self.desk
+            .upgrade()
+            .filter(|owner| Arc::ptr_eq(&self.epoch, &owner.read(cx).window_epoch))
+    }
+    pub(super) fn can_edit_cell(&self, path: &str, cx: &App) -> bool {
+        self.desk.upgrade().is_some_and(|owner| {
+            let desk = owner.read(cx);
+            Arc::ptr_eq(&self.epoch, &desk.window_epoch)
+                && desk.workspace.properties
+                && desk.workspace.bases
+                && desk.move_progress.is_none()
+                && desk.rename.is_none()
+                && desk.deleting.is_none()
+                && desk.tabs.iter().all(|t| t.n.path != path)
+        })
+    }
     pub fn route(&self, c: Cmd, cx: &mut Context<Desk>) {
         let owner = self.owner;
         let desk = self.desk.clone();
         let epoch = self.epoch.clone();
+        let source = cx.entity_id();
+        let path = self.path.clone();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |_, w, cx| {
                 desk.update(cx, |s, cx| {
-                    if Arc::ptr_eq(&s.window_epoch, &epoch) {
+                    if Arc::ptr_eq(&s.window_epoch, &epoch)
+                        && s.files_out
+                            .get(&path)
+                            .is_some_and(|link| link.view.entity_id() == source)
+                    {
+                        if matches!(c, Cmd::FindTabs | Cmd::RecentTabs) {
+                            let origin = s.files_out[&path].window;
+                            s.show_window_tabs(c, origin, w, cx);
+                            return;
+                        }
+                        if matches!(c, Cmd::Quick) {
+                            s.quick_from_window(w, cx);
+                            return;
+                        }
                         s.action(c, w, cx);
                         w.activate_window();
                     }
@@ -96,13 +128,139 @@ impl FileState for File {
 }
 
 impl Desk {
+    pub(super) fn quick_from_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspace.quick_switcher {
+            return;
+        }
+        if let Some(p) = &self.picker {
+            if matches!(p.mode, picker::Mode::Quick) {
+                p.input.update(cx, |input, cx| input.focus(w, cx));
+            }
+        } else if self.move_progress.is_none()
+            && self.review.is_none()
+            && self.rename.is_none()
+            && self.deleting.is_none()
+        {
+            self.action(Cmd::Quick, w, cx);
+        }
+        w.activate_window();
+    }
+
+    pub(super) fn open_quick_file(
+        &mut self,
+        path: &str,
+        detached: bool,
+        main: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self.v.is_board(path) {
+            if !self.workspace.canvas {
+                return Err("Модуль «Холст» выключен".into());
+            }
+        } else if self.v.is_base(path) {
+            if !self.workspace.bases {
+                return Err("Модуль Bases выключен".into());
+            }
+        } else {
+            use vault::LocalMedia;
+            match self.v.local_media(path) {
+                Some(LocalMedia::Pdf) => {}
+                Some(kind @ (LocalMedia::Picture | LocalMedia::Audio)) => {
+                    self.open_media_window(path.to_owned(), kind, None, main, cx);
+                    return if self.media_out.contains_key(path) {
+                        Ok(())
+                    } else {
+                        Err(self.status.clone())
+                    };
+                }
+                Some(LocalMedia::Video) => {
+                    if let Some(host) = self.video_window(path) {
+                        host.update(cx, |_, w, _| w.activate_window())
+                            .map_err(|_| "Окно видео закрывается. Повторите переход".to_owned())?;
+                        self.visit_document(path);
+                        cx.notify();
+                        return Ok(());
+                    }
+                    if self.picker.is_some() || self.rename.is_some() || self.deleting.is_some() {
+                        return Err("Завершите действие в главном окне".into());
+                    }
+                    if detached {
+                        self.video_in_window(path.to_owned(), main, cx);
+                    } else {
+                        self.open_video(path.to_owned(), Default::default(), main, cx);
+                        main.activate_window();
+                    }
+                    return if self
+                        .web
+                        .items
+                        .iter()
+                        .any(|page| page.video.as_deref() == Some(path))
+                    {
+                        Ok(())
+                    } else {
+                        Err(self.status.clone())
+                    };
+                }
+                None => return Err("Файл больше не доступен. Обновите поиск".into()),
+            }
+        }
+        if let Some(link) = self.files_out.get(path) {
+            link.window
+                .update(cx, |_, w, _| w.activate_window())
+                .map_err(|_| "Окно файла закрывается. Повторите переход".to_owned())?;
+            self.visit_document(path);
+            cx.notify();
+            return Ok(());
+        }
+        if self.picker.is_some() || self.rename.is_some() || self.deleting.is_some() {
+            return Err("Завершите действие в главном окне".into());
+        }
+        self.action(Cmd::Open(path.to_owned()), main, cx);
+        if self.active_file_path().as_deref() != Some(path) {
+            return Err(format!("Не удалось открыть «{path}». {}", self.status));
+        }
+        main.activate_window();
+        if detached {
+            self.detach_file(path.to_owned(), None, main, cx);
+        }
+        Ok(())
+    }
+
     pub(super) fn active_file_path(&self) -> Option<String> {
         self.file_items()
             .into_iter()
             .find(|(_, a)| *a)
             .map(|(p, _)| p.to_owned())
     }
+    pub(super) fn guard_file_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.guard_board_edit(cx) && self.guard_base_edit(cx)
+    }
+
+    pub(super) fn guard_file_windows(
+        &mut self,
+        affected: impl Fn(&Desk, &str) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for (path, link) in &self.files_out {
+            if affected(self, path) && !link.view.update(cx, |child, cx| child.guard_file_edit(cx))
+            {
+                let _ = link.window.update(cx, |_, win, _| win.activate_window());
+                self.status = format!("Завершите редактирование «{path}» в отдельном окне");
+                cx.notify();
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn guard_active_file(&mut self, cx: &mut Context<Self>) -> bool {
+        let path = self.active_file_path();
+        self.guard_file_edit(cx) && self.guard_file_windows(|_, p| path.as_deref() == Some(p), cx)
+    }
+
     pub(super) fn clear_file_windows(&mut self, cx: &mut Context<Self>) {
+        self.clear_media_windows(cx);
+        self.file_openings.clear();
         for (_, link) in std::mem::take(&mut self.files_out) {
             let h = link.window;
             drop(link);
@@ -110,9 +268,14 @@ impl Desk {
         }
     }
     pub(super) fn close_linked_file(&mut self, cx: &mut Context<Self>) {
-        if let Some(path) = self.active_file_path()
-            && let Some(link) = self.files_out.remove(&path)
-        {
+        if let Some(path) = self.active_file_path() {
+            self.dismiss_file_window(&path, cx);
+        }
+    }
+
+    pub(super) fn dismiss_file_window(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.file_openings.remove(path);
+        if let Some(link) = self.files_out.remove(path) {
             let h = link.window;
             drop(link);
             let _ = h.update(cx, |_, w, _| w.remove_window());
@@ -146,6 +309,25 @@ impl Desk {
             }
         }
     }
+    fn detachable_file(&self, path: &str) -> Option<File> {
+        if self.shared_file(path) || !self.file_items().iter().any(|(p, _)| *p == path) {
+            return None;
+        }
+        let file = match self.grid.file(path) {
+            Some(view) => {
+                self.grid_file_owner(path)?;
+                view.clone()
+            }
+            None => File::get(self, path)?,
+        };
+        let available = match &file {
+            File::Board(_) => self.workspace.canvas && self.v.is_board(path),
+            File::Base(_) => self.workspace.bases && self.v.is_base(path),
+            File::Pdf(_) => matches!(self.v.local_media(path), Some(vault::LocalMedia::Pdf)),
+        };
+        available.then_some(file)
+    }
+
     pub(super) fn detach_file(
         &mut self,
         path: String,
@@ -153,6 +335,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if self.shared_file(&path)
             || (self.grid.file(&path).is_some() && self.grid_file_owner(&path).is_none())
         {
@@ -164,14 +349,14 @@ impl Desk {
             let _ = link.window.update(cx, |_, win, _| win.activate_window());
             return;
         }
-        let Some(file) = self
-            .grid
-            .file(&path)
-            .cloned()
-            .or_else(|| File::get(self, &path))
-        else {
+        if self.file_openings.contains_key(&path) {
             return;
-        };
+        }
+        if self.detachable_file(&path).is_none() {
+            self.status = format!("Вкладка «{path}» больше недоступна");
+            cx.notify();
+            return;
+        }
         let Some((display_id, bounds)) =
             placement::restore(saved, w.display(cx).map(|d| d.id()), [740., 600.], cx)
         else {
@@ -202,35 +387,86 @@ impl Desk {
         );
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let out = slot.clone();
+        let request = std::rc::Rc::new(());
+        self.file_openings.insert(path.clone(), request.clone());
+        let lease = std::rc::Rc::downgrade(&self.window_openings);
         let pending = cx.open_window(options, move |win, cx| {
             let view = cx.new(|cx| {
                 let mut s = Desk::build(vault, appearance, workspace, String::new(), win, cx);
-                file.put(&mut s.boards, &mut s.bases, &mut s.pdf.tabs);
-                let path = host.path.clone();
                 s.file_host = Some(host);
-                s.action(Cmd::Open(path), win, cx);
+                s.status = "Открытие файла…".into();
                 s
+            });
+            let weak = view.downgrade();
+            win.on_window_should_close(cx, move |_, cx| {
+                weak.update(cx, |child, cx| child.guard_file_edit(cx))
+                    .unwrap_or(true)
             });
             out.replace(Some(view.clone()));
             cx.new(|cx| Root::new(view, win, cx))
         });
         cx.spawn(async move |desk, cx| {
+            let _lease = lease;
             let result = pending.await;
             let _ = desk.update(cx, |s, cx| {
+                // Closing and reopening the same path creates a different request.
+                // A late completion must not consume the replacement's reservation.
+                if !Arc::ptr_eq(&s.window_epoch, &epoch)
+                    || !s
+                        .file_openings
+                        .get(&path)
+                        .is_some_and(|p| std::rc::Rc::ptr_eq(p, &request))
+                {
+                    if let Ok(handle) = result {
+                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    }
+                    return;
+                }
+                s.file_openings.remove(&path);
                 let Ok(handle) = result else {
                     s.status = "Не удалось открыть окно файла".into();
                     cx.notify();
                     return;
                 };
-                if !Arc::ptr_eq(&s.window_epoch, &epoch)
-                    || s.files_out.contains_key(&path)
-                    || !s.file_items().iter().any(|(p, _)| *p == path)
+                if s.active_file_path().as_deref() == Some(path.as_str()) && !s.guard_file_edit(cx)
                 {
                     let _ = handle.update(cx, |_, w, _| w.remove_window());
                     return;
                 }
+                let Some(file) = s
+                    .detachable_file(&path)
+                    .filter(|_| !s.files_out.contains_key(&path) && s.move_progress.is_none())
+                else {
+                    let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    s.status = format!(
+                        "Положение или доступность «{path}» изменились. Повторите перенос."
+                    );
+                    cx.notify();
+                    return;
+                };
                 let window: AnyWindowHandle = handle.into();
                 let view = slot.take().unwrap();
+                // Start loading only after the parent has resolved the live tab.
+                // This also picks up changes to the viewport while the OS opened the window.
+                let opened = window.update(cx, |_, win, cx| {
+                    let active = view.update(cx, |child, cx| {
+                        child.v = s.v.clone();
+                        child.workspace = s.workspace.clone();
+                        child.appearance = s.appearance.clone();
+                        file.put(&mut child.boards, &mut child.bases, &mut child.pdf.tabs);
+                        child.action(Cmd::Open(path.clone()), win, cx);
+                        child.active_file_path().as_deref() == Some(path.as_str())
+                    });
+                    if !active {
+                        win.remove_window();
+                    }
+                    active
+                });
+                if !matches!(opened, Ok(true)) {
+                    s.status = format!("Не удалось открыть «{path}» в отдельном окне");
+                    cx.notify();
+                    return;
+                }
                 let weak = cx.weak_entity();
                 let key = path.clone();
                 let closed = cx.on_window_closed(move |cx, id| {
@@ -257,6 +493,11 @@ impl Desk {
                                     && s.file_items().iter().any(|(p, _)| *p == key)
                                 {
                                     let selected = s.active_file_path().as_ref() == Some(&key);
+                                    // The parent may have started editing the same file
+                                    // while this close callback was waiting in the queue.
+                                    if selected && !s.guard_file_edit(cx) {
+                                        return;
+                                    }
                                     if selected {
                                         s.leave_board();
                                         s.leave_base();
@@ -343,6 +584,9 @@ impl Desk {
             return;
         }
         let path = &drag.path;
+        if !self.guard_file_edit(cx) || !self.guard_file_windows(|_, p| p == path, cx) {
+            return;
+        }
         let Some(link) = self
             .files_out
             .get(path)
@@ -399,6 +643,9 @@ impl Desk {
         let host = self.file_host.as_ref().unwrap();
         let desk = host.desk.clone();
         let owner = host.owner;
+        if w.is_window_active() {
+            let _ = desk.read_with(cx, |d, _| d.tab_visits.detached(cx.entity_id()));
+        }
         div()
             .capture_any_mouse_up(tabs::outside)
             .on_mouse_up_out(MouseButton::Left, tabs::outside)
@@ -423,10 +670,37 @@ impl Desk {
                     return;
                 }
                 let k = &e.keystroke;
+                if let Some(host) = &s.file_host
+                    && let Some(chord) = hotkeys::chord(k)
+                    && let Ok(Some(cmd)) = host.desk.read_with(cx, |owner, _| {
+                        if !Arc::ptr_eq(&owner.window_epoch, &host.epoch) {
+                            return None;
+                        }
+                        match hotkeys::resolve(&owner.workspace, &chord)? {
+                            Cmd::Quick if owner.workspace.quick_switcher => Some(Cmd::Quick),
+                            cmd @ (Cmd::FindTabs
+                            | Cmd::RecentTabs
+                            | Cmd::Close
+                            | Cmd::CloseWindow) => Some(cmd),
+                            _ => None,
+                        }
+                    })
+                {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    if !e.is_held {
+                        if matches!(cmd, Cmd::Quick) {
+                            host.route(cmd, cx);
+                        } else {
+                            s.action(cmd, w, cx);
+                        }
+                    }
+                    return;
+                }
                 if s.pdf.active.is_some() {
                     s.key(e, w, cx);
-                } else if k.key == "escape" || (k.key == "w" && k.modifiers.control) {
-                    w.remove_window();
+                } else if k.key == "escape" && !e.is_held {
+                    s.action(Cmd::Close, w, cx);
                 } else if k.modifiers.shift
                     && matches!(k.key.as_str(), "1" | "!")
                     && let Some(v) = &mut s.board
@@ -461,6 +735,20 @@ impl Desk {
                             )
                             .child(div().truncate().child(host.path.clone())),
                     )
+                    .children([false, true].map(|recent| {
+                        self.window_tab_button(recent)
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                s.action(
+                                    if recent {
+                                        Cmd::RecentTabs
+                                    } else {
+                                        Cmd::FindTabs
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            }))
+                    }))
                     .child(self.btn(187001, "Вернуть в основное окно".into(), Cmd::Popout, cx)),
             )
             .child(area)

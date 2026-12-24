@@ -7,14 +7,48 @@ use super::{
 use std::{
     collections::HashMap,
     fs::File,
-    io::Read,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 #[derive(Default, Clone)]
-pub struct Index(Arc<Mutex<Cache>>);
+pub struct Index {
+    cache: Arc<Mutex<Cache>>,
+    watch: Option<Arc<AliasWatch>>,
+    drafts: HashMap<String, Vec<String>>,
+}
+
+const ALIAS_TTL: Duration = Duration::from_secs(60);
+
+/// One baseline shared by the visible switchers of this vault. A newer
+/// search in another window must not move an older window's baseline.
+#[derive(Default)]
+pub struct AliasWatch(OnceLock<Baseline>);
+struct Baseline {
+    root: PathBuf,
+    stamps: Vec<Option<Stamp>>,
+    oldest: Instant,
+}
+impl AliasWatch {
+    pub fn changed(&self, v: &Vault) -> bool {
+        let Some(old) = self.0.get() else {
+            return false;
+        };
+        if old.root != v.root
+            || old.stamps.len() != v.paths.len()
+            || old.oldest.elapsed() >= ALIAS_TTL
+        {
+            return true;
+        }
+        let mut scan = Scan::default();
+        old.stamps
+            .iter()
+            .zip(&v.paths)
+            .any(|(before, path)| *before != scan.stamp(&v.root, path))
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     root: PathBuf,
@@ -26,6 +60,7 @@ pub struct Request<'a> {
     pub excluded: &'a Exclusions,
     pub canvas: bool,
     pub bases: bool,
+    pub attachments: bool,
     pub offset: usize,
     pub limit: usize,
 }
@@ -64,47 +99,107 @@ fn rank(text: &str, q: &str) -> Option<(u8, usize)> {
     }
     Some((3, cost))
 }
+/// Folder destinations use the in-memory tree only. A trailing slash
+/// distinguishes a directory source from a file with the same prefix.
+pub fn destinations(
+    v: &Vault,
+    source: &str,
+    query: &str,
+    offset: usize,
+    limit: usize,
+    cancel: impl Fn() -> bool,
+) -> Vec<Hit> {
+    let query = fold(query.trim());
+    let root_only = query == "/";
+    let q = query.trim_matches('/');
+    let mut ranked = Vec::new();
+    if q.is_empty() {
+        ranked.push(((0, 0, 0), ""));
+    } else if let Some((r, c)) = rank("корень хранилища", q) {
+        ranked.push(((r, 1, c), ""));
+    }
+    if !root_only {
+        for folder in v.all_folder_paths() {
+            if cancel() {
+                return vec![];
+            }
+            if source.ends_with('/') && folder.starts_with(source) {
+                continue;
+            }
+            if q.is_empty() {
+                ranked.push(((1, 0, 0), folder.as_str()));
+                if ranked.len() >= offset.saturating_add(limit) {
+                    break;
+                }
+                continue;
+            }
+            let full = fold(folder.trim_end_matches('/'));
+            let leaf = full.rsplit('/').next().unwrap();
+            let score = rank(leaf, q)
+                .map(|(r, c)| (r, 0, c))
+                .into_iter()
+                .chain(rank(&full, q).map(|(r, c)| (r, 1, c)))
+                .min();
+            if let Some(score) = score {
+                ranked.push((score, folder.as_str()))
+            }
+        }
+        if !q.is_empty() {
+            ranked.sort_unstable();
+        }
+    }
+    ranked
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(_, path)| Hit {
+            path: path.to_owned(),
+            alias: None,
+            recent: false,
+        })
+        .collect()
+}
+
+/// Extract only a complete YAML block from a normalized editor snapshot.
+pub fn alias_prefix(chars: impl Iterator<Item = char>) -> String {
+    let mut prefix = String::new();
+    let mut start = 0;
+    for ch in chars {
+        prefix.push(ch);
+        if prefix.len() > properties::MAX_HEADER {
+            return String::new();
+        }
+        if start == 0 && prefix.len() <= 3 && ch != '-' {
+            return String::new();
+        }
+        if ch == '\n' {
+            let line = prefix[start..].trim_end_matches(['\r', '\n']);
+            if start == 0 && line != "---" {
+                return String::new();
+            }
+            if start > 0 && matches!(line, "---" | "...") {
+                return prefix;
+            }
+            start = prefix.len();
+        }
+    }
+    if start > 0 && matches!(&prefix[start..], "---" | "...") {
+        prefix
+    } else {
+        String::new()
+    }
+}
+
 pub(super) fn aliases(v: &Vault, path: &str) -> Vec<String> {
     let Some(file) = v.checked(path).ok().and_then(|p| File::open(p).ok()) else {
         return vec![];
     };
-    let mut raw = Vec::new();
-    if file.take(16384).read_to_end(&mut raw).is_err() {
+    let Ok(bytes) = properties::alias_header(&mut std::io::BufReader::new(file)) else {
         return vec![];
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let text = text.trim_start_matches('\u{feff}');
-    if !text.starts_with("---") {
-        return vec![];
-    }
-    let normalized = text.replace("\r\n", "\n");
-    if let Ok(fields) = properties::fields(&normalized) {
-        return fields
-            .into_iter()
-            .filter(|f| matches!(f.key.as_str(), "aliases" | "alias"))
-            .flat_map(|f| f.values.into_iter().map(|v| v.text))
-            .filter(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
-            .collect();
-    }
-    let mut lines = normalized.lines();
-    if lines.next() != Some("---") {
-        return vec![];
-    }
-    let mut out = Vec::new();
-    let mut active = false;
-    for line in lines.take_while(|l| *l != "---") {
-        if let Some(value) = line.strip_prefix("aliases:") {
-            if !value.trim().is_empty() {
-                out.push(value.trim().to_owned())
-            }
-            active = true
-        } else if active && line.trim_start().starts_with("- ") {
-            out.push(line.trim_start()[2..].trim().to_owned())
-        } else {
-            active = false
-        }
-    }
-    out
+    };
+    std::str::from_utf8(&bytes)
+        .map(properties::aliases)
+        .unwrap_or_default()
 }
 type Score = (u8, u8, usize);
 fn name_score(p: &str, q: &str) -> Option<Score> {
@@ -119,8 +214,51 @@ fn name_score(p: &str, q: &str) -> Option<Score> {
     }
     best
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum CardFiles {
+    #[default]
+    All,
+    Notes,
+    Media,
+}
+
+/// Rank local file nodes without opening notes or resolving external links.
+pub fn card_files(
+    v: &Vault,
+    board: &str,
+    scope: CardFiles,
+    query: &str,
+    cancel: impl Fn() -> bool,
+) -> Vec<String> {
+    let q = fold(query.trim());
+    if q.len() > 4096 {
+        return Vec::new();
+    }
+    let mut ranked = Vec::new();
+    for path in v
+        .paths
+        .iter()
+        .take_while(|_| scope != CardFiles::Media)
+        .chain(v.assets.iter().take_while(|_| scope != CardFiles::Notes))
+        .chain(v.canvases.iter().take_while(|_| scope == CardFiles::All))
+    {
+        if cancel() {
+            return Vec::new();
+        }
+        if path != board
+            && !(scope == CardFiles::Media && v.bases.contains(path))
+            && let Some(score) = name_score(path, &q)
+        {
+            ranked.push((score, path));
+        }
+    }
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, p)| p.clone()).collect()
+}
+
 struct Matches<'a, 'b> {
     request: &'b Request<'b>,
+    anchored: bool,
     recent: HashMap<&'b str, usize>,
     rows: std::collections::BTreeMap<(bool, Score, usize, &'a str), Option<String>>,
 }
@@ -133,7 +271,9 @@ impl<'a> Matches<'a, '_> {
             path,
         );
         self.rows.insert(key, alias);
-        if self.rows.len() > self.request.offset.saturating_add(self.request.limit) {
+        if !self.anchored
+            && self.rows.len() > self.request.offset.saturating_add(self.request.limit)
+        {
             self.rows.pop_last();
         }
     }
@@ -159,10 +299,23 @@ impl<'a> Matches<'a, '_> {
         self.insert(path, score, Some(alias.clone()));
         true
     }
-    fn page(&self) -> Vec<Hit> {
+    fn finish(&self, anchor: Option<&str>) -> (usize, Vec<Hit>) {
+        let size = self.request.limit.saturating_sub(1).max(1);
+        let offset = match anchor {
+            None => self.request.offset,
+            Some(path) => self
+                .rows
+                .keys()
+                .position(|key| key.3 == path)
+                .map_or(0, |rank| rank / size * size),
+        };
+        (offset, self.page(offset))
+    }
+    fn page(&self, offset: usize) -> Vec<Hit> {
         self.rows
             .iter()
-            .skip(self.request.offset)
+            .skip(offset)
+            .take(self.request.limit)
             .map(|((_, _, order, path), alias)| Hit {
                 path: (*path).into(),
                 alias: alias.clone(),
@@ -172,6 +325,27 @@ impl<'a> Matches<'a, '_> {
     }
 }
 impl Index {
+    pub fn watching(&self, watch: Arc<AliasWatch>) -> Self {
+        Self {
+            cache: self.cache.clone(),
+            watch: Some(watch),
+            drafts: Default::default(),
+        }
+    }
+    /// Per-request overlay. Never publish editor values to the disk cache.
+    /// An empty list masks an alias removed before the next save.
+    pub fn with_drafts(mut self, headers: impl Iterator<Item = (String, String, String)>) -> Self {
+        for (path, saved, edited) in headers {
+            if saved == edited {
+                continue;
+            }
+            let aliases = properties::aliases(&edited);
+            if aliases != properties::aliases(&saved) {
+                self.drafts.insert(path, aliases);
+            }
+        }
+        self
+    }
     pub fn find(
         &self,
         v: &Vault,
@@ -189,7 +363,20 @@ impl Index {
         cancel: impl Fn() -> bool + Sync,
         partial: impl FnMut(Vec<Hit>),
     ) -> Vec<Hit> {
-        self.search(v, r, with_aliases, false, cancel, partial)
+        self.search(v, r, with_aliases, false, None, cancel, partial)
+            .1
+    }
+    /// The last slot is a lookahead for the next page. During a refresh only,
+    /// retain all matching keys until aliases have settled the selected rank.
+    pub fn switcher_page(
+        &self,
+        v: &Vault,
+        r: &Request<'_>,
+        anchor: Option<&str>,
+        cancel: impl Fn() -> bool + Sync,
+        partial: impl FnMut(Vec<Hit>),
+    ) -> (usize, Vec<Hit>) {
+        self.search(v, r, true, false, anchor, cancel, partial)
     }
     pub fn find_notes(
         &self,
@@ -197,7 +384,7 @@ impl Index {
         r: &Request<'_>,
         cancel: impl Fn() -> bool + Sync,
     ) -> Vec<Hit> {
-        self.search(v, r, true, true, cancel, |_| {})
+        self.search(v, r, true, true, None, cancel, |_| {}).1
     }
     fn search<'v>(
         &self,
@@ -205,15 +392,17 @@ impl Index {
         r: &Request<'_>,
         with_aliases: bool,
         notes_only: bool,
+        anchor: Option<&str>,
         cancel: impl Fn() -> bool + Sync,
         mut partial: impl FnMut(Vec<Hit>),
-    ) -> Vec<Hit> {
+    ) -> (usize, Vec<Hit>) {
         if cancel() || r.limit == 0 {
-            return vec![];
+            return (r.offset, vec![]);
         }
         let q = fold(r.query.trim());
         let mut hits = Matches {
             request: r,
+            anchored: anchor.is_some(),
             recent: r
                 .recent
                 .iter()
@@ -230,61 +419,88 @@ impl Index {
             .chain(
                 v.assets
                     .iter()
-                    .filter(|p| !notes_only && p.to_ascii_lowercase().ends_with(".pdf")),
+                    .take_while(|_| !notes_only && r.attachments)
+                    .filter(|p| Vault::indexed_media_kind(p).is_some()),
             )
         {
             if cancel() {
-                return vec![];
+                return (r.offset, vec![]);
             }
             if let Some(score) = name_score(p, &q) {
                 hits.insert(p, score, None)
             }
         }
         if q.is_empty() || !with_aliases {
-            return hits.page();
+            return hits.finish(anchor);
         }
-        if !hits.rows.is_empty() && r.offset == 0 {
-            partial(hits.page())
+        if !hits.rows.is_empty() && anchor.is_none() && r.offset == 0 {
+            partial(hits.page(r.offset))
         }
-        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.root != v.root {
             cache.items.clear();
             cache.root = v.root.clone();
         }
         let mut scan = Scan::default();
+        let mut baseline = self
+            .watch
+            .as_ref()
+            .filter(|w| w.0.get().is_none())
+            .map(|_| Baseline {
+                root: v.root.clone(),
+                stamps: Vec::with_capacity(v.paths.len()),
+                oldest: Instant::now(),
+            });
         let mut missing = Vec::new();
         let mut changed = false;
         for path in &v.paths {
             if cancel() {
-                return vec![];
+                return (r.offset, vec![]);
             }
             let stamp = scan.stamp(&v.root, path);
-            if let Some((_, _, values)) = cache
+            if let Some(b) = &mut baseline {
+                b.stamps.push(stamp);
+            }
+            if let Some(values) = self.drafts.get(path) {
+                changed |= hits.aliases(path, &q, values);
+                continue;
+            }
+            if let Some((_, read_at, values)) = cache
                 .items
                 .get(path)
-                .filter(|(s, t, _)| Some(*s) == stamp && t.elapsed() < Duration::from_secs(60))
+                .filter(|(s, t, _)| Some(*s) == stamp && t.elapsed() < ALIAS_TTL)
             {
+                if let Some(b) = &mut baseline {
+                    b.oldest = b.oldest.min(*read_at);
+                }
                 changed |= hits.aliases(path, &q, values);
             } else {
                 missing.push((path, stamp));
             }
         }
-        if missing.is_empty() {
-            return hits.page();
+        if let (Some(watch), Some(b)) = (&self.watch, baseline) {
+            let _ = watch.0.set(b);
         }
-        if changed && r.offset == 0 {
-            partial(hits.page())
+        if missing.is_empty() {
+            return hits.finish(anchor);
+        }
+        if changed && anchor.is_none() && r.offset == 0 {
+            partial(hits.page(r.offset))
         }
         // Workers only read verified note paths. A single collector owns the cache
         // and publishes ranked snapshots; cancelled searches never update the UI.
         let mut next = Instant::now();
         let mut collect = |(path, stamp, values): (&'v String, Option<Stamp>, Vec<String>)| {
-            if hits.aliases(path, &q, &values) && r.offset == 0 && Instant::now() >= next {
-                partial(hits.page());
+            if hits.aliases(path, &q, &values)
+                && anchor.is_none()
+                && r.offset == 0
+                && Instant::now() >= next
+            {
+                partial(hits.page(r.offset));
                 next = Instant::now() + Duration::from_millis(150);
             }
             if let Some(stamp) = stamp
-                && cache.items.len() < 200_000
+                && (cache.items.len() < 200_000 || cache.items.contains_key(path))
             {
                 cache
                     .items
@@ -294,7 +510,7 @@ impl Index {
         if missing.len() < 128 {
             for (p, s) in missing {
                 if cancel() {
-                    return vec![];
+                    return (r.offset, vec![]);
                 }
                 collect((p, s, aliases(v, p)));
             }
@@ -318,7 +534,11 @@ impl Index {
                 }
             });
         }
-        if cancel() { vec![] } else { hits.page() }
+        if cancel() {
+            (r.offset, vec![])
+        } else {
+            hits.finish(anchor)
+        }
     }
 }
 
@@ -362,6 +582,7 @@ mod tests {
             excluded: &rules,
             canvas: true,
             bases: true,
+            attachments: true,
             offset: 0,
             limit: 20,
         };
@@ -416,6 +637,7 @@ mod tests {
             excluded: &Exclusions::default(),
             canvas: false,
             bases: false,
+            attachments: true,
             offset: 0,
             limit: 10,
         };

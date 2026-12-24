@@ -34,7 +34,16 @@ pub(crate) struct Output {
 
 impl Markup {
     pub fn parse(body: &str, offset: usize) -> Self {
-        if !body.contains(['*', '_', '~', '`', '=']) {
+        Self::parse_with_structure(body, offset, None)
+    }
+    pub fn parse_with_structure(
+        body: &str,
+        offset: usize,
+        mut structure: Option<&mut crate::reading_layout::Structure>,
+    ) -> Self {
+        if !body.contains(['*', '_', '~', '`', '='])
+            && (structure.is_none() || !body.contains(['>', '-', '+', '.', ')']))
+        {
             return Self::default();
         }
         let mut edits = vec![];
@@ -44,6 +53,9 @@ impl Markup {
         {
             let start = offset + r.start;
             let end = offset + r.end;
+            if let Some(structure) = structure.as_deref_mut() {
+                structure.observe(&event, start..end)
+            }
             let (kind, n) = match event {
                 Event::Start(Tag::Strong) => (Format::Strong, 2),
                 Event::Start(Tag::Emphasis) => (Format::Emphasis, 1),
@@ -76,6 +88,19 @@ impl Markup {
         }
     }
 
+    pub(crate) fn hide_comments(&mut self, src: &str, spans: &[Range<usize>]) {
+        for r in spans {
+            let mut at = r.start;
+            for part in src[r.clone()].split_inclusive('\n') {
+                let end = at + part.trim_end_matches(['\r', '\n']).len();
+                if end > at {
+                    self.edits.push_back((at..end, Edit::Escape));
+                }
+                at += part.len();
+            }
+        }
+        self.edits.make_contiguous().sort_by_key(|(r, _)| r.start);
+    }
     fn transition(&mut self, edit: Edit) {
         match edit {
             Edit::Begin(f) => self.active.push(f),
@@ -148,7 +173,26 @@ impl Markup {
                 }
                 Edit::Action(label, a) => {
                     let from = out.text.len();
-                    out.append(&label, &self.active);
+                    // Explicit captions have their own inline formatting. An
+                    // unaliased wiki target is a filename, not Markdown.
+                    let raw = &source[i..j];
+                    if matches!(&a, Inline::Link { .. })
+                        && raw.starts_with('[')
+                        && (!raw.starts_with("[[") || raw.contains('|'))
+                        && label.contains(['*', '_', '~', '\x60', '='])
+                    {
+                        let inner =
+                            Markup::parse(&label, 0).render(&label, 0, String::new(), vec![]);
+                        out.append(&inner.text, &self.active);
+                        out.formats.extend(
+                            inner
+                                .formats
+                                .into_iter()
+                                .map(|(r, f)| (from + r.start..from + r.end, f)),
+                        );
+                    } else {
+                        out.append(&label, &self.active);
+                    }
                     out.spans.push((from..out.text.len(), a));
                 }
                 other => self.transition(other),
@@ -172,29 +216,79 @@ impl Output {
     }
 }
 
-pub(crate) fn plain_title(raw: &str) -> String {
-    if !raw.contains(['*', '_', '~', '`', '[']) {
+pub(crate) fn link_caption(source: &str, target: &str) -> Option<String> {
+    if (target.contains("://")
+        && !crate::launch::is_uri(target)
+        && crate::web::address(target).is_err())
+        || target.starts_with("mailto:")
+    {
+        return None;
+    }
+    let label = if source.starts_with('[') {
+        graph::inline_label(source, target)
+    } else {
+        target.to_owned()
+    };
+    (!label.is_empty()).then_some(label)
+}
+
+pub(crate) fn plain_snippet(raw: &str) -> String {
+    let (source, comments) = crate::delimiters::project(raw);
+    let defined = crate::defined_links::Defined::parse(&source);
+    let visible = crate::references::mask_code(&source);
+    let links = crate::web_links::clickable(&source, &visible, &defined);
+    source
+        .lines()
+        .map(|line| {
+            let start = line.as_ptr() as usize - source.as_ptr() as usize;
+            plain_title(line, start, &comments, links.as_slice())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn plain_title(
+    raw: &str,
+    base: usize,
+    comments: &[Range<usize>],
+    links: &[crate::defined_links::Link<'_>],
+) -> String {
+    let end = base + raw.len();
+    let first = comments.partition_point(|r| r.end <= base);
+    let hidden = comments[first..]
+        .iter()
+        .take_while(|r| r.start < end)
+        .map(|r| r.start.max(base) - base..r.end.min(end) - base)
+        .collect::<Vec<_>>();
+    if hidden.is_empty() && links.is_empty() && !raw.contains(['*', '_', '~', '\x60', '=', '\n']) {
         return raw.to_owned();
     }
-    let tokens = graph::inline_links(raw)
+    let first = links.partition_point(|(r, ..)| r.start < base);
+    let tokens = links[first..]
+        .iter()
+        .take_while(|(r, ..)| r.start < end)
         .filter_map(|(r, _, target)| {
-            if target.contains("://") || target.starts_with("mailto:") {
-                return None;
-            }
-            let label = graph::inline_label(&raw[r.clone()], target);
+            let span = r.start - base..r.end - base;
+            let source = raw.get(span.clone())?;
+            let label = link_caption(source, target)?;
             Some((
-                r,
+                span,
                 label,
                 Inline::Link {
                     from: String::new(),
-                    target: target.to_owned(),
+                    target: (*target).into(),
                 },
             ))
         })
         .collect();
-    Markup::parse(raw, 0)
-        .render(raw, 0, String::new(), tokens)
-        .text
+    let mut markup = Markup::parse(raw, 0);
+    markup.hide_comments(raw, &hidden);
+    let text = markup.render(raw, 0, String::new(), tokens).text;
+    if raw.contains('\n') {
+        text.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+    } else {
+        text
+    }
 }
 
 // Highlight markers are a CheKakObs extension to the CommonMark parser.

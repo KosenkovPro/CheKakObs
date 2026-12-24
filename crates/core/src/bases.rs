@@ -1,4 +1,4 @@
-//! Read-only query evaluation. Only a reviewed rename can patch the YAML definition.
+//! Read-only query evaluation. Definition changes require a reviewed YAML patch.
 use super::{Result, Vault, err, properties, tags};
 use serde::Deserialize;
 use serde_json::Value;
@@ -6,13 +6,25 @@ use std::{collections::BTreeMap, fs, io::Read};
 mod expr;
 mod watch;
 pub use watch::RowWatch;
+mod backlinks;
+mod computed;
+mod dependencies;
+mod property_usage;
+pub use property_usage::PropertyUsage;
+mod cell;
+mod frontmatter;
+pub use cell::{CellDraft, CellRequest};
 mod links;
+mod outgoing;
 mod rename;
 pub use links::{ViewLinks, view_fragment};
-pub use rename::RenamePlan;
+pub use rename::{Appearance, Columns, FilterPreview, Filters, Grouping, RenamePlan};
 mod embed;
+mod scalar;
+mod temporal;
+use scalar::Scalar;
 mod views;
-pub use embed::{Embed, LiveBase, live_bases};
+pub use embed::{Embed, LiveBase, LiveQuery, live_bases, live_blocks};
 use expr::{Expr, Plan};
 pub use views::{Cover, Marker, Presentation};
 
@@ -91,55 +103,70 @@ impl Document {
 pub struct Table {
     pub presentation: Presentation,
     pub summaries: BTreeMap<usize, Vec<String>>,
+    keys: Vec<String>,
     pub headers: Vec<String>,
+    pub widths: Vec<f32>,
     pub rows: Vec<Row>,
     pub skipped: usize,
+    pub incomplete_backlinks: usize,
+    pub incomplete_yaml: usize,
     pub group_label: Option<String>,
     descending: bool,
     directions: Vec<bool>,
 }
 #[derive(Debug)]
+pub struct CellLink {
+    pub available: bool,
+    pub path: String,
+    pub fragment: String,
+    pub label: String,
+}
+#[derive(Debug)]
 pub struct Row {
+    saved_order: usize,
+    summary_values: Box<[Value]>,
     pub path: String,
     pub cells: Vec<String>,
-    numbers: Vec<Option<f64>>,
+    pub link_cells: BTreeMap<usize, Vec<CellLink>>,
+    scalars: Vec<Scalar>,
     pub group: Option<String>,
-    group_number: Option<f64>,
+    group_key: Scalar,
     rank: Option<usize>,
     checks: Vec<Option<bool>>,
     pub cover: Option<Cover>,
-    sort_keys: Vec<(String, Option<f64>)>,
+    sort_keys: Vec<(String, Scalar)>,
 }
 impl Row {
     pub fn same_group(&self, other: &Self) -> bool {
         self.rank == other.rank
-            && match (self.group_number, other.group_number) {
-                (Some(a), Some(b)) => a.total_cmp(&b).is_eq(),
-                (None, None) => self.group == other.group,
-                _ => false,
-            }
+            && self
+                .group_key
+                .compare(
+                    self.group.as_deref().unwrap_or_default(),
+                    other.group_key,
+                    other.group.as_deref().unwrap_or_default(),
+                )
+                .is_eq()
     }
 }
 impl Table {
+    pub fn column_key(&self, index: usize) -> Option<&str> {
+        self.keys.get(index).map(String::as_str)
+    }
+    pub fn restore_saved_order(&mut self) {
+        self.rows.sort_unstable_by_key(|row| row.saved_order);
+    }
     pub fn sort(&mut self, column: Option<usize>, desc: bool) {
-        fn compare(a: &str, x: Option<f64>, b: &str, y: Option<f64>) -> std::cmp::Ordering {
-            match (x, y) {
-                (Some(n), Some(m)) => n.total_cmp(&m),
-                (None, None) => a.cmp(b),
-                _ => x.is_none().cmp(&y.is_none()),
-            }
-        }
         let column = column.filter(|&k| k < self.headers.len());
         self.rows.sort_by(|a, b| {
             let rank = a.rank.cmp(&b.rank);
             if !rank.is_eq() {
                 return rank;
             }
-            let group = compare(
+            let group = a.group_key.compare(
                 a.group.as_deref().unwrap_or_default(),
-                a.group_number,
+                b.group_key,
                 b.group.as_deref().unwrap_or_default(),
-                b.group_number,
             );
             if !group.is_eq() {
                 return if self.descending {
@@ -150,14 +177,14 @@ impl Table {
             }
             let Some(k) = column else {
                 for ((x, y), desc) in a.sort_keys.iter().zip(&b.sort_keys).zip(&self.directions) {
-                    let cmp = compare(&x.0, x.1, &y.0, y.1);
+                    let cmp = x.1.compare(&x.0, y.1, &y.0);
                     if !cmp.is_eq() {
                         return if *desc { cmp.reverse() } else { cmp };
                     }
                 }
                 return group;
             };
-            let order = compare(&a.cells[k], a.numbers[k], &b.cells[k], b.numbers[k]);
+            let order = a.scalars[k].compare(&a.cells[k], b.scalars[k], &b.cells[k]);
             if desc { order.reverse() } else { order }
         })
     }
@@ -178,6 +205,8 @@ struct Group {
 }
 #[derive(Deserialize)]
 struct Definition {
+    #[serde(default)]
+    summaries: BTreeMap<String, Value>,
     #[serde(default)]
     formulas: BTreeMap<String, Value>,
     #[serde(default)]
@@ -217,13 +246,19 @@ struct View {
     #[serde(rename = "indentProperties")]
     indent_properties: Option<bool>,
     separator: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "columnSize")]
     column_size: Value,
 }
 fn label(key: &str) -> &str {
     match key {
         "file.name" => "Имя",
         "file.folder" => "Папка",
+        "file.size" => "Размер",
+        "file.ctime" => "Создано",
+        "file.mtime" => "Изменено",
+        "file.tags" => "Теги",
+        "file.links" => "Исходящие ссылки",
+        "file.backlinks" => "Обратные ссылки",
         "file.ext" => "Расширение",
         "file.path" => "Путь",
         "file.basename" => "Имя без расширения",
@@ -234,34 +269,46 @@ fn label(key: &str) -> &str {
     }
 }
 struct File<'a> {
+    vault: &'a Vault,
+    links: outgoing::Links,
+    incoming: &'a [&'a str],
     path: &'a str,
     folder: &'a str,
     name: &'a str,
     stem: &'a str,
     ext: &'a str,
     props: BTreeMap<String, Value>,
+    incomplete_yaml: bool,
+    stamp: Option<crate::index::Stamp>,
     tags: Vec<String>,
+    tag_keys: std::collections::BTreeSet<String>,
 }
 impl<'a> File<'a> {
-    fn new(path: &'a str) -> Self {
+    fn new(path: &'a str, vault: &'a Vault) -> Self {
         let (folder, name) = path.rsplit_once('/').unwrap_or(("/", path));
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
         Self {
+            vault,
+            links: Default::default(),
+            incoming: &[],
             path,
             folder,
             name,
             stem,
             ext,
             props: Default::default(),
+            incomplete_yaml: false,
+            stamp: None,
             tags: vec![],
+            tag_keys: Default::default(),
         }
     }
-    fn source(path: &str, v: &Vault, scan_tags: bool) -> Result<String> {
+    fn source(path: &str, v: &Vault, full: bool) -> Result<String> {
         let mut raw = String::new();
         let mut reader = fs::File::open(v.checked(path)?)
             .map_err(err)?
             .take(4_194_305);
-        if scan_tags {
+        if full {
             reader.read_to_string(&mut raw).map_err(err)?;
         } else {
             use std::io::{BufRead, BufReader};
@@ -286,21 +333,31 @@ impl<'a> File<'a> {
         }
         Ok(raw)
     }
-    fn parse(&mut self, raw: &str, scan_tags: bool) -> Result<()> {
+    fn parse(&mut self, raw: &str, scan_tags: bool, scan_links: bool) -> Result<()> {
         let text = raw.trim_start_matches('\u{feff}');
         if scan_tags {
-            self.tags = tags::occurrences(text)
-                .into_iter()
-                .map(|t| t.name.to_lowercase())
-                .collect();
+            for tag in tags::occurrences(text) {
+                if self.tag_keys.insert(tag.name.to_lowercase()) {
+                    self.tags.push(format!("#{}", tag.name));
+                }
+            }
         }
-        for field in properties::fields(text)? {
+        let Ok(fields) = properties::fields(text) else {
+            return self.read_nested(text, scan_links);
+        };
+        if scan_links {
+            self.collect_links(text, &fields)?;
+        }
+        for field in fields {
             let mut values = field
                 .values
                 .into_iter()
                 .map(|p| match p.kind {
                     properties::Kind::Boolean | properties::Kind::Number => {
                         serde_json::from_str(&p.text).unwrap_or(Value::String(p.text))
+                    }
+                    properties::Kind::Date | properties::Kind::DateTime => {
+                        temporal::parse(&p.text).unwrap_or(Value::String(p.text))
                     }
                     _ => Value::String(p.text),
                 })
@@ -317,10 +374,18 @@ impl<'a> File<'a> {
     fn value(&self, k: &str) -> Value {
         match k {
             "file.name" => self.name.into(),
+            "file.ctime" => temporal::metadata(self.stamp.and_then(|m| m.created)),
+            "file.mtime" => temporal::metadata(self.stamp.map(|m| m.modified)),
+            "file.size" => self.stamp.map(|m| Value::from(m.size)).unwrap_or_default(),
             "file.basename" => self.stem.into(),
             "file.path" => self.path.into(),
             "file.folder" => self.folder.into(),
             "file.ext" => self.ext.into(),
+            "file.links" => self.links.value(),
+            "file.backlinks" => {
+                Value::Array(self.incoming.iter().map(|p| Value::from(*p)).collect())
+            }
+            "file.tags" => Value::Array(self.tags.iter().cloned().map(Value::String).collect()),
             _ => self
                 .props
                 .get(k.strip_prefix("note.").unwrap_or(k))
@@ -334,7 +399,10 @@ impl<'a> File<'a> {
                 Value::Null => String::new(),
                 Value::String(t) => t,
                 Value::Array(a) => a.into_iter().map(cell).collect::<Vec<_>>().join(", "),
-                other => other.to_string(),
+                other => computed::display(&other)
+                    .map(str::to_owned)
+                    .or_else(|| temporal::display(&other))
+                    .unwrap_or_else(|| other.to_string()),
             }
         }
         if k == "file.name" && self.ext.eq_ignore_ascii_case("md") {
@@ -350,7 +418,7 @@ impl Vault {
         self.bases.contains(p)
     }
     pub fn base_target(&self, from: &str, link: &str) -> Option<Result<String>> {
-        let name = link.split(['|', '#']).next()?.trim();
+        let name = crate::references::path_part(link).trim();
         if !percent_encoding::percent_decode_str(name)
             .decode_utf8()
             .ok()?
@@ -394,6 +462,42 @@ impl Vault {
             .ok()
             .is_none_or(|source| self.revision(path, source.as_bytes()) != rev)
     }
+    /// Reordering views in an external editor should not redirect the
+    /// active view. Only match unique names. A renamed or removed view
+    /// falls back to its former slot, then the first remaining slot.
+    pub fn refresh_base(
+        &self,
+        path: &str,
+        index: usize,
+        name: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(usize, Document)> {
+        let source = self.read_definition(path)?;
+        let mut selected = index;
+        if let Ok(def) = serde_saphyr::from_str::<Definition>(source.trim_start_matches('\u{feff}'))
+        {
+            if index >= def.views.len() {
+                selected = 0
+            }
+            if let Some(name) = name {
+                let mut hits = def
+                    .views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v["name"].as_str() == Some(name));
+                if let Some((id, _)) = hits.next()
+                    && hits.next().is_none()
+                {
+                    selected = id
+                }
+            }
+        }
+        let rev = self.revision(path, source.as_bytes());
+        let mut doc = self.source_in(source, selected, Some(path), cancelled)?;
+        doc.origin = Some((rev, selected));
+        Ok((selected, doc))
+    }
+
     fn base_in(
         &self,
         path: &str,
@@ -443,6 +547,16 @@ impl Vault {
         context: Option<&str>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Document> {
+        self.source_with_column(source, index, context, None, cancelled)
+    }
+    fn source_with_column(
+        &self,
+        source: String,
+        index: usize,
+        context: Option<&str>,
+        preview_key: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Document> {
         if source.len() > 1_048_576 {
             return Err("Описание базы больше 1 МиБ".into());
         }
@@ -478,12 +592,17 @@ impl Vault {
                 .image
                 .as_ref()
                 .filter(|k| view.kind == "cards" && !k.is_empty());
-            let _ = view.column_size;
             if view.order.is_empty() {
                 view.order.push("file.name".into())
             }
             if view.order.len() > 64 {
                 return Err("Больше 64 столбцов".into());
+            }
+            // The extra preview column is never persisted. Keep the saved sort indices intact.
+            if let Some(key) = preview_key
+                && !view.order.iter().any(|k| k == key)
+            {
+                view.order.push(key.to_owned());
             }
             let filters = [
                 Expr::filter(&def.filters, 0)?,
@@ -502,6 +621,7 @@ impl Vault {
             {
                 plan.check(&Expr::Key(key.clone()), &def.formulas, 0)?;
             }
+            let summaries = views::Summaries::compile(&view, &def.summaries, &mut plan)?;
             let title = |key: &str| {
                 def.properties
                     .get(key)
@@ -510,23 +630,57 @@ impl Vault {
                     .to_owned()
             };
             let headers = view.order.iter().map(|key| title(key)).collect();
+            // The mapping is keyed by property identifiers, never display labels.
+            let widths = view
+                .order
+                .iter()
+                .map(|key| rename::width::width(key, &view.column_size))
+                .collect();
             let group_label = view.group_by.as_ref().map(|g| title(&g.property));
             let descending = view
                 .group_by
                 .as_ref()
                 .is_some_and(|g| matches!(g.direction, Direction::Desc));
-            let mut context = context.map(File::new);
+            let mut scan = crate::index::Scan::default();
+            if plan.minute || plan.daily {
+                rows_watch.start_clock(plan.clock.get_or_init(temporal::clock), plan.minute);
+            }
+            let mut relations = if plan.backlinks {
+                backlinks::Relations::build(
+                    self,
+                    &mut rows_watch,
+                    &mut scan,
+                    plan.links,
+                    &cancelled,
+                )?
+            } else {
+                backlinks::Relations::default()
+            };
+            let mut partial = relations.partial;
+            let mut context = context.map(|path| File::new(path, self));
             if plan.context {
                 let host = context
                     .as_mut()
                     .ok_or("Для this требуется файл базы или заметка")?;
-                if plan.context_fields {
-                    rows_watch.load(host, self, false, None)?;
+                if let Some(paths) = relations.incoming.get(host.path) {
+                    host.incoming = paths;
+                }
+                if plan.context_metadata {
+                    rows_watch.metadata(host, self, &mut scan)
+                }
+                if plan.context_fields || plan.context_tags || plan.context_links {
+                    rows_watch.load(host, self, plan.context_tags, plan.context_links, None)?;
+                    if host.incomplete_yaml {
+                        if plan.context_fields {
+                            return Err(format!("Не удалось прочитать свойства · {}", host.path));
+                        }
+                        partial.insert(host.path);
+                    }
                 }
             }
             let scan_tags = plan.tags;
-            let need = plan.fields || scan_tags;
-            let mut scan = crate::index::Scan::default();
+            let read_links = plan.links && !plan.backlinks;
+            let need = plan.fields || scan_tags || read_links;
             let mut rows = Vec::new();
             let mut skipped = 0;
             let mut bytes = 0;
@@ -540,14 +694,36 @@ impl Vault {
                 {
                     break;
                 }
-                let mut file = File::new(p);
+                let mut file = File::new(p, self);
+                if let Some(paths) = relations.incoming.get(p.as_str()) {
+                    file.incoming = paths;
+                }
+                if plan.links && plan.backlinks {
+                    if relations.failed.contains(p.as_str()) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Some(links) = relations.outgoing.remove(p.as_str()) {
+                        file.links = links;
+                    }
+                }
+                if plan.metadata {
+                    rows_watch.metadata(&mut file, self, &mut scan)
+                }
                 if need
                     && rows_watch
-                        .load(&mut file, self, scan_tags, Some(&mut scan))
+                        .load(&mut file, self, scan_tags, read_links, Some(&mut scan))
                         .is_err()
                 {
                     skipped += 1;
                     continue;
+                }
+                if file.incomplete_yaml {
+                    partial.insert(p);
+                    if plan.fields {
+                        skipped += 1;
+                        continue;
+                    }
                 }
                 let mut eval = plan.evaluator(&file, context.as_ref());
                 let error = |msg: String| format!("{p} · {msg}");
@@ -557,16 +733,19 @@ impl Vault {
                     continue;
                 }
                 let mut rank = None;
-                let mut group_number = None;
+                let mut group_key = Scalar::Other;
                 let group = if let Some(g) = &view.group_by {
                     let val = eval.column(&g.property).map_err(error)?;
                     if let Some(order) = &ranks {
-                        let Some(i) = order.get(&views::rank_key(&val)?) else {
+                        let rank_value = temporal::display(&val).map(Value::String);
+                        let Some(i) =
+                            order.get(&views::rank_key(rank_value.as_ref().unwrap_or(&val))?)
+                        else {
                             continue;
                         };
                         rank = Some(*i);
                     }
-                    group_number = val.as_f64();
+                    group_key = Scalar::read(&val);
                     let text = file.display(&g.property, val);
                     bytes += text.len();
                     Some(text)
@@ -576,10 +755,10 @@ impl Vault {
                 let mut sort_keys = Vec::new();
                 for s in &view.sort {
                     let v = eval.column(&s.property).map_err(error)?;
-                    let num = v.as_f64();
+                    let scalar = Scalar::read(&v);
                     let text = file.display(&s.property, v);
                     bytes += text.len() + 40;
-                    sort_keys.push((text, num));
+                    sort_keys.push((text, scalar));
                 }
                 let cover = if let Some(key) = image_key {
                     self.base_cover(p, eval.column(key).map_err(error)?)
@@ -590,12 +769,23 @@ impl Vault {
                     bytes += path.len()
                 }
                 let mut checks = Vec::new();
+                let mut summary_values = Vec::new();
                 let mut cells = Vec::new();
-                let mut numbers = Vec::new();
+                let mut link_cells = BTreeMap::new();
+                let mut scalars = Vec::new();
                 for key in &view.order {
                     let val = eval.column(key).map_err(error)?;
+                    let links =
+                        computed::cell_links(&file, context.as_ref(), key, &val, &mut bytes)?;
+                    if !links.is_empty() {
+                        link_cells.insert(cells.len(), links);
+                    }
                     checks.push(val.as_bool());
-                    numbers.push(val.as_f64());
+                    scalars.push(Scalar::read(&val));
+                    if summaries.needs_value(cells.len()) {
+                        bytes += expr::weight(&val, 0)?;
+                        summary_values.push(val.clone());
+                    }
                     let cell = file.display(key, val);
                     bytes += cell.len() + 40;
                     if bytes > 32 * 1024 * 1024 {
@@ -609,11 +799,14 @@ impl Vault {
                     return Err("Слишком большая таблица. Уточните фильтр".into());
                 }
                 rows.push(Row {
+                    saved_order: 0,
+                    summary_values: summary_values.into_boxed_slice(),
                     path: p.clone(),
+                    link_cells,
                     cells,
-                    numbers,
+                    scalars,
                     group,
-                    group_number,
+                    group_key,
                     rank,
                     checks,
                     sort_keys,
@@ -621,6 +814,7 @@ impl Vault {
                 });
             }
             let mut table = Table {
+                keys: view.order.clone(),
                 presentation,
                 summaries: BTreeMap::new(),
                 directions: view
@@ -629,8 +823,11 @@ impl Vault {
                     .map(|s| matches!(s.direction, Direction::Desc))
                     .collect(),
                 headers,
+                widths,
                 rows,
                 skipped,
+                incomplete_backlinks: relations.failed.len(),
+                incomplete_yaml: partial.len(),
                 group_label,
                 descending,
             };
@@ -640,7 +837,18 @@ impl Vault {
             if let Some(n) = view.limit {
                 table.rows.truncate(n)
             }
-            table.summaries = views::summaries(&view, &table.rows)?;
+            for (position, row) in table.rows.iter_mut().enumerate() {
+                row.saved_order = position;
+            }
+            let base = File::new(context.as_ref().map_or("", |f| f.path), self);
+            table.summaries = summaries.render(
+                &view,
+                &mut table.rows,
+                &plan,
+                &base,
+                context.as_ref(),
+                &cancelled,
+            )?;
             Ok(table)
         })();
         Ok(Document {

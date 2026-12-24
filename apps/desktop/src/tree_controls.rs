@@ -1,0 +1,267 @@
+use super::*;
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    menu::DropdownMenu,
+};
+use vault::TreeOrder;
+
+impl Desk {
+    pub(super) fn tree_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        use TreeOrder::*;
+        let desk = cx.weak_entity();
+        let sort = Button::new("tree-sort")
+            .ghost()
+            .label("⇅")
+            .tooltip("Сортировка файлов")
+            .accessibility_label("Сортировка файлов")
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
+                let Some(owner) = desk.upgrade() else {
+                    return menu;
+                };
+                let state = owner.read(cx);
+                let current = state.workspace.tree_order.unwrap_or_default();
+                let source = Arc::downgrade(&state.v);
+                for (order, title) in [
+                    (Name, "Имя · А–Я"),
+                    (Reverse, "Имя · Я–А"),
+                    (ModifiedNewest, "Изменены · сначала новые"),
+                    (ModifiedOldest, "Изменены · сначала старые"),
+                    (CreatedNewest, "Созданы · сначала новые"),
+                    (CreatedOldest, "Созданы · сначала старые"),
+                ] {
+                    let desk = desk.clone();
+                    let source = source.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(title)
+                            .checked(order == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = desk.update(cx, |s, cx| {
+                                    if !source.ptr_eq(&Arc::downgrade(&s.v))
+                                        || order == s.workspace.tree_order.unwrap_or_default()
+                                    {
+                                        return;
+                                    }
+                                    let mut next = s.workspace.clone();
+                                    next.tree_order = (order != Name).then_some(order);
+                                    match s.v.save_workspace(&s.workspace, &next) {
+                                        Ok(()) => {
+                                            s.workspace = next;
+                                            s.tree_cache = None;
+                                            s.refresh_at(
+                                                s.v.clone(),
+                                                s.tree_cursor.clone().or_else(|| {
+                                                    s.active_tree_path().map(str::to_owned)
+                                                }),
+                                                cx,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            s.status = e;
+                                            cx.notify()
+                                        }
+                                    }
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        div()
+            .flex()
+            .items_center()
+            .px_2()
+            .child(sort)
+            .child(
+                Button::new("tree-reveal")
+                    .ghost()
+                    .label("◎")
+                    .tooltip("Показать активный файл")
+                    .accessibility_label("Показать активный файл")
+                    .on_click(cx.listener(|s, _, w, cx| s.reveal_current(w, cx))),
+            )
+            .children(
+                [
+                    (true, "⊟", "Свернуть все папки"),
+                    (false, "⊞", "Развернуть все папки"),
+                ]
+                .into_iter()
+                .map(|(fold, icon, title)| {
+                    Button::new(title)
+                        .ghost()
+                        .label(icon)
+                        .tooltip(title)
+                        .accessibility_label(title)
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.collapsed.clear();
+                            if fold {
+                                s.collapsed.clone_from(s.v.all_folder_paths())
+                            }
+                            s.tree_cursor = None;
+                            s.selection = Default::default();
+                            s.refresh(cx);
+                        }))
+                }),
+            )
+    }
+
+    pub(super) fn tree_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        if !self.tree_focus.is_focused(w)
+            || !self.term.is_empty()
+            || self.search_open
+            || self.bookmarks
+            || !self.left
+            || m.alt
+            || m.platform
+            || self.paths.is_empty()
+        {
+            return false;
+        }
+        if m.control && k.key == "space" {
+            if !e.is_held
+                && let Some(path) = self.tree_cursor.clone().filter(|p| self.paths.contains(p))
+            {
+                self.click_tree_file(&path, m, cx);
+            }
+            return true;
+        }
+        if m.control {
+            let cmd = match k.key.as_str() {
+                "a" if !m.shift => Cmd::SelectTreeFiles,
+                "c" if m.shift => Cmd::CopyTreeLinks,
+                "c" => Cmd::CopyTreePaths,
+                _ => return false,
+            };
+            if !e.is_held {
+                if self.enabled(&cmd) {
+                    self.action(cmd, w, cx)
+                } else if matches!(cmd, Cmd::CopyTreePaths | Cmd::CopyTreeLinks)
+                    && self.selection.files.is_empty()
+                {
+                    if let Some(path) = self
+                        .tree_cursor
+                        .clone()
+                        .or_else(|| self.active_tree_path().map(str::to_owned))
+                        && self.v.visible_file(&path, &self.collapsed)
+                    {
+                        self.copy_tree_files(&[&path], m.shift, cx)
+                    }
+                } else {
+                    self.status = "Для ссылок выберите только заметки".into();
+                    cx.notify()
+                }
+            }
+            return true;
+        }
+        let current = self
+            .tree_cursor
+            .as_deref()
+            .or_else(|| self.active_tree_path())
+            .and_then(|path| self.paths.iter().position(|p| p == path));
+        let i = current.unwrap_or(0);
+        let path = self.paths[i].clone();
+        let folder = path.ends_with('/');
+        let last = self.paths.len() - 1;
+        let next = match k.key.as_str() {
+            "insert" if !e.is_held => {
+                let cmd = if m.shift { Cmd::NewFolder } else { Cmd::New };
+                if folder {
+                    self.create_in_folder(&path, &cmd, w, cx);
+                } else if let Some((parent, _)) = path.rsplit_once('/') {
+                    self.create_in_folder(&format!("{parent}/"), &cmd, w, cx);
+                } else if self.enabled(&cmd) {
+                    self.start_picker(
+                        if m.shift {
+                            picker::Mode::NewFolder
+                        } else {
+                            picker::Mode::NewNote
+                        },
+                        w,
+                        cx,
+                    );
+                }
+                return true;
+            }
+            "left" | "right" if folder && m.shift => {
+                if !e.is_held {
+                    self.fold_branch(&path, k.key == "left", cx);
+                }
+                return true;
+            }
+            "home" => 0,
+            "end" => last,
+            "up" => i.saturating_sub(1),
+            "down" => current.map_or(0, |i| (i + 1).min(last)),
+            "left" if !folder || self.collapsed.contains(&path) => {
+                let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/') else {
+                    return true;
+                };
+                let parent = format!("{parent}/");
+                self.paths[..i]
+                    .iter()
+                    .rposition(|p| p == &parent)
+                    .unwrap_or(i)
+            }
+            "right" if !folder => return true,
+            "right" if !self.collapsed.contains(&path) => {
+                if self.paths.get(i + 1).is_some_and(|p| p.starts_with(&path)) {
+                    i + 1
+                } else {
+                    i
+                }
+            }
+            "left" | "right" | "enter" | "space" | "f2" => {
+                if e.is_held {
+                    return true;
+                }
+                self.tree_cursor = Some(path.clone());
+                if k.key == "space" && !folder {
+                    self.click_tree_file(&path, Modifiers { control: true, ..m }, cx);
+                } else if k.key == "f2" {
+                    if !self.selection.files.is_empty() && self.enabled(&Cmd::MoveTreeFiles) {
+                        self.action(Cmd::MoveTreeFiles, w, cx)
+                    } else if self.selection.files.is_empty()
+                        && !self.special_view()
+                        && (self.v.contains_note(&path) || self.v.movable_entry(&path))
+                    {
+                        self.action(Cmd::RenameEntry(path), w, cx)
+                    } else {
+                        self.status =
+                            "Переименование или перенос выбранных элементов недоступны".into();
+                        cx.notify()
+                    }
+                } else if folder {
+                    self.action(Cmd::Collapse(path), w, cx);
+                } else {
+                    self.click_tree_file(&path, m, cx);
+                    self.action(Cmd::Open(path), w, cx);
+                }
+                return true;
+            }
+            "escape" => {
+                self.focus_document(w, cx);
+                return true;
+            }
+            _ => return false,
+        };
+        let row = self.paths[next].clone();
+        if m.shift {
+            self.selection.set_anchor_if_missing(path);
+            self.click_tree_file(&row, m, cx);
+        } else {
+            self.selection = Default::default();
+            self.selection.set_anchor_if_missing(row.clone())
+        }
+        self.tree_cursor = Some(row);
+        self.tree_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+        true
+    }
+}

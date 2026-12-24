@@ -1,5 +1,10 @@
 use super::*;
-mod viewport;
+pub(crate) mod find;
+mod lists;
+mod task_history;
+pub(crate) use task_history::TaskTrail;
+pub(super) mod source;
+pub(super) mod viewport;
 pub(super) use viewport::{Viewport, remap};
 
 pub(super) fn format_style(f: vault::Format, light: bool) -> HighlightStyle {
@@ -50,6 +55,7 @@ pub(super) struct Embeds {
     draft_render: Option<Task<()>>,
     viewport: Option<std::rc::Rc<viewport::Page>>,
     pub(super) sources: Arc<vault::ReadingSources>,
+    root_revision: String,
     tree: std::sync::Weak<Vault>,
     checking: bool,
 }
@@ -65,6 +71,7 @@ impl Embeds {
 }
 
 pub(super) fn retain_folds(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine]) {
+    lists::retain(old, new);
     // Match moved root callouts only when the kind and caption identify
     // exactly one header in both versions. Nested notes have separate owners.
     let mut choices = std::collections::HashMap::new();
@@ -154,6 +161,28 @@ impl Desk {
         }
         buffers
     }
+    pub(crate) fn current_link_origin(
+        &self,
+        root: &str,
+        from: &str,
+        sources: &vault::ReadingSources,
+        cx: &App,
+    ) -> bool {
+        if root == from {
+            return true;
+        }
+        let mut buffers = vault::ReadingBuffers::default();
+        if let Some(t) = self.tabs.iter().find(|t| t.n.path == from) {
+            let e = t.e.read(cx);
+            if t.opening || t.conflict.is_some() || e.is_composing() {
+                return false;
+            }
+            let source = e.committed_text().clone();
+            buffers.insert(&t.n, move || source.to_string());
+        }
+        sources.matches_origin(from, &self.v, &buffers)
+    }
+
     fn inactive_readers(&self) -> Vec<PaneTarget> {
         self.split
             .iter()
@@ -168,7 +197,10 @@ impl Desk {
             )
             .collect()
     }
-    fn generation(&self, pane_target: PaneTarget) -> Option<&Arc<vault::ReadingSources>> {
+    pub(super) fn generation(
+        &self,
+        pane_target: PaneTarget,
+    ) -> Option<&Arc<vault::ReadingSources>> {
         if pane_target != PaneTarget::Active {
             Some(&pane_target.pane(self)?.embeds.sources)
         } else {
@@ -279,6 +311,7 @@ impl Desk {
             ),
             draft_render: None,
             sources: Arc::new(page.sources),
+            root_revision: page.root_revision,
             tree: Arc::downgrade(&self.v),
             checking: false,
         };
@@ -308,6 +341,7 @@ impl Desk {
     }
 
     pub(super) fn poll_readers(&mut self, cx: &mut Context<Self>) {
+        self.poll_window_readers(cx);
         self.poll_bases(cx);
         self.poll_live_notes(true, cx);
         self.poll_page(PaneTarget::Active, cx);
@@ -470,6 +504,11 @@ impl Desk {
         }
     }
     fn reload_active_reader(&mut self, cx: &App) {
+        // A task shortcut belongs to the mode where the user clicked the task.
+        if self.preview() != self.live_task_origin.is_none() {
+            self.task_trail = Default::default();
+            self.live_task_origin = None;
+        }
         self.page.clear();
         if self.preview()
             && let Some(t) = self.tabs.get(self.active)
@@ -487,49 +526,6 @@ impl Desk {
         } else {
             self.embeds = Embeds::default();
         }
-    }
-    pub(super) fn change_task(
-        &mut self,
-        task: vault::Task,
-        history: Option<bool>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.sync(w, cx) {
-            return;
-        }
-        match self.v.toggle_task(&task) {
-            Ok(next) => {
-                if let Some(t) = self.tabs.get_mut(self.active) {
-                    t.outline.clear_restore()
-                }
-                self.live_task_origin = self
-                    .tabs
-                    .get(self.active)
-                    .filter(|_| !self.preview())
-                    .map(|t| (t.e.entity_id(), t.e.read(cx).text().clone()));
-                if history == Some(false) {
-                    self.undo_task = None;
-                    self.redo_task = Some(next)
-                } else {
-                    self.undo_task = Some(next);
-                    self.redo_task = None
-                }
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.n.path == task.path)
-                    && let Ok(n) = self.v.read(&task.path)
-                {
-                    t.e.update(cx, |e, cx| reload::replace(e, &t.n.text, &n.text, w, cx));
-                    t.n = n;
-                }
-                self.status = format!("Задача обновлена · {}", task.path);
-                self.refresh(cx);
-            }
-            Err(e) => self.status = e,
-        }
-        self.refresh_live_task();
-        let previous = std::mem::take(&mut self.page);
-        self.reload_page(cx);
-        retain_folds(&previous, &mut self.page);
     }
     pub(super) fn fold_callout(
         &mut self,
@@ -576,6 +572,14 @@ impl Desk {
         line: &vault::ReadingLine,
         range: std::ops::Range<usize>,
     ) -> StyledText {
+        self.reader_range(line, range, None)
+    }
+    pub(crate) fn reader_range(
+        &self,
+        line: &vault::ReadingLine,
+        range: std::ops::Range<usize>,
+        find: Option<&find::Find>,
+    ) -> StyledText {
         let hover = self.selected();
         let style = HighlightStyle {
             color: Some(self.accent().into()),
@@ -590,7 +594,9 @@ impl Desk {
         let skip = range.start;
         let visible = &line.spans[line.spans.partition_point(|(r, _)| r.end <= range.start)
             ..line.spans.partition_point(|(r, _)| r.start < range.end)];
-        let offset = |r: &std::ops::Range<usize>| r.start - skip..r.end - skip;
+        // A style can cross an inline image or formula. Clip it to this text run.
+        let offset =
+            |r: &std::ops::Range<usize>| r.start.saturating_sub(skip)..r.end.min(range.end) - skip;
         let formats = line
             .formats
             .iter()
@@ -600,7 +606,7 @@ impl Desk {
                 let style = format_style(*f, self.appearance.light);
                 (offset(r), style)
             });
-        StyledText::new(line.text[range.clone()].to_string()).with_highlights(combine_highlights(
+        let base = combine_highlights(
             formats,
             visible.iter().map(|(r, a)| {
                 (
@@ -615,7 +621,15 @@ impl Desk {
                     },
                 )
             }),
-        ))
+        );
+        let value = &line.text[range.clone()];
+        let text = StyledText::new(value.to_owned());
+        if let Some(f) = find {
+            let marks = f.marks(value, text.layout());
+            text.with_highlights(combine_highlights(base, marks))
+        } else {
+            text.with_highlights(base)
+        }
     }
     fn inline_text(
         &self,
@@ -629,7 +643,13 @@ impl Desk {
         let visible = &line.spans[line.spans.partition_point(|(r, _)| r.end <= range.start)
             ..line.spans.partition_point(|(r, _)| r.start < range.end)];
         let offset = |r: &std::ops::Range<usize>| r.start - skip..r.end - skip;
-        let text = self.styled_range(line, range.clone());
+        let text = self.reader_range(
+            line,
+            range.clone(),
+            self.reader_find
+                .as_ref()
+                .filter(|_| pane_target == PaneTarget::Active),
+        );
         let layout = text.layout().clone();
         #[cfg(test)]
         if line.table.is_some() && !visible.is_empty() && &line.text[range.clone()] == "сюда" {
@@ -645,7 +665,9 @@ impl Desk {
             let ix = layout.index_for_position(point).ok()?;
             spans.iter().position(|r| r.contains(&ix))
         };
+        let origin = line.origin.clone();
         let names = visible.iter().map(|(_, a)| a.clone()).collect::<Vec<_>>();
+        let generation = self.generation(pane_target).map(Arc::downgrade);
         let hover_hit = hit.clone();
         let get_link = hit.clone();
         let actions = names.clone();
@@ -689,30 +711,52 @@ impl Desk {
                     return;
                 }
                 cx.stop_propagation();
-                if !s.focus_reader(pane_target, w, cx) {
+                let action = &names[index];
+                let Some(page) = generation
+                    .as_ref()
+                    .and_then(|g| g.upgrade())
+                    .filter(|page| {
+                        s.generation(pane_target)
+                            .is_some_and(|now| Arc::ptr_eq(page, now))
+                    })
+                else {
+                    return;
+                };
+                if let vault::Inline::Link { from, .. } = action {
+                    let root = match pane_target {
+                        PaneTarget::Active => s.tabs.get(s.active).map(|t| &t.n.path),
+                        _ => pane_target.pane(s).map(|p| &p.state.selected),
+                    };
+                    if !root.is_some_and(|path| s.current_link_origin(path, from, &page, cx)) {
+                        s.status = "Источник ссылки изменился. Обновите просмотр".into();
+                        cx.notify();
+                        return;
+                    }
+                }
+                let footnote = matches!(
+                    action,
+                    vault::Inline::Footnote(_) | vault::Inline::Return(..)
+                );
+                if !footnote && !s.focus_reader(pane_target, w, cx) {
                     return;
                 }
-                match &names[index] {
-                    vault::Inline::Footnote(i) => s.follow_footnote(*i, w, cx),
-                    vault::Inline::Return(_, row) => s.jump_in_mode(*row, w, cx),
+                match action {
+                    vault::Inline::Footnote(_) | vault::Inline::Return(..) => {
+                        if let Some(origin) = &origin {
+                            s.follow_footnote(pane_target, origin, action, w, cx);
+                        }
+                    }
                     vault::Inline::Formula(_) | vault::Inline::Picture(_) => {
                         unreachable!("picture split before text layout")
                     }
                     vault::Inline::Tag(name) => {
                         s.select_tag(name, event.modifiers().control, w, cx)
                     }
-                    vault::Inline::Link { from, target } => {
-                        let m = event.modifiers();
-                        if m.control
-                            && m.alt
-                            && m.shift
-                            && let [path] = s.v.link_targets(from, target).as_slice()
-                        {
-                            s.open_in_window(path.clone(), w, cx)
-                        } else {
-                            s.action(Cmd::Link(from.clone(), target.clone()), w, cx)
-                        }
-                    }
+                    vault::Inline::Link { from, target } => s.action(
+                        Cmd::clicked_link(from.clone(), target.clone(), event.modifiers(), false),
+                        w,
+                        cx,
+                    ),
                 }
             }));
 
@@ -821,13 +865,12 @@ impl Desk {
         }
     }
 
-    fn table_row(
+    pub(crate) fn table_row(
         &self,
-        line: &vault::ReadingLine,
         table: &vault::ReadingRow,
         i: usize,
-        pane_target: PaneTarget,
-        cx: &Context<Self>,
+        render: impl Fn(std::ops::Range<usize>) -> AnyElement,
+        select: impl Fn(source::Action, &mut Window, &mut App) + Clone + 'static,
     ) -> impl IntoElement {
         use vault::ColumnAlignment;
         let row = &table.original;
@@ -869,51 +912,18 @@ impl Desk {
                 .when(align == ColumnAlignment::Right, |c| c.justify_end())
                 .when(align == ColumnAlignment::Center, |c| c.justify_center());
             if !range.is_empty() {
-                cell = cell.child(div().max_w_full().min_w_0().child(self.inline_flow(
-                    line,
-                    range.clone(),
-                    pane_target,
-                    cx,
-                )));
+                cell = cell.child(div().max_w_full().min_w_0().child(render(range.clone())));
             } else {
                 cell = cell.child(" ");
             }
-            if line.depth == 0 {
-                let line_number = line.source_row;
-                let raw = table.raw.clone();
-                let source = row.source.clone();
-                let target = row.cells[j].clone();
-                let generation = self.generation(pane_target).cloned();
-                cell = cell.on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
-                    if !matches!(event,ClickEvent::Mouse(m) if m.down.click_count==2)
-                        || !generation
-                            .as_ref()
-                            .zip(s.generation(pane_target))
-                            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
-                    {
-                        return;
-                    }
+            let target = row.cells[j].clone();
+            let select = select.clone();
+            cell = cell.on_click(move |event: &ClickEvent, w, cx| {
+                if matches!(event,ClickEvent::Mouse(m) if m.down.click_count == 2 && m.down.button == MouseButton::Left) {
                     cx.stop_propagation();
-                    if !s.focus_reader(pane_target, w, cx) {
-                        return;
-                    }
-                    let Some(t) = s.tabs.get(s.active) else {
-                        return;
-                    };
-                    let e = t.e.read(cx);
-                    let text = e.value();
-                    if e.is_composing() || text.get(source.clone()) != Some(raw.as_ref()) {
-                        return;
-                    }
-                    let Some(selection) = vault::cell_content(&text, target.clone()) else {
-                        return;
-                    };
-                    s.action(Cmd::Jump(line_number), w, cx);
-                    if let Some(t) = s.tabs.get(s.active) {
-                        t.e.update(cx, |e, cx| e.set_selected_range(selection, cx));
-                    }
-                }));
-            }
+                    select(source::Action::Cell(target.start, target.end), w, cx);
+                }
+            });
             grid = grid.child(cell);
         }
         grid
@@ -950,6 +960,14 @@ impl Desk {
                     s.focus_reader(pane_target, w, cx);
                 }))
             });
+        let find = self
+            .reader_find
+            .as_ref()
+            .filter(|_| pane_target == PaneTarget::Active);
+        if let Some(f) = find {
+            f.begin();
+        }
+        let mut folded_until = 0;
         let mut query_tail = false;
         let mut hidden = vec![false; rows.len()];
         let mut levels = vec![0usize; rows.len()];
@@ -982,47 +1000,165 @@ impl Desk {
                     continue;
                 }
             }
+            if i < folded_until {
+                hidden[i] = true;
+                page = page.child(div().h(px(0.)));
+                continue;
+            }
+            if line.layout.folded
+                && let Some(end) = line.layout.fold_end
+            {
+                folded_until = end;
+            }
             let header = line.callout.as_ref();
             let block =
                 header.or_else(|| line.parent_callout.and_then(|p| rows[p].callout.as_ref()));
             let level = levels[i].saturating_sub(usize::from(header.is_none()));
-            let indent = px(14. * line.depth as f32 + 18. * level.min(10) as f32);
+            let layout = line.layout;
+            let quoted = layout
+                .quotes
+                .saturating_sub(levels[i] + usize::from(header.is_some()));
+            let list_indent = layout.list_depth.saturating_sub(1).min(16) as f32 * 23.;
+            let indent = px(14. * line.depth as f32
+                + 18. * level.min(10) as f32
+                + list_indent
+                + 14. * quoted.saturating_sub(1).min(10) as f32);
             let color = callout_color(block.map_or("", |c| c.kind), self.appearance.light);
+            let decorate = |row| self.reader_actions(row, line, i, pane_target, cx);
             let base = div()
                 .ml(indent)
                 .when(line.depth > 0, |s| {
                     s.border_l_2().border_color(rgb(0x67547b))
+                })
+                .when(quoted > 0, |s| {
+                    s.border_l_2()
+                        .border_color(self.accent())
+                        .pl_2()
+                        .bg(rgba(0x8888880a))
                 })
                 .when(block.is_some(), |s| {
                     s.bg(Rgba { a: 0.10, ..color })
                         .border_l_2()
                         .border_color(color)
                 });
-            if self.workspace.bases && line.base.is_some() {
-                page = page.child(base.p_2().child(self.inline_base(pane_target, i, cx)));
+            if layout.rule && line.code.is_none() && line.table.is_none() {
+                let rule = div().h(px(1.)).w_full().bg(if self.appearance.light {
+                    rgb(0xd7d7de)
+                } else {
+                    rgb(0x42424d)
+                });
+                page = page.child(decorate(
+                    base.id(("markdown-rule", i)).px_2().py_3().child(rule),
+                ));
                 continue;
             }
-            if let Some(table) = &line.table {
-                page = page.child(base.px_2().min_w_0().child(self.table_row(
-                    line,
-                    table,
-                    i,
-                    pane_target,
-                    cx,
-                )));
+            if self.workspace.bases && line.base.is_some() {
+                page = page.child(decorate(
+                    base.id(("source-base", i))
+                        .p_2()
+                        .child(self.inline_base(pane_target, i, cx)),
+                ));
+                continue;
+            }
+            if line.table.is_some() {
+                page = page.child(decorate(base.id(("source-table", i)).px_2().min_w_0()));
+                continue;
+            }
+            if let Some(media) = &line.media {
+                let path = &media.path;
+                let time = media.time;
+                let label = media.caption.as_deref().unwrap_or(path);
+                if let Some(player) = self.inline_player(pane_target, i, media, cx) {
+                    page = page.child(decorate(
+                        base.id(("source-video", i)).px_2().py_1().child(player),
+                    ));
+                    continue;
+                }
+                let video = self.v.local_media(path) == Some(vault::LocalMedia::Video);
+                let active = self.audio.current(path, time);
+                let mut player = div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .rounded_lg()
+                    .bg(self.panel())
+                    .border_1()
+                    .border_color(self.selected())
+                    .p_2()
+                    .gap_1();
+                let mut title = div().flex().items_center().gap_2().min_w_0().text_sm();
+                if !active {
+                    let source = self.generation(pane_target).map(Arc::downgrade);
+                    let file = path.clone();
+                    title = title.child(
+                        div()
+                            .id("play-embed")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .text_color(self.accent())
+                            .hover(|s| s.bg(rgba(0x88888830)))
+                            .child(if video {
+                                "▶ Видео"
+                            } else {
+                                "▶ Играть"
+                            })
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                cx.stop_propagation();
+                                if source
+                                    .as_ref()
+                                    .zip(s.generation(pane_target))
+                                    .is_some_and(|(old, g)| old.ptr_eq(&Arc::downgrade(g)))
+                                    && !s.audio.current(&file, time)
+                                {
+                                    let Some(anchor) = web::Anchor::new(s, pane_target, i) else {
+                                        return;
+                                    };
+                                    if video {
+                                        s.play_inline(anchor, file.clone(), time, w, cx);
+                                    } else if let Err(e) =
+                                        s.play_audio(Ok(file.clone()), time, Some(anchor), w, cx)
+                                    {
+                                        s.status = e;
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+                player = player.child(
+                    title.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{label}{}", time.fragment())),
+                    ),
+                );
+                if active {
+                    player = player.child(self.audio_bar(true, cx));
+                } else if let Some(error) = self.audio.playback_error(path, time) {
+                    player = player.child(div().text_sm().child(error.to_owned()));
+                }
+                page = page.child(decorate(
+                    base.id(("source-media", i)).px_2().py_1().child(player),
+                ));
                 continue;
             }
             if let Some(t) = &line.pdf {
-                page = page.child(base.p_2().child(self.pdf_inline(t, i, cx)));
+                page = page.child(decorate(
+                    base.id(("source-pdf", i))
+                        .p_2()
+                        .child(self.pdf_inline(t, i, pane_target, cx)),
+                ));
                 continue;
             }
             if let Some(picture) = &line.picture {
-                page = page.child(base.py_1().px_2().child(self.note_picture(
-                    picture,
-                    ("picture", i),
-                    pane_target,
-                    cx,
-                )));
+                page =
+                    page.child(decorate(base.id(("source-image", i)).py_1().px_2().child(
+                        self.note_picture(picture, ("picture", i), pane_target, cx),
+                    )));
                 continue;
             }
             if let Some(code) = &line.code {
@@ -1079,34 +1215,49 @@ impl Desk {
                             ),
                     );
                     if let Some(view) = header.diagram.as_ref().and_then(|f| self.figures.view(f)) {
-                        page = page.child(row.rounded_b_md().pb_2().child(view));
+                        page = page.child(decorate(row.rounded_b_md().pb_2().child(view)));
                         continue;
                     }
                     if self.workspace.search_enabled && header.language == "query" {
-                        page = page.child(row.rounded_b_md().child(self.query_view(
+                        page = page.child(decorate(row.rounded_b_md().child(self.query_view(
                             pane_target,
                             i,
                             cx,
-                        )));
+                        ))));
                         continue;
                     }
                 }
-                page = page.child(
+                page = page.child(decorate(
                     row.child(
                         div()
                             .font_family("Consolas")
                             .text_size(px(15.))
                             .line_height(px(22.))
                             .min_h(px(22.))
-                            .child(line.text.clone()),
+                            .child(self.reader_range(line, 0..line.text.len(), find)),
                     ),
-                );
+                ));
                 continue;
             }
             let row = base
                 .id(("paragraph", i))
                 .px_2()
                 .py_1()
+                .when(layout.list_depth > 0 || line.heading, |s| {
+                    s.flex().items_start().py(px(2.)).child(self.block_gutter(
+                        line,
+                        i,
+                        pane_target,
+                        cx,
+                    ))
+                })
+                .when(line.task.as_ref().is_some_and(|t| t.done), |s| {
+                    s.text_color(if self.appearance.light {
+                        rgb(0x6a6a73)
+                    } else {
+                        rgb(0x9b9ba6)
+                    })
+                })
                 .when_some(header, |s, h| {
                     s.flex()
                         .items_center()
@@ -1145,7 +1296,7 @@ impl Desk {
                 let skip = if line.task.is_some() {
                     "☐  ".len()
                 } else {
-                    0
+                    layout.prefix_bytes
                 };
                 let label = self.inline_flow(line, skip..line.text.len(), pane_target, cx);
                 let row = row.when_some(line.task.clone(), |r, task| {
@@ -1165,10 +1316,11 @@ impl Desk {
                             })),
                     )
                 });
-                page = page.child(row.child(label));
+                page = page.child(decorate(row.child(label)));
                 continue;
             }
-            page = page.child(row.child(line.text.clone()));
+            let body = self.reader_range(line, layout.prefix_bytes..line.text.len(), find);
+            page = page.child(decorate(row.child(div().min_w_0().flex_1().child(body))));
         }
         let path = if pane_target == PaneTarget::Active {
             &self.tabs[self.active].n.path
@@ -1180,11 +1332,17 @@ impl Desk {
         {
             page = page.child(panel);
         }
-        page
+        if let Some(f) = find {
+            f.wrap(page, cx)
+        } else {
+            page.into_any_element()
+        }
     }
     pub(super) fn search_view(&self, cx: &Context<Self>) -> impl IntoElement {
         let hover = self.selected();
         let mut view = div()
+            .min_h_0()
+            .flex_1()
             .flex()
             .flex_col()
             .gap_1()
@@ -1206,14 +1364,117 @@ impl Desk {
             if self.workspace.search.explain {
                 view = view.child(div().py_1().child(results.explanation.clone()))
             }
+            let id = self.query_id;
+            let mut list = div()
+                .id("search-results")
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .track_scroll(self.search_scroll());
+            let mut index = 0;
             for (i, g) in results.groups.iter().enumerate() {
-                view = view.child(self.btn(
-                    100 + i,
-                    format!("{}  ·  {}", g.path.trim_end_matches(".md"), g.count),
-                    Cmd::Open(g.path.clone()),
-                    cx,
-                ));
-                if self.workspace.search.collapsed {
+                let first = index;
+                let path = g.path.clone();
+                let preview = path.clone();
+                let title = path.clone();
+                let closed = self.search_closed(&path);
+                let single = closed || g.lines.is_empty();
+                let fold_path = path.clone();
+                let header = div().flex().items_center().when(!g.lines.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id(("search-fold", i))
+                            .role(Role::Button)
+                            .aria_label(if closed {
+                                "Раскрыть совпадения"
+                            } else {
+                                "Свернуть совпадения"
+                            })
+                            .cursor_pointer()
+                            .px_1()
+                            .py_1()
+                            .rounded_sm()
+                            .hover(move |d| d.bg(hover))
+                            .child(if closed { "▸" } else { "▾" })
+                            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                s.fold_search_file(id, &fold_path, cx)
+                            })),
+                    )
+                });
+                list = list.child(
+                    header
+                        .child(
+                            div()
+                                .id(("search-file", i))
+                                .role(Role::Button)
+                                .flex_1()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .when(single && self.search_choice() == Some(first), |d| {
+                                    d.bg(hover).text_color(self.accent())
+                                })
+                                .hover(move |d| d.bg(hover))
+                                .child(search_panel::path_label(
+                                    &g.path,
+                                    &g.path_matches,
+                                    Some(g.count),
+                                    if self.appearance.light {
+                                        rgb(0xe4c6ff)
+                                    } else {
+                                        rgb(0x684980)
+                                    },
+                                ))
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(title.clone())
+                                        .build(w, cx)
+                                })
+                                .on_mouse_move(cx.listener(move |s, e, _, cx| {
+                                    s.search_preview(
+                                        &preview,
+                                        None,
+                                        preview::SearchSource::Panel(id),
+                                        e,
+                                        cx,
+                                    );
+                                }))
+                                .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                    s.click_search_row(
+                                        id,
+                                        first,
+                                        &path,
+                                        None,
+                                        e.modifiers().control || e.modifiers().platform,
+                                        w,
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .when(
+                            !closed
+                                && self.results.is_some()
+                                && (g.more_lines || g.line_offset > 0),
+                            |header| {
+                                let offset = g.line_offset;
+                                header.child(search_panel::excerpt_controls(
+                                    g,
+                                    i,
+                                    self.turning_excerpts(i),
+                                    cx,
+                                    move |s, forward, cx| {
+                                        s.turn_excerpts(id, i, offset, forward, cx);
+                                    },
+                                ))
+                            },
+                        ),
+                );
+                if single {
+                    index += 1;
+                }
+                if closed {
                     continue;
                 }
                 for (j, h) in g.lines.iter().enumerate() {
@@ -1237,9 +1498,15 @@ impl Desk {
                             ..Default::default()
                         },
                     )]);
-                    view = view.child(
+                    let current = index;
+                    index += 1;
+                    list = list.child(
                         div()
                             .id(("result", i * 8 + j))
+                            .role(Role::Button)
+                            .when(self.search_choice() == Some(current), |d| {
+                                d.bg(hover).border_l_2().border_color(self.accent())
+                            })
                             // Keep keyboard focus until the Canvas revision passes validation.
                             .when(hit.canvas.is_some(), |d| {
                                 d.on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
@@ -1250,11 +1517,10 @@ impl Desk {
                                 d
                             })
                             .on_mouse_move(cx.listener(move |s, e, _, cx| {
-                                if !s.v.contains_note(&preview_path) {
-                                    return;
-                                }
-                                s.hover_target(
-                                    vault::PreviewTarget::File(preview_path.clone(), Some(row)),
+                                s.search_preview(
+                                    &preview_path,
+                                    Some(row),
+                                    preview::SearchSource::Panel(id),
                                     e,
                                     cx,
                                 )
@@ -1265,16 +1531,21 @@ impl Desk {
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
                             .child(text)
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                if hit.canvas.is_some() {
-                                    s.open_canvas_match(path.clone(), &hit, None, w, cx);
-                                    return;
-                                }
-                                s.open_hit(path.clone(), hit.clone(), w, cx);
+                            .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                                s.click_search_row(
+                                    id,
+                                    current,
+                                    &path,
+                                    Some(&hit),
+                                    event.modifiers().control || event.modifiers().platform,
+                                    w,
+                                    cx,
+                                );
                             })),
                     )
                 }
             }
+            view = view.child(list);
         } else {
             view = view.child("Поиск…")
         }

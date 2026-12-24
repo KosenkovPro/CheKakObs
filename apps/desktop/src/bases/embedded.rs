@@ -32,15 +32,22 @@ impl Slot {
                 index: 0,
                 data: None,
                 source: false,
+                resize: None,
+                cell_load: None,
+                cell: None,
+                empty: None,
                 edit: None,
                 sort: None,
                 offset: 0,
+                found: None,
+                link_page: None,
                 scroll: ScrollHandle::default(),
                 choices: ScrollHandle::default(),
                 images: Arc::default(),
                 generation: Arc::new(()),
                 tree: Weak::new(),
                 checking: false,
+                external: None,
             },
         }
     }
@@ -51,6 +58,7 @@ impl Slot {
         self.view.checking = false;
         self.view.data = None;
         self.view.offset = 0;
+        self.view.link_page = None;
         self.view.sort = None;
         self.view.scroll = ScrollHandle::default();
         self.view.refresh_images();
@@ -69,8 +77,8 @@ impl InlineBases {
         let key = Arc::downgrade(epoch);
         if self.owner == owner
             && self.epoch.ptr_eq(&key)
-            && self.slots.len() == defs.len()
-            && defs.iter().all(|d| {
+            && self.slots.len() == defs.len().min(LIMIT)
+            && defs.iter().take(LIMIT).all(|d| {
                 self.slots
                     .get(&d.first)
                     .is_some_and(|s| s.def == d.bind(owner))
@@ -149,7 +157,33 @@ impl InlineBases {
         Some(&self.slots.get(&row)?.view)
     }
 }
-type Location = (PaneTarget, usize);
+pub(crate) enum WindowAction {
+    Base(Option<usize>),
+    Computed(String),
+    Search(
+        Option<u32>,
+        Option<vault::SearchHit>,
+        bool,
+        std::sync::Weak<()>,
+    ),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Host {
+    Pane(PaneTarget),
+    Window(EntityId),
+}
+type Location = (Host, usize);
+pub(crate) struct WindowBlocks {
+    pub(crate) window: AnyWindowHandle,
+    owner: AnyWindowHandle,
+    page: window::Page,
+    pub(crate) active: bool,
+    pub(crate) blocks: InlineBases,
+    pub(crate) queries: query_blocks::Blocks,
+    modules: (bool, bool),
+}
+
+mod window;
 impl Desk {
     pub(crate) fn reader_bases_mut(&mut self, pane: PaneTarget) -> Option<&mut InlineBases> {
         if pane == PaneTarget::Active {
@@ -160,10 +194,22 @@ impl Desk {
     }
     pub(crate) fn start_bases(&mut self, pane: PaneTarget, visible: bool, cx: &mut Context<Self>) {
         let live = !visible && self.sync_live_bases(pane, cx);
-        let visible = live || visible;
+        self.start_inline_bases(Host::Pane(pane), live || visible, cx)
+    }
+    fn host_blocks(&mut self, host: Host) -> Option<&mut InlineBases> {
+        match host {
+            Host::Pane(pane) => self.reader_bases_mut(pane),
+            Host::Window(id) => self
+                .window_blocks
+                .get_mut(&id)
+                .filter(|v| v.active)
+                .map(|v| &mut v.blocks),
+        }
+    }
+    fn start_inline_bases(&mut self, host: Host, visible: bool, cx: &mut Context<Self>) {
         let enabled = self.workspace.bases;
         let vault = self.v.clone();
-        let Some(blocks) = self.reader_bases_mut(pane) else {
+        let Some(blocks) = self.host_blocks(host) else {
             return;
         };
         if blocks.slots.is_empty() {
@@ -211,6 +257,11 @@ impl Desk {
                     .chain(s.grid.branches.iter_mut().map(|(_, p)| &mut p.embeds));
                 if let Some(slot) = readers
                     .flat_map(|r| r.bases.slots.values_mut())
+                    .chain(
+                        s.window_blocks
+                            .values_mut()
+                            .flat_map(|v| v.blocks.slots.values_mut()),
+                    )
                     .find(|b| token.ptr_eq(&Arc::downgrade(&b.view.generation)))
                 {
                     slot.pending = false;
@@ -234,6 +285,15 @@ impl Desk {
         } else {
             &pane.pane(self).unwrap().embeds.bases
         };
+        self.inline_panel(blocks, Host::Pane(pane), row, cx)
+    }
+    fn inline_panel(
+        &self,
+        blocks: &InlineBases,
+        host: Host,
+        row: usize,
+        cx: &Context<Self>,
+    ) -> Div {
         let Some(v) = blocks.get(row) else {
             return div()
                 .p_2()
@@ -253,7 +313,7 @@ impl Desk {
                 .border_1()
                 .border_color(self.selected())
                 .rounded_md()
-                .child(self.base_panel(v, Some((pane, row)), cx)),
+                .child(self.base_panel(v, Some((host, row)), cx)),
         )
     }
     pub(super) fn inline_reload(
@@ -263,9 +323,7 @@ impl Desk {
         selected: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(slot) = self
-            .reader_bases_mut(pane)
-            .and_then(|b| b.slots.get_mut(&row))
+        if let Some(slot) = self.host_blocks(pane).and_then(|b| b.slots.get_mut(&row))
             && token.ptr_eq(&Arc::downgrade(&slot.view.generation))
         {
             slot.reset(selected);
@@ -278,7 +336,7 @@ impl Desk {
         token: &Weak<()>,
     ) -> Option<&mut View> {
         if let Some((pane, row)) = at {
-            let v = &mut self.reader_bases_mut(pane)?.slots.get_mut(&row)?.view;
+            let v = &mut self.host_blocks(pane)?.slots.get_mut(&row)?.view;
             token.ptr_eq(&Arc::downgrade(&v.generation)).then_some(v)
         } else {
             self.base.as_mut()

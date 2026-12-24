@@ -79,6 +79,44 @@ impl Row<'_> {
             .map(|i| i - usize::from(i > self.notes))
             .collect()
     }
+    // Resolve against the old row, before either logical index is removed.
+    pub(super) fn select_peer_neighbor(&self, state: &mut vault::Split, at: usize) {
+        let next = self.order[at + 1..]
+            .iter()
+            .chain(self.order[..at].iter().rev())
+            .copied()
+            .find(|&k| k != self.notes);
+        state.empty_tabs.fill(false);
+        state.selected_file = None;
+        if let Some(key) = next {
+            if let Some(view) = state.other.get(key) {
+                state.selected = view.path.clone();
+                state.reading = view.reading.unwrap_or(state.reading);
+            } else if let Some(i) = self.file(key) {
+                state.selected_file = Some(self.files[i].0.to_owned());
+            } else if let Some(i) = key.checked_sub(self.blank_start()) {
+                state.empty_tabs[i] = true;
+            }
+        }
+    }
+
+    pub(super) fn place_document(
+        &self,
+        boundary: usize,
+        from: Option<usize>,
+    ) -> (usize, Vec<(String, usize)>) {
+        let mut order = (*self.order).clone();
+        let mut at = boundary.min(order.len());
+        let rank = order[..at].iter().filter(|&&id| self.document(id)).count();
+        if let Some(i) = from.and_then(|id| order.iter().position(|&n| n == id)) {
+            order.remove(i);
+            at -= usize::from(i < at);
+        }
+        // Only the distinction between documents and attachments matters here.
+        order.insert(at, usize::MAX);
+        (rank, self.slots(&order))
+    }
+
     pub fn slots(&self, order: &[usize]) -> Vec<(String, usize)> {
         let mut rank = 0;
         let mut result = vec![];
@@ -261,7 +299,11 @@ impl Desk {
             .when(self.web.active == Some(i), |d| d.bg(self.selected()))
             .child(self.btn(
                 145000 + i,
-                format!("↗  {}", name.chars().take(24).collect::<String>()),
+                format!(
+                    "{}  {}",
+                    if p.video.is_some() { "▶" } else { "↗" },
+                    name.chars().take(24).collect::<String>()
+                ),
                 Cmd::WebTab(i),
                 cx,
             ))
@@ -297,16 +339,8 @@ impl Desk {
         from: Option<usize>,
     ) -> usize {
         let row = self.file_row(notes);
-        let mut order = (*row.order).clone();
-        let mut at = boundary.min(order.len());
-        let rank = order[..at].iter().filter(|&&id| row.document(id)).count();
-        if let Some(i) = from.and_then(|id| order.iter().position(|&n| n == id)) {
-            order.remove(i);
-            at -= usize::from(i < at);
-        }
-        // Only the distinction between documents and attachments matters here.
-        order.insert(at, usize::MAX);
-        self.file_slots = row.slots(&order);
+        let (rank, files) = row.place_document(boundary, from);
+        self.file_slots = files;
         rank
     }
 
@@ -316,6 +350,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.guard_file_edit(cx) {
+            return false;
+        }
         if self.grid.file(path).is_some()
             && self
                 .split
@@ -351,6 +388,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if !Arc::ptr_eq(&self.window_epoch, &drag.epoch)
             || drag.side != self.split.as_ref().map(|p| p.state.second_active)
             || (self.split.is_none() && (drag.other || other))

@@ -1,10 +1,12 @@
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Format {
     Text,
     Number,
     Date,
+    DateTime,
     Boolean,
     List,
 }
@@ -12,6 +14,7 @@ pub enum Format {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
     Add(Format),
+    Convert(Format),
     Rename,
     Delete,
     Append,
@@ -26,6 +29,10 @@ fn encode(format: Format, value: &str) -> Result<String> {
         Format::Text => serde_json::to_string(value).map_err(crate::err),
         Format::List if value.is_empty() => Ok("[]".into()),
         Format::List => Ok(format!("[{}]", encode(Format::Text, value)?)),
+        Format::DateTime if kind(value) == Kind::DateTime => Ok(value.into()),
+        Format::DateTime => {
+            Err("Нужны дата и время ГГГГ-ММ-ДДTчч:мм или ГГГГ-ММ-ДДTчч:мм:сс".into())
+        }
         Format::Date if kind(value) == Kind::Date => Ok(value.into()),
         Format::Number if kind(value) == Kind::Number => Ok(value.into()),
         Format::Boolean if kind(value) == Kind::Boolean => Ok(value.into()),
@@ -33,6 +40,51 @@ fn encode(format: Format, value: &str) -> Result<String> {
         Format::Number => Err("Введите число".into()),
         Format::Boolean => Err("Введите true или false".into()),
     }
+}
+
+pub(crate) fn fill_blank(
+    src: &str,
+    key: &str,
+    format: Format,
+    value: &str,
+) -> Result<(Range<usize>, String)> {
+    let data = fields(src)?;
+    let field = data
+        .iter()
+        .find(|f| f.key == key && !f.list && !f.read_only && f.values.is_empty())
+        .ok_or("Свойство уже заполнено или доступно только для чтения")?;
+    let start = line_start(src, field.row)?;
+    let pos = start + key.len() + 1;
+    let rest = src[pos..].split('\n').next().unwrap_or("");
+    if !rest.is_empty()
+        && (!rest.starts_with(' ')
+            || !(rest.trim().is_empty() || rest.trim_start().starts_with('#')))
+    {
+        return Err("Не удалось отделить комментарий свойства".into());
+    }
+    let token = format!(" {}", encode(format, value)?);
+    let mut next = src.to_owned();
+    next.insert_str(pos, &token);
+    let after = fields(&next)?;
+    if body(src) != body(&next)
+        || data.len() != after.len()
+        || data.iter().zip(&after).any(|(a, b)| {
+            a.key != b.key
+                || if a.key == key {
+                    b.format() != Some(format)
+                } else {
+                    a.list != b.list
+                        || a.values.len() != b.values.len()
+                        || a.values
+                            .iter()
+                            .zip(&b.values)
+                            .any(|(x, y)| x.text != y.text || x.kind != y.kind)
+                }
+        })
+    {
+        return Err("Не удалось сохранить структуру свойств".into());
+    }
+    Ok((pos..pos, token))
 }
 
 fn line_start(src: &str, row: usize) -> Result<usize> {
@@ -108,6 +160,176 @@ fn append(src: &str, field: &Field, start: usize, value: &str) -> Result<(Range<
     Ok((i..i, format!("{prefix}{token}\n")))
 }
 
+impl Field {
+    pub fn format(&self) -> Option<Format> {
+        if self.read_only {
+            return None;
+        }
+        if self.list {
+            return Some(Format::List);
+        }
+        Some(match self.values.first()?.kind {
+            Kind::Text => Format::Text,
+            Kind::Boolean => Format::Boolean,
+            Kind::Number => Format::Number,
+            Kind::Date => Format::Date,
+            Kind::DateTime => Format::DateTime,
+        })
+    }
+}
+
+/// Convert the shape of one field without reserializing adjacent keys.
+/// Keep the lexical value intact, even for leading zeros or escaped strings.
+fn convert(
+    src: &str,
+    field: &Field,
+    start: usize,
+    format: Format,
+) -> Result<(Range<usize>, String)> {
+    if field.format() == Some(format) {
+        return Err("Выберите другой тип свойства".into());
+    }
+    let [v] = field.values.as_slice() else {
+        return Err(if field.values.is_empty() {
+            "Сначала добавьте значение"
+        } else {
+            "В списке несколько значений. Оставьте одно перед сменой типа"
+        }
+        .into());
+    };
+    let raw = &src[v.span.clone()];
+    if format == Format::List {
+        return Ok((v.span.clone(), format!("[{raw}]")));
+    }
+    if format == Format::Number && v.text.parse::<serde_json::Number>().is_err() {
+        return Err(
+            "Нужно десятичное число без ведущих нулей, пробелов и разделителей групп".into(),
+        );
+    }
+    let token = if format == Format::Text && v.kind == Kind::Text && v.quote.is_some() {
+        raw.to_owned()
+    } else {
+        encode(format, &v.text)?
+    };
+    if !field.list {
+        return Ok((v.span.clone(), token));
+    }
+
+    let pos = start + field.key.len() + 1;
+    let first = src[pos..].lines().next().ok_or("Нет строки свойства")?;
+    let header = split(first, '#')
+        .ok_or("Не удалось отделить комментарий")?
+        .0
+        .trim_end();
+    if header.ends_with(']') {
+        return Ok((
+            pos + header.len() - header.trim_start().len()..pos + header.len(),
+            token,
+        ));
+    }
+
+    // One block item. Retain the header comment, intervening blank lines and
+    // standalone comments. An item comment stays on its own indented line.
+    replace_block_item(src, v, Some((pos, &token)))
+}
+
+fn replace_block_item(
+    src: &str,
+    v: &Value,
+    header: Option<(usize, &str)>,
+) -> Result<(Range<usize>, String)> {
+    let item = src[..v.span.start]
+        .rfind('\n')
+        .ok_or("Нет строки элемента")?
+        + 1;
+    let end = v.span.end + src[v.span.end..].find('\n').ok_or("Нет конца строки")? + 1;
+    let suffix = &src[v.span.end..end];
+    let (pos, mut replacement) = match header {
+        Some((pos, token)) => (pos, format!(" {token}{}", &src[pos..item])),
+        None => (item, String::new()),
+    };
+    if suffix.trim_start().starts_with('#') {
+        let prefix = &src[item..v.span.start];
+        replacement.push_str(&prefix[..prefix.len() - prefix.trim_start().len()]);
+        replacement.push_str(suffix.trim_start());
+    } else if !suffix.trim().is_empty() {
+        return Err("Не удалось сохранить комментарий списка".into());
+    }
+    Ok((pos..end, replacement))
+}
+
+/// Delete a whole property or a single list item, preserving every surviving token.
+pub(crate) fn removal(
+    src: &str,
+    key: &str,
+    index: Option<usize>,
+) -> Result<(Range<usize>, String)> {
+    let data = fields(src)?;
+    let field = data
+        .iter()
+        .find(|f| f.key == key && !f.read_only)
+        .ok_or("Свойство недоступно")?;
+    let start = line_start(src, field.row)?;
+    let (span, token) = if let Some(i) = index {
+        let v = field
+            .values
+            .get(i)
+            .filter(|_| field.list)
+            .ok_or("Нет такого элемента списка")?;
+        let pos = start + key.len() + 1;
+        if src[pos..v.span.start].contains('\n') {
+            let header = (field.values.len() == 1).then_some((pos, "[]"));
+            replace_block_item(src, v, header)?
+        } else {
+            // Inline values are already parsed. Never split a quoted value on a comma.
+            let span = if let Some(next) = field.values.get(i + 1) {
+                v.span.start..next.span.start
+            } else if i > 0 {
+                field.values[i - 1].span.end..v.span.end
+            } else {
+                v.span.clone()
+            };
+            (span, String::new())
+        }
+    } else {
+        remove(src, field, start)?
+    };
+    let mut updated = src.to_owned();
+    updated.replace_range(span.clone(), &token);
+    let next = fields(&updated)?;
+    let mut expected = data.iter().filter(|f| index.is_some() || f.key != key);
+    let error = "Удаление затрагивает другие данные заметки";
+    if body(src) != body(&updated) {
+        return Err(error.into());
+    }
+    for actual in &next {
+        let old = expected.next().ok_or(error)?;
+        if old.key != actual.key || old.list != actual.list {
+            return Err(error.into());
+        }
+        let mut values = old
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| old.key != key || Some(*i) != index);
+        for value in &actual.values {
+            let (_, original) = values.next().ok_or(error)?;
+            if original.kind != value.kind
+                || src[original.span.clone()] != updated[value.span.clone()]
+            {
+                return Err(error.into());
+            }
+        }
+        if values.next().is_some() {
+            return Err(error.into());
+        }
+    }
+    if expected.next().is_some() {
+        return Err(error.into());
+    }
+    Ok((span, token))
+}
+
 /// Operate on normalized editor text. The caller must check revision and persist via Vault.
 pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Range<usize>, String)> {
     if let Action::Value(index) = action {
@@ -136,6 +358,7 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
             .ok_or("Свойство не найдено")?;
         let start = line_start(src, field.row)?;
         match action {
+            Action::Convert(format) => convert(src, field, start, format)?,
             Action::Rename => {
                 check_name(&data, value, Some(key))?;
                 (start..start + key.len(), value.into())
@@ -152,6 +375,24 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
         - usize::from(action == Action::Delete);
     if body(&updated) != body(src) || next.len() != expected {
         return Err("Не удалось сохранить структуру документа".into());
+    }
+    if let Action::Convert(format) = action {
+        for (old, new) in data.iter().zip(&next) {
+            if old.key != new.key
+                || old.values.len() != new.values.len()
+                || old.values.iter().zip(&new.values).any(|(a, b)| {
+                    a.text != b.text
+                        || ((old.key != key || format == Format::List) && a.kind != b.kind)
+                })
+                || (if old.key == key {
+                    new.format() != Some(format)
+                } else {
+                    old.format() != new.format()
+                })
+            {
+                return Err("Преобразование изменило данные. Операция отменена".into());
+            }
+        }
     }
     Ok((span, token))
 }

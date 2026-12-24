@@ -34,12 +34,30 @@ impl CanvasSnapshot {
         format!("{date}   ·   {} Б   ·   {}", self.bytes, &self.hash[..10])
     }
 }
+#[derive(Clone)]
+pub struct CanvasStep {
+    key: CanvasHistory,
+    previous: std::sync::Arc<str>,
+}
+impl CanvasStep {
+    pub fn matches(&self, path: &str, board: &Board) -> bool {
+        self.key.path == path && self.key.rev == board.file_revision()
+    }
+    pub fn bytes(&self) -> usize {
+        self.previous.len()
+    }
+}
 pub struct CanvasRestore {
-    snapshot: CanvasSnapshot,
+    key: CanvasHistory,
+    snapshot: Option<CanvasSnapshot>,
     replacement: String,
     report: String,
+    impact: String,
 }
 impl CanvasRestore {
+    pub fn impact(&self) -> &str {
+        &self.impact
+    }
     pub fn report(&self) -> &str {
         &self.report
     }
@@ -117,9 +135,52 @@ impl Vault {
     pub fn plan_canvas_restore(&self, s: &CanvasSnapshot) -> Result<CanvasRestore> {
         let old = self.read_canvas_revision(&s.key.path, &s.key.rev)?;
         let replacement = self.checked_snapshot(s)?;
-        let mut report = format!("{} · {} → {} Б\n", s.label(), old.len(), replacement.len());
-        let before = self.inspect_canvas(&s.key.path, &old)?;
-        let after = self.inspect_canvas(&s.key.path, &replacement)?;
+        self.compare_canvas(s.key.clone(), Some(s.clone()), &old, replacement)
+    }
+    pub fn plan_canvas_step(&self, step: &CanvasStep) -> Result<CanvasRestore> {
+        let old = self.read_canvas_revision(&step.key.path, &step.key.rev)?;
+        self.compare_canvas(step.key.clone(), None, &old, step.previous.to_string())
+    }
+    fn compare_canvas(
+        &self,
+        key: CanvasHistory,
+        snapshot: Option<CanvasSnapshot>,
+        old: &str,
+        replacement: String,
+    ) -> Result<CanvasRestore> {
+        let label = snapshot
+            .as_ref()
+            .map(CanvasSnapshot::label)
+            .unwrap_or_else(|| "Шаг текущего сеанса".into());
+        let mut report = format!("{label} · {} → {} Б\n", old.len(), replacement.len());
+        let before = self.inspect_canvas(&key.path, old)?;
+        let after = self.inspect_canvas(&key.path, &replacement)?;
+        let left: BTreeMap<_, _> = before
+            .extra
+            .iter()
+            .map(|f| (f.identity(), f.member))
+            .collect();
+        let right: BTreeMap<_, _> = after
+            .extra
+            .iter()
+            .map(|f| (f.identity(), f.member))
+            .collect();
+        let mut kept = 0;
+        let mut changed = 0;
+        for (key, value) in &left {
+            match right.get(key) {
+                Some(new) if new == value => kept += 1,
+                Some(_) => changed += 1,
+                None => {}
+            }
+        }
+        let shared = kept + changed;
+        let impact = format!(
+            "Дополнительные поля · без изменений {kept} · заменятся {changed} · удалятся {} · добавятся {}",
+            left.len() - shared,
+            right.len() - shared
+        );
+        let _ = writeln!(report, "{impact}");
         for (i, title) in ["Карточки и группы", "Связи"].into_iter().enumerate()
         {
             let left = &before.items[i];
@@ -150,20 +211,32 @@ impl Vault {
                 }
             }
         }
-        for (label, data) in [("Сейчас", before), ("В снимке", after)] {
+        for (label, data, other, old) in [
+            ("Сейчас", &before, &right, true),
+            ("В снимке", &after, &left, false),
+        ] {
             let _ = writeln!(
                 report,
                 "\n{label} · дополнительные поля · {}",
                 data.extra.len()
             );
-            for field in data.extra {
-                let _ = writeln!(report, "{field}");
+            for field in &data.extra {
+                let action = match other.get(&field.identity()) {
+                    Some(&value) if value == field.member => "Сохранится",
+                    Some(_) if old => "Заменится",
+                    Some(_) => "После замены",
+                    None if old => "Удалится",
+                    None => "Добавится",
+                };
+                let _ = writeln!(report, "{}", field.describe(action));
             }
         }
         Ok(CanvasRestore {
-            snapshot: s.clone(),
+            key,
+            snapshot,
             replacement,
             report,
+            impact,
         })
     }
     fn inspect_canvas<'a>(&self, path: &str, raw: &'a str) -> Result<Inspection<'a>> {
@@ -197,29 +270,59 @@ impl Vault {
         Ok(data)
     }
     pub fn restore_canvas(&self, plan: &CanvasRestore, reviewed: bool) -> Result<()> {
+        self.restore_canvas_with_undo(plan, reviewed).map(drop)
+    }
+    pub fn restore_canvas_with_undo(
+        &self,
+        plan: &CanvasRestore,
+        reviewed: bool,
+    ) -> Result<Option<CanvasStep>> {
         if !reviewed {
             return Err("Проверьте изменения и дополнительные поля".into());
         }
-        let s = &plan.snapshot;
-        self.write_document(
-            &s.key.path,
-            &s.key.rev,
-            None,
-            crate::DocumentKind::RestoreCanvas,
-            |_| {
-                let checked = self.checked_snapshot(s)?;
-                if checked != plan.replacement {
-                    return Err("Снимок изменился".into());
-                }
-                Ok(checked)
-            },
+        self.write_canvas_step(
+            &plan.key.path,
+            &plan.key.rev,
+            &plan.replacement,
+            plan.snapshot.as_ref(),
         )
-        .map(|_| ())
+    }
+    pub(super) fn write_canvas_step(
+        &self,
+        path: &str,
+        rev: &str,
+        replacement: &str,
+        snapshot: Option<&CanvasSnapshot>,
+    ) -> Result<Option<CanvasStep>> {
+        let kind = if snapshot.is_some() {
+            crate::DocumentKind::RestoreCanvas
+        } else {
+            crate::DocumentKind::Canvas
+        };
+        let mut inverse = None;
+        let next = self.write_document(path, rev, None, kind, |current| {
+            if let Some(s) = snapshot
+                && self.checked_snapshot(s)? != replacement
+            {
+                return Err("Снимок изменился".into());
+            }
+            if current != replacement {
+                inverse = Some(std::sync::Arc::<str>::from(current));
+            }
+            Ok(replacement.to_owned())
+        })?;
+        Ok(inverse.map(|previous| CanvasStep {
+            key: CanvasHistory {
+                path: path.into(),
+                rev: next,
+            },
+            previous,
+        }))
     }
 }
 struct Inspection<'a> {
     items: [BTreeMap<String, (usize, &'a str)>; 2],
-    extra: Vec<String>,
+    extra: Vec<Field<'a>>,
 }
 
 #[test]

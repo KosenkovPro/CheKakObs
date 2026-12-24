@@ -1,0 +1,194 @@
+use super::*;
+
+impl Popout {
+    pub(super) fn reader_task(
+        &mut self,
+        id: EntityId,
+        task: vault::Task,
+        replay: Option<bool>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reader) = self.readers.get(&id) else {
+            return;
+        };
+        if reader.loading
+            || reader.after_task.is_some()
+            || reader.error.is_some()
+            || self.blank.active.is_some()
+            || !reader.rows.iter().any(|r| {
+                r.task
+                    .as_ref()
+                    .is_some_and(|shown| shown.same_snapshot(&task))
+            })
+        {
+            return;
+        }
+        let h = w.window_handle();
+        let root = reader.path.clone();
+        let revision = reader.revision.clone();
+        let result = self.owner.update(cx, |_, main, cx| {
+            self.desk.update(cx, |d, cx| {
+                if !d
+                    .window_tab(h)
+                    .is_some_and(|t| t.e.entity_id() == id && t.n.path == root)
+                {
+                    return Err("Исходная вкладка закрыта".to_string());
+                }
+                let next = d.apply_reader_task(
+                    task,
+                    (&root, &revision, &reader.sources),
+                    main,
+                    Some(w),
+                    cx,
+                );
+                cx.notify();
+                next.ok_or_else(|| d.status.clone())
+            })
+        });
+        self.refresh_reader(w, cx);
+        match result {
+            Ok(Ok(Ok(next))) => {
+                if let Some(reader) = self.readers.get_mut(&id) {
+                    self.format_error = None;
+                    reader.section = None;
+                    reader.after_task = Some((replay, next));
+                }
+            }
+            Ok(Ok(Err(e))) => self.format_error = Some(e),
+            _ => self.format_error = Some("Главное окно недоступно".into()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reader_picture(
+        &self,
+        d: &Desk,
+        i: usize,
+        at: usize,
+        pic: &vault::Picture,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let path = pic.path.clone();
+        div()
+            .id(SharedString::from(format!("reader-picture-{i}-{at}")))
+            .max_w_full()
+            .cursor_pointer()
+            .child(d.pictures.view(pic))
+            .on_click(cx.listener(move |p, _, w, cx| {
+                cx.stop_propagation();
+                p.enlarge_picture(path.clone(), w, cx);
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn reader_attachment(
+        &self,
+        d: &Desk,
+        i: usize,
+        line: &vault::ReadingLine,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let button = div()
+            .id(("reader-attachment", i))
+            .px_3()
+            .py_2()
+            .bg(d.panel())
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|b| b.bg(d.selected()));
+        let media = line.media.as_ref()?;
+        let path = media.path.clone();
+        let time = media.time;
+        let label = media.caption.as_deref().unwrap_or(&path);
+        if d.audio.current(&path, time) {
+            let controls = d.playback_controls(recorder::Bar::Embedded, cx, |p, control, _, cx| {
+                // The main window owns asynchronous loading, including seeks.
+                // Closing this reader must not strand the shared player.
+                let result = p.owner.update(cx, |_, main, cx| {
+                    p.desk
+                        .update(cx, |d, cx| d.control_playback(control, main, cx))
+                });
+                p.format_error = match result {
+                    Ok(Ok(outcome)) => outcome.err(),
+                    _ => Some("Главное окно недоступно".into()),
+                };
+                cx.notify();
+            });
+            return Some(
+                div()
+                    .id(("reader-audio", i))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .bg(d.panel())
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(d.selected())
+                    .p_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .truncate()
+                            .child(format!("{label}{}", time.fragment())),
+                    )
+                    .child(controls)
+                    .into_any_element(),
+            );
+        }
+        let action = match d.v.local_media(&path) {
+            Some(vault::LocalMedia::Video) => "▶ Видео",
+            Some(vault::LocalMedia::Audio) => "Воспроизвести",
+            _ => "Недоступно",
+        };
+        let error = d.audio.playback_error(&path, time).map(str::to_owned);
+        let source = self.id.and_then(|id| {
+            self.readers
+                .get(&id)
+                .map(|r| (id, Arc::downgrade(&r.sources)))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    button
+                        .child(format!("{action} · {label}{}", time.fragment()))
+                        .on_click(cx.listener(move |p, _, w, cx| {
+                            cx.stop_propagation();
+                            let Some((id, generation)) = &source else {
+                                return;
+                            };
+                            let Some(reader) = p.readers.get(id).filter(|r| {
+                                p.id == Some(*id)
+                                    && p.blank.active.is_none()
+                                    && !r.loading
+                                    && r.error.is_none()
+                                    && generation.ptr_eq(&Arc::downgrade(&r.sources))
+                            }) else {
+                                return;
+                            };
+                            let Some(line) = reader.rows.get(i) else {
+                                return;
+                            };
+                            p.media_request = std::rc::Rc::new(());
+                            let Some(anchor) = web::WindowAnchor::new(
+                                std::rc::Rc::downgrade(&p.media_request),
+                                w.window_handle(),
+                                *id,
+                                i,
+                                line,
+                                generation.clone(),
+                            ) else {
+                                return;
+                            };
+                            p.play_window_media(anchor, &path, time, w, cx);
+                        })),
+                )
+                .when_some(error, |b, error| b.child(div().text_sm().child(error)))
+                .into_any_element(),
+        )
+    }
+}

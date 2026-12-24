@@ -42,6 +42,31 @@ use super::{Arc, Desk, Draft, Note, Vault};
 use gpui::{Context, EntityId, Window};
 use std::thread;
 
+// An unchanged form may see two successful saves: the snapshot already being
+// written when it opened, then the current editor contents. No text is retained.
+#[derive(Default)]
+pub(super) struct LocalSaves {
+    earlier: Option<String>,
+    previous: Option<String>,
+    current: Option<String>,
+}
+impl LocalSaves {
+    pub(super) fn record(&mut self, before: &str, after: &str) {
+        self.earlier = if self.current.as_deref() == Some(before) {
+            self.previous.take()
+        } else {
+            None
+        };
+        self.previous = Some(before.to_owned());
+        self.current = Some(after.to_owned());
+    }
+
+    pub(super) fn connects(&self, before: &str, after: &str) -> bool {
+        self.current.as_deref() == Some(after)
+            && (self.previous.as_deref() == Some(before) || self.earlier.as_deref() == Some(before))
+    }
+}
+
 // A draft belongs exclusively to its editor. Move it with the snapshot so
 // neither an explicit flush nor the next timer can update it concurrently.
 struct Write {
@@ -49,6 +74,7 @@ struct Write {
     note: Note,
     draft: Option<Draft>,
     outline: bool,
+    draft_only: bool,
 }
 struct Saved {
     rev: String,
@@ -67,7 +93,7 @@ impl Write {
             .encoded(&n.text)
             .and_then(|raw| v.checkpoint(&n.path, &raw, &mut self.draft))
             .and_then(|()| {
-                if !full {
+                if !full || self.draft_only {
                     return Ok(None);
                 }
                 let links = vault::links(&n.text);
@@ -92,7 +118,44 @@ pub(super) struct Pending {
     status: String,
 }
 
+impl Pending {
+    pub(super) fn contains(&self, id: EntityId) -> bool {
+        self.ids.contains(&id)
+    }
+}
+
 impl Desk {
+    // A worker owns the only live draft handle until join. On failure protect
+    // edits typed since dispatch before any caller can return to the event loop.
+    fn protect_failed_batch(&mut self, ids: &[EntityId], error: String, cx: &mut Context<Self>) {
+        self.status = error;
+        for t in self
+            .tabs
+            .iter_mut()
+            .filter(|t| ids.contains(&t.e.entity_id()))
+        {
+            let editor = t.e.read(cx);
+            let current = if editor.is_composing() {
+                editor.committed_text()
+            } else {
+                editor.text()
+            };
+            if current == t.n.text.as_str() && (t.conflict.is_none() || t.draft.is_none()) {
+                continue;
+            }
+            if let Err(e) = self
+                .v
+                .preserve_buffer(&t.n, &current.to_string(), &mut t.draft)
+            {
+                let message = format!("Не удалось подтвердить черновик «{}» · {e}", t.n.path);
+                t.conflict = Some(message.clone());
+                self.status.push_str(" · ");
+                self.status.push_str(&message);
+            }
+        }
+        cx.notify();
+    }
+
     // Explicit operations need the committed revision before checking for
     // conflicts or preparing another write. The worker never waits for GPUI.
     pub(super) fn finish_periodic(&mut self, cx: &mut Context<Self>) -> bool {
@@ -100,8 +163,11 @@ impl Desk {
             return true;
         };
         let Ok(results) = p.task.join() else {
-            self.status = "Ошибка потока автосохранения. Проверьте историю.".into();
-            cx.notify();
+            self.protect_failed_batch(
+                &p.ids,
+                "Ошибка потока автосохранения. Проверьте историю.".into(),
+                cx,
+            );
             return false;
         };
         let mut changed = false;
@@ -144,6 +210,7 @@ impl Desk {
                     links,
                     headings,
                 })) => {
+                    t.local_saves.record(&note.rev, &rev);
                     note.rev = rev;
                     note.links = links;
                     t.n = note;
@@ -173,8 +240,7 @@ impl Desk {
             self.after_notes_changed(cx);
         }
         if let Some(e) = error {
-            self.status = e;
-            cx.notify();
+            self.protect_failed_batch(&p.ids, e, cx);
             return false;
         }
         if self.status == p.status
@@ -205,6 +271,7 @@ impl Desk {
         }
     }
     pub(super) fn periodic(&mut self, full: bool, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.refresh_linked_sources(w, cx);
         if let Some(p) = &self.pending_save {
             if !p.task.is_finished() {
                 let ids = p.ids.clone();
@@ -217,33 +284,39 @@ impl Desk {
         let outline = self.workspace.outline && self.outline_panel.is_some() && self.right;
         for (index, t) in self.tabs.iter_mut().enumerate() {
             let editor = t.e.read(cx);
+            let composing = editor.is_composing();
+            let text = if composing {
+                editor.committed_text()
+            } else {
+                editor.text()
+            };
             if t.conflict.is_some()
-                || editor.is_composing()
                 || self
                     .review
                     .as_ref()
                     .is_some_and(|r| r.id == t.e.entity_id())
-                || editor.text().len().max(t.n.text.len()) < LARGE
+                || text.len().max(t.n.text.len()) < LARGE
             {
                 continue;
             }
-            let value = editor.value();
-            if value.as_ref() == t.n.text {
+            let value = text.to_string();
+            if value == t.n.text {
                 continue;
             }
             let mut note = t.n.clone();
-            note.text.clear();
-            note.text.push_str(&value);
+            note.text = value;
             writes.push(Write {
                 id: t.e.entity_id(),
                 note,
                 draft: t.draft.take(),
                 outline: outline && index == self.active,
+                draft_only: composing,
             });
         }
+        let composing = writes.iter().any(|j| j.draft_only);
         let ids: Vec<_> = writes.iter().map(|j| j.id).collect();
         let ok = if full {
-            self.sync_except(&ids, w, cx)
+            self.sync_except(&ids, w, cx) && !composing
         } else {
             self.checkpoint_except(&ids, cx)
         };

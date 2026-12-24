@@ -130,6 +130,37 @@ pub(super) fn remap_view(
     anchor
 }
 
+pub(super) fn replace_edit(
+    e: &mut EditorState,
+    old: &str,
+    new: &str,
+    range: Option<std::ops::Range<usize>>,
+    w: &mut Window,
+    cx: &mut Context<EditorState>,
+) {
+    // Only record an undo step when the saved edit is confined to this mention.
+    let edit = range.and_then(|r| {
+        old.get(r.clone())?;
+        let text = new
+            .strip_prefix(&old[..r.start])?
+            .strip_suffix(&old[r.end..])?;
+        Some((r, text))
+    });
+    let Some((range, text)) = edit.filter(|_| e.is_editable() && e.value().as_ref() == old) else {
+        return replace(e, old, new, w, cx);
+    };
+    let mut selections = e.selections();
+    let scroll = e.requested_scroll_offset();
+    let anchor = remap_view(old, new, &mut selections, e.viewport_anchor());
+    e.set_selected_range(range, cx);
+    e.replace(text.to_owned(), w, cx);
+    if e.value().as_ref() != new {
+        e.set_value(new.to_owned(), w, cx);
+    }
+    e.set_selections(selections, cx);
+    e.restore_viewport(scroll, anchor, cx);
+}
+
 pub(super) fn replace(
     e: &mut EditorState,
     old: &str,

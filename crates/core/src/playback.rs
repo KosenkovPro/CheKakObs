@@ -22,6 +22,19 @@ pub struct AudioVersion {
     modified: SystemTime,
 }
 
+pub(super) fn audio_link(link: &str) -> Option<&str> {
+    let path = crate::references::path_part(link).trim();
+    if path.contains(':') || path.starts_with("//") {
+        return None;
+    }
+    supported(
+        &percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .ok()?,
+    )
+    .then_some(path)
+}
+
 pub(super) fn supported(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, s)| {
         matches!(

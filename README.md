@@ -4,11 +4,17 @@ Local Markdown desktop editor by Kosenkov Ivan · [Русский](README.ru.md)
 
 ## Windows x64 preview
 
-[Download v0.1.0-alpha.1](https://github.com/KosenkovPro/CheKakObs/releases/tag/v0.1.0-alpha.1) · [Known limitations](docs/KNOWN-ISSUES.md) · [Local MCP server](docs/MCP.md)
+[Download v0.1.0-alpha.2](https://github.com/KosenkovPro/CheKakObs/releases/tag/v0.1.0-alpha.2) · [Known limitations](docs/KNOWN-ISSUES.md) · [Local MCP server](docs/MCP.md)
 
 Extract the Windows ZIP into a new folder and run **CheKakObs.exe**. Use **copies of test notes only**. Autosave is enabled. Keep the optional read-only MCP executable alongside the app. It starts only when configured in an MCP client.
 
+[Web Clipper for Chromium](apps/clipper/README.md) is included in the ZIP alongside the ckobs command-line client.
+
+[Native packaging and platform limitations](docs/DISTRIBUTION.md)
+
 ## Build from source
+
+The development build includes [ckobs, a read-only Markdown CLI](docs/AUTOMATION.md). Run `ckobs --help` for commands. This tool is not included in alpha.1.
 
 The main Windows client uses Rust, GPUI and gpui-component. Build from the repository root with the MSVC Rust toolchain. The default build needs no Node.js. The optional web viewer requires Microsoft Edge WebView2 Runtime. Use disposable UTF-8 test folders only. Autosave is enabled.
 

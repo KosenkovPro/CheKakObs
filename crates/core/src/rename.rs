@@ -37,6 +37,11 @@ pub struct RenamePlan {
     details: Vec<String>,
 }
 impl RenamePlan {
+    pub fn batch_moves(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        self.batch
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+    }
     pub fn moves(&self) -> Vec<(String, String)> {
         if self.batch.is_empty() {
             vec![(self.from.clone(), self.to.clone())]
@@ -47,11 +52,20 @@ impl RenamePlan {
                 .collect()
         }
     }
+    // Batch roots never overlap. A directory key includes the trailing slash.
+    fn batch_root(&self, path: &str) -> Option<(&str, &str)> {
+        let pair = self.batch.get_key_value(path).or_else(|| {
+            path.match_indices('/')
+                .find_map(|(i, _)| self.batch.get_key_value(&path[..=i]))
+        })?;
+        Some((pair.0.as_str(), pair.1.as_str()))
+    }
     fn remap(&self, path: &str) -> Option<String> {
         if self.batch.is_empty() {
             relocated(path, &self.from, &self.to)
         } else {
-            self.batch.get(path).cloned()
+            self.batch_root(path)
+                .and_then(|(from, to)| relocated(path, from, to))
         }
     }
     pub fn from(&self) -> &str {
@@ -174,6 +188,56 @@ impl Vault {
         }
         for path in self.canvases.iter().chain(&self.bases) {
             let raw = fs::read_to_string(self.checked_entry(path)?).map_err(err)?;
+            if self.canvases.contains(path)
+                && let Ok(json) =
+                    serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+            {
+                let mut found = 0;
+                let mut samples = Vec::new();
+                let after = plan.remap(path).unwrap_or_else(|| path.clone());
+                for (i, node) in json["nodes"].as_array().into_iter().flatten().enumerate() {
+                    let mut record = |target: &str| {
+                        found += 1;
+                        if samples.len() < 3 {
+                            let name = node["id"]
+                                .as_str()
+                                .map(|s| s.chars().take(40).collect::<String>())
+                                .unwrap_or_else(|| (i + 1).to_string());
+                            let label = target.chars().take(100).collect::<String>();
+                            samples.push(format!("{name} → {label}"));
+                        }
+                    };
+                    if node["type"] == "file"
+                        && let Some(file) = node["file"].as_str()
+                        && plan.remap(file).is_some()
+                    {
+                        record(file);
+                    } else if node["type"] == "text"
+                        && let Some(text) = node["text"].as_str()
+                    {
+                        for (_, _, link) in crate::defined_links::occurrences(text) {
+                            let old = references::path_part(link);
+                            if old.is_empty() || old.contains(':') || old.starts_with("//") {
+                                continue;
+                            }
+                            let current = self.resolve(path, old);
+                            if current.as_ref().is_some_and(|p| plan.remap(p).is_some())
+                                || current != next.resolve(&after, old)
+                                || self
+                                    .attachment_target(path, old)
+                                    .and_then(|v| v.ok())
+                                    .is_some_and(|p| plan.remap(&p).is_some())
+                            {
+                                record(link)
+                            }
+                        }
+                    }
+                }
+                if found > 0 {
+                    plan.warnings.push(format!("{path} · Проверьте ссылки в Canvas ({found}). Карточки останутся без изменений · {}",samples.join(", ")));
+                    continue;
+                }
+            }
             if raw.contains(&plan.from) || plan.batch.keys().any(|from| raw.contains(from)) {
                 plan.warnings
                     .push(format!("{path} · Canvas или Bases останется без изменений"))
@@ -187,6 +251,18 @@ impl Vault {
         let moved = remapped.is_some();
         let new_parent = remapped.as_deref().unwrap_or(&n.path);
         let visible = references::mask_code(&n.text);
+        let defined = crate::defined_links::Defined::parse(&n.text);
+        if defined.addresses.len() != defined.definitions.len() {
+            plan.warnings.push(format!(
+                "{} · проверьте определения Markdown со сложными адресами",
+                n.path
+            ));
+        }
+        let mut links = defined
+            .merge(&n.text, &visible, true)
+            .into_iter()
+            .peekable();
+        let mut offset = 0;
         let mut output = String::new();
         let mut yaml = n.text.starts_with("---\n");
         let mut count = 0;
@@ -196,6 +272,9 @@ impl Vault {
             .zip(visible.split_inclusive('\n'))
             .enumerate()
         {
+            let line_start = offset;
+            offset += line.len();
+            while links.next_if(|(r, ..)| r.start < line_start).is_some() {}
             let mut cursor = 0;
             if yaml {
                 if row > 0 && matches!(line.trim_end(), "---" | "...") {
@@ -205,9 +284,13 @@ impl Vault {
                 && !line.starts_with("    ")
                 && !line.starts_with('\t')
             {
-                for (range, start, raw) in graph::visible_links(line, mask) {
-                    let wiki = line[range].starts_with("[[");
-                    let old = raw.split(['#', '|']).next().unwrap();
+                while let Some((range, pos, raw)) = links.next_if(|(r, ..)| r.start < offset) {
+                    if range.end > offset || pos < line_start + cursor || pos + raw.len() > offset {
+                        continue;
+                    }
+                    let start = pos - line_start;
+                    let wiki = n.text[range].starts_with("[[");
+                    let old = references::path_part(raw);
                     if old.is_empty() || old.contains(':') {
                         continue;
                     }

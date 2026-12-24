@@ -8,8 +8,25 @@ pub struct Backlink {
     pub canvas: bool,
 }
 
+/// In a table the backslash before the alias pipe belongs to the
+/// delimiter. Keep the path a slice of the source for byte-exact edits.
+pub(crate) fn address(link: &str) -> &str {
+    match link.split_once('|') {
+        Some((head, _)) => head.strip_suffix('\\').unwrap_or(head),
+        None => link,
+    }
+}
+pub(crate) fn path_part(link: &str) -> &str {
+    let addr = address(link);
+    addr.split_once('#').map_or(addr, |(path, _)| path)
+}
+pub(crate) fn logical(link: &str) -> String {
+    link.replace("\\|", "|")
+}
+
 pub fn link_label(link: &str) -> String {
-    let (path, alias) = link.split_once('|').unwrap_or((link, ""));
+    let path = address(link);
+    let alias = link.split_once('|').map_or("", |(_, s)| s);
     let image = path.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
@@ -49,7 +66,40 @@ pub struct Heading {
 // The block parser supplies source ranges, including Setext underlines.
 // Only root blocks may divide a document into movable sections.
 pub fn outline(text: &str) -> Vec<Heading> {
-    use pulldown_cmark::{Event, Parser, Tag};
+    let (source, comments) = crate::delimiters::project(text);
+    let mut headings = outline_projected(&source, &comments, None);
+    if !comments.is_empty() {
+        // Keep literal spellings for old fragment links. The reader uses the
+        // projected lengths instead, since its source has masked comments.
+        let mut lines = text.lines().enumerate().peekable();
+        for h in &mut headings {
+            while lines.peek().is_some_and(|(row, _)| *row < h.row) {
+                lines.next();
+            }
+            if let Some(end) = h.underline {
+                h.source_title = lines
+                    .by_ref()
+                    .take(end - h.row)
+                    .map(|(_, line)| line.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            } else if let Some((_, line)) = lines.next()
+                && let Some((_, title)) = heading(line.trim_start())
+            {
+                h.source_title = atx_title(title).to_owned();
+            }
+        }
+    }
+    headings
+}
+
+pub(crate) fn outline_projected<'a>(
+    text: &'a str,
+    comments: &[std::ops::Range<usize>],
+    known: Option<&[crate::defined_links::Link<'a>]>,
+) -> Vec<Heading> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    let links = std::cell::OnceCell::new();
     let body = properties::body(text);
     let offset = text[..text.len() - body.len()].lines().count();
     let mut headings: Vec<Heading> = vec![];
@@ -57,7 +107,9 @@ pub fn outline(text: &str) -> Vec<Heading> {
     let mut nesting = 0usize;
     let mut pos = 0;
     let mut row = offset;
-    for (event, span) in Parser::new(body).into_offset_iter() {
+    for (event, span) in
+        Parser::new_ext(body, Options::ENABLE_MATH | Options::ENABLE_FOOTNOTES).into_offset_iter()
+    {
         let level = match event {
             Event::Start(tag) => {
                 nesting += 1;
@@ -89,10 +141,7 @@ pub fn outline(text: &str) -> Vec<Heading> {
             let Some((title, _)) = block.rsplit_once('\n') else {
                 continue;
             };
-            (
-                title.lines().map(str::trim).collect::<Vec<_>>().join(" "),
-                Some(row + title.lines().count()),
-            )
+            (title, Some(row + title.lines().count()))
         };
         while let Some(&i) = stack.last()
             && headings[i].level >= level
@@ -100,13 +149,35 @@ pub fn outline(text: &str) -> Vec<Heading> {
             headings[i].end = row;
             stack.pop();
         }
+        let start = if title.is_empty() {
+            0
+        } else {
+            title.as_ptr() as usize - text.as_ptr() as usize
+        };
+        let refs = if title.contains(['[', '<']) {
+            known.unwrap_or_else(|| {
+                links
+                    .get_or_init(|| {
+                        let defined = crate::defined_links::Defined::parse(text);
+                        crate::web_links::clickable(text, &mask_code(text), &defined)
+                            .collect::<Vec<_>>()
+                    })
+                    .as_slice()
+            })
+        } else {
+            &[]
+        };
         headings.push(Heading {
             row,
             end: 0,
             level,
             depth: stack.len(),
-            title: markup::plain_title(&title),
-            source_title: title,
+            title: markup::plain_title(title, start, comments, refs),
+            source_title: if underline.is_some() {
+                title.lines().map(str::trim).collect::<Vec<_>>().join(" ")
+            } else {
+                title.to_owned()
+            },
             underline,
         });
         stack.push(headings.len() - 1);
@@ -118,12 +189,12 @@ pub fn outline(text: &str) -> Vec<Heading> {
     headings
 }
 
-fn atx_title(title: &str) -> String {
+pub(super) fn atx_title(title: &str) -> &str {
     let stripped = title.trim_end_matches('#');
     if stripped.is_empty() || stripped.ends_with([' ', '\t']) {
-        stripped.trim_end().to_owned()
+        stripped.trim_end()
     } else {
-        title.to_owned()
+        title
     }
 }
 pub(super) fn block_id(line: &str) -> Option<&str> {
@@ -132,69 +203,188 @@ pub(super) fn block_id(line: &str) -> Option<&str> {
     (!name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')).then_some(id)
 }
 
+pub(super) struct BlockTarget<'a> {
+    pub id: &'a str,
+    pub marker: usize,
+    pub rows: std::ops::Range<usize>,
+}
+
+// Resolve all markers in source order for completion and publishing, or just
+// one id for navigation. Duplicate ids are not addressable within a note.
+pub(super) fn block_targets<'a>(text: &'a str, only: Option<&str>) -> Vec<BlockTarget<'a>> {
+    indexed_blocks(text, only, &mut Default::default())
+}
+
+pub(super) fn indexed_blocks<'a>(
+    text: &'a str,
+    only: Option<&str>,
+    counts: &mut std::collections::HashMap<&'a str, usize>,
+) -> Vec<BlockTarget<'a>> {
+    let body = properties::body(text);
+    if !body.contains('^') || only.is_some_and(|id| !body.contains(id)) {
+        return vec![];
+    }
+    let base = text.len() - body.len();
+    let first = text[..base].lines().count();
+    let mut code = vec![];
+    let visible = scan_code(text, Some(&mut code));
+    let comments = crate::delimiters::comments(&visible, base);
+    let mut html = vec![];
+    let mut pos = base;
+    while let Some(open) = visible[pos..].find("<!--") {
+        let start = pos + open;
+        pos = visible[start + 4..]
+            .find("-->")
+            .map_or(visible.len(), |n| start + 4 + n + 3);
+        html.push(start..pos);
+    }
+    let mut markers = vec![];
+    let mut last_marker = None;
+    let mut previous = None;
+    let mut start = base;
+    for (index, line) in body.split_inclusive('\n').enumerate() {
+        let row = first + index;
+        let at = start;
+        start += line.len();
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let prior = previous.replace(row);
+        let Some(id) = block_id(raw) else { continue };
+        let byte = at + raw.trim_end().len() - id.len();
+        if block_id(&visible[at..start]) != Some(id)
+            || [&comments, &html].iter().any(|ranges| {
+                ranges
+                    .get(ranges.partition_point(|r| r.end <= byte))
+                    .is_some_and(|r| r.contains(&byte))
+            })
+        {
+            continue;
+        }
+        let separate = raw.trim() == id;
+        let preceding = last_marker.replace((row, separate));
+        if only.is_some_and(|wanted| wanted != id) {
+            continue;
+        }
+        *counts.entry(id).or_insert(0usize) += 1;
+        let end = if separate {
+            let Some(prior) = prior else { continue };
+            if preceding == Some((prior, true)) {
+                continue;
+            }
+            prior + 1
+        } else {
+            row + 1
+        };
+        let boundary = preceding.map_or(first, |(row, _)| row + 1);
+        markers.push((id, row, end, separate, boundary));
+    }
+    markers.retain(|(id, ..)| counts[id] == 1);
+    if markers.is_empty() {
+        return vec![];
+    }
+
+    let roots = crate::block_links::marked_roots(text);
+    let lines = visible.lines().collect::<Vec<_>>();
+    let mut headings = None;
+    static LIST: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^\s*(?:[-*+]|\d+[.)])\s").unwrap());
+    let mut out = Vec::new();
+    for (id, marker, end, separate, boundary) in markers {
+        let mut start = end - 1;
+        let block = code.get(code.partition_point(|b| b.end < end));
+        let root = roots.get(roots.partition_point(|(rows, _)| rows.end < end));
+        if separate && let Some(b) = block.filter(|b| b.end == end) {
+            start = b.start;
+        } else if let Some((rows, _)) =
+            root.filter(|(rows, whole)| rows.end == end && (separate || !whole))
+        {
+            start = rows.start;
+        } else if separate || !LIST.is_match(lines[start]) {
+            let outline = headings.get_or_insert_with(|| outline(text));
+            let n = outline.partition_point(|h| h.row <= start);
+            let boundary = outline[..n]
+                .last()
+                .map_or(first, |h| h.underline.unwrap_or(h.row) + 1);
+            while start > boundary {
+                let prior = lines[start - 1];
+                if prior.trim().is_empty() || block_id(prior).is_some() {
+                    break;
+                }
+                start -= 1;
+                // Include the parent bullet for a continuation, never its sibling.
+                if !separate && LIST.is_match(prior) {
+                    break;
+                }
+            }
+        }
+        // Two inline markers may be in the same CommonMark paragraph. A
+        // standalone marker for a whole list can still contain item markers.
+        if !separate {
+            start = start.max(boundary);
+        }
+        out.push(BlockTarget {
+            id,
+            marker,
+            rows: start..end,
+        });
+    }
+    out
+}
+
 // Ranges use the original file's zero-based row numbers, including front matter.
 pub(super) fn fragment_range(text: &str, link: &str) -> Option<std::ops::Range<usize>> {
-    let fragment = link.split('|').next()?.split_once('#')?.1;
+    let fragment = address(link).split_once('#')?.1;
     let needle = percent_encoding::percent_decode_str(fragment)
         .decode_utf8()
         .ok()?;
     if needle.starts_with('^') {
-        let body = properties::body(text);
-        let offset = text[..text.len() - body.len()].lines().count();
-        let mut blocks = Vec::new();
-        let visible = scan_code(body, Some(&mut blocks));
-        let lines = visible.lines().collect::<Vec<_>>();
-        let marker = lines
-            .iter()
-            .position(|line| block_id(line) == Some(needle.as_ref()))?;
-        let separate = lines[marker].trim() == needle;
-        let mut end = marker + 1;
-        if separate {
-            end = marker;
-            // Masked code looks blank. Only skip physically empty lines here.
-            let original = body.lines().take(marker).collect::<Vec<_>>();
-            while end > 0 && original[end - 1].trim().is_empty() {
-                end -= 1;
-            }
-            if let Some(b) = blocks.iter().find(|b| b.end == end) {
-                return Some(offset + b.start..offset + b.end);
-            }
-        }
-        if let Some(rows) = crate::block_links::marked_rows(text, offset + end, separate) {
-            return Some(rows);
-        }
-        let mut start = end.checked_sub(1)?;
-        static LIST: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"^\s*(?:[-*+]|\d+[.)])\s").unwrap());
-        let headings = outline(body);
-        let boundary = headings
-            .iter()
-            .rev()
-            .find(|h| h.row <= start)
-            .map_or(0, |h| h.underline.unwrap_or(h.row) + 1);
-        if separate || !LIST.is_match(lines[start]) {
-            while start > boundary {
-                let prior = lines[start - 1];
-                if prior.trim().is_empty()
-                    || block_id(prior).is_some()
-                    || (!separate && LIST.is_match(prior))
-                {
-                    break;
-                }
-                start -= 1;
-            }
-        }
-        return Some(offset + start..offset + end);
+        return block_targets(text, Some(&needle))
+            .into_iter()
+            .next()
+            .map(|t| t.rows);
     }
-    let parts = needle
+    heading_range(&outline(text), fragment)
+}
+
+// Split the encoded address first: %23 is part of a title, whereas a raw
+// '#' separates headings. A literal '%' in the title is encoded as %25.
+pub(super) fn heading_range(
+    headings: &[Heading],
+    fragment: &str,
+) -> Option<std::ops::Range<usize>> {
+    // Markdown has six heading levels. Bound the split even for a long
+    // literal title with many consecutive hashes.
+    let parts = fragment
         .split('#')
-        .map(|s| s.trim().to_lowercase())
-        .collect::<Vec<_>>();
+        .take(7)
+        .map(|part| {
+            percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .ok()
+                .map(|part| part.trim().to_lowercase())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    match_trail(headings, &parts).or_else(|| {
+        // Hand-written links such as [[#C#]] can contain a literal hash.
+        // Prefer an actual nested path whenever it exists.
+        if parts.len() < 2 {
+            return None;
+        }
+        let title = percent_encoding::percent_decode_str(fragment)
+            .decode_utf8()
+            .ok()?;
+        match_trail(headings, &[title.trim().to_lowercase()])
+    })
+}
+
+fn match_trail(headings: &[Heading], parts: &[String]) -> Option<std::ops::Range<usize>> {
     if parts.iter().any(String::is_empty) {
         return None;
     }
     let mut ancestors = vec![];
-    for h in outline(text) {
+    for h in headings {
         ancestors.truncate(h.depth);
         ancestors.push((h.title.to_lowercase(), h.source_title.to_lowercase()));
         if ancestors.len() >= parts.len()
@@ -299,28 +489,81 @@ pub struct Outgoing {
     pub target: String,
     pub label: String,
     pub count: usize,
+    revision: blake3::Hash,
+    locations: Vec<(u32, std::ops::Range<usize>)>,
+}
+
+impl Outgoing {
+    /// Build only the visible page of excerpts. Navigation still checks the
+    /// full source revision and selects the entire original spelling.
+    pub fn location(&self, text: &str, index: usize) -> Option<crate::SearchHit> {
+        let (row, span) = self.locations.get(index)?;
+        let raw = text.get(span.clone())?;
+        let mut before = text[..span.start]
+            .chars()
+            .rev()
+            .take_while(|&c| c != '\n')
+            .take(28)
+            .collect::<Vec<_>>();
+        before.reverse();
+        let after = text[span.end..]
+            .chars()
+            .take_while(|&c| c != '\n')
+            .take(38)
+            .collect();
+        let mut matched: String = raw.chars().take(64).collect();
+        if matched.len() < raw.len() {
+            matched.push('…');
+        }
+        Some(crate::SearchHit {
+            line_offset: 0,
+            span: span.clone(),
+            row: *row,
+            revision: self.revision,
+            canvas: None,
+            before: before.into_iter().collect(),
+            matched,
+            after,
+        })
+    }
 }
 
 /// Keep source order and preserve the original target for fragment navigation.
 pub fn outgoing(text: &str) -> Vec<Outgoing> {
     let mut found = std::collections::HashMap::new();
     let mut rows: Vec<Outgoing> = vec![];
-    for (range, _, target) in crate::graph::inline_links(text) {
-        let caption = crate::graph::inline_label(&text[range], target);
+    let revision = blake3::hash(text.as_bytes());
+    let mut cursor = 0;
+    let mut row = 0u32;
+    for (range, _, target) in crate::defined_links::occurrences(text) {
+        if range.start < cursor {
+            cursor = 0;
+            row = 0;
+        }
+        row += text[cursor..range.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count() as u32;
+        cursor = range.start;
+        let caption = crate::graph::inline_label(&text[range.clone()], target);
         let label = if caption.trim().is_empty() {
             link_label(target)
         } else {
             caption
         };
-        let key = (target.split('|').next().unwrap_or(target), label.clone());
+        let label = logical(&label);
+        let key = (address(target), label.clone());
         let index = *found.entry(key).or_insert_with(|| {
             rows.push(Outgoing {
-                target: target.to_owned(),
+                target: logical(target),
                 label,
                 count: 0,
+                revision,
+                locations: Vec::new(),
             });
             rows.len() - 1
         });
+        rows[index].locations.push((row, range));
         rows[index].count += 1;
     }
     rows

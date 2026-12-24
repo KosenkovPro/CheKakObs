@@ -68,6 +68,10 @@ impl Desk {
         if !self.workspace.bases || self.move_progress.is_some() {
             return Err("Создание базы сейчас недоступно".into());
         }
+        let contextual = self
+            .picker
+            .as_ref()
+            .is_some_and(|p| p.parent_folder.is_some());
         let inserted = if let Some(target) = target {
             let changed = "Заметка или курсор изменились. Откройте команду заново";
             if !self.enabled(&Cmd::InsertBase) {
@@ -103,6 +107,10 @@ impl Desk {
             self.collapsed.remove(&path[..=i]);
         }
         self.offset = 0;
+        let reveal = contextual.then(|| path.clone());
+        if contextual {
+            self.selection = Default::default();
+        }
         if let Some((editor, at, block)) = inserted {
             editor.update(cx, |e, cx| {
                 e.focus(w, cx);
@@ -117,7 +125,7 @@ impl Desk {
         } else {
             self.action(Cmd::Open(path), w, cx)
         }
-        self.refresh(cx);
+        self.refresh_at(self.v.clone(), reveal, cx);
         Ok(())
     }
 }

@@ -1,9 +1,10 @@
-// Black-box check of the Windows PDF worker. No window, vault or fixture files.
+// Black-box check of the desktop PDF worker. No window, vault or fixture files.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-const exe = fileURLToPath(new URL("../target/release/CheKakObs.exe", import.meta.url));
+const suffix = process.platform === "win32" ? ".exe" : "";
+const exe = fileURLToPath(new URL("../target/release/CheKakObs" + suffix, import.meta.url));
 const stream = s => "<< /Length " + s.length + " >>\nstream\n" + s + "\nendstream";
 function document(angle, outline = false) {
   // ASCII content codes with a custom ToUnicode mapping to exercise UTF-8 byte offsets.

@@ -1,6 +1,9 @@
 use serde_json::{Value, json};
 use vault::VaultReader;
 
+#[path = "inventory.rs"]
+mod inventory;
+
 fn tool(name: &str, description: &str, required: &[&str], properties: Value) -> Value {
     json!({"name":name,"description":description,
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},
@@ -10,7 +13,7 @@ pub fn catalog() -> Vec<Value> {
     let offset = json!({"type":"integer","minimum":0,"maximum":100000000,"description":"Zero-based offset, use nextOffset from the previous result."});
     let limit = json!({"type":"integer","minimum":1,"maximum":100,"default":25});
     let path = json!({"type":"string","minLength":1,"maxLength":4096,"description":"Exact vault-relative Markdown path using /."});
-    let revision = json!({"type":"string","minLength":64,"maxLength":64,"description":"Required when continuing a note or outline."});
+    let revision = json!({"type":"string","minLength":64,"maxLength":64,"description":"Required when continuing a single-note result."});
     vec![
         tool(
             "list_notes",
@@ -29,6 +32,36 @@ pub fn catalog() -> Vec<Value> {
             "Search Markdown. Space means AND, quotes mean phrase. Use OR, -exclude, groups, /regex/, file:, path:, line:, section:, task-todo:, tag: or [status:open]. Results grouped by note, one-based line numbers.",
             &["query"],
             json!({"query":{"type":"string","minLength":1,"maxLength":512},"caseSensitive":{"type":"boolean","default":false},"offset":offset,"limit":limit}),
+        ),
+        tool(
+            "propose_edit",
+            "Prepare one replacement for manual review in the desktop app. No writes. Copy the complete JSON result to the clipboard. Use the exact read_note revision, zero-based Unicode scalar offset and exact original text. LF only, no frontmatter.",
+            &["path", "revision", "offset", "before", "after"],
+            json!({"path":path,"revision":revision,"offset":offset,"before":{"type":"string","minLength":1,"maxLength":4096},"after":{"type":"string","maxLength":4096}}),
+        ),
+        tool(
+            "note_tasks",
+            "List Markdown tasks across the vault or at an exact path. Filter by done (x/X) or a single status character. Lines start at 1. Text previews stop at 240 characters. Use revision only with path.",
+            &[],
+            json!({"path":path,"revision":revision,"done":{"type":"boolean"},"status":{"type":"string","minLength":1,"maxLength":1},"offset":offset,"limit":limit}),
+        ),
+        tool(
+            "note_properties",
+            "Read typed YAML properties of a note. Optional exact name ignores case. Values over 16 KiB are omitted and marked, use read_note for source text.",
+            &["path"],
+            json!({"path":path,"revision":revision,"name":{"type":"string","minLength":1,"maxLength":512},"offset":offset,"limit":limit}),
+        ),
+        tool(
+            "note_backlinks",
+            "List other Markdown notes linking to the exact target path, with occurrence counts. Live index, no snapshot.",
+            &["path"],
+            json!({"path":path,"offset":offset,"limit":limit}),
+        ),
+        tool(
+            "unresolved_links",
+            "List missing Markdown note names and occurrence counts by source. Optional path restricts the source. Excludes attachments and does not check heading or block existence. Live index.",
+            &[],
+            json!({"path":path,"offset":offset,"limit":limit}),
         ),
         tool(
             "note_outline",
@@ -80,7 +113,19 @@ fn execute(
     let limit = a["limit"]
         .as_u64()
         .unwrap_or(if name == "read_note" { 12000 } else { 25 }) as usize;
-    if matches!(name, "read_note" | "note_outline") {
+    if name == "note_tasks" {
+        if a.get("status").is_some() && a.get("done").is_some() {
+            return Err("Choose either done or status.");
+        }
+        if a.get("path").is_none() && a.get("revision").is_some() {
+            return Err("Revision requires an exact note path.");
+        }
+    }
+    if matches!(
+        name,
+        "read_note" | "note_outline" | "note_properties" | "propose_edit"
+    ) || (name == "note_tasks" && a.get("path").is_some())
+    {
         v.select(a["path"].as_str().unwrap())
             .map_err(|_| "Note unavailable. Use list_notes and an exact relative path.")?;
     } else {
@@ -88,6 +133,11 @@ fn execute(
             .map_err(|_| "Vault unavailable. Check the original folder.")?;
     }
     match name {
+        "note_backlinks" | "unresolved_links" | "note_tasks"
+            if name != "note_tasks" || a.get("path").is_none() =>
+        {
+            inventory::scan(v, name, a, offset, limit, cancel)
+        }
         "list_notes" => {
             let filter = a["filter"].as_str().unwrap_or("").to_lowercase();
             let paths: Vec<_> = v
@@ -129,6 +179,23 @@ fn execute(
                 .map_err(|_| "Note unavailable. Use list_notes and an exact relative path.")?;
             if (offset > 0 || a.get("revision").is_some()) && a["revision"] != rev {
                 return Err("Missing or stale revision. Restart from offset 0.");
+            }
+            if matches!(name, "note_properties" | "note_tasks") {
+                return inventory::note(name, a, &body, &rev, offset, limit, cancel);
+            }
+            if name == "propose_edit" {
+                let edit = vault::proposal::Proposal {
+                    format: vault::proposal::Proposal::FORMAT.into(),
+                    path: path.into(),
+                    revision: rev.clone(),
+                    offset,
+                    before: a["before"].as_str().unwrap().into(),
+                    after: a["after"].as_str().unwrap().into(),
+                };
+                edit.range(path, &rev, &body).map_err(
+                    |_| "Check the original fragment and offset. Only body text can be changed.",
+                )?;
+                return serde_json::to_value(edit).map_err(|_| "Cannot encode proposal");
             }
             if name == "read_note" {
                 let text: String = body.chars().skip(offset).take(limit).collect();

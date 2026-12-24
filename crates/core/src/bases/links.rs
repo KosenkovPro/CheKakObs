@@ -2,7 +2,7 @@ use super::{Read, Result, Vault, err, fs};
 
 /// Link captions are removed before decoding, so encoded delimiters stay in the title.
 pub fn view_fragment(link: &str) -> Result<Option<String>> {
-    let Some((_, part)) = link.split('|').next().unwrap_or_default().split_once('#') else {
+    let Some((_, part)) = crate::references::address(link).split_once('#') else {
         return Ok(None);
     };
     let part = part.trim();
@@ -21,13 +21,23 @@ pub fn view_fragment(link: &str) -> Result<Option<String>> {
 pub struct ViewLinks {
     pub count: usize,
     pub ambiguous: usize,
+    pub unqualified: usize,
     pub skipped: usize,
     pub locations: Vec<String>,
 }
 impl ViewLinks {
-    fn record(&mut self, path: &str, node: Option<&str>, line: usize, ambiguous: bool) {
+    fn record(
+        &mut self,
+        path: &str,
+        node: Option<&str>,
+        line: usize,
+        ambiguous: bool,
+        unqualified: bool,
+    ) {
         if ambiguous {
             self.ambiguous += 1
+        } else if unqualified {
+            self.unqualified += 1
         } else {
             self.count += 1
         }
@@ -42,6 +52,8 @@ impl ViewLinks {
             };
             let flag = if ambiguous {
                 " · неоднозначный путь"
+            } else if unqualified {
+                " · без имени представления"
             } else {
                 ""
             };
@@ -59,25 +71,39 @@ impl Vault {
         name: &str,
         cancel: impl Fn() -> bool,
     ) -> Result<ViewLinks> {
+        self.base_view_references(path, name, false, cancel)
+    }
+
+    pub fn base_view_references(
+        &self,
+        path: &str,
+        name: &str,
+        include_default: bool,
+        cancel: impl Fn() -> bool,
+    ) -> Result<ViewLinks> {
         use crate::board::Kind;
         if !self.is_base(path) {
             return Err("Нет такой базы".into());
         }
         let mut report = ViewLinks::default();
         let scan = |report: &mut ViewLinks, from: &str, node: Option<&str>, text: &str| {
-            if !text.contains('#') {
+            if !include_default && !text.contains('#') {
                 return;
             }
             let mut last = 0;
             let mut line = 1;
-            for (_, pos, raw) in crate::graph::inline_links(text) {
-                if view_fragment(raw).ok().flatten().as_deref() != Some(name) {
-                    continue;
-                }
+            let defined = crate::defined_links::Defined::parse(text);
+            let visible = crate::references::mask_code(text);
+            for (_, pos, raw) in defined.merge(text, &visible, true) {
+                let unqualified = match view_fragment(raw) {
+                    Ok(Some(fragment)) if fragment == name => false,
+                    Ok(None) if include_default => true,
+                    _ => continue,
+                };
                 let ambiguous = match self.base_target(from, raw) {
                     Some(Ok(p)) if p == path => false,
                     Some(Err(_)) => {
-                        let leaf = raw.split('#').next().unwrap_or_default().trim();
+                        let leaf = crate::references::path_part(raw).trim();
                         if !path.rsplit('/').next().is_some_and(|p| {
                             p == leaf
                                 || percent_encoding::percent_decode_str(leaf)
@@ -92,7 +118,7 @@ impl Vault {
                 };
                 line += text[last..pos].bytes().filter(|b| *b == b'\n').count();
                 last = pos;
-                report.record(from, node, line, ambiguous)
+                report.record(from, node, line, ambiguous, unqualified)
             }
         };
         for from in &self.paths {
@@ -120,13 +146,16 @@ impl Vault {
             };
             for node in board.nodes {
                 match node.kind {
-                    Kind::File {
-                        file,
-                        subpath: Some(part),
-                    } if file == path
-                        && view_fragment(&part).ok().flatten().as_deref() == Some(name) =>
-                    {
-                        report.record(from, Some(&node.id), 0, false)
+                    Kind::File { file, subpath } if file == path => {
+                        match view_fragment(subpath.as_deref().unwrap_or_default()) {
+                            Ok(Some(fragment)) if fragment == name => {
+                                report.record(from, Some(&node.id), 0, false, false)
+                            }
+                            Ok(None) if include_default => {
+                                report.record(from, Some(&node.id), 0, false, true)
+                            }
+                            _ => (),
+                        }
                     }
                     Kind::Text { text } => scan(&mut report, from, Some(&node.id), &text),
                     _ => {}

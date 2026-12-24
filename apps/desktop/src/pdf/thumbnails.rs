@@ -77,6 +77,9 @@ impl Pdf {
 impl Desk {
     pub(super) fn goto_pdf_page(&mut self, page: u32, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(t) = &mut self.pdf.active {
+            if page != t.page && self.pdf.region.is_some() {
+                self.pdf.region = Some(Default::default());
+            }
             t.page = page;
             self.pdf.digits.clear();
             self.pdf.message.clear();

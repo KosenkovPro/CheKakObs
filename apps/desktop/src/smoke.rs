@@ -514,6 +514,7 @@ fn restart_outline(desk: Entity<Desk>, stage: String, w: &mut Window, cx: &mut A
                 let snapshot = t.outline.snapshot(&t.n);
                 assert!(t.outline.scroll.max_offset().y > gpui::px(870.));
                 let expected = vault::OutlineState {
+                    start: 0,
                     filter: None,
                     folded: vec![0, 3],
                     limit: 185,
@@ -980,6 +981,61 @@ fn scripted_key(key: &'static str, w: &mut Window, cx: &mut App) {
     #[cfg(windows)]
     synthetic_input::SCRIPTED.set(false);
 }
+fn after_copy(
+    desk: Entity<Desk>,
+    w: &mut Window,
+    frames: usize,
+    then: impl FnOnce(Entity<Desk>, &mut Window, &mut App) + 'static,
+) {
+    assert!(frames < 600, "Conflict copy timeout");
+    w.on_next_frame(move |w, cx| {
+        if desk.read(cx).recovery_in_progress() {
+            after_copy(desk, w, frames + 1, then);
+        } else {
+            then(desk, w, cx);
+        }
+    });
+    w.refresh();
+}
+
+fn after_recovery(
+    desk: Entity<Desk>,
+    w: &mut Window,
+    dir: PathBuf,
+    trash: bool,
+    frames: usize,
+    then: impl FnOnce(&mut Desk, &mut Window, &mut gpui::Context<Desk>) + 'static,
+) {
+    assert!(frames < 600, "Recovery panel timeout, trash={trash}");
+    w.on_next_frame(move |w, cx| {
+        let ready = desk.update(cx, |s, cx| {
+            if trash {
+                crate::recovery_panel::List::<vault::Deleted>::exercise(s, w, cx)
+            } else {
+                crate::recovery_panel::List::<vault::Snapshot>::exercise(s, w, cx)
+            }
+        });
+        if !ready {
+            after_recovery(desk, w, dir, trash, frames + 1, then);
+        } else if trash {
+            desk.update(cx, |s, cx| then(s, w, cx));
+        } else {
+            desk.update(cx, |s, cx| {
+                assert_eq!(s.tabs[0].n.text, "текст\nчерновика");
+                assert!(!dir.join("Lost.md").exists());
+                assert_eq!(
+                    fs::read_to_string(dir.join(&s.tabs[0].n.path)).unwrap(),
+                    "\u{feff}текст\r\nчерновика"
+                );
+                s.action(Cmd::Close, w, cx);
+                s.action(Cmd::Trash, w, cx);
+            });
+            after_recovery(desk, w, dir, true, 0, then);
+        }
+    });
+    w.refresh();
+}
+
 pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
     #[cfg(windows)]
     if module_clicks::verify_startup(&desk, w) {
@@ -1071,7 +1127,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
         desk.update(cx, |s, cx| s.action(Cmd::Close, w, cx));
         assert!(desk.read(cx).tabs.is_empty());
         assert_eq!(fs::read_to_string(&file).unwrap(), local);
-        desk.update(cx, |s, cx| {
+        let unsaved = desk.update(cx, |s, cx| {
             s.open("A.md".into(), w, cx);
             s.tabs[0].e.update(cx, |e, cx| e.insert("LOCAL", w, cx));
             let unsaved = s.tabs[0].e.read(cx).value();
@@ -1081,6 +1137,10 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
             assert!(!s.sync(w, cx));
             assert!(s.tabs[0].conflict.is_some());
             s.action(Cmd::KeepBoth, w, cx);
+            unsaved
+        });
+        after_copy(desk, w, 0, move |desk, w, cx| {
+        desk.update(cx, |s, cx| {
             assert_eq!(s.tabs[0].n.text, unsaved.as_ref());
             assert_ne!(s.tabs[0].n.path, "A.md");
             assert_eq!(fs::read_to_string(&file).unwrap(), "EXTERNAL");
@@ -1119,19 +1179,8 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                 assert!(s.tabs.len() < count)
             }
             s.action(Cmd::Drafts, w, cx);
-            let draft = s.drafts.as_ref().unwrap()[0].clone();
-            assert_eq!(draft.path, "Lost.md");
-            s.action(Cmd::RecoverDraft(draft), w, cx);
-            assert_eq!(s.tabs[0].n.text, "текст\nчерновика");
-            assert!(!dir.join("Lost.md").exists());
-            assert_eq!(
-                fs::read_to_string(dir.join(&s.tabs[0].n.path)).unwrap(),
-                "\u{feff}текст\r\nчерновика"
-            );
-            s.action(Cmd::Close, w, cx);
-            s.action(Cmd::Trash, w, cx);
-            let item = s.trash.as_ref().unwrap()[0].clone();
-            s.action(Cmd::Undelete(item), w, cx);
+        });
+        after_recovery(desk.clone(), w, dir.clone(), false, 0, move |s, w, cx| {
             assert_eq!(s.tabs[0].n.text, "UPDATED");
             assert_eq!(fs::read_to_string(&file).unwrap(), "UPDATED");
             s.action(Cmd::Duplicate, w, cx);
@@ -1324,6 +1373,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                 }
                 let mut phase = 712;
                 let mut composition_retry=false;
+                let mut undoing_extraction=false;
                 #[cfg(windows)]
                 let mut server=String::new();
                 let timings=std::env::var("CK_SEARCH_BENCH").as_deref()==Ok("1");
@@ -1375,6 +1425,9 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                 let mut stale_canvas=None;
                 let mut previous_phase=phase;
                 let mut waiting=0;
+                let mut copy_started=false;
+                let mut copy_editor=None;
+                let mut copy_window=None;
                 // Include the grid gestures and the final dispatch that closes phase 113.
                 // Per-phase retry limits still apply independently.
                 for tick in 0..if timings{1480}else{1340+extra} {
@@ -1396,7 +1449,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                     }
                     if stalled>0 {eprintln!("Waited for frames before phase {phase}: {stalled}");}
                     let done = editor_window.update(cx, |_,w,cx| this.update(cx, |s,cx| {
-    if s.move_progress.is_some() || s.rename.as_ref().is_some_and(|r|r.planning()){return false}
+    if s.recovery_in_progress() || s.review.as_ref().is_some_and(|r| r.saving) || s.move_progress.is_some() || s.rename.as_ref().is_some_and(|r|r.planning()){return false}
     match phase{
         712=>{
             let plan=s.rename.as_ref().unwrap().plan.as_ref().unwrap();
@@ -1962,17 +2015,22 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                             composition_retry=true;
                                             fs::write(clean.join("Входящая.md"),"Изменено извне").unwrap();
                                             s.confirm_composition(w,cx);
-                                            assert!(s.picker.as_ref().is_some_and(|p|p.review.is_none()&&!p.error.is_empty()));
+                                            assert!(s.move_progress.is_some());
                                             return false;
                                         }
                                         w.on_next_frame(move|w,cx|key("enter",w,cx));
                                     }
                                     176=>{
+                                        if !undoing_extraction {
                                         assert!(s.picker.is_none(),"{}",s.status);
                                         assert_eq!(s.tabs[s.active].n.path,"Отдельно.md","{}",s.status);
                                         assert_eq!(fs::read_to_string(clean.join("Входящая.md")).unwrap(),"[[Отдельно#Раздел|ссылка]]");
                                         assert_eq!(fs::read_to_string(clean.join("Замысел.md")).unwrap(),"До\n[[Отдельно]]\n# После\nКонец");
                                         s.action(Cmd::UndoComposition,w,cx);
+                                        assert!(s.move_progress.is_some());
+                                        undoing_extraction=true;
+                                        return false;
+                                        }
                                         assert_eq!(s.tabs[s.active].n.path,"Замысел.md","{}",s.status);
                                         assert_eq!(s.tabs[s.active].e.read(cx).value().as_ref(),original);
                                         assert!(!clean.join("Отдельно.md").exists());
@@ -2372,6 +2430,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                     }
                                     227=>{
                                         let p=s.pairing.as_ref().unwrap();
+                                        if p.busy{return false}
                                         let (_,values)=p.detail.as_ref().expect(&p.message);
                                         assert!(values[0].as_ref().unwrap().contains("Public"));
                                         assert_eq!(values[1].as_deref(),Some("Другая версия"));
@@ -2538,7 +2597,8 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                     274=>{
                                         assert!(s.term.is_empty());
                                         assert!(s.q.read(cx).focus_handle(cx).is_focused(w));
-                                        run(s,Recent(0),w,cx);
+                                        let query=s.workspace.search.recent[0].clone();
+                                        run(s,Recent(query),w,cx);
                                     }
                                     275=>{
                                         if !s.term.starts_with("file:Site")||s.results.is_none(){return false}
@@ -3304,7 +3364,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  assert_eq!(s.audio.transport().unwrap(),(song.into(),true,if codecs{88200}else{16000}));
  s.action(Cmd::StopPlayback,w,cx);
  s.close_board(w,cx);
- s.restore_graph(vault::GraphState{
+ s.restore_graph(vault::GraphState{groups:Default::default(),
  active:true,options:vault::graph::Options{attachments:true,query:"MediaCheck/Map".into(),..Default::default()},colors:String::new(),sections:[false;4],zoom:1.,pan:[0.;2],arrows:false,radius:1.,thickness:1.,fade:0.
  },w,cx);
  }
@@ -3781,16 +3841,23 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  if s.review.as_ref().unwrap().data.is_none(){return false}
  fs::write(root.join(first),latest).unwrap();
  s.action(Cmd::KeepBoth,w,cx);
- assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
- assert!(!root.join("Версии — копия 1.md").exists());
  }
  436=>{
+ if !copy_started {
  let Some(data)=&s.review.as_ref().unwrap().data else{return false};
+ assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
+ assert!(!root.join("Версии — копия 1.md").exists());
  assert!(data.diff.lines.iter().any(|l|l.text=="Снова изменено"));
  let id=s.review.as_ref().unwrap().id;
  let idx=s.tabs.iter().position(|t|t.e.entity_id()==id).unwrap();
  let mirror=s.split.as_ref().unwrap().mirror.entity_id();
  s.action(Cmd::KeepBoth,w,cx);
+ copy_editor=Some((id,idx,mirror));
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
+ let (id,idx,mirror)=copy_editor.take().unwrap();
  assert!(s.review.is_none());
  assert_eq!(fs::read(root.join(first)).unwrap(),latest.as_bytes());
  assert_eq!(fs::read(root.join("Версии — копия 1.md")).unwrap(),format!("{base}Локальная правка\r\n").as_bytes());
@@ -3820,8 +3887,13 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  assert!(!root.join("Второй конфликт — копия 1.md").exists());
  }
  439=>{
+ if !copy_started {
  if s.review.as_ref().unwrap().data.is_none(){return false}
  s.action(Cmd::KeepBoth,w,cx);
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
  assert!(s.review.is_none());
  assert_eq!(fs::read(root.join(other)).unwrap(),external.as_bytes());
  assert_eq!(fs::read(root.join("Второй конфликт — копия 1.md")).unwrap(),format!("{base}Локальная правка\r\nЕщё").as_bytes());
@@ -3849,26 +3921,37 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  if s.review.as_ref().unwrap().data.is_none(){return false}
  s.action(Cmd::Review(Resolve::Toggle(0)),w,cx);
  s.action(Cmd::Review(Resolve::Preview),w,cx);
- assert_eq!(s.review.as_ref().unwrap().preview.as_deref(),Some(mixed));
+ s.action(Cmd::Review(Resolve::Back),w,cx);
+ s.action(Cmd::Review(Resolve::Preview),w,cx);
+ s.action(Cmd::Review(Resolve::Toggle(0)),w,cx);
+ s.action(Cmd::Review(Resolve::Toggle(0)),w,cx);
+ s.action(Cmd::Review(Resolve::Preview),w,cx);
  assert!(!root.join(dest).exists());
  }
  442=>{
- s.action(Cmd::Review(Resolve::Back),w,cx);
- s.action(Cmd::Review(Resolve::Preview),w,cx);
+ let Some(preview)=s.review.as_ref().unwrap().preview.as_deref() else {return false};
+ assert_eq!(preview,mixed);
  fs::write(root.join(src),format!("\u{feff}{disk}")).unwrap();
  s.action(Cmd::Review(Resolve::Merge),w,cx);
- assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
- assert!(!root.join(dest).exists());
  }
  443=>{
  let Some(data)=&s.review.as_ref().unwrap().data else{return false};
+ assert!(s.review.as_ref().unwrap().notice.contains("изменилась"));
+ assert!(!root.join(dest).exists());
  assert_eq!(data.diff.chosen(),0);
  s.action(Cmd::Review(Resolve::Toggle(0)),w,cx);
  s.action(Cmd::Review(Resolve::Preview),w,cx);
  }
  444=>{
- s.action(Cmd::Review(Resolve::Merge),w,cx);
- assert!(s.review.is_none());
+ if let Some(r)=&s.review {
+     if r.preview.is_some() {
+         assert!(!copy_started,"{}",r.notice);
+         s.action(Cmd::Review(Resolve::Merge),w,cx);
+         copy_started=true;
+     }
+     return false;
+ }
+ copy_started=false;
  assert_eq!(s.tabs[s.active].n.path,dest);
  assert_eq!(s.tabs[s.active].e.read(cx).value().as_ref(),mixed);
  assert_eq!(fs::read_to_string(root.join(dest)).unwrap(),format!("\u{feff}{}",mixed.replace('\n',"\r\n")));
@@ -3902,7 +3985,12 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  assert!(s.review.as_ref().unwrap().preview.is_none());
  }
  448=>{
+ if !copy_started {
  s.action(Cmd::KeepBoth,w,cx);
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
  assert_eq!(s.tabs[s.active].n.path,"Сбой — копия 1.md");
  assert_eq!(s.tabs[s.active].n.text,local);
  assert_eq!(fs::read(root.join(broken)).unwrap(),[0xff,0xfe]);
@@ -3955,7 +4043,7 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
  454=>{
  let r=s.review.as_ref().unwrap();
  if r.preview.is_none(){return false}
- assert_eq!(r.preview.as_ref().unwrap(),&build("Моя","Их\nМоё"));
+ assert_eq!(r.preview.as_deref().unwrap(),build("Моя","Их\nМоё"));
  assert_eq!(r.page,0);
  let Some(pos)=click_target()else{return false};
  point(155034);
@@ -4963,7 +5051,7 @@ A[Вход] --> B[Выход]
     s.workspace.links=Default::default();
     let start=paste_text.find("фото").unwrap();
     e.update(cx,|e,cx|{e.focus(w,cx);e.set_selected_range(start..start+"фото".len(),cx)});
-    assert!(s.note_paste(w,cx));
+    assert!(s.note_paste(false,w,cx));
     e.update(cx,|e,cx|e.set_selected_range(0..0,cx));
  }
  643=>{
@@ -5035,7 +5123,7 @@ A[Вход] --> B[Выход]
     let path="План.md";
     let moved="Папка/Внутри/Итог.md";
     let raw="# Обзор\n## Раздел\nПервый\n## Раздел\nТочныйЗапрос ^line";
-    let graph_state=||vault::GraphState{
+    let graph_state=||vault::GraphState{groups:Default::default(),
         active:true,options:vault::graph::Options{query:"План".into(),tags:true,attachments:true,..Default::default()},
         colors:"План,Другой".into(),sections:[true,true,false,true],zoom:1.75,pan:[-30.,16.],arrows:true,radius:1.25,thickness:2.,fade:1.
     };
@@ -5874,12 +5962,17 @@ A[Вход] --> B[Выход]
             assert!(!s.sync(w,cx));
         }
         761=>{
+ if !copy_started {
             let t=s.window_tab(h).unwrap();
             assert_eq!(t.n.path,"Dest/A.md","{}",s.status);
             assert!(t.conflict.is_some());
             assert_eq!(t.e.read(cx).value().as_ref(),"LATE [home](C.md)");
             assert_eq!(fs::read_to_string(dir.join("Dest/A.md")).unwrap(),"[home](../C.md)");
             s.action(Cmd::KeepBoth,w,cx);
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
             let t=s.window_tab(h).unwrap();
             assert_ne!(t.n.path,"Dest/A.md");
             assert_eq!(fs::read_to_string(dir.join(&t.n.path)).unwrap(),"LATE [home](C.md)");
@@ -6094,10 +6187,15 @@ A[Вход] --> B[Выход]
         }
         723=>{
             assert_eq!(move_frames.get(),1);
+ if !copy_started {
             let t=&s.tabs[s.active];
             assert!(t.e.read(cx).value().contains("LOCAL") && t.conflict.is_some());
             assert_eq!(fs::read_to_string(dir.join("Note0.md")).unwrap(),"![[Images/0.svg|60]]");
             s.action(Cmd::KeepBoth,w,cx);
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
             assert_ne!(s.tabs[s.active].n.path,"Note0.md");
             assert!(s.tabs[s.active].n.text.contains("LOCAL"));
             s.action(Cmd::UndoMove,w,cx);
@@ -6454,7 +6552,7 @@ A[Вход] --> B[Выход]
  }
  s.edit_note(parent.into(),w,cx);
  s.action(Cmd::Outgoing,w,cx);
- s.update_outgoing();
+ s.update_outgoing(w,cx);
  let rows=&s.sidebar.cache.as_ref().unwrap().1;
  assert_eq!(rows.iter().find(|r|r.label=="Пробел").unwrap().target,"Ёж%2042.md");
  let link=rows.iter().find(|r|r.target.ends_with("#^block-id")).unwrap().target.clone();
@@ -6462,7 +6560,7 @@ A[Вход] --> B[Выход]
  if pass==1 {
     s.action(Cmd::NewTab,w,cx);
     s.sidebar.cache=None;
-    s.update_outgoing();
+    s.update_outgoing(w,cx);
     assert!(s.sidebar.cache.as_ref().unwrap().1.iter().any(|r|r.target==link));
     assert_eq!(s.link_tab().unwrap().n.path,parent);
     assert!(s.enabled(&Cmd::LinkPage(0)));
@@ -6972,6 +7070,8 @@ A[Вход] --> B[Выход]
                                         assert!(s.graph.is_none() && s.graph_tab.is_none());
                                         let mut other=s.layouts.clone();
                                         other.named.clear();
+                                        other.shortcuts.clear();
+                                        other.command_ids.clear();
                                         s.v.save_layouts(&s.layouts,&other).unwrap();
                                         assert!(!s.save_session(w,cx));
                                         assert!(s.layout_error.is_some());
@@ -7553,6 +7653,7 @@ A[Вход] --> B[Выход]
                                         phase=75;
                                     }
                                     75=>{
+ if !copy_started {
                                         let t=s.tabs.iter().find(|t|t.n.path=="Window.md").unwrap();
                                         assert!(t.popout.is_some() && t.conflict.is_some());
                                         let handle=t.popout.unwrap();
@@ -7560,6 +7661,12 @@ A[Вход] --> B[Выход]
                                         assert_eq!(fs::read_to_string(lab.path().join("Window.md")).unwrap(),"external");
                                         s.open("Window.md".into(),w,cx);
                                         s.action(Cmd::KeepBoth,w,cx);
+ copy_window=Some((handle,editor));
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
+ let (handle,editor)=copy_window.take().unwrap();
                                         assert!(s.tabs[s.active].n.text.contains("локально"));
                                         assert_eq!(s.window_tab(handle).unwrap().e.entity_id(),editor);
                                         handle.update(cx,|_,other,_|other.on_next_frame(move|other,cx|key("ctrl-w",other,cx))).unwrap();
@@ -7755,6 +7862,7 @@ A[Вход] --> B[Выход]
                                         phase=120;
                                     }
                                     120=>{
+ if !copy_started {
                                         let editor=s.tabs[s.active].e.clone();
                                         let path=s.tabs[s.active].n.path.clone();
                                         assert!(editor.read(cx).is_composing());
@@ -7766,6 +7874,11 @@ A[Вход] --> B[Выход]
                                         let draft=s.v.drafts().unwrap().into_iter().find(|d| d.path==path).unwrap();
                                         assert_eq!(s.v.snapshot_text(&path,&draft).unwrap(),"テストТекст 14");
                                         s.action(Cmd::KeepBoth,w,cx);
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
+ let path=String::from("Длинная вкладка 14.md");
                                         assert_ne!(s.tabs[s.active].n.path,path);
                                         assert_eq!(fs::read_to_string(lab.path().join(&s.tabs[s.active].n.path)).unwrap(),"テストТекст 14");
                                         assert_eq!(fs::read_to_string(lab.path().join(&path)).unwrap(),"Внешняя версия");
@@ -7885,11 +7998,16 @@ A[Вход] --> B[Выход]
                             if s.paths.iter().any(|p| p == "A.md") {
                                 return false;
                             }
+ if !copy_started {
                             s.tabs[s.active]
                                 .e
                                 .update(cx, |e, cx| e.insert("LOCAL", w, cx));
                             assert!(!s.sync(w, cx));
                             s.action(Cmd::KeepBoth, w, cx);
+ copy_started=true;
+ return false;
+ }
+ copy_started=false;
                             assert!(s.tabs[s.active].n.text.contains("LOCAL"));
                             assert!(!file.exists());
                             assert_eq!(
@@ -7930,6 +8048,7 @@ A[Вход] --> B[Выход]
                 let _ = editor_window.update(cx, |_, w, _| w.remove_window());
             })
             .detach();
+        });
         });
     })
 }

@@ -924,6 +924,8 @@ pub(super) fn advance(
                 raw_draft("Версия с диска").as_bytes()
             );
             s.keep_both(w, cx);
+        }
+        82 => {
             let copy = &s.tabs[s.active].n.path;
             assert_ne!(copy, "Draft.md");
             assert_eq!(
@@ -933,8 +935,8 @@ pub(super) fn advance(
             let p = &s.grid.branches[0].1;
             assert_eq!(&p.state.selected, copy);
             assert_eq!(&p.page[0].task.as_ref().unwrap().path, copy);
+            click_reader(s, 0, w);
         }
-        82 => click_reader(s, 0, w),
         83 => {
             assert!(s.preview(), "{}", s.status);
             let copy = &s.tabs[s.active].n.path;
@@ -1056,9 +1058,9 @@ pub(super) fn advance(
                 external_task("Внешняя")
             );
             s.keep_both(w, cx);
-            assert_ne!(s.tabs[s.active].n.path, "Source.md");
         }
         92 => {
+            assert_ne!(s.tabs[s.active].n.path, "Source.md");
             let copy = &s.tabs[s.active].n.path;
             assert_eq!(
                 fs::read_to_string(dir.join(copy)).unwrap(),

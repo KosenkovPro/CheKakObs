@@ -1,4 +1,5 @@
 use super::*;
+use crate::bases::{Host, WindowAction};
 use std::sync::Weak;
 use vault::{QueryWatch, ReadingLine, Results, SearchRequest};
 
@@ -7,6 +8,7 @@ const SIZE: usize = SearchRequest::BLOCK_SIZE;
 #[derive(Default)]
 pub(super) struct Blocks {
     slots: Vec<Slot>,
+    live: Option<(Weak<Vec<vault::bases::LiveQuery>>, u16)>,
     owner: String,
     excluded: String,
     rows: std::collections::BTreeMap<usize, Result<usize, String>>,
@@ -18,10 +20,24 @@ struct Slot {
     query: String,
     offset: usize,
     result: Option<Results>,
+    version: Arc<()>,
 }
 impl Blocks {
     pub(super) fn new(
         lines: &[ReadingLine],
+        owner: &str,
+        previous: &Self,
+        vault: &Arc<Vault>,
+        excluded: &str,
+    ) -> Self {
+        let headers = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| Some((i, line.code.as_ref()?.header.as_ref()?)));
+        Self::from_headers(headers, owner, previous, vault, excluded)
+    }
+    fn from_headers<'a>(
+        headers: impl Iterator<Item = (usize, &'a vault::CodeHeader)>,
         owner: &str,
         previous: &Self,
         vault: &Arc<Vault>,
@@ -38,13 +54,8 @@ impl Blocks {
         let resume = owner == previous.owner
             && previous.source.ptr_eq(&Arc::downgrade(vault))
             && previous.excluded == excluded;
-        for (row, line) in lines.iter().enumerate() {
-            let Some(query) = line
-                .code
-                .as_ref()
-                .and_then(|c| c.header.as_ref())
-                .and_then(|h| h.query())
-            else {
+        for (row, header) in headers {
+            let Some(query) = header.query() else {
                 continue;
             };
             let slot = query.and_then(|query| {
@@ -69,6 +80,7 @@ impl Blocks {
                         0
                     },
                     result: None,
+                    version: Arc::new(()),
                 });
                 Ok(blocks.slots.len() - 1)
             });
@@ -76,8 +88,57 @@ impl Blocks {
         }
         blocks
     }
-    fn stop(&mut self) {
+    pub(crate) fn sync_live(
+        &mut self,
+        owner: &str,
+        queries: &Arc<Vec<vault::bases::LiveQuery>>,
+        mask: u16,
+        vault: &Arc<Vault>,
+        excluded: &str,
+    ) {
+        let stamp = Arc::downgrade(queries);
+        if self.owner == owner
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|(old, m)| old.ptr_eq(&stamp) && *m == mask)
+        {
+            return;
+        }
+        let headers = queries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1u16 << i) != 0)
+            .map(|(_, q)| (q.first, &q.code));
+        let next = Self::from_headers(headers, owner, self, vault, excluded);
+        // Keep the worker and current page when unrelated Markdown shifts a fence.
+        if self.live.is_some()
+            && self.owner == owner
+            && self
+                .slots
+                .iter()
+                .map(|s| &s.query)
+                .eq(next.slots.iter().map(|s| &s.query))
+        {
+            self.rows = next.rows;
+        } else {
+            *self = next;
+        }
+        self.live = Some((stamp, mask));
+    }
+    pub(crate) fn owns_live(&self, owner: &str) -> bool {
+        self.live.is_some() && self.owner == owner && !self.slots.is_empty()
+    }
+    pub(crate) fn clear_live(&mut self) {
+        if self.live.is_some() {
+            *self = Self::default();
+        }
+    }
+    pub(crate) fn stop(&mut self) {
         self.worker = None;
+        for slot in &mut self.slots {
+            slot.version = Arc::new(());
+        }
         self.generation = Arc::new(());
     }
     pub(super) fn page(&mut self, id: usize, offset: usize) {
@@ -110,11 +171,26 @@ impl Desk {
             self.preview() && !self.special_view()
         };
         self.start_bases(pane_target, visible, cx);
+        let host = Host::Pane(pane_target);
+        let live = !visible && self.sync_live_queries(host, cx);
+        self.start_block_search(host, visible || live, cx)
+    }
+    pub(crate) fn host_queries(&mut self, host: Host) -> Option<&mut Blocks> {
+        match host {
+            Host::Pane(pane) => self.blocks_mut(pane),
+            Host::Window(id) => self
+                .window_blocks
+                .get_mut(&id)
+                .filter(|v| v.active)
+                .map(|v| &mut v.queries),
+        }
+    }
+    pub(crate) fn start_block_search(&mut self, host: Host, visible: bool, cx: &mut Context<Self>) {
         let visible = visible && self.workspace.search_enabled;
         let vault = self.v.clone();
         let index = self.search_index.clone();
         let excluded = self.workspace.search.excluded.clone();
-        let Some(blocks) = self.blocks_mut(pane_target) else {
+        let Some(blocks) = self.host_queries(host) else {
             return;
         };
         if blocks.slots.is_empty() {
@@ -206,7 +282,7 @@ impl Desk {
                                 if !Arc::ptr_eq(&s.v, &vault) {
                                     return false;
                                 }
-                                let Some(blocks) = s.blocks_mut(pane_target) else {
+                                let Some(blocks) = s.host_queries(host) else {
                                     return false;
                                 };
                                 if !generation.ptr_eq(&Arc::downgrade(&blocks.generation)) {
@@ -214,6 +290,7 @@ impl Desk {
                                 }
                                 let slot = &mut blocks.slots[id];
                                 slot.offset = offset;
+                                slot.version = Arc::new(());
                                 slot.result = Some(result);
                                 cx.notify();
                                 true
@@ -239,7 +316,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.focus_reader(pane_target, w, cx) {
+        if !self.focus_base_host(pane_target, w, cx) {
             return;
         }
         if !self.v.contains_note(&path) {
@@ -271,8 +348,97 @@ impl Desk {
         } else {
             &self.embeds.blocks
         };
+        self.query_panel(Host::Pane(pane_target), blocks, i, cx)
+    }
+    pub(crate) fn live_query_panel(
+        &self,
+        host: Host,
+        row: usize,
+        queries: &Arc<Vec<vault::bases::LiveQuery>>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let blocks = match host {
+            Host::Window(id) => &self.window_blocks.get(&id)?.queries,
+            Host::Pane(PaneTarget::Active) => &self.embeds.blocks,
+            Host::Pane(p) => &p.pane(self)?.embeds.blocks,
+        };
+        if !blocks.rows.contains_key(&row)
+            || !blocks.live.as_ref()?.0.ptr_eq(&Arc::downgrade(queries))
+        {
+            return None;
+        }
+        Some(
+            div().child(
+                div()
+                    .id(("live-query-scroll", row))
+                    .w_full()
+                    .h(px(340.))
+                    .overflow_y_scroll()
+                    .px_2()
+                    .child(self.query_panel(host, blocks, row, cx)),
+            ),
+        )
+    }
+    pub(crate) fn window_queries(
+        &self,
+        id: EntityId,
+        panels: &mut std::collections::BTreeMap<usize, Div>,
+        cx: &Context<Self>,
+    ) {
+        let blocks = &self.window_blocks[&id].queries;
+        for &i in blocks.rows.keys() {
+            panels.insert(i, self.query_panel(Host::Window(id), blocks, i, cx));
+        }
+    }
+    fn query_target(
+        &mut self,
+        host: Host,
+        path: String,
+        row: Option<u32>,
+        separate: bool,
+        hit: Option<&vault::SearchHit>,
+        version: Weak<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if version.strong_count() == 0 || !self.workspace.search_enabled {
+            return;
+        }
+        match host {
+            Host::Pane(pane) => {
+                if self.search_viewer(&path, separate, w, cx) {
+                    return;
+                }
+                if let Some(hit) = hit.filter(|h| h.canvas.is_some()) {
+                    self.resolve_canvas_hit(path, hit, Some(pane), true, Some(version), w, cx)
+                } else if let Some(hit) = hit.filter(|_| self.v.contains_note(&path)) {
+                    if !self.focus_base_host(pane, w, cx) {
+                        return;
+                    }
+                    if separate {
+                        self.duplicate_search_hit(path, hit.clone(), w, cx);
+                    } else {
+                        self.open_checked_hit(path, hit.clone(), true, w, cx);
+                    }
+                } else {
+                    self.follow_query(pane, path, row, w, cx)
+                }
+            }
+            Host::Window(id) => self.open_window_target(
+                id,
+                path,
+                WindowAction::Search(row, hit.cloned(), separate, version),
+                w,
+                cx,
+            ),
+        }
+    }
+    fn query_panel(&self, host: Host, blocks: &Blocks, i: usize, cx: &Context<Self>) -> Div {
         let mut view = div().flex().flex_col().gap_1().py_2().text_sm();
-        let id = match &blocks.rows[&i] {
+        let Some(slot_id) = blocks.rows.get(&i) else {
+            return view;
+        };
+        let id = match slot_id {
             Ok(id) => *id,
             Err(msg) => return view.child(msg.clone()),
         };
@@ -313,7 +479,7 @@ impl Desk {
                     .child(label)
                     .on_click(cx.listener(move |s, _, _, cx| {
                         cx.stop_propagation();
-                        if let Some(b) = s.blocks_mut(pane_target)
+                        if let Some(b) = s.host_queries(host)
                             && generation.ptr_eq(&Arc::downgrade(&b.generation))
                             && b.rows.get(&i) == Some(&Ok(id))
                         {
@@ -322,37 +488,66 @@ impl Desk {
                         }
                     }));
                 #[cfg(all(test, windows))]
-                let button = if matches!(pane_target, PaneTarget::Branch(_)) && n == 1 && id == 0 {
-                    smoke::toolbar_point(button, 188510)
-                } else {
-                    button
-                };
+                let button =
+                    if matches!(host, Host::Pane(PaneTarget::Branch(_))) && n == 1 && id == 0 {
+                        smoke::toolbar_point(button, 188510)
+                    } else {
+                        button
+                    };
                 top = top.child(button);
             }
         }
         view = view.child(top);
         for (j, g) in r.groups.iter().enumerate() {
+            let generation = blocks.token();
             let path = g.path.clone();
+            let preview_path = path.clone();
+            let version = Arc::downgrade(&slot.version);
+            let preview_token = version.clone();
             let mut group = div().flex().flex_col().gap_1().py_1().child(
                 div()
                     .id(("query-file", i * SIZE + j))
                     .cursor_pointer()
                     .text_color(self.accent())
                     .hover(move |d| d.bg(hover))
-                    .child(format!(
-                        "{} · {}",
-                        path.strip_suffix(".md").unwrap_or(&path),
-                        g.count
+                    .child(search_panel::path_label(
+                        &path,
+                        &g.path_matches,
+                        Some(g.count),
+                        hover,
                     ))
-                    .on_click(cx.listener(move |s, _, w, cx| {
+                    .on_mouse_move(cx.listener(move |s, e, w, cx| {
+                        let window = matches!(host, Host::Window(_)).then(|| w.window_handle());
+                        let source = preview::SearchSource::Results(preview_token.clone(), window);
+                        s.search_preview(&preview_path, None, source, e, cx);
+                    }))
+                    .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
                         cx.stop_propagation();
-                        s.follow_query(pane_target, path.clone(), None, w, cx)
+                        if s.host_queries(host).is_some_and(|b| {
+                            generation.ptr_eq(&b.token()) && b.rows.get(&i) == Some(&Ok(id))
+                        }) {
+                            s.query_target(
+                                host,
+                                path.clone(),
+                                None,
+                                event.modifiers().control || event.modifiers().platform,
+                                None,
+                                version.clone(),
+                                w,
+                                cx,
+                            )
+                        }
                     })),
             );
             for (k, h) in g.lines.iter().enumerate() {
+                let generation = blocks.token();
                 let path = g.path.clone();
                 let row = h.row;
-                let canvas = h.canvas.as_ref().map(|_| h.clone());
+                let preview_path = path.clone();
+                let version = Arc::downgrade(&slot.version);
+                let preview_token = version.clone();
+                let hit = h.clone();
+                let canvas = h.canvas.as_ref();
                 let range = h.before.len()..h.before.len() + h.matched.len();
                 let text = StyledText::new(format!("{}{}{}", h.before, h.matched, h.after))
                     .with_highlights([(
@@ -374,10 +569,11 @@ impl Desk {
                             let d = if j == 0 && k == 0 && canvas.is_some() {
                                 smoke::toolbar_point(
                                     d,
-                                    match pane_target {
-                                        PaneTarget::Active => 188512,
-                                        PaneTarget::Secondary => 188513,
-                                        PaneTarget::Branch(_) => 188514,
+                                    match host {
+                                        Host::Pane(PaneTarget::Active) => 188512,
+                                        Host::Pane(PaneTarget::Secondary) => 188513,
+                                        Host::Pane(PaneTarget::Branch(_)) => 188514,
+                                        Host::Window(_) => 188515,
                                     },
                                 )
                             } else {
@@ -391,12 +587,27 @@ impl Desk {
                         .cursor_pointer()
                         .hover(move |d| d.text_color(accent))
                         .child(text)
-                        .on_click(cx.listener(move |s, _, w, cx| {
+                        .on_mouse_move(cx.listener(move |s, e, w, cx| {
+                            let window = matches!(host, Host::Window(_)).then(|| w.window_handle());
+                            let source =
+                                preview::SearchSource::Results(preview_token.clone(), window);
+                            s.search_preview(&preview_path, Some(row), source, e, cx);
+                        }))
+                        .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
                             cx.stop_propagation();
-                            if let Some(hit) = &canvas {
-                                s.open_canvas_match(path.clone(), hit, Some(pane_target), w, cx)
-                            } else {
-                                s.follow_query(pane_target, path.clone(), Some(row), w, cx)
+                            if s.host_queries(host).is_some_and(|b| {
+                                generation.ptr_eq(&b.token()) && b.rows.get(&i) == Some(&Ok(id))
+                            }) {
+                                s.query_target(
+                                    host,
+                                    path.clone(),
+                                    Some(row),
+                                    event.modifiers().control || event.modifiers().platform,
+                                    Some(&hit),
+                                    version.clone(),
+                                    w,
+                                    cx,
+                                )
                             }
                         })),
                 )

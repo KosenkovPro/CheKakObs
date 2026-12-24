@@ -7,13 +7,17 @@ type Position = (usize, u32);
 
 // A rendered child may belong to a nested note. Only the enclosing root
 // row is addressable in the owner's editor and survives reloading the layout.
-pub(super) struct Page {
+pub(crate) struct Page {
     source: Rope,
     roots: Vec<(usize, usize)>,
 }
 
 impl Page {
-    pub(super) fn new(source: &Rope, lines: &[vault::ReadingLine]) -> Rc<Self> {
+    pub(crate) fn new(source: &Rope, lines: &[vault::ReadingLine]) -> Rc<Self> {
+        Rc::new(Self::build(source, lines))
+    }
+
+    pub(crate) fn build(source: &Rope, lines: &[vault::ReadingLine]) -> Self {
         let last = source.byte_to_line_idx(source.len(), LineType::LF);
         let roots = lines
             .iter()
@@ -23,10 +27,10 @@ impl Page {
                 (l.depth == 0 && row <= last).then_some((i, row))
             })
             .collect();
-        Rc::new(Self {
+        Self {
             source: source.clone(),
             roots,
-        })
+        }
     }
 
     fn item(&self, byte: usize) -> Option<usize> {
@@ -111,7 +115,68 @@ impl Viewport {
         remap(Some((offset, clipped)), &page.source, text)
     }
 
-    pub(super) fn attach(&self, page: Div, map: &Option<Rc<Page>>) -> Div {
+    pub(crate) fn painted_source(&self) -> Option<Rope> {
+        match &*self.state.borrow() {
+            State::Painted(page) => Some(page.source.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sync_anchor(&self) -> Option<(usize, u16)> {
+        let state = self.state.borrow();
+        let State::Painted(page) = &*state else {
+            return None;
+        };
+        if self.offset().y >= px(0.) {
+            return Some((0, 0));
+        }
+        let (byte, clipped) = self.capture(&page.source)?;
+        let height = f32::from(self.bounds_for_item(page.item(byte)?)?.size.height);
+        if height <= 0. {
+            return None;
+        }
+        Some((byte, ((clipped as f32 / height) * 10000.).min(9999.) as u16))
+    }
+
+    pub(crate) fn follow_anchor(&self, (byte, fraction): (usize, u16)) -> bool {
+        let state = self.state.borrow();
+        let State::Painted(page) = &*state else {
+            return false;
+        };
+        if byte > page.source.len() || !page.source.is_char_boundary(byte) {
+            return false;
+        }
+        let row = page.source.byte_to_line_idx(byte, LineType::LF);
+        let y = if byte == 0 && fraction == 0 {
+            px(0.)
+        } else {
+            // Omitted source lines (frontmatter, folded blocks) follow the nearest
+            // preceding visible root. Nested notes never use the parent's row numbers.
+            let end = page.roots.partition_point(|(_, source)| *source <= row);
+            let visible = page.roots[..end].iter().rev().find_map(|&(item, source)| {
+                let b = self.bounds_for_item(item)?;
+                (b.size.height > px(0.)).then_some((source, b))
+            });
+            visible.map_or(px(0.), |(source, bounds)| {
+                let part = if source == row {
+                    fraction as f32 / 10000.
+                } else {
+                    0.
+                };
+                self.bounds().top() - bounds.top() - bounds.size.height * part
+            })
+        };
+        let mut offset = self.offset();
+        let y = y.clamp(-self.max_offset().y, px(0.));
+        if (offset.y - y).abs() <= px(0.5) {
+            return false;
+        }
+        offset.y = y;
+        self.set_offset(offset);
+        true
+    }
+
+    pub(crate) fn attach(&self, page: Div, map: &Option<Rc<Page>>) -> Div {
         let Some(map) = map.clone() else { return page };
         let same = matches!(&*self.state.borrow(),State::Painted(old) if Rc::ptr_eq(old,&map));
         if same {

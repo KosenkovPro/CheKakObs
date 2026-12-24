@@ -1,8 +1,10 @@
 use super::*;
 mod movement;
+mod navigation;
 use file_window::FileState;
 use groups::Pane;
 pub(super) use movement::BranchDrag;
+pub(super) use navigation::Direction;
 use vault::{FileView, Split};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,7 +85,7 @@ impl Grid {
             .iter()
             .find_map(|(_, p)| p.state.shared_view(path))
     }
-    fn position(&self, id: usize) -> usize {
+    pub(super) fn position(&self, id: usize) -> usize {
         self.order.iter().position(|&x| x == id).unwrap()
     }
 }
@@ -91,7 +93,11 @@ impl Grid {
 // Cuts are in creation order, including the original two-way split.
 // Remove the last cut involving the closed slot. Its sibling takes the
 // space, including any subtree that was subsequently attached to it.
-fn collapse(order: &mut Vec<usize>, cuts: &mut Vec<(usize, bool, u16)>, removed: usize) {
+fn collapse(
+    order: &mut Vec<usize>,
+    cuts: &mut Vec<(usize, bool, u16)>,
+    removed: usize,
+) -> (usize, usize, usize) {
     let dead = order.iter().position(|&x| x == removed).unwrap();
     let i = cuts
         .iter()
@@ -117,10 +123,11 @@ fn collapse(order: &mut Vec<usize>, cuts: &mut Vec<(usize, bool, u16)>, removed:
             *x = removed;
         }
     }
+    (dead, i + 1, parent)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum Pick {
+pub(super) enum Pick {
     Note(String),
     File(String),
     Blank(usize),
@@ -196,7 +203,7 @@ impl Desk {
             .filter(|_| file.is_none() && self.empty_index().is_none());
         let state = Split {
             current: vec![],
-            other: note.map(|t| t.capture(&t.e, cx)).into_iter().collect(),
+            other: note.map(|t| t.capture_main(cx)).into_iter().collect(),
             selected: note.map(|t| t.n.path.clone()).unwrap_or_default(),
             reading: note.is_some_and(|t| t.reading),
             stacked: false,
@@ -218,7 +225,17 @@ impl Desk {
                 .collect(),
             selected_file: file,
         };
-        let pane = self.make_pane(state, w, cx);
+        let mut pane = self.make_pane(state, w, cx);
+        if pane.state.empty_tabs.contains(&true)
+            && self.selected_link(false).is_some()
+            && let Some(link) = self.duplicate_main_link(cx)
+        {
+            pane.branch_links.links.insert(0, link);
+        }
+        self.append_branch(side, pane, cx);
+    }
+
+    fn append_branch(&mut self, side: usize, pane: Pane, cx: &mut Context<Self>) {
         self.file_slots = self.group_file_slots(false);
         if self.grid.order.is_empty() {
             self.grid.order = vec![0, 1];
@@ -230,6 +247,83 @@ impl Desk {
         self.reload_reader(target, cx);
         cx.notify();
     }
+    pub(super) fn note_to_right(
+        &mut self,
+        path: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self.jump_busy(cx) || !self.guard_file_edit(cx) || !self.sync(w, cx) {
+            return Err("Завершите правку перед открытием группы".into());
+        }
+        // Keep one writer even if the selected note is already open in another group.
+        let visit = if let Some(t) = self
+            .tabs
+            .iter()
+            .chain(self.linked_sources.values())
+            .find(|t| t.n.path == path)
+        {
+            let source = t.e.entity_id();
+            let from = self.selected_link(false).filter(|l| l.source == source);
+            let view = self
+                .duplicate_view(source, from.map(|l| l.as_ref()), cx)
+                .ok_or("Дождитесь открытия исходной заметки")?;
+            vault::Visit::At(Box::new(view))
+        } else {
+            let tab = self.tab(self.v.read(path)?, w, cx);
+            self.linked_sources.insert(tab.e.entity_id(), tab);
+            vault::Visit::Path(path.to_owned())
+        };
+        let link = self
+            .restore_mirrors([(0, visit)].into(), 1)
+            .remove(&0)
+            .ok_or("Источник заметки недоступен")?;
+        self.dismiss_picker(w, cx);
+        let mut state = Split {
+            current: vec![],
+            other: vec![],
+            selected: String::new(),
+            shared: vec![],
+            selected_file: None,
+            file_slots: vec![],
+            empty_tabs: vec![true],
+            empty_slots: Default::default(),
+            stacked: false,
+            reading: false,
+            ratio: 500,
+            down: false,
+            second_active: false,
+            back: vec![],
+            ahead: vec![],
+        };
+        if let Some(p) = &self.split {
+            let side = usize::from(p.state.second_active);
+            let mut pane = self.make_pane(state, w, cx);
+            pane.branch_links.links.insert(0, link.clone());
+            let i = self.grid.branches.len();
+            self.append_branch(side, pane, cx);
+            self.pick_branch(i, Pick::Current, w, cx);
+        } else {
+            state.current = self.tabs.iter().map(|t| t.n.path.clone()).collect();
+            self.file_slots = self.group_file_slots(false);
+            self.main_links[1].links.insert(0, link.clone());
+            self.restore_split(state, w, cx);
+            self.switch_group(None, w, cx);
+        }
+        if self
+            .selected_link(false)
+            .is_some_and(|l| l.visit_id == link.visit_id)
+        {
+            if let Some(input) = link.prepare(self, cx) {
+                let editor = link.sync_editor(input, w, cx);
+                editor.update(cx, |e, cx| e.focus(w, cx));
+            }
+            self.visit_document(path);
+        }
+        cx.notify();
+        Ok(())
+    }
+
     // Move the two fully interactive pane roles among physical leaves.
     // The active pane remains intact until the incoming group is ready.
     fn install_secondary(
@@ -267,11 +361,22 @@ impl Desk {
                 .iter()
                 .map(|(slot, p)| (*slot, p.state.down, p.state.ratio)),
         );
-        collapse(
+        let (dead, removed, parent) = collapse(
             &mut self.grid.order,
             &mut cuts,
             usize::from(!base.second_active),
         );
+        for tab in &mut self.linked_backlinks {
+            tab.slot = tab.slot.and_then(|slot| {
+                if slot == dead {
+                    None
+                } else if slot == removed {
+                    Some(parent)
+                } else {
+                    Some(slot - usize::from(slot > removed))
+                }
+            });
+        }
         let (_, pane) = self.grid.branches.pop().unwrap();
         let incoming = self.capture_pane(&pane, cx).unwrap_or(pane.state);
         (_, base.down, base.ratio) = cuts[0];
@@ -286,28 +391,10 @@ impl Desk {
             base.second_active = self.grid.position(base.second_active as usize) == 1;
             self.grid.order.clear();
         }
+        self.main_links[1] = pane.branch_links;
         self.install_secondary(incoming, &base, w, cx);
         if let Some(p) = &mut self.split {
             reading::retain_folds(&pane.page, &mut p.page);
-        }
-    }
-    pub(super) fn next_group(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = &self.split else { return };
-        if self.grid.order.is_empty() {
-            return self.action(Cmd::SwitchGroup, w, cx);
-        }
-        let mut order = vec![0, 1];
-        for (i, (parent, _)) in self.grid.branches.iter().enumerate() {
-            let pos = order.iter().position(|v| v == parent).unwrap();
-            order.insert(pos + 1, i + 2);
-        }
-        let current = self.grid.position(p.state.second_active as usize);
-        let pos = order.iter().position(|&slot| slot == current).unwrap();
-        let next = self.grid.order[order[(pos + 1) % order.len()]];
-        if next < 2 {
-            self.action(Cmd::SwitchGroup, w, cx);
-        } else {
-            self.pick_branch(next - 2, Pick::Current, w, cx);
         }
     }
     fn stage_secondary(
@@ -334,7 +421,8 @@ impl Desk {
         parked.current.clear();
         parked.down = incoming.down;
         parked.ratio = incoming.ratio;
-        let replacement = self.make_pane(parked, w, cx);
+        let mut replacement = self.make_pane(parked, w, cx);
+        replacement.branch_links = std::mem::take(&mut self.main_links[1]);
         let target = PaneTarget::Branch(replacement.mirror.entity_id());
         let previous = std::mem::replace(&mut self.grid.branches[i].1, replacement);
         self.reload_reader(target, cx);
@@ -344,6 +432,7 @@ impl Desk {
         let (a, b) = (self.grid.position(side), self.grid.position(i + 2));
         self.grid.order.swap(a, b);
         let resume = incoming.selected_file.clone();
+        self.main_links[1] = previous.branch_links;
         self.install_secondary(incoming, &old, w, cx);
         if let Some(p) = &mut self.split {
             reading::retain_folds(&previous.page, &mut p.page);
@@ -380,7 +469,16 @@ impl Desk {
         }
     }
 
-    fn pick_branch(&mut self, i: usize, pick: Pick, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_branch(
+        &mut self,
+        i: usize,
+        pick: Pick,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_file_edit(cx) {
+            return;
+        }
         if self.review.is_some()
             || self.move_progress.is_some()
             || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
@@ -398,7 +496,12 @@ impl Desk {
             Pick::Blank(k) => self.activate_other_empty(Some(k), w, cx),
             Pick::New => self.activate_other_empty(None, w, cx),
             Pick::Current | Pick::Close => {
-                if let Some(path) = resume {
+                if let Some(page) = self.peer_web() {
+                    self.action(Cmd::SwitchGroup, w, cx);
+                    if self.web.active != Some(page) {
+                        return;
+                    }
+                } else if let Some(path) = resume {
                     self.activate_file(path, true, w, cx)
                 } else {
                     self.switch_group(None, w, cx);
@@ -416,7 +519,7 @@ impl Desk {
         cx.notify();
     }
 
-    fn branch_items(s: &Split) -> Vec<(String, bool, Pick)> {
+    pub(super) fn branch_items(s: &Split) -> Vec<(String, bool, Pick)> {
         let blank = s.empty_tabs.contains(&true);
         let mut files = s.file_slots.iter().peekable();
         let mut items = vec![];
@@ -454,7 +557,11 @@ impl Desk {
         let s = &p.state;
         let blank = s.empty_tabs.contains(&true);
         let items = Self::branch_items(s);
-        let mut tabs = self.branch_strip(i, p, items.iter().position(|(_, active, _)| *active), cx);
+        let web = self.row_web(&p.branch_links);
+        let selected = items
+            .iter()
+            .position(|(_, active, _)| *active && web.is_none());
+        let mut tabs = self.branch_strip(i, p, selected, cx);
         let button = |id: usize, title: String, active: bool, pick: Pick| {
             let highlight = self.selected();
             div()
@@ -475,7 +582,22 @@ impl Desk {
         };
         let count = items.len();
         for (index, (title, active, pick)) in items.into_iter().enumerate() {
-            let name = if matches!(pick, Pick::File(_)) {
+            let linked = match &pick {
+                Pick::Blank(slot) => p.branch_links.links.get(slot),
+                _ => None,
+            };
+            let title = linked.map_or(title, |l| l.path(self).to_owned());
+            let name = if let Some(link) = linked {
+                format!(
+                    "{}↗ {}",
+                    if link.pinned.get() { "◆ " } else { "" },
+                    title
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches(".md")
+                )
+            } else if matches!(pick, Pick::File(_)) {
                 file_tabs::file_title(&title)
             } else {
                 title
@@ -485,6 +607,12 @@ impl Desk {
                     .trim_end_matches(".md")
                     .to_owned()
             };
+            let name = if matches!(&pick, Pick::Note(path) if s.other.iter().any(|v|v.path == *path && v.pinned))
+            {
+                format!("◆ {name}")
+            } else {
+                name
+            };
             let drag = BranchDrag::new(i, p, index, pick.clone(), name.clone());
             let desk = cx.weak_entity();
             let attachment = if let Pick::File(path) = &pick {
@@ -492,7 +620,7 @@ impl Desk {
             } else {
                 None
             };
-            let header = button(index, name, active, pick)
+            let header = button(index, name, active && web.is_none(), pick)
                 .on_drag(drag, move |d, _, w, cx| {
                     tabs::begin_drag(d, desk.clone(), w.window_handle(), w, cx)
                 })
@@ -547,9 +675,10 @@ impl Desk {
             .bg(self.panel())
             .px_1()
             .child(tabs)
-            .when(!self.workspace.header && !blank && p.file.is_none(), |d| {
-                d.child(self.note_actions(target, s.reading, cx))
-            })
+            .when(
+                !self.workspace.header && web.is_none() && !blank && p.file.is_none(),
+                |d| d.child(self.note_actions(target, s.reading, cx)),
+            )
             .child(button(count, "＋".into(), false, Pick::New))
             .child(button(count + 1, "×".into(), false, Pick::Close));
         let body = div()
@@ -559,7 +688,9 @@ impl Desk {
             .flex_1()
             .overflow_hidden()
             .relative();
-        let body = if blank {
+        let body = if let Some(page) = web {
+            body.child(self.peer_web_view(page, target, cx))
+        } else if blank {
             body.child(self.empty_view(target, cx))
         } else if let Some(view) = &p.file {
             let content = self.file_content(view, cx);
@@ -594,10 +725,13 @@ impl Desk {
             )
     }
     pub(super) fn branch_views(&self, active: Div, other: Div, cx: &Context<Self>) -> (Div, Div) {
-        if self.grid.branches.is_empty() {
-            return (active, other);
-        }
         let side = self.split.as_ref().unwrap().state.second_active as usize;
+        if self.grid.branches.is_empty() {
+            return (
+                self.with_linked_slot(active, side, cx),
+                self.with_linked_slot(other, 1 - side, cx),
+            );
+        }
         let mut leaves = vec![Some(active), Some(other)];
         leaves.swap(side, 0);
         leaves.extend(
@@ -611,7 +745,12 @@ impl Desk {
             .grid
             .order
             .iter()
-            .map(|&id| leaves[id].take())
+            .enumerate()
+            .map(|(slot, &id)| {
+                leaves[id]
+                    .take()
+                    .map(|d| self.with_linked_slot(d, slot, cx))
+            })
             .collect();
         for (i, (parent, p)) in self.grid.branches.iter().enumerate().rev() {
             let first = slots[*parent].take().unwrap();

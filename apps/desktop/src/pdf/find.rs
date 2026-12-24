@@ -40,30 +40,24 @@ pub(crate) struct Find {
     index: usize,
     anchor: Option<Range<usize>>,
     selected: Option<PdfHit>,
+    imported_color: Option<u32>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     shown: Rc<Cell<Option<Geometry>>>,
     pub(crate) pending: bool,
     _events: Subscription,
+    _request: Arc<()>,
 }
-fn load(v: &Vault, path: &str) -> vault::Result<(Stamp, Vec<PdfText>)> {
-    #[cfg(windows)]
-    {
-        let stamp = v.pdf_stamp(path);
-        let (body, n) = isolated(&v.pdf_bytes(path)?, 0, "--pdf-render-stdio")?;
-        let pages: Vec<PdfText> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-        if pages.len() != n as usize || stamp.is_none() || stamp != v.pdf_stamp(path) {
-            return Err("PDF изменился во время поиска".into());
-        }
-        if pages.iter().all(|p| p.text.trim().is_empty()) {
-            return Err("Нет доступного текста".into());
-        }
-        Ok((stamp, pages))
+fn load(v: &Vault, path: &str, cancel: impl Fn() -> bool) -> vault::Result<(Stamp, Vec<PdfText>)> {
+    let stamp = v.pdf_stamp(path);
+    let (body, n) = isolated_until(&v.pdf_bytes(path)?, 0, &["--pdf-render-stdio"], cancel)?;
+    let pages: Vec<PdfText> = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    if pages.len() != n as usize || stamp.is_none() || stamp != v.pdf_stamp(path) {
+        return Err("PDF изменился во время поиска".into());
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (v, path);
-        Err("Поиск PDF доступен в Windows".into())
+    if pages.iter().all(|p| p.text.trim().is_empty()) {
+        return Err("Нет доступного текста".into());
     }
+    Ok((stamp, pages))
 }
 impl Find {
     #[cfg(all(test, windows))]
@@ -109,6 +103,18 @@ impl Find {
             .or_else(|| self.hits.get(self.index))
             .filter(|h| h.page == page)
     }
+    pub(super) fn selected_rect(&self, page: u32) -> Option<[u16; 4]> {
+        let range = self.current(page)?.range.clone();
+        let marks = self.pages.get(page.checked_sub(1)? as usize)?.rects(range);
+        marks.into_iter().reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })
+    }
     pub(super) fn text(&self, page: u32) -> Option<&str> {
         self.pages
             .get(page as usize - 1)?
@@ -124,6 +130,7 @@ impl Find {
         if start {
             self.anchor = None;
             self.selected = None;
+            self.imported_color = None;
         }
         let b = self.bounds.get();
         if !b.contains(&pos) {
@@ -167,7 +174,8 @@ impl Find {
         if let Some(layer) = self.pages.get(page as usize - 1) {
             for hit in self.visible_hits(page) {
                 let color = if self.selected.as_ref() == Some(hit) {
-                    0x569bff88
+                    self.imported_color
+                        .map_or(0x569bff88, |rgb| (rgb << 8) | 0x88)
                 } else if self.current(page) == Some(hit) {
                     0xff880099
                 } else {
@@ -264,7 +272,16 @@ impl Find {
 }
 impl Desk {
     pub(crate) fn find_pdf(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_text_layer(None, w, cx)
+    }
+    pub(super) fn open_text_layer(
+        &mut self,
+        imported: Option<(u32, [u32; 4])>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(t) = &self.pdf.active else { return };
+        self.pdf.region = None;
         if let Some(f) = &self.pdf.find {
             f.input.update(cx, |i, cx| i.focus(w, cx));
             return;
@@ -279,9 +296,14 @@ impl Desk {
                 }
             },
         );
-        input.update(cx, |i, cx| i.focus(w, cx));
+        if imported.is_none() {
+            input.update(cx, |i, cx| i.focus(w, cx));
+        }
         self.pdf.message.clear();
+        let request = Arc::new(());
+        let work = Arc::downgrade(&request);
         self.pdf.find = Some(Find {
+            _request: request,
             input: input.clone(),
             options: Default::default(),
             expanded: false,
@@ -294,6 +316,7 @@ impl Desk {
             index: 0,
             anchor: None,
             selected: None,
+            imported_color: None,
             bounds: Default::default(),
             shown: Default::default(),
             pending: true,
@@ -302,7 +325,7 @@ impl Desk {
         let v = self.v.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { load(&v, &path) });
+            .spawn(async move { load(&v, &path, || work.strong_count() == 0) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
@@ -315,7 +338,33 @@ impl Desk {
                     Ok((stamp, pages)) => {
                         f.stamp = stamp;
                         f.pages = Arc::new(pages);
-                        s.match_pdf(cx)
+                        if let Some((page, points)) = imported
+                            && f.revision == 0
+                            && s.pdf
+                                .active
+                                .as_ref()
+                                .is_some_and(|t| t.page == page && t.selection() == Some(points))
+                            && input.read(cx).value().is_empty()
+                        {
+                            let range = f
+                                .pages
+                                .get((page - 1) as usize)
+                                .and_then(|layer| layer.imported_selection(points));
+                            if let Some(range) = range {
+                                f.imported_color = s.pdf.active.as_ref().and_then(|t| t.color);
+                                f.selected = Some(PdfHit { page, range });
+                                f.shown.set(None);
+                                s.pdf.message =
+                                    "Выделение восстановлено приблизительно. Проверьте текст"
+                                        .into();
+                            } else {
+                                s.pdf.message =
+                                    "Разметка текста отличается. Открыта страница без выделения"
+                                        .into();
+                            }
+                        } else {
+                            s.match_pdf(cx)
+                        }
                     }
                     Err(e) => f.error = Some(e),
                 }
@@ -475,6 +524,7 @@ impl Desk {
             ("next-hit", "↓"),
             ("copy-text", "Копировать"),
             ("quote", "Цитата"),
+            ("area", "Ссылка на область"),
             ("close-find", "×"),
         ]
         .into_iter()

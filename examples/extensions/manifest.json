@@ -1,0 +1,9 @@
+{
+  "id": "review-tools",
+  "name": "Review Tools",
+  "version": "1.0.0",
+  "author": "CheKakObs",
+  "minAppVersion": "1.0.0",
+  "isDesktopOnly": true,
+  "description": "Synthetic metadata fixture for offline inspection."
+}

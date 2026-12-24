@@ -11,6 +11,10 @@ use std::ops::Range;
 #[derive(Default, Serialize, Deserialize, Debug)]
 pub struct PdfText {
     pub text: String,
+    // Source byte offsets of nonempty text runs. These are candidates, not
+    // portable PDF.js item IDs. Imported anchors require independent agreement.
+    #[serde(default)]
+    pub runs: Vec<usize>,
     // UTF-8 start offset and normalized glyph bounds
     pub glyphs: Vec<(usize, [u16; 4])>,
 }
@@ -122,6 +126,42 @@ pub fn pdf_matches(pages: &[PdfText], query: &str) -> Vec<PdfHit> {
     PdfSearch::default().matches(pages, query)
 }
 impl PdfText {
+    /// Incoming text-layer links count UTF-16 code units within items.
+    /// Keep a conservative fallback for simple PDFs. Different segmentation
+    /// (columns, font changes, ligatures) must never be treated as glyph indices.
+    pub fn imported_selection(&self, [i, a, j, b]: [u32; 4]) -> Option<Range<usize>> {
+        fn offset(s: &str, mut units: u32) -> Option<usize> {
+            for (at, ch) in s.char_indices() {
+                if units == 0 {
+                    return Some(at);
+                }
+                units = units.checked_sub(ch.len_utf16() as u32)?;
+            }
+            (units == 0).then_some(s.len())
+        }
+        let last = j as usize;
+        let runs = self.runs.get(..=last)?;
+        let mut lines = self.text.split('\n');
+        let mut start = 0;
+        for (index, &at) in runs.iter().enumerate() {
+            let line = lines.next()?;
+            let next = self.runs.get(index + 1).copied().unwrap_or(self.text.len());
+            if start != at || self.text.get(at..next)?.trim_end_matches('\n') != line {
+                return None;
+            }
+            start += line.len() + 1;
+        }
+        let locate = |idx: u32, units: u32| {
+            let at = *runs.get(idx as usize)?;
+            let item = self.text.get(at..)?.split('\n').next()?;
+            Some(at + offset(item, units)?)
+        };
+        let range = locate(i, a)?..locate(j, b)?;
+        if self.text.get(range.clone())?.trim().is_empty() {
+            return None;
+        }
+        Some(range)
+    }
     pub fn rects(&self, range: Range<usize>) -> Vec<[u16; 4]> {
         let mut lines: Vec<[u16; 4]> = Vec::new();
         let start = self
@@ -174,6 +214,7 @@ impl h::Device<'_> for Layer {
     fn pop_transparency_group(&mut self) {}
     fn draw_image(&mut self, _: h::Image<'_, '_>, _: h::ImageDrawProps<'_>) {}
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, '_>, props: h::DrawProps<'_>, _: &h::DrawMode) {
+        let mut first = true;
         for g in run.glyphs() {
             let Some(s) = g.as_unicode() else { continue };
             let advance = match &**g {
@@ -213,6 +254,10 @@ impl h::Device<'_> for Layer {
                 } else if delta.dot(unit) > h * 0.18 && !p.text.ends_with(' ') {
                     p.text.push(' ')
                 }
+            }
+            if first || p.text.ends_with('\n') {
+                p.runs.push(p.text.len());
+                first = false;
             }
             self.prev = Some((matrix * Point::new(advance as f64, 0.), height));
             let xy = |v: f64, dim: f64| (v / dim * 65535.).round() as u16;
