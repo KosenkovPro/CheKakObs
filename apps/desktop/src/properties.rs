@@ -7,6 +7,7 @@ use ropey::extra::esoterica::ropes_are_instances;
 mod catalog;
 pub(crate) use catalog::CatalogPanel;
 mod panel;
+pub(crate) mod reorder;
 pub(crate) mod rows;
 pub(crate) use panel::Panel;
 // The YAML parser only consumes the opening block. Preserve offsets and
@@ -79,6 +80,54 @@ impl Edit {
     }
 }
 
+pub(super) fn list_chip(
+    value: impl IntoElement,
+    key: &str,
+    index: usize,
+    color: Rgba,
+    remove: Stateful<Div>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .max_w_full()
+        .min_w_0()
+        .rounded_md()
+        .bg(color)
+        .child(value)
+        .child(
+            remove
+                .flex_none()
+                .role(Role::Button)
+                .aria_label(format!("Удалить элемент {} из списка «{}»", index + 1, key))
+                .px_1()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(0xe2717933)))
+                .tooltip(|w, cx| {
+                    gpui_component::tooltip::Tooltip::new("Удалить элемент…").build(w, cx)
+                })
+                .child("×"),
+        )
+}
+
+pub(super) fn removal_action(op: Op, list: bool) -> Option<Op> {
+    match op {
+        Op::Rename => Some(Op::Delete),
+        Op::Value(i) if list => Some(Op::RemoveItem(i)),
+        _ => None,
+    }
+}
+
+pub(super) fn removal_label(op: Op) -> &'static str {
+    if op == Op::Delete {
+        "Удалить свойство…"
+    } else {
+        "Удалить элемент…"
+    }
+}
+
 pub(super) struct Edit {
     owner: EntityId,
     window: Option<AnyWindowHandle>,
@@ -91,7 +140,8 @@ pub(super) struct Edit {
     manual_type: bool,
     pub extra: Option<Entity<InputState>>,
     pub confirm: bool,
-    conversion: Option<(String, String)>,
+    removal: Option<Op>,
+    preview: Option<(String, String)>,
     inline: bool,
     boolean: bool,
     datetime: bool,
@@ -252,6 +302,12 @@ impl Desk {
         {
             return;
         }
+        let remove = matches!(op, Op::RemoveItem(_));
+        let op = if let Op::RemoveItem(i) = op {
+            Op::Value(i)
+        } else {
+            op
+        };
         let inline = matches!(op, Op::Value(_) | Op::Append);
         self.action(Cmd::Property(key, op, path, tab.n.rev.clone()), w, cx);
         if !inline {
@@ -261,6 +317,10 @@ impl Desk {
         let picker::Mode::Property(edit) = &mut p.mode else {
             return;
         };
+        if remove {
+            self.delete_property(w, cx);
+            return;
+        }
         edit.inline = true;
         if edit.boolean {
             let value = if edit.value == "true" {
@@ -450,7 +510,30 @@ impl Desk {
             Ok(fields) => fields,
         };
         let mut id = 0usize;
-        for field in fields {
+        for (index, field) in fields.iter().enumerate() {
+            let target = reorder::Target {
+                owner,
+                snapshot,
+                field,
+                index,
+                accent: self.accent(),
+            };
+            let path = t.n.path.clone();
+            let revision = t.n.rev.clone();
+            let drop_field = move |s: &mut Self,
+                                   key: String,
+                                   op: Op,
+                                   source: &Rope,
+                                   w: &mut Window,
+                                   cx: &mut Context<Self>| {
+                s.edit_field(
+                    Cmd::Property(key, op, path.clone(), revision.clone()),
+                    source,
+                    owner,
+                    w,
+                    cx,
+                )
+            };
             let command =
                 |op| Cmd::Property(field.key.clone(), op, t.n.path.clone(), t.n.rev.clone());
             let editing = self.inline_field(cx).and_then(|p| match &p.mode {
@@ -520,33 +603,45 @@ impl Desk {
                     _ if v.text.is_empty() => "Пусто".into(),
                     _ => v.text.clone(),
                 };
-                values = values.child(
-                    div()
-                        .id(("prop", id))
-                        .when(cfg!(all(test, windows)), |d| {
-                            #[cfg(all(test, windows))]
-                            let d = if id == 1 {
-                                smoke::toolbar_point(d, 80108)
-                            } else if id == 2 {
-                                smoke::toolbar_point(d, 80110)
-                            } else {
-                                d
-                            };
+                let value = div()
+                    .id(("prop", id))
+                    .when(cfg!(all(test, windows)), |d| {
+                        #[cfg(all(test, windows))]
+                        let d = if id == 1 {
+                            smoke::toolbar_point(d, 80108)
+                        } else if id == 2 {
+                            smoke::toolbar_point(d, 80110)
+                        } else {
                             d
-                        })
-                        .rounded_md()
-                        .px_2()
-                        .py_1()
-                        .max_w_full()
-                        .truncate()
-                        .cursor_pointer()
-                        .when(field.list, |d| d.bg(color))
-                        .hover(move |d| d.bg(color).underline())
-                        .child(label)
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.edit_field(cmd.clone(), &src, owner, w, cx)
-                        })),
-                );
+                        };
+                        d
+                    })
+                    .rounded_md()
+                    .px_2()
+                    .py_1()
+                    .max_w_full()
+                    .truncate()
+                    .cursor_pointer()
+                    .min_w_0()
+                    .hover(move |d| d.bg(color).underline())
+                    .child(label)
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.edit_field(cmd.clone(), &src, owner, w, cx)
+                    }));
+                if field.list && !field.read_only {
+                    let source = snapshot.clone();
+                    let remove = command(Op::RemoveItem(i));
+                    let button = div().id(("remove-prop-item", id)).on_click(cx.listener(
+                        move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            s.edit_field(remove.clone(), &source, owner, w, cx)
+                        },
+                    ));
+                    let value = target.bind(value, Some(i), cx, drop_field.clone());
+                    values = values.child(list_chip(value, &field.key, i, color, button));
+                } else {
+                    values = values.child(value);
+                }
             }
             if let Some((p, Op::Append)) = editing {
                 values = values.child(self.field_input(p, cx));
@@ -578,17 +673,22 @@ impl Desk {
                     .gap_1()
                     .children(change_type)
                     .child(
-                        div()
-                            .id(("property-name", field.row))
-                            .cursor_pointer()
-                            .hover(|d| d.underline())
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.edit_field(rename.clone(), &src, owner, w, cx)
-                            }))
-                            .w(relative(0.28))
-                            .truncate()
-                            .text_xs()
-                            .child(field.key.clone()),
+                        target.bind(
+                            div()
+                                .id(("property-name", field.row))
+                                .cursor_pointer()
+                                .hover(|d| d.underline())
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.edit_field(rename.clone(), &src, owner, w, cx)
+                                }))
+                                .w(relative(0.28))
+                                .truncate()
+                                .text_xs()
+                                .child(field.key.clone()),
+                            None,
+                            cx,
+                            drop_field,
+                        ),
                     )
                     .child(values.flex_1().min_w_0()),
             );
@@ -654,7 +754,8 @@ impl Desk {
             manual_type: false,
             initial_op: Op::Add(Format::Text),
             confirm: false,
-            conversion: None,
+            removal: None,
+            preview: None,
             extra: Some(extra),
             inline: false,
             boolean: false,
@@ -703,6 +804,11 @@ impl Desk {
             .find(|f| f.key == key)
             .ok_or("Свойство не найдено")?;
         let (heading, initial, month) = match op {
+            Op::MoveItem { .. } | Op::MoveProperty(_) => (
+                reorder::title(op, &key).ok_or("Недоступное действие")?,
+                String::new(),
+                None,
+            ),
             Op::Convert(_) => (
                 format!("Изменить тип свойства «{key}»"),
                 String::new(),
@@ -749,7 +855,12 @@ impl Desk {
             initial_op: op,
             extra: None,
             confirm: false,
-            conversion: if let Op::Convert(kind) = op
+            removal: removal_action(op, field.list),
+            preview: if op.is_move() {
+                let prefix = yaml_prefix(&snapshot);
+                let (span, token) = yaml::change(&prefix, op, &field.key, "")?;
+                Some(preview_yaml(&prefix, span, &token))
+            } else if let Op::Convert(kind) = op
                 && field.format() != Some(kind)
             {
                 let prefix = yaml_prefix(&snapshot);
@@ -807,8 +918,13 @@ impl Desk {
         let text = editor.value();
         let dirty = text.as_ref() != tab.n.text;
         let input = p.input.read(cx).value();
-        let (span, token) = if deleting && edit.confirm && edit.op == Op::Rename {
-            yaml::change(&text, Op::Delete, &edit.key, "")?
+        let (span, token) = if deleting && edit.confirm {
+            yaml::change(
+                &text,
+                edit.removal.ok_or("Удаление недоступно")?,
+                &edit.key,
+                "",
+            )?
         } else if deleting || edit.confirm {
             return Err("Для удаления нажмите кнопку подтверждения".into());
         } else if let Some(extra) = &edit.extra {
@@ -816,10 +932,10 @@ impl Desk {
         } else {
             yaml::change(&text, edit.op, &edit.key, &input)?
         };
-        if matches!(edit.op, Op::Convert(_))
-            && edit.conversion.as_ref() != Some(&preview_yaml(&text, span.clone(), &token))
+        if (deleting || edit.op.is_move() || matches!(edit.op, Op::Convert(_)))
+            && edit.preview.as_ref() != Some(&preview_yaml(&text, span.clone(), &token))
         {
-            return Err("Проверьте результат преобразования ещё раз".into());
+            return Err("Проверьте результат изменения ещё раз".into());
         }
         let changed = text[span.clone()] != token;
         let e = tab.e.clone();
@@ -888,12 +1004,24 @@ impl Desk {
         }
         if let Some(p) = &mut self.picker
             && let picker::Mode::Property(edit) = &mut p.mode
-            && edit.op == Op::Rename
+            && let Some(removal) = edit.removal
         {
             if !edit.confirm {
-                edit.confirm = true;
-                edit.heading = format!("Удалить свойство «{}» со всеми значениями?", edit.key);
-                p.error.clear();
+                let prefix = yaml_prefix(&edit.snapshot);
+                match yaml::change(&prefix, removal, &edit.key, "") {
+                    Ok((span, token)) => {
+                        edit.preview = Some(preview_yaml(&prefix, span, &token));
+                        edit.heading = if let Op::RemoveItem(i) = removal {
+                            format!("Удалить элемент {} из списка «{}»?", i + 1, edit.key)
+                        } else {
+                            format!("Удалить свойство «{}» со всеми значениями?", edit.key)
+                        };
+                        edit.confirm = true;
+                        edit.inline = false;
+                        p.error.clear();
+                    }
+                    Err(message) => p.error = message,
+                }
             } else if let Err(e) = self.patch_property(true, w, cx)
                 && let Some(p) = &mut self.picker
             {
@@ -1032,7 +1160,7 @@ impl Desk {
                             {
                                 if matches!(edit.op, Op::Convert(_)) {
                                     edit.op = Op::Convert(kind);
-                                    edit.conversion = None;
+                                    edit.preview = None;
                                     p.error.clear();
                                     if let Some(_tab) =
                                         s.tabs.get(s.active).filter(|t| edit.current(t, cx))
@@ -1040,7 +1168,7 @@ impl Desk {
                                         let prefix = yaml_prefix(&edit.snapshot);
                                         match yaml::change(&prefix, edit.op, &edit.key, "") {
                                             Ok((span, token)) => {
-                                                edit.conversion =
+                                                edit.preview =
                                                     Some(preview_yaml(&prefix, span, &token))
                                             }
                                             Err(e) => p.error = e,
@@ -1061,17 +1189,17 @@ impl Desk {
             }
             form = form.child(types);
         }
-        if converting {
-            form = form.child(
-                div()
-                    .text_xs()
-                    .child("Изменится только это свойство в текущей заметке."),
-            );
-            let Some((before, after)) = &edit.conversion else {
+        if converting || edit.confirm || edit.op.is_move() {
+            form = form.child(div().text_xs().child(if edit.op.is_move() {
+                "Проверьте новый порядок в текущей заметке."
+            } else {
+                "Изменится только это свойство в текущей заметке."
+            }));
+            let Some((before, after)) = &edit.preview else {
                 return form;
             };
             let mut diff = div()
-                .id("conversion-preview")
+                .id("property-preview")
                 .max_h(px(205.))
                 .overflow_y_scroll();
             for (title, value) in [("Сейчас", before), ("После изменения", after)]
@@ -1108,7 +1236,7 @@ impl Desk {
                     _ => "Кавычки добавятся автоматически",
                 }));
         }
-        if edit.boolean {
+        if edit.boolean && !edit.confirm {
             let mut buttons = div().flex().gap_2();
             for (id, value, label) in [
                 ("yes", "true", "☑ Отмечено"),
@@ -1131,18 +1259,25 @@ impl Desk {
             }
             form = form.child(buttons);
         }
-        if edit.op == Op::Rename {
+        if let Some(removal) = edit.removal {
+            let label = if edit.confirm {
+                "Подтвердить удаление"
+            } else {
+                removal_label(removal)
+            };
             form = form.child(
                 div()
                     .id("remove-property")
+                    .role(Role::Button)
+                    .aria_label(label)
                     .cursor_pointer()
-                    .text_color(rgb(0xe27179))
-                    .p_2()
-                    .child(if edit.confirm {
-                        "Подтвердить удаление"
+                    .text_color(rgb(if self.appearance.light {
+                        0xb32d39
                     } else {
-                        "Удалить свойство…"
-                    })
+                        0xe27179
+                    }))
+                    .p_2()
+                    .child(label)
                     .on_click(cx.listener(|s, _, w, cx| s.delete_property(w, cx))),
             );
             if edit.confirm {

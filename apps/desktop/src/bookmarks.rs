@@ -193,7 +193,38 @@ impl Desk {
             }
         }
     }
+    pub(super) fn fold_marks(&mut self, source: &Rows, fold: bool, cx: &mut Context<Self>) {
+        if source.current(self) && self.mark_edit.is_none() {
+            self.organize_marks(MarkChange::FoldAll(fold), cx);
+        }
+    }
+
+    pub(super) fn fold_marks_button(&self, source: &Rows) -> Option<(Stateful<Div>, bool)> {
+        let first = source.order.iter().find(|r| r.item.group())?;
+        let fold = !first.folded || source.order.iter().any(|r| r.item.group() && !r.folded);
+        let (icon, label) = if fold {
+            (Icon::FoldFolders, "Свернуть все группы закладок")
+        } else {
+            (Icon::UnfoldFolders, "Развернуть все группы закладок")
+        };
+        let hover = self.chrome_hover();
+        Some((
+            div()
+                .id("fold-all-bookmarks")
+                .role(Role::Button)
+                .aria_label(label)
+                .cursor_pointer()
+                .rounded_md()
+                .p_1()
+                .hover(move |d| d.bg(hover))
+                .child(self.glyph(icon, 16.))
+                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx)),
+            fold,
+        ))
+    }
+
     pub(super) fn marks_panel(&self, width: Pixels, cx: &Context<Self>) -> Stateful<Div> {
+        let snapshot = self.visible_marks();
         let list = div()
             .id("bookmarks")
             .w(width)
@@ -213,6 +244,12 @@ impl Desk {
                         Cmd::Bookmarks,
                         cx,
                     )))
+                    .when_some(self.fold_marks_button(&snapshot), |d, (button, fold)| {
+                        let source = snapshot.clone();
+                        d.child(button.on_click(
+                            cx.listener(move |s, _, _, cx| s.fold_marks(&source, fold, cx)),
+                        ))
+                    })
                     .child(self.tool(80042, Icon::FolderPlus, Cmd::NewMarkGroup, cx))
                     .when(self.can_mark_tab(), |d| {
                         d.child(self.tool(80041, Icon::Bookmark, Cmd::Bookmark, cx))
@@ -226,7 +263,6 @@ impl Desk {
                     .child("Закладки"),
             );
         let list = list.children(self.transfer_bar(cx.weak_entity()));
-        let snapshot = self.visible_marks();
         let body =
             if snapshot.rows.is_empty() {
                 list.child(
@@ -420,6 +456,22 @@ impl Desk {
                     .on_click(cx.listener(move |s, _, w, cx| s.action(open.clone(), w, cx)))
                     .context_menu(move |menu, _, cx| {
                         let menu = transfer_menu(menu, &desk, &transfer, cx);
+                        let menu = if let MarkItem::Group(parent) = rename {
+                            let owner = desk.clone();
+                            let source = transfer.clone();
+                            menu.item(PopupMenuItem::new("Новая подгруппа…").on_click(
+                                move |_, w, cx| {
+                                    let _ = owner.update(cx, |d, cx| {
+                                        if d.valid_mark_drag(&source) {
+                                            d.edit_mark(None, false, w, cx);
+                                            d.change_mark(Action::Choose(Some(parent)), w, cx);
+                                        }
+                                    });
+                                },
+                            ))
+                        } else {
+                            menu
+                        };
                         let owner = desk.clone();
                         let item = rename.clone();
                         let owner2 = desk.clone();
@@ -508,6 +560,7 @@ pub(super) fn target_label(m: &Bookmark) -> String {
 pub(super) struct Cache(std::cell::RefCell<Option<std::rc::Rc<Rows>>>);
 
 pub(super) struct Rows {
+    stamp: std::cell::OnceCell<String>,
     epoch: std::sync::Weak<()>,
     files: std::collections::BTreeSet<String>,
     targets: std::collections::BTreeSet<Bookmark>,
@@ -515,6 +568,21 @@ pub(super) struct Rows {
     pub rows: Vec<(usize, vault::MarkRow)>,
 }
 impl Rows {
+    pub(super) fn stamp(&self) -> &str {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.stamp.get_or_init(|| {
+            crate::mcp_session::digest_hex(&format!(
+                "{:?}:{:?}",
+                std::time::SystemTime::now(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+        })
+    }
+    pub(super) fn visible(&self, index: usize) -> bool {
+        self.rows.binary_search_by_key(&index, |(i, _)| *i).is_ok()
+    }
+
     pub fn current(&self, d: &Desk) -> bool {
         self.epoch.ptr_eq(&Arc::downgrade(&d.window_epoch))
             && self.files == d.workspace.bookmarks
@@ -543,6 +611,7 @@ impl Desk {
             })
             .collect();
         let data = std::rc::Rc::new(Rows {
+            stamp: Default::default(),
             epoch: Arc::downgrade(&self.window_epoch),
             files: self.workspace.bookmarks.clone(),
             targets: self.workspace.targets.clone(),

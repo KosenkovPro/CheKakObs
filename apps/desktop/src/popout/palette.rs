@@ -1348,6 +1348,9 @@ impl Popout {
     ) -> chekakobs_mcp::Reply {
         let handle = w.window_handle();
         let target = slot.map(Target::Blank).unwrap_or(Target::Editor(id));
+        if name == "desktop_bookmark_control" {
+            return self.mcp_visit_bookmark(target, args, w, cx);
+        }
         if matches!(name, "desktop_tags" | "desktop_tags_control") {
             return self.mcp_window_tags(target, id, name, args, w, cx);
         }

@@ -17,8 +17,17 @@ pub enum Action {
     Convert(Format),
     Rename,
     Delete,
+    RemoveItem(usize),
+    MoveItem { from: usize, to: usize },
+    MoveProperty(usize),
     Append,
     Value(usize),
+}
+
+impl Action {
+    pub fn is_move(self) -> bool {
+        matches!(self, Self::MoveProperty(_) | Self::MoveItem { .. })
+    }
 }
 
 fn encode(format: Format, value: &str) -> Result<String> {
@@ -328,6 +337,15 @@ pub fn removal(src: &str, key: &str, index: Option<usize>) -> Result<(Range<usiz
 
 /// Operate on normalized editor text. The caller must check revision and persist via Vault.
 pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Range<usize>, String)> {
+    if action.is_move() {
+        return super::reorder::change_order(src, key, action);
+    }
+    if let Action::RemoveItem(index) = action {
+        return removal(src, key, Some(index));
+    }
+    if action == Action::Delete {
+        return removal(src, key, None);
+    }
     if let Action::Value(index) = action {
         return edit(src, key, index, value);
     }
@@ -359,7 +377,6 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
                 check_name(&data, value, Some(key))?;
                 (start..start + key.len(), value.into())
             }
-            Action::Delete => remove(src, field, start)?,
             Action::Append => append(src, field, start, value)?,
             _ => unreachable!(),
         }
@@ -367,8 +384,7 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
     let mut updated = src.to_owned();
     updated.replace_range(span.clone(), &token);
     let next = fields(&updated)?;
-    let expected = data.len() + usize::from(matches!(action, Action::Add(_)))
-        - usize::from(action == Action::Delete);
+    let expected = data.len() + usize::from(matches!(action, Action::Add(_)));
     if body(&updated) != body(src) || next.len() != expected {
         return Err("Не удалось сохранить структуру документа".into());
     }

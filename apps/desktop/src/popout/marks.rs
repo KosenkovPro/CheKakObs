@@ -31,6 +31,38 @@ impl Popout {
         });
     }
 
+    pub(super) fn mcp_visit_bookmark(
+        &mut self,
+        target: palette::Target,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        if self.search.input.read(cx).is_composing()
+            || self.blank.input.read(cx).is_composing()
+            || self.palette.is_some()
+            || self.picture.is_some()
+            || self.field_sheet.is_some()
+            || self.link_choice.is_some()
+            || self.blank.quick.is_some()
+        {
+            return Err("Finish window input first");
+        }
+        let h = w.window_handle();
+        let (rows, item) = self
+            .desk
+            .read_with(cx, |d, cx| {
+                if palette::Target::current(d, h) != Some(target)
+                    || d.window_slides.contains_key(&h.window_id())
+                {
+                    return Err("Focus the requested note first");
+                }
+                d.checked_mark_open(a, cx)
+            })
+            .map_err(|_| "Workspace closed")??;
+        self.visit_bookmark(&rows, item, a["duplicate"] == true, w, cx);
+        Ok(serde_json::json!({"state":"dispatched"}))
+    }
     fn visit_bookmark(
         &mut self,
         rows: &Rc<Rows>,
@@ -154,6 +186,12 @@ impl Popout {
                     .py_1()
                     .gap_1()
                     .child(div().flex_1().text_color(accent).child("Закладки"))
+                    .when_some(d.fold_marks_button(&rows), |row, (button, fold)| {
+                        let source = rows.clone();
+                        row.child(button.on_click(cx.listener(move |p, _, _, cx| {
+                            let _ = p.desk.update(cx, |d, cx| d.fold_marks(&source, fold, cx));
+                        })))
+                    })
                     .when_some(current, |row, path| {
                         row.child(
                             div()

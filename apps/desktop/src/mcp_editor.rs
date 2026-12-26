@@ -20,6 +20,14 @@ impl Desk {
     }
 
     pub(crate) fn mcp_background_busy(&self) -> bool {
+        self.mark_edit.is_some() || self.mcp_background_except_marks()
+    }
+
+    pub(crate) fn mcp_background_except_marks(&self) -> bool {
+        self.manager.is_some() || self.mcp_background_except_forms()
+    }
+
+    pub(crate) fn mcp_background_except_forms(&self) -> bool {
         self.picker.is_some()
             || self.move_progress.is_some()
             || self.recovery_in_progress()
@@ -28,8 +36,6 @@ impl Desk {
             || self.pairing.is_some()
             || self.publish.is_some()
             || self.slides.is_some()
-            || self.manager.is_some()
-            || self.mark_edit.is_some()
             || self.preferences_window.is_some()
     }
 

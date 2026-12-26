@@ -25,6 +25,7 @@ pub(super) enum Action {
     More,
     History,
     Forget,
+    ForgetOne(String),
     Bookmark,
     Recent(String),
     Copy(bool),
@@ -90,7 +91,7 @@ impl Desk {
                 }
                 return;
             }
-            Forget | History => {
+            Forget | History | ForgetOne(_) => {
                 self.change_search_history(action);
             }
             Recent(text) => {
@@ -118,6 +119,12 @@ impl Desk {
         let mut p = self.workspace.search.clone();
         match action {
             Action::Forget => p.recent.clear(),
+            Action::ForgetOne(query) => {
+                if p.history_off || !p.recent.contains(&query) {
+                    return false;
+                }
+                p.recent.retain(|entry| entry != &query);
+            }
             Action::History => p.history_off = !p.history_off,
             _ => return false,
         }
@@ -149,6 +156,24 @@ impl Desk {
             false
         }
     }
+    pub(crate) fn forget_query_button(&self, index: usize, query: &str) -> Stateful<Div> {
+        let hover = self.selected();
+        div()
+            .id(("forget-recent-query", index))
+            .role(Role::Button)
+            .aria_label(format!("Убрать из истории поиска · {query}"))
+            .flex_none()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .child("×")
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+            .tooltip(|w, cx| {
+                gpui_component::tooltip::Tooltip::new("Убрать из истории поиска").build(w, cx)
+            })
+    }
     pub(super) fn recent_view(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut list = div()
             .id("recent-search")
@@ -166,12 +191,25 @@ impl Desk {
                     .child("Недавние запросы"),
             );
             for (i, text) in p.recent.iter().enumerate() {
-                list = list.child(self.btn(
-                    94500 + i,
-                    text.clone(),
-                    Cmd::SearchPanel(Action::Recent(text.clone())),
-                    cx,
-                ))
+                let query = text.clone();
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().min_w_0().flex_1().overflow_hidden().child(self.btn(
+                            94500 + i,
+                            text.clone(),
+                            Cmd::SearchPanel(Action::Recent(text.clone())),
+                            cx,
+                        )))
+                        .child(self.forget_query_button(i, text).on_click(cx.listener(
+                            move |d, _, w, cx| {
+                                d.panel_action(Action::ForgetOne(query.clone()), w, cx);
+                                cx.notify();
+                            },
+                        ))),
+                )
             }
             list = list.child(self.btn(
                 94530,

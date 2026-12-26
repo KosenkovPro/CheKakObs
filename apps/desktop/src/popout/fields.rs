@@ -1,5 +1,8 @@
 use super::*;
-use crate::properties::{TYPES, preview_yaml, replace_property_token};
+use crate::properties::reorder;
+use crate::properties::{
+    TYPES, preview_yaml, removal_action, removal_label, replace_property_token,
+};
 use gpui_component::input::Rope;
 use std::rc::Rc;
 use vault::properties::{self as yaml, Action as Op, Format};
@@ -8,7 +11,7 @@ pub(super) struct Snapshot {
     pub(super) id: EntityId,
     path: String,
     revision: String,
-    text: Rope,
+    pub(super) text: Rope,
     pub(super) fields: vault::Result<Vec<yaml::Field>>,
     rail: Option<Arc<()>>,
 }
@@ -63,6 +66,10 @@ struct Form {
     month: Option<String>,
     preview: std::cell::RefCell<Option<(Op, vault::Result<(String, String)>)>>,
 }
+fn preview_only(op: Op) -> bool {
+    op.is_move() || matches!(op, Op::Delete | Op::RemoveItem(_) | Op::Convert(_))
+}
+
 impl Form {
     fn pending(&self, cx: &App) -> bool {
         self.composing(cx)
@@ -71,7 +78,7 @@ impl Form {
             || self.action != self.initial_action
     }
 
-    // Delete and Convert have no editable inputs. Their preview depends only
+    // Operations without editable inputs have a preview that depends only
     // on the immutable form snapshot and the chosen operation.
     fn preview(&self, source: &Snapshot, cx: &App) -> vault::Result<(String, String)> {
         let mut cached = self.preview.borrow_mut();
@@ -291,7 +298,7 @@ impl Popout {
                 }
                 match action {
                     Op::Add(_) | Op::Rename => name.update(cx, |v, cx| v.focus(w, cx)),
-                    Op::Convert(_) | Op::Delete => focus.focus(w, cx),
+                    op if preview_only(op) => focus.focus(w, cx),
                     _ => value.update(cx, |v, cx| v.focus(w, cx)),
                 }
                 Some(Form {
@@ -376,6 +383,11 @@ impl Popout {
             }
             let text = e.value();
             let (span, token) = form.patch(&text, cx)?;
+            if preview_only(form.action)
+                && form.preview(src, cx)? != preview_yaml(&text, span.clone(), &token)
+            {
+                return Err("Проверьте результат изменения ещё раз".into());
+            }
             if text[span.clone()] != token {
                 // Use the owning editor's normal undo and save path, including any unsaved body edits.
                 let dirty = text.as_ref() != t.n.text;
@@ -406,12 +418,7 @@ impl Popout {
         match e.keystroke.key.as_str() {
             "escape" => self.dismiss_fields(cx),
             "enter" => {
-                if !e.is_held
-                    && sheet
-                        .edit
-                        .as_ref()
-                        .is_some_and(|f| !matches!(f.action, Op::Delete | Op::Convert(_)))
-                {
+                if !e.is_held && sheet.edit.as_ref().is_some_and(|f| !preview_only(f.action)) {
                     self.save_field(w, cx);
                 }
             }
@@ -464,6 +471,7 @@ impl Popout {
     pub(super) fn field_list(&self, src: Rc<Snapshot>, d: &Desk, cx: &Context<Self>) -> Div {
         let hover = d.selected();
         let mut n = 0usize;
+        let mut item_id = 0usize;
         let mut button = |label: String, pick: Pick| {
             n += 1;
             let source = src.clone();
@@ -486,7 +494,24 @@ impl Popout {
         match &src.fields {
             Err(message) => list = list.child(message.clone()),
             Ok(fields) => {
-                for f in fields {
+                for (index, f) in fields.iter().enumerate() {
+                    let target = reorder::Target {
+                        owner: src.id,
+                        snapshot: &src.text,
+                        field: f,
+                        index,
+                        accent: d.accent(),
+                    };
+                    let source = src.clone();
+                    let drop_field =
+                        move |p: &mut Self,
+                              key: String,
+                              op: Op,
+                              _: &Rope,
+                              w: &mut Window,
+                              cx: &mut Context<Self>| {
+                            p.pick_field(source.clone(), Pick::Edit(key, op), w, cx);
+                        };
                     let edit = |op| Pick::Edit(f.key.clone(), op);
                     let mut row = div().flex().items_center().gap_1();
                     if let Some(kind) = f.format() {
@@ -506,9 +531,14 @@ impl Popout {
                         );
                     }
                     row = row.child(
-                        button(f.key.clone(), edit(Op::Rename))
-                            .w(relative(0.3))
-                            .text_xs(),
+                        target.bind(
+                            button(f.key.clone(), edit(Op::Rename))
+                                .w(relative(0.3))
+                                .text_xs(),
+                            None,
+                            cx,
+                            drop_field.clone(),
+                        ),
                     );
                     let mut values = div().min_w_0().flex_1().flex().flex_wrap().gap_1();
                     for (i, v) in f.values.iter().enumerate() {
@@ -517,8 +547,25 @@ impl Popout {
                         } else {
                             v.text.clone()
                         };
-                        values = values
-                            .child(button(label, edit(Op::Value(i))).when(f.list, |b| b.bg(hover)));
+                        let value = button(label, edit(Op::Value(i))).min_w_0();
+                        if f.list && !f.read_only {
+                            let value = target.bind(value, Some(i), cx, drop_field.clone());
+                            item_id += 1;
+                            let source = src.clone();
+                            let remove = edit(Op::RemoveItem(i));
+                            let control =
+                                div()
+                                    .id(("remove-window-item", item_id))
+                                    .on_click(cx.listener(move |p, _, w, cx| {
+                                        cx.stop_propagation();
+                                        p.pick_field(source.clone(), remove.clone(), w, cx)
+                                    }));
+                            values = values.child(crate::properties::list_chip(
+                                value, &f.key, i, hover, control,
+                            ));
+                        } else {
+                            values = values.child(value);
+                        }
                     }
                     if f.list || f.values.is_empty() {
                         values = values.child(button("+ Значение".into(), edit(Op::Append)));
@@ -583,6 +630,8 @@ impl Popout {
             let title = match f.action {
                 Op::Add(_) => "Новое свойство".to_string(),
                 Op::Rename => format!("Переименовать «{}»", f.key),
+                Op::RemoveItem(i) => format!("Удалить элемент {} из списка «{}»?", i + 1, f.key),
+                Op::MoveProperty(_) | Op::MoveItem { .. } => reorder::title(f.action, &f.key)?,
                 Op::Delete => format!("Удалить «{}» со всеми значениями?", f.key),
                 Op::Convert(_) => format!("Изменить тип · {}", f.key),
                 Op::Value(_) => f.key.clone(),
@@ -706,7 +755,7 @@ impl Popout {
                     ));
             }
             let mut can_apply = current;
-            if matches!(f.action, Op::Convert(_) | Op::Delete) {
+            if preview_only(f.action) {
                 match f.preview(&sheet.source, cx) {
                     Ok((before, after)) => {
                         body = body.child(
@@ -737,18 +786,21 @@ impl Popout {
             if matches!(f.action, Op::Add(_) | Op::Value(_) | Op::Append) {
                 actions = actions.child(copy_field_input(&f.value, "Копировать значение"));
             }
-            if current && f.action == Op::Rename {
+            if current && let Some(removal) = removal_action(f.action, f.kind == Some(Format::List))
+            {
                 let key = f.key.clone();
                 let source = sheet.source.clone();
                 actions = actions.child(
                     div()
                         .id("field-delete")
+                        .role(Role::Button)
+                        .aria_label(removal_label(removal))
                         .cursor_pointer()
                         .px_2()
                         .py_1()
-                        .child("Удалить…")
+                        .child(removal_label(removal))
                         .on_click(cx.listener(move |p, _, w, cx| {
-                            p.pick_field(source.clone(), Pick::Edit(key.clone(), Op::Delete), w, cx)
+                            p.pick_field(source.clone(), Pick::Edit(key.clone(), removal), w, cx)
                         })),
                 );
             }
@@ -756,13 +808,14 @@ impl Popout {
                 actions = actions.child(
                     div()
                         .id("field-apply")
+                        .role(Role::Button)
                         .px_3()
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
                         .bg(d.accent())
                         .text_color(rgb(0xffffff))
-                        .child(if f.action == Op::Delete {
+                        .child(if matches!(f.action, Op::Delete | Op::RemoveItem(_)) {
                             "Подтвердить удаление"
                         } else {
                             "Применить"

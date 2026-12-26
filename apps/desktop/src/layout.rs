@@ -473,6 +473,15 @@ impl Desk {
     }
 
     pub(super) fn apply_layout(&mut self, data: Layout, w: &mut Window, cx: &mut Context<Self>) {
+        self.restore_layout_windows(data, w, cx);
+    }
+
+    fn restore_layout_windows(
+        &mut self,
+        data: Layout,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         let mut tabs = Vec::new();
         let mut missing = 0;
         let mut detached = std::collections::BTreeMap::new();
@@ -553,7 +562,10 @@ impl Desk {
         self.sync_scroll = Default::default();
         self.window_openings = Default::default();
         self.active = active;
+        let mut catalog = std::mem::take(&mut self.sidebar.catalog);
+        catalog.reset_view();
         self.sidebar = Default::default();
+        self.sidebar.catalog = catalog;
         self.footnote_list.take();
         self.sidebar.saved = data.main_panel;
         self.linked_backlinks.clear();
@@ -873,7 +885,8 @@ impl Desk {
             self.status =
                 format!("Недоступных вкладок и окон · {missing}. Проверьте файлы и черновики")
         }
-        cx.notify()
+        cx.notify();
+        missing
     }
     // A branch can occlude its ancestors, so track captured motion at the
     // window level. The listener lives only for this paint.

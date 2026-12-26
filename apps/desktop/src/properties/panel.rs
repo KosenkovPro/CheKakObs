@@ -395,7 +395,7 @@ impl Desk {
         let token = s.token.clone();
         let (controls, rows, total) = self.render_properties(
             fields,
-            writable,
+            writable.then_some((s.owner, &s.text)),
             true,
             &query,
             s.limit,

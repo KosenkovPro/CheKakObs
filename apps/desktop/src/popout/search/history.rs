@@ -189,7 +189,23 @@ impl Popout {
                     .child("Недавние запросы"),
             );
             for term in &ws.search.recent {
-                list = list.child(row(index, term.clone(), None, term.clone()));
+                let query = term.clone();
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            row(index, term.clone(), None, term.clone())
+                                .min_w_0()
+                                .flex_1(),
+                        )
+                        .child(d.forget_query_button(index, term).on_click(cx.listener(
+                            move |p, _, _, cx| {
+                                p.option(search_panel::Action::ForgetOne(query.clone()), cx)
+                            },
+                        ))),
+                );
                 index += 1;
             }
         }

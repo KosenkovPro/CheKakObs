@@ -853,16 +853,8 @@ impl Desk {
         if self.card_edit_key(e, w, cx) || self.base_edit_key(e, w, cx) {
             return;
         }
-        if let Some(m) = &self.manager {
-            if !m.name.read(cx).is_composing()
-                && matches!(e.keystroke.key.as_str(), "enter" | "escape")
-            {
-                cx.stop_propagation();
-                w.prevent_default();
-                if !e.is_held {
-                    self.manager_key(e.keystroke.key == "enter", w, cx)
-                }
-            }
+        if self.manager.is_some() {
+            self.manager_key(e, w, cx);
             return;
         }
         if self.picker.is_some() {
@@ -939,7 +931,7 @@ impl Desk {
             }
         }
         if let Some(edit) = &mut self.mark_edit {
-            if !edit.items.is_empty()
+            if edit.can_choose_parent()
                 && !edit.input.read(cx).is_composing()
                 && matches!(e.keystroke.key.as_str(), "up" | "down")
             {

@@ -7,6 +7,7 @@ mod catalog;
 mod usage;
 pub use batch::PropertyRename;
 mod changes;
+mod reorder;
 mod located;
 mod read;
 pub use catalog::{Catalog, CatalogKey, preview_fields};

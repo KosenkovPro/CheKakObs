@@ -1,7 +1,7 @@
 use super::*;
 use crate::search_panel::{Action, Menu};
 impl Popout {
-    fn option(&mut self, action: Action, cx: &mut Context<Self>) {
+    pub(super) fn option(&mut self, action: Action, cx: &mut Context<Self>) {
         let s = &mut self.search;
         let old = s.menu.take();
         s.message = None;
@@ -38,7 +38,7 @@ impl Popout {
                     s.message = Some("Не удалось сохранить настройки поиска".into());
                 }
             }
-            Action::History | Action::Forget => {
+            Action::History | Action::Forget | Action::ForgetOne(_) => {
                 let saved = self
                     .desk
                     .update(cx, |d, cx| {

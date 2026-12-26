@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod mcp;
 use vault::{MarkChange, MarkItem};
 
 #[derive(Clone)]
@@ -98,6 +99,24 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    pub(super) fn can_choose_parent(&self) -> bool {
+        !self.removing && (self.key.is_none() || !self.items.is_empty())
+    }
+    pub(super) fn removal_count(&self) -> Option<usize> {
+        if !self.removing {
+            return None;
+        }
+        let at = self
+            .rows
+            .iter()
+            .position(|row| Some(&row.item) == self.key.as_ref())?;
+        Some(
+            1 + self.rows[at + 1..]
+                .iter()
+                .take_while(|r| r.depth > self.rows[at].depth)
+                .count(),
+        )
+    }
     pub fn step(&mut self, down: bool) {
         let groups = std::iter::once(None)
             .chain(self.rows.iter().filter_map(|row| match row.item {
@@ -141,10 +160,13 @@ impl Render for Drag {
 }
 impl Desk {
     pub(super) fn organize_marks(&mut self, change: MarkChange, cx: &mut Context<Self>) {
+        self.save_mark_change(change, cx);
+    }
+    pub(super) fn save_mark_change(&mut self, change: MarkChange, cx: &mut Context<Self>) -> bool {
         if !self.workspace.bookmarks_enabled {
-            return;
+            return false;
         }
-        let carry = if matches!(change, MarkChange::Fold(_)) {
+        let carry = if matches!(change, MarkChange::Fold(_) | MarkChange::FoldAll(_)) {
             self.mark_transfer
                 .as_ref()
                 .filter(|drag| self.valid_mark_drag(drag))
@@ -156,6 +178,7 @@ impl Desk {
         let result = next
             .organize(change)
             .and_then(|_| self.v.save_workspace(&self.workspace, &next));
+        let saved = result.is_ok();
         match result {
             Ok(()) => {
                 self.workspace = next;
@@ -175,6 +198,7 @@ impl Desk {
             }
         }
         cx.notify();
+        saved
     }
     pub(super) fn place_marks(
         &mut self,
@@ -347,7 +371,10 @@ impl Desk {
                     match edit.key.clone() {
                         Some(key) if edit.removing => MarkChange::RemoveGroup(key),
                         Some(key) => MarkChange::Rename(key, name),
-                        None => MarkChange::NewGroup(name),
+                        None => match edit.parent {
+                            Some(parent) => MarkChange::NewSubgroup(name, parent),
+                            None => MarkChange::NewGroup(name),
+                        },
                     }
                 };
                 self.organize_marks(change, cx);
@@ -391,8 +418,8 @@ impl Desk {
             .child(div().text_lg().child(heading));
         if edit.removing {
             form = form.child(format!(
-                "Группа «{}» и все её закладки будут удалены. Файлы останутся на диске.",
-                edit.title
+                "Удалить группу «{}» и всё её содержимое? Всего элементов вместе с группой — {}. Файлы останутся на диске.",
+                edit.title,edit.removal_count().unwrap_or_default()
             ));
         } else {
             if !group {
@@ -406,7 +433,7 @@ impl Desk {
             if edit.items.len() <= 1 {
                 form = form.child(Input::new(&edit.input));
             }
-            if !group {
+            if edit.can_choose_parent() {
                 let option = |id: Option<u64>, text: String| {
                     let selected = edit.parent == id;
                     let choice = div().id(SharedString::from(format!("mark-choice-{id:?}")));
@@ -426,6 +453,8 @@ impl Desk {
                         )
                     });
                     choice
+                        .role(Role::Button)
+                        .aria_label(text.clone())
                         .px_2()
                         .py_1()
                         .rounded_sm()

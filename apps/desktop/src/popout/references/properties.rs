@@ -82,7 +82,7 @@ impl Desk {
         let token = s.token.clone();
         self.render_properties(
             &src.fields,
-            writable,
+            writable.then_some((src.id, &src.text)),
             false,
             q,
             index.limit,

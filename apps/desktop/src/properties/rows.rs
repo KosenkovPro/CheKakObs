@@ -16,7 +16,7 @@ impl Desk {
     pub(crate) fn render_properties(
         &self,
         fields: &vault::Result<Vec<Field>>,
-        writable: bool,
+        source: Option<(EntityId, &Rope)>,
         _main: bool,
         q: &str,
         limit: usize,
@@ -24,7 +24,7 @@ impl Desk {
         click: impl Fn(&mut Desk, Event, &mut Window, &mut Context<Desk>) + Clone + 'static,
         cx: &Context<Self>,
     ) -> (Div, Vec<Div>, usize) {
-        let writable = writable
+        let writable = source.is_some()
             && fields
                 .as_ref()
                 .is_ok_and(|fs| fs.iter().all(|f| !f.read_only));
@@ -87,8 +87,24 @@ impl Desk {
                 continue;
             }
             let edit = |op| Some((f.key.clone(), op));
+            let movable = |el: Stateful<Div>, item: Option<usize>| {
+                let Some((owner, snapshot)) = source.filter(|_| writable) else {
+                    return el;
+                };
+                let target = reorder::Target {
+                    owner,
+                    snapshot,
+                    field: f,
+                    index: i,
+                    accent,
+                };
+                let click = click.clone();
+                target.bind(el, item, cx, move |d, key, op, _, w, cx| {
+                    click(d, Event::Edit(key, op), w, cx)
+                })
+            };
             let mut title = div().flex().items_center().gap_1().child(
-                button(f.key.clone(), f.row, edit(Op::Rename))
+                movable(button(f.key.clone(), f.row, edit(Op::Rename)), None)
                     .truncate()
                     .min_w_0()
                     .flex_1()
@@ -129,7 +145,8 @@ impl Desk {
                 } else {
                     v.text.clone()
                 };
-                let value = button(label, f.row, edit(Op::Value(j))).when(f.list, |b| b.bg(hover));
+                let value = movable(button(label, f.row, edit(Op::Value(j))), Some(j))
+                    .when(f.list, |b| b.bg(hover));
                 #[cfg(all(test, windows))]
                 let value = if _main && first_value {
                     smoke::toolbar_point(value, 188600)

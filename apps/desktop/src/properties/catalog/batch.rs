@@ -1,8 +1,10 @@
 use super::*;
 use yaml::PropertyRename;
+mod mcp;
 
 pub(super) struct Batch {
     source: Arc<Catalog>,
+    review: mcp::Review,
     index: Option<usize>,
     input: Entity<InputState>,
     generation: Arc<()>,
@@ -35,14 +37,18 @@ impl Desk {
     pub(super) fn begin_batch(
         &mut self,
         index: Option<usize>,
+        target: Option<String>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let p = &mut self.sidebar.catalog;
+        if p.writing() {
+            return;
+        }
         let Some(Ok(source)) = &p.data else { return };
         let mut initial = String::new();
         let plan = if let Some(i) = index {
-            initial = source.keys[i].name.clone();
+            initial = target.unwrap_or_else(|| source.keys[i].name.clone());
             None
         } else {
             let Some(recovery) = source.recovery.clone() else {
@@ -64,6 +70,7 @@ impl Desk {
                     && !b.writing
                     && b.index.is_some()
                 {
+                    b.review = Default::default();
                     b.plan = None;
                     b.generation = Arc::new(());
                     b.preparing = false;
@@ -74,6 +81,7 @@ impl Desk {
         )
         .detach();
         p.batch = Some(Batch {
+            review: Default::default(),
             source: source.clone(),
             index,
             input: input.clone(),
@@ -137,6 +145,7 @@ impl Desk {
         b.generation = Arc::new(());
         b.error = None;
         b.plan = None;
+        b.review = Default::default();
         b.preparing = true;
         b.limit = PAGE;
         b.usage_limit = PAGE;
@@ -218,6 +227,8 @@ impl Desk {
             cx.notify();
             return;
         }
+        let job = b.review.token.clone();
+        self.sidebar.catalog.outcome = Some((job.clone(), None));
         b.writing = true;
         b.error = None;
         let session = self.vault_session.clone();
@@ -252,6 +263,9 @@ impl Desk {
                     }
                     Ok(())
                 });
+                if p.outcome.as_ref().is_some_and(|(id, _)| *id == job) {
+                    p.outcome = Some((job, Some(result.clone())));
+                }
                 s.status = match result {
                     Ok(()) if archive => "Журнал архивирован. Заметки не изменены".into(),
                     Ok(()) if undo => "Восстановление свойств завершено".into(),

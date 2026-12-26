@@ -120,6 +120,7 @@ impl Session {
                         | "desktop_find_control"
                         | "desktop_tags"
                         | "desktop_tags_control"
+                        | "desktop_bookmark_control"
                         | "desktop_backlinks"
                         | "desktop_backlink_control"
                         | "desktop_suggestions"
@@ -155,6 +156,7 @@ impl Session {
                                         | "desktop_find_control"
                                         | "desktop_tags"
                                         | "desktop_tags_control"
+                                        | "desktop_bookmark_control"
                                         | "desktop_commands"
                                         | "desktop_execute"
                                         | "desktop_picker"
@@ -418,6 +420,10 @@ impl Desk {
             "desktop_suggestions" | "desktop_suggestion_control" => {
                 self.main_outgoing_mcp(&mut session.references, name, args, w, cx)
             }
+            "desktop_layouts" | "desktop_layout_control" => self.mcp_layouts(name, args, w, cx),
+            "desktop_bookmarks" | "desktop_bookmark_control" => {
+                self.mcp_bookmarks(name, args, w, cx)
+            }
             "desktop_tags" | "desktop_tags_control" => self.mcp_tags(name, args, w, cx),
             "desktop_graph" | "desktop_graph_control" => {
                 session.graph.handle(self, name, args, w, cx)
@@ -430,6 +436,9 @@ impl Desk {
             }
             "desktop_rename" | "desktop_rename_control" => self.mcp_rename(name, args, w, cx),
             "desktop_tree" | "desktop_tree_control" => session.tree.handle(self, name, args, w, cx),
+            "desktop_property_catalog" | "desktop_catalog_control" => {
+                self.mcp_property_catalog(name, args, w, cx)
+            }
             "desktop_properties"
             | "desktop_property_plan"
             | "desktop_canvas_plan"
@@ -639,6 +648,14 @@ impl Desk {
                 Ok(json!({"dispatched":true}))
             }
             "desktop_open" | "desktop_execute" => {
+                if self.manager.is_some() {
+                    return Err(
+                        "Finish or close the workspace manager with desktop_layout_control",
+                    );
+                }
+                if self.mark_edit.is_some() {
+                    return Err("Finish or cancel the bookmark form with desktop_bookmark_control");
+                }
                 if self.picker.is_some()
                     || self.review.is_some()
                     || self.move_progress.is_some()

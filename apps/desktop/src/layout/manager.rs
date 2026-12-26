@@ -1,7 +1,11 @@
 use super::*;
+mod mcp;
+mod preview;
 
 pub(crate) struct Manager {
     pub name: Entity<InputState>,
+    filter: Entity<InputState>,
+    cursor: Option<usize>,
     pub(super) search_focus: bool,
     editing: Option<Edit>,
     message: String,
@@ -20,6 +24,7 @@ enum Operation {
 struct Edit {
     source: String,
     before: Layout,
+    changes: Vec<(bool, String)>,
     op: Operation,
     draft: String,
 }
@@ -74,6 +79,20 @@ fn summary(data: &Layout) -> String {
     line
 }
 
+impl Manager {
+    fn query(&self, cx: &App) -> String {
+        self.filter.read(cx).value().trim().to_lowercase()
+    }
+    fn composing(&self, cx: &App) -> bool {
+        self.name.read(cx).is_composing() || self.filter.read(cx).is_composing()
+    }
+    fn reset_filter(&mut self) {
+        self.cursor = Some(0);
+        self.expanded = None;
+        self.list = ScrollHandle::new();
+    }
+}
+
 impl Desk {
     pub(crate) fn show_manager(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if !self.workspace.workspaces || !self.guard_property_input(cx) || self.manager.is_some() {
@@ -84,7 +103,29 @@ impl Desk {
             return;
         }
         let name = cx.new(|cx| InputState::new(w, cx).placeholder("Название раскладки"));
+        let filter = cx.new(|cx| {
+            InputState::new(w, cx).placeholder(if cfg!(target_os = "macos") {
+                "Найти по названию или пути · ⌘F"
+            } else {
+                "Найти по названию или пути · Ctrl+F"
+            })
+        });
+        cx.subscribe(
+            &filter,
+            |d, input, ev: &gpui_component::input::InputEvent, cx| {
+                if matches!(ev, gpui_component::input::InputEvent::Change)
+                    && let Some(m) = &mut d.manager
+                    && m.filter == input
+                {
+                    m.reset_filter();
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         self.manager = Some(Manager {
+            filter,
+            cursor: None,
             name: name.clone(),
             editing: None,
             message: String::new(),
@@ -98,16 +139,24 @@ impl Desk {
 
     fn edit_named(&mut self, source: &str, op: Operation, w: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = &mut self.manager else { return };
-        if !self.workspace.workspaces || m.editing.is_some() || m.name.read(cx).is_composing() {
+        if !self.workspace.workspaces || m.editing.is_some() || m.composing(cx) {
             return;
         }
         let Some(before) = self.layouts.named.get(source) else {
             return;
         };
         let draft = m.name.read(cx).value().to_string();
+        let before = before.clone();
+        let changes = if op == Operation::Replace {
+            preview::changes(&before, &self.snapshot(w, cx))
+        } else {
+            vec![]
+        };
+        let Some(m) = &mut self.manager else { return };
         m.editing = Some(Edit {
             source: source.into(),
-            before: before.clone(),
+            before,
+            changes,
             op,
             draft,
         });
@@ -128,7 +177,7 @@ impl Desk {
 
     fn cancel_named(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = &mut self.manager else { return };
-        if m.name.read(cx).is_composing() {
+        if m.composing(cx) {
             return;
         }
         if let Some(edit) = m.editing.take() {
@@ -141,15 +190,72 @@ impl Desk {
         }
     }
 
-    pub(crate) fn manager_key(&mut self, enter: bool, w: &mut Window, cx: &mut Context<Self>) {
-        let edit = self.manager.as_ref().and_then(|m| m.editing.as_ref());
-        if !enter && edit.is_some() {
-            self.cancel_named(w, cx);
-        } else if !enter {
-            self.manage(Cmd::DismissLayouts, w, cx);
-        } else if edit.is_none_or(|e| e.op.needs_name()) {
+    pub(crate) fn manager_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = &mut self.manager else { return };
+        if m.composing(cx) {
+            return;
+        }
+        let key = e.keystroke.key.as_str();
+        let mods = e.keystroke.modifiers;
+        let finding = m.editing.is_none() && m.filter.read(cx).focus_handle(cx).is_focused(w);
+        let focus =
+            m.editing.is_none() && key == "f" && (mods.control || mods.platform) && !mods.alt;
+        if !focus
+            && !matches!(key, "enter" | "escape")
+            && !(finding && matches!(key, "up" | "down"))
+        {
+            return;
+        }
+        cx.stop_propagation();
+        w.prevent_default();
+        if e.is_held && !matches!(key, "up" | "down") {
+            return;
+        }
+        if focus {
+            m.filter.update(cx, |v, cx| {
+                v.focus(w, cx);
+                v.select_all(w, cx)
+            });
+            m.cursor.get_or_insert(0);
+        } else if key == "escape" {
+            if m.editing.is_some() {
+                self.cancel_named(w, cx)
+            } else if finding && !m.filter.read(cx).value().is_empty() {
+                m.filter
+                    .update(cx, |v, cx| v.set_value(String::new(), w, cx));
+                m.reset_filter();
+            } else {
+                self.manage(Cmd::DismissLayouts, w, cx);
+            }
+        } else if finding {
+            let q = m.query(cx);
+            let names = self
+                .layouts
+                .named
+                .iter()
+                .filter(|(name, data)| preview::matches(name, data, &q))
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>();
+            if names.is_empty() {
+                return;
+            }
+            let last = names.len() - 1;
+            let index = m.cursor.unwrap_or(0).min(last);
+            if key == "enter" {
+                self.manage(Cmd::LoadLayout(names[index].clone()), w, cx);
+            } else {
+                let next = if key == "up" {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(last)
+                };
+                m.cursor = Some(next);
+                m.list.scroll_to_item(next);
+            }
+        } else if m.editing.as_ref().is_none_or(|e| e.op.needs_name()) {
             self.manage(Cmd::SaveLayout, w, cx);
         }
+        cx.notify();
     }
 
     fn prepare_named_layout(
@@ -235,7 +341,16 @@ impl Desk {
         if self.layouts != next {
             return Err("Список раскладок изменился. Повторите действие".into());
         }
-        next.named.insert(key, self.snapshot(w, cx));
+        let snapshot = self.snapshot(w, cx);
+        if let Some(edit) = self.manager.as_ref().and_then(|m| m.editing.as_ref())
+            && edit.op == Operation::Replace
+            && edit.changes != preview::changes(&edit.before, &snapshot)
+        {
+            return Err(
+                "Состав документов изменился. Отмените замену и проверьте раскладку заново".into(),
+            );
+        }
+        next.named.insert(key, snapshot);
         self.commit_layouts(next)?;
         Ok(message)
     }
@@ -261,7 +376,7 @@ impl Desk {
         name: &str,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> vault::Result<()> {
+    ) -> vault::Result<usize> {
         if !self.can_switch_layout(name) || self.picker.is_some() {
             return Err(
                 "Раскладка недоступна. Проверьте список и завершите открытые действия".into(),
@@ -279,11 +394,11 @@ impl Desk {
             return Err("Раскладка изменилась. Выберите её заново".into());
         }
         self.manager = None;
-        self.apply_layout(data, w, cx);
+        let missing = self.restore_layout_windows(data, w, cx);
         if let Ok(id) = self.layout_command_id(name) {
             self.remember_id(&id);
         }
-        Ok(())
+        Ok(missing)
     }
 
     pub(crate) fn manage(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
@@ -291,7 +406,7 @@ impl Desk {
             if self
                 .manager
                 .as_ref()
-                .is_some_and(|m| m.editing.is_some() || m.name.read(cx).is_composing())
+                .is_some_and(|m| m.editing.is_some() || m.composing(cx))
             {
                 return;
             }
@@ -317,7 +432,7 @@ impl Desk {
             cx.notify();
             return;
         }
-        if !self.workspace.workspaces || m.name.read(cx).is_composing() {
+        if !self.workspace.workspaces || m.composing(cx) {
             return;
         }
         match cmd {
@@ -325,89 +440,80 @@ impl Desk {
                 self.edit_named(&name, Operation::Delete, w, cx)
             }
             Cmd::SaveLayout => {
-                let result = self.save_named(w, cx);
-                let Some(m) = &mut self.manager else { return };
-                match result {
-                    Ok(message) => {
-                        let draft = m.editing.take().map(|e| e.draft).unwrap_or_default();
-                        m.message = message;
-                        m.expanded = None;
-                        m.name.update(cx, |q, cx| {
-                            q.set_value(draft, w, cx);
-                            q.focus(w, cx);
-                        });
-                    }
-                    Err(e) => m.message = e,
-                }
+                let _ = self.submit_layout(w, cx);
             }
             _ => return,
         }
         cx.notify();
     }
 
+    fn submit_layout(&mut self, w: &mut Window, cx: &mut Context<Self>) -> vault::Result<String> {
+        let result = self.save_named(w, cx);
+        if let Some(m) = &mut self.manager {
+            m.message = match &result {
+                Ok(msg) | Err(msg) => msg.clone(),
+            };
+            if result.is_ok() {
+                let draft = m.editing.take().map(|e| e.draft).unwrap_or_default();
+                m.expanded = None;
+                m.cursor = None;
+                m.name.update(cx, |q, cx| {
+                    q.set_value(draft, w, cx);
+                    q.focus(w, cx);
+                });
+            }
+        }
+        cx.notify();
+        result
+    }
+
     fn layout_details(&self, data: &Layout) -> Div {
         let mut details = div().flex().flex_col().gap_1().text_sm();
         let mut paths = Vec::new();
-        if let Some(split) = &data.split {
-            let main = data
-                .tabs
-                .get(data.active)
-                .map(|t| t.path.as_str())
-                .unwrap_or("");
-            if !main.is_empty() {
-                paths.push(format!("Основная группа · {main}"));
-            }
-            let groups = std::iter::once(split).chain(
-                data.grid
-                    .iter()
-                    .flat_map(|grid| grid.branches.iter().map(|(_, g)| g)),
+        let panes = preview::panes(data);
+        if !panes.is_empty() {
+            details = details.child(self.layout_map(&panes));
+        }
+        let docs = self.layout_documents(data);
+        let missing = docs.iter().filter(|doc| !doc.indexed).count();
+        if missing > 0 {
+            details = details.child(
+                div()
+                    .text_color(rgb(if self.appearance.light {
+                        0xb32d39
+                    } else {
+                        0xef8991
+                    }))
+                    .child(format!(
+                        "Нет в индексе · {missing}. Проверьте пути перед открытием."
+                    )),
             );
-            for (i, group) in groups.enumerate() {
-                let selected = group.selected_file.as_deref().unwrap_or(&group.selected);
-                let caption = if selected.is_empty() {
-                    "Пустая вкладка"
-                } else {
-                    selected
-                };
-                paths.push(format!("Группа {} · {caption}", i + 2));
+        }
+        for doc in docs {
+            let mut label = doc.detail;
+            if !doc.indexed {
+                label.insert_str(0, "Нет в индексе · ")
             }
-        }
-        for t in &data.tabs {
-            let state = if !self.v.contains_note(&t.path) {
-                "Нет в индексе"
-            } else if t.detached {
-                "Отдельное окно"
-            } else if t.reading.unwrap_or(data.reading) {
-                "Чтение"
-            } else {
-                "Редактор"
-            };
-            let pin = if t.pinned {
-                " · закреплено"
-            } else {
-                ""
-            };
-            paths.push(format!("{state}{pin} · {}", t.path));
-        }
-        for item in &data.boards {
-            paths.push(format!("Холст · {}", item.path));
-        }
-        for item in &data.bases {
-            paths.push(format!("База · {}", item.path));
-        }
-        for item in &data.pdfs {
-            paths.push(format!("PDF · {}", item.path));
-        }
-        for (path, state) in &data.media_windows {
-            let kind = match self.v.local_media(path) {
-                Some(vault::LocalMedia::Picture) => state.zoom_milli.map_or_else(
-                    || "Изображение · вписать".to_string(),
-                    |zoom| format!("Изображение · {:.1}%", f32::from(zoom) / 10.),
-                ),
-                Some(vault::LocalMedia::Audio) => "Аудио".into(),
-                _ => "Нет в индексе".into(),
-            };
-            paths.push(format!("Окно · {kind} · {path}"));
+            if doc.detached {
+                label.push_str(" · отдельное окно")
+            }
+            if data.split.is_some() && !doc.groups.is_empty() {
+                let names = doc
+                    .groups
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                label.push_str(&format!(
+                    " · {} {names}",
+                    if doc.groups.len() == 1 {
+                        "группа"
+                    } else {
+                        "группы"
+                    }
+                ));
+            }
+            paths.push(format!("{label} · {}", doc.path));
         }
         if data.graph.is_some() {
             paths.push("Граф".into());
@@ -418,8 +524,16 @@ impl Desk {
         if paths.is_empty() {
             details = details.child("Нет открытых документов");
         }
-        for line in paths {
-            details = details.child(div().truncate().child(line));
+        for (i, line) in paths.into_iter().enumerate() {
+            details = details.child(
+                div()
+                    .id(("layout-detail-line", i))
+                    .truncate()
+                    .child(line.clone())
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(line.clone()).build(w, cx)
+                    }),
+            );
         }
         details
     }
@@ -440,11 +554,20 @@ impl Desk {
                     .child("Сохранённых раскладок пока нет"),
             );
         }
+        let q = m.query(cx);
+        let mut rank = 0;
         for (i, (name, data)) in self.layouts.named.iter().enumerate() {
+            if !preview::matches(name, data, &q) {
+                continue;
+            }
+            let selected = m.cursor == Some(rank);
+            rank += 1;
             let expanded = m.expanded.as_ref() == Some(name);
             let source = name.clone();
             let title = div()
                 .id(("layout-details", i))
+                .when(selected, |d| d.bg(hover))
+                .aria_label(format!("Подробности · {name}"))
                 .role(Role::Button)
                 .flex_1()
                 .min_w_0()
@@ -466,6 +589,7 @@ impl Desk {
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(m) = &mut s.manager {
                         m.expanded = (!expanded).then(|| source.clone());
+                        m.cursor = None;
                         cx.notify();
                     }
                 }));
@@ -525,6 +649,9 @@ impl Desk {
                 item = item.child(actions).child(self.layout_details(data));
             }
             rows = rows.child(item);
+        }
+        if rank == 0 && !self.layouts.named.is_empty() {
+            rows = rows.child(div().py_2().text_sm().child("Раскладки не найдены"))
         }
         rows
     }
@@ -619,6 +746,28 @@ impl Desk {
             panel = panel.child(div().text_color(self.accent()).child(m.message.clone()));
         }
         if let Some(edit) = edit {
+            let mut review = div().flex().flex_col().gap_1();
+            if edit.op == Operation::Replace {
+                review = review.child(div().text_sm().child(if edit.changes.is_empty() {
+                    "Набор документов не изменится"
+                } else {
+                    "Изменения в раскладке · файлы останутся на диске"
+                }));
+                for (i, (added, path)) in edit.changes.iter().enumerate() {
+                    let caption = format!("{} {path}", if *added { "+" } else { "−" });
+                    review = review.child(
+                        div()
+                            .id(("layout-diff", i))
+                            .truncate()
+                            .text_sm()
+                            .child(caption.clone())
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(caption.clone()).build(w, cx)
+                            }),
+                    );
+                }
+                review = review.child(div().text_xs().pt_2().child("Сохранённая раскладка"));
+            }
             panel = panel
                 .child(div().text_xs().child(summary(&edit.before)))
                 .child(
@@ -627,10 +776,12 @@ impl Desk {
                         .min_h_0()
                         .max_h(px(260.))
                         .overflow_y_scroll()
-                        .child(self.layout_details(&edit.before)),
+                        .child(review.child(self.layout_details(&edit.before))),
                 );
         } else {
-            panel = panel.child(self.named_rows(m, cx));
+            panel = panel
+                .child(Input::new(&m.filter))
+                .child(self.named_rows(m, cx));
         }
         div()
             .absolute()

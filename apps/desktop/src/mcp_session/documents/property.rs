@@ -148,8 +148,8 @@ pub(super) fn read(
             .map(|(i, v)| json!({"item":i,"value":v.text,"kind":format!("{:?}",v.kind)}));
         (n, record_page(a, offset, n, rows)?)
     } else {
-        let rows=fields.iter().skip(offset).take(limit).map(|f|{
-            json!({"property":f.key,"line":f.row,"format":f.format(),"list":f.list,"readOnly":f.read_only,
+        let rows=fields.iter().enumerate().skip(offset).take(limit).map(|(index,f)|{
+            json!({"property":f.key,"index":index,"line":f.row+1,"format":f.format(),"list":f.list,"readOnly":f.read_only,
                 "count":f.values.len(),"suggestedFormat":d.workspace.property_type(&f.key)})
         });
         (fields.len(), record_page(a, offset, fields.len(), rows)?)
@@ -187,6 +187,8 @@ pub(super) fn prepare(
         "add" | "fill" => &["format", "value"],
         "set" => &["item", "value"],
         "append" => &["value"],
+        "moveItem" => &["item", "to"],
+        "moveProperty" => &["to"],
         "removeItem" => &["item"],
         "rename" => &["newName"],
         "convert" => &["format"],
@@ -197,17 +199,32 @@ pub(super) fn prepare(
     allowed.extend_from_slice(args);
     check_parameters(a, &allowed)?;
     let src = snap.text.as_ref();
-    let item = || a["item"].as_u64().map(|n| n as usize).ok_or(INVALID);
+    let index = |name: &str| {
+        a[name]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(INVALID)
+    };
     let format = || serde_json::from_value::<Format>(a["format"].clone()).map_err(|_| INVALID);
     let (span, replacement) = match op {
         "add" => yaml::change(src, Action::Add(format()?), key, field("value")?),
         "fill" => yaml::fill_blank(src, key, format()?, field("value")?),
-        "set" => yaml::change(src, Action::Value(item()?), key, field("value")?),
+        "set" => yaml::change(src, Action::Value(index("item")?), key, field("value")?),
         "append" => yaml::change(src, Action::Append, key, field("value")?),
         "rename" => yaml::change(src, Action::Rename, key, field("newName")?),
         "convert" => yaml::change(src, Action::Convert(format()?), key, ""),
-        "removeItem" => yaml::removal(src, key, Some(item()?)),
-        "removeProperty" => yaml::removal(src, key, None),
+        "moveItem" => yaml::change(
+            src,
+            Action::MoveItem {
+                from: index("item")?,
+                to: index("to")?,
+            },
+            key,
+            "",
+        ),
+        "moveProperty" => yaml::change(src, Action::MoveProperty(index("to")?), key, ""),
+        "removeItem" => yaml::change(src, Action::RemoveItem(index("item")?), key, ""),
+        "removeProperty" => yaml::change(src, Action::Delete, key, ""),
         _ => return Err(INVALID),
     }
     .map_err(|_| INVALID)?;

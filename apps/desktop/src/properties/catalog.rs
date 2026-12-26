@@ -1,5 +1,16 @@
 use super::*;
 mod batch;
+fn next_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Distinguish stale client tokens across application launches as well as rescans.
+    static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        AtomicU64::new(start.as_nanos() as u64 ^ (u64::from(std::process::id()) << 32))
+    });
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 use std::sync::Weak;
 use vault::properties::Catalog;
 const PAGE: usize = 60;
@@ -9,6 +20,8 @@ const FILES: usize = 12;
 pub(crate) struct CatalogPanel {
     pub(crate) active: bool,
     batch: Option<batch::Batch>,
+    epoch: u64,
+    outcome: Option<(String, Option<vault::Result<()>>)>,
     input: Option<Entity<InputState>>,
     tree: Weak<Vault>,
     token: Option<Arc<()>>,
@@ -26,6 +39,19 @@ pub(crate) struct CatalogPanel {
 }
 
 impl CatalogPanel {
+    // A layout change may close the panel while the vault worker is still writing.
+    pub(crate) fn reset_view(&mut self) {
+        let outcome = self.outcome.take();
+        *self = Self {
+            outcome,
+            ..Default::default()
+        };
+    }
+    fn writing(&self) -> bool {
+        self.outcome
+            .as_ref()
+            .is_some_and(|(_, result)| result.is_none())
+    }
     pub(crate) fn invalidate(&mut self) {
         self.token = None;
         self.watch = None;
@@ -48,6 +74,7 @@ impl CatalogPanel {
             let item = self.data.as_ref()?.as_ref().ok()?.keys.get(i)?;
             Some((item.folded.clone(), item.files.get(start)?.clone(), start))
         });
+        self.epoch = next_epoch();
         self.data = Some(data);
         self.filter(workspace, cx);
         self.page = old_page.min(self.indices.len().saturating_sub(1) / PAGE * PAGE);
@@ -216,7 +243,7 @@ impl Desk {
             && self.right_tab() == RightTab::Properties;
         let panel = &mut self.sidebar.catalog;
         if !self.workspace.properties {
-            *panel = Default::default();
+            panel.reset_view();
             return false;
         }
         if !visible || !panel.active {
@@ -225,6 +252,9 @@ impl Desk {
             panel.data = None;
             panel.indices.clear();
             return false;
+        }
+        if panel.writing() {
+            return true;
         }
         if panel.input.is_none() {
             let input =
@@ -313,6 +343,13 @@ impl Desk {
 
     pub(crate) fn catalog_view(&self, cx: &Context<Self>) -> (Div, Div, ScrollHandle) {
         let p = &self.sidebar.catalog;
+        if p.writing() {
+            return (
+                div().p_2().child("Запись изменений…"),
+                div(),
+                p.scroll.clone(),
+            );
+        }
         if let Some(b) = &p.batch {
             return self.batch_view(b, cx);
         }
@@ -380,7 +417,7 @@ impl Desk {
                     .child("Проверить незавершённое переименование")
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.sidebar.catalog.current(&id) {
-                            s.begin_batch(None, w, cx);
+                            s.begin_batch(None, None, w, cx);
                         }
                     })),
             );
@@ -499,7 +536,7 @@ impl Desk {
                         .child("Переименовать в заметках…")
                         .on_click(cx.listener(move |s, _, w, cx| {
                             if s.sidebar.catalog.current(&id) {
-                                s.begin_batch(Some(i), w, cx);
+                                s.begin_batch(Some(i), None, w, cx);
                             }
                         })),
                 );

@@ -20,6 +20,7 @@ pub struct MarkRow {
 
 pub enum MarkChange {
     NewGroup(String),
+    NewSubgroup(String, u64),
     Place {
         items: Vec<MarkItem>,
         parent: Option<u64>,
@@ -27,6 +28,7 @@ pub enum MarkChange {
     },
     Rename(MarkItem, String),
     Fold(MarkItem),
+    FoldAll(bool),
     RemoveGroup(MarkItem),
     Move {
         source: MarkItem,
@@ -86,6 +88,50 @@ pub fn mark_parent(rows: &[MarkRow], item: &MarkItem) -> Option<u64> {
     } else {
         None
     }
+}
+
+fn insert_group(rows: &mut Vec<MarkRow>, title: String, parent: Option<u64>) -> Result<()> {
+    let title = label(title, true)?;
+    let id = rows
+        .iter()
+        .filter_map(|row| match row.item {
+            MarkItem::Group(id) => Some(id),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or("Слишком много групп")?;
+    let (at, depth) = if let Some(parent) = parent {
+        let i = index(rows, &MarkItem::Group(parent))?;
+        if rows[i].depth >= 16 {
+            return Err("Слишком много уровней групп".into());
+        }
+        // Reveal the new group even when the destination was chosen inside a folded branch.
+        let mut depth = rows[i].depth + 1;
+        for r in rows[..=i].iter_mut().rev() {
+            if r.depth < depth {
+                r.folded = false;
+                depth = r.depth;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        (branch_end(rows, i), rows[i].depth + 1)
+    } else {
+        (0, 0)
+    };
+    rows.insert(
+        at,
+        MarkRow {
+            item: MarkItem::Group(id),
+            title,
+            depth,
+            folded: false,
+        },
+    );
+    Ok(())
 }
 
 impl Vault {
@@ -209,33 +255,18 @@ impl Workspace {
                 }
                 rows.splice(at..at, added);
             }
-            NewGroup(title) => {
-                let id = rows
-                    .iter()
-                    .filter_map(|r| {
-                        if let MarkItem::Group(id) = r.item {
-                            Some(id)
-                        } else {
-                            None
-                        }
-                    })
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or("Слишком много групп")?;
-                rows.insert(
-                    0,
-                    MarkRow {
-                        item: MarkItem::Group(id),
-                        title: label(title, true)?,
-                        depth: 0,
-                        folded: false,
-                    },
-                );
-            }
+            NewGroup(title) => insert_group(&mut rows, title, None)?,
+            NewSubgroup(title, parent) => insert_group(&mut rows, title, Some(parent))?,
             Rename(key, title) => {
                 let i = index(&rows, &key)?;
                 rows[i].title = label(title, key.group())?;
+            }
+            FoldAll(folded) => {
+                for row in &mut rows {
+                    if row.item.group() {
+                        row.folded = folded;
+                    }
+                }
             }
             Fold(key) => {
                 let i = index(&rows, &key)?;
