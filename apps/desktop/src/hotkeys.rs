@@ -20,7 +20,7 @@ use vault::{
 pub(super) struct Command {
     pub id: &'static str,
     pub title: &'static str,
-    defaults: &'static [&'static str],
+    pub(super) defaults: &'static [&'static str],
 }
 
 // Keep the stable on-disk ID independent of the localized title.
@@ -327,6 +327,40 @@ impl Change {
 pub(super) enum Binding {
     Command(Command),
     Layout(String),
+}
+
+pub(super) fn shortcut_rows<'a>(
+    layouts: &'a vault::Layouts,
+    p: &'a Workspace,
+) -> impl Iterator<Item = (Binding, String, Vec<&'a str>, bool)> + 'a {
+    let commands = COMMANDS.iter().map(move |&cmd| {
+        (
+            Binding::Command(cmd),
+            cmd.title.to_owned(),
+            cmd.keys(p),
+            p.hotkeys.contains_key(cmd.id),
+        )
+    });
+    let named = layouts
+        .named
+        .keys()
+        .filter(move |_| p.workspaces)
+        .map(move |name| {
+            let keys = layouts
+                .shortcuts
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            (
+                Binding::Layout(name.clone()),
+                format!("Раскладка · Открыть «{name}»"),
+                keys,
+                layouts.shortcuts.contains_key(name),
+            )
+        });
+    commands.chain(named)
 }
 
 fn layout_owner<'a>(layouts: &'a vault::Layouts, key: &str) -> Option<&'a String> {

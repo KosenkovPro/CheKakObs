@@ -941,6 +941,8 @@ impl Desk {
             .h_full()
             .flex_none()
             .bg(self.panel())
+            .border_r_1()
+            .border_color(self.chrome_line())
             .cursor(CursorStyle::ResizeColumn)
             .hover(move |d| d.bg(accent))
             .on_mouse_down(

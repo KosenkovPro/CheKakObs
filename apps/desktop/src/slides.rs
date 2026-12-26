@@ -236,7 +236,7 @@ impl Desk {
         }
         if row.code.is_some() {
             return line
-                .font_family("Consolas")
+                .font_family(crate::fonts::mono())
                 .text_size(px(size * 0.84))
                 .line_height(px(size * 1.25))
                 .bg(self.panel())

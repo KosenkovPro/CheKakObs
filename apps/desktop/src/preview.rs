@@ -426,7 +426,7 @@ impl Desk {
                 }
             }
             if line.code.is_some() {
-                row = row.font_family("Consolas").bg(self.selected()).px_2();
+                row = row.font_family(crate::fonts::mono()).bg(self.selected()).px_2();
             }
             Some(row.child(nav.inline(i, line, self.styled_range(line, 0..line.text.len()))))
         }))

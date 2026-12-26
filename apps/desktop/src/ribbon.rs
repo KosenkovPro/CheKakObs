@@ -151,7 +151,7 @@ impl Desk {
             .py_2()
             .bg(self.panel())
             .border_r_1()
-            .border_color(self.selected())
+            .border_color(self.chrome_line())
             .text_lg();
         let mut tools = div()
             .id("ribbon-tools")

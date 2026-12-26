@@ -16,6 +16,7 @@ mod composer;
 mod conflict;
 mod empty_tabs;
 mod figures;
+mod fonts;
 mod footnotes;
 mod formatting;
 mod graph;
@@ -70,6 +71,9 @@ mod extensions;
 mod file_tabs;
 mod file_window;
 mod mcp_config;
+mod mcp_editor;
+mod mcp_find;
+mod mcp_session;
 mod pane_file;
 mod panel_order;
 mod proposal;
@@ -179,6 +183,7 @@ struct Desk {
     // Layout changes replace window_epoch but keep the same vault open.
     vault_session: Arc<()>,
     pending_recoveries: Vec<Arc<Vault>>,
+    recovery_receipt: Option<recovery_panel::Receipt>,
     window_rows: std::collections::HashMap<WindowId, tabs::WindowRow>,
     main_links: [tabs::WindowRow; 2],
     linked_sources: std::collections::HashMap<EntityId, Tab>,
@@ -232,7 +237,7 @@ struct Desk {
     window_mentions: std::collections::HashMap<WindowId, popout::mentions::Rail>,
     left: bool,
     right: bool,
-    deleting: Option<(String, String)>,
+    deleting: Option<(String, String, Arc<()>)>,
     trash: Option<recovery_panel::List<vault::Deleted>>,
     drafts: Option<recovery_panel::List<Snapshot>>,
     history: Option<Vec<Snapshot>>,
@@ -1395,11 +1400,11 @@ impl Desk {
                 if self.sync(w, cx)
                     && let Some(t) = self.tabs.get(self.active)
                 {
-                    self.deleting = Some((t.n.path.clone(), t.n.rev.clone()));
+                    self.deleting = Some((t.n.path.clone(), t.n.rev.clone(), Arc::new(())));
                 }
             }
             Cmd::ConfirmDelete => {
-                if let Some((path, rev)) = self.deleting.take()
+                if let Some((path, rev, _)) = self.deleting.take()
                     && self.sync(w, cx)
                 {
                     if self
@@ -2025,11 +2030,6 @@ impl Desk {
     fn tree_row(&self, i: usize, p: &str, cx: &Context<Self>) -> AnyElement {
         if p.ends_with('/') {
             let name = p.trim_end_matches('/').rsplit('/').next().unwrap();
-            let icon = if self.collapsed.contains(p) {
-                "▸"
-            } else {
-                "▾"
-            };
             let desk = cx.weak_entity();
             let folder = p.to_owned();
             let mark = vault::Bookmark::Folder(p.to_owned());
@@ -2037,11 +2037,11 @@ impl Desk {
                 .h(px(30.))
                 .id(("folder-actions", i))
                 .when(self.selection.revealed_folder.as_deref() == Some(p), |d| {
-                    d.rounded_md().bg(self.selected())
+                    d.rounded_md().bg(self.panel_active())
                 })
                 .child(self.tree_btn(
                     100 + i,
-                    format!("{}{icon}  {name}", "　".repeat(p.matches('/').count() - 1)),
+                    name.to_owned(),
                     Cmd::Collapse(p.to_owned()),
                     cx,
                 ))
@@ -2060,7 +2060,7 @@ impl Desk {
         }
         if !self.v.contains_note(p) {
             let name = p.rsplit('/').next().unwrap();
-            let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+            let (stem, _) = name.rsplit_once('.').unwrap_or((name, ""));
             let desk = cx.weak_entity();
             let file = p.to_owned();
             return div()
@@ -2069,19 +2069,9 @@ impl Desk {
                 .rounded_md()
                 .when(
                     self.selection.files.is_empty() && self.active_tree_path() == Some(p),
-                    |d| d.bg(self.selected()),
+                    |d| d.bg(self.panel_active()),
                 )
-                .child(self.tree_btn(
-                    100 + i,
-                    format!(
-                        "{}{}   {}",
-                        "　".repeat(p.matches('/').count()),
-                        stem,
-                        ext.to_ascii_uppercase()
-                    ),
-                    Cmd::Open(p.to_owned()),
-                    cx,
-                ))
+                .child(self.tree_btn(100 + i, stem.to_owned(), Cmd::Open(p.to_owned()), cx))
                 .context_menu(move |menu, _, cx| tree_menu::file_items(menu, &desk, &file, cx))
                 .into_any_element();
         }
@@ -2094,15 +2084,11 @@ impl Desk {
             .rounded_md()
             .when(
                 self.selection.files.is_empty() && self.active_tree_path() == Some(p),
-                |d| d.bg(self.selected()),
+                |d| d.bg(self.panel_active()),
             )
             .child(self.tree_btn(
                 100 + i,
-                format!(
-                    "{}{}",
-                    "　".repeat(p.matches('/').count()),
-                    &name[..name.len() - 3]
-                ),
+                name[..name.len() - 3].to_owned(),
                 Cmd::Open(p.to_owned()),
                 cx,
             ))
@@ -2124,7 +2110,17 @@ impl Desk {
         guard: Option<sidebar::Guard>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let hover = self.selected();
+        let hover = self.chrome_hover();
+        let tree_path = match &c {
+            Cmd::Open(path) | Cmd::Collapse(path) if tree => Some(path.as_str()),
+            _ => None,
+        };
+        let depth = tree_path.map_or(0, |p| p.trim_end_matches('/').matches('/').count().min(6));
+        let extension = tree_path
+            .filter(|p| !p.ends_with('/') && !self.v.contains_note(p))
+            .and_then(|p| p.rsplit('/').next()?.rsplit_once('.'))
+            .map(|(_, ext)| ext.to_ascii_uppercase())
+            .filter(|ext| !ext.is_empty());
         let menu_note = if self.tab_menu
             && matches!(c, Cmd::OpenExternal | Cmd::FindInNote(_) | Cmd::AddProperty)
         {
@@ -2283,14 +2279,29 @@ impl Desk {
             )
             .py_2()
             .when(tree && matches!(c, Cmd::Collapse(_) | Cmd::Open(_)), |d| {
-                d.py_1().px_2()
+                d.relative()
+                    .flex()
+                    .items_center()
+                    .h(px(30.))
+                    .py_0()
+                    .pr_2()
+                    .pl(px(8. + 14. * depth as f32))
+                    .children((0..depth).map(|level| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(12. + 14. * level as f32))
+                            .w(px(1.))
+                            .bg(self.chrome_line())
+                    }))
             })
             .rounded_md()
             .cursor_pointer()
             .flex_none()
             .whitespace_nowrap()
             .overflow_hidden()
-            .hover(move |s| s.bg(hover))
+            .when(!chosen, |d| d.hover(move |s| s.bg(hover)))
             .when_some(tip.filter(|_| target.is_none()), |d, text| {
                 d.tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
@@ -2299,7 +2310,35 @@ impl Desk {
             .when_some(target, |d, t| {
                 d.on_mouse_move(cx.listener(move |s, e, _, cx| s.hover_target(t.clone(), e, cx)))
             })
-            .child(div().truncate().child(label))
+            .when(tree, |d| match &c {
+                Cmd::Collapse(path) => {
+                    let icon = if self.collapsed.contains(path) {
+                        Icon::ChevronRight
+                    } else {
+                        Icon::ChevronDown
+                    };
+                    d.child(div().flex_none().w(px(16.)).child(self.glyph(icon, 13.)))
+                }
+                _ => d,
+            })
+            .child(
+                div()
+                    .when(tree, |d| d.flex_1().min_w_0())
+                    .truncate()
+                    .child(label),
+            )
+            .when_some(extension, |d, ext| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .ml_1()
+                        .max_w(px(60.))
+                        .truncate()
+                        .text_size(px(10.))
+                        .text_color(self.muted_text())
+                        .child(ext),
+                )
+            })
             .when_some(drag, |d, drag| {
                 let desk = cx.weak_entity();
                 d.on_drag(drag, move |drag, _, w, cx| drag.begin(desk.clone(), w, cx))
@@ -2447,6 +2486,7 @@ impl Desk {
             window_openings: Default::default(),
             vault_session: Arc::new(()),
             pending_recoveries: Vec::new(),
+            recovery_receipt: None,
             window_rows: Default::default(),
             main_links: Default::default(),
             linked_sources: Default::default(),
@@ -2562,6 +2602,7 @@ impl Render for Desk {
         self.sync_pdf_editors(w.window_handle(), cx);
         self.pdf_pages(false, cx);
         self.sync_tag_views(cx);
+        self.sync_tag_filter(None,w,cx);
         let visible = usize::from(self.left) + usize::from(self.sidebar_visible());
         let limit = ((f32::from(w.viewport_size().width) - 380.) / visible.max(1) as f32).max(160.);
         let widths = self.widths.map(|v| px((v as f32).min(limit)));
@@ -2576,7 +2617,7 @@ impl Render for Desk {
         let panel = self.panel();
         self.sync_outline(w, cx);
         let lilac = self.accent();
-        let selected = self.selected();
+        let selected = self.chrome_line();
         let scroll = self.tree_scroll.0.borrow().base_handle.clone();
         let motion = self.tree_motion.clone();
         if !self.tree_focus.is_focused(w) {
@@ -2736,8 +2777,12 @@ impl Render for Desk {
             let tab = div()
                 .id("graph-tab")
                 .flex_none()
-                .rounded_md()
-                .when(active, |d| d.bg(selected).px_3().py_2().child(title))
+                .mt_1()
+                .h(px(36.))
+                .rounded_t_md()
+                .when(active, |d| {
+                    d.bg(self.tab_surface()).px_3().py_2().child(title)
+                })
                 .when(!active, |d| {
                     d.child(self.btn(38, title.into(), Cmd::ResumeGraph, cx))
                 });
@@ -2837,11 +2882,7 @@ impl Render for Desk {
             .flex_col()
             .items_center();
         if let Some(t) = self.tabs.get(self.active) {
-            let font = if self.appearance.mono {
-                "Consolas"
-            } else {
-                "Segoe UI"
-            };
+            let font = crate::fonts::note(self.appearance.mono);
             let size = px(self.appearance.font as f32);
             if show_header {
                 area =
@@ -3006,18 +3047,14 @@ impl Render for Desk {
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family(crate::fonts::UI)
             .text_sm()
             .text_color(rgb(if self.appearance.light {
                 0x272433
             } else {
                 0xeeeaf9
             }))
-            .bg(rgb(if self.appearance.light {
-                0xffffff
-            } else {
-                0x1e1e20
-            }))
+            .bg(self.tab_surface())
             .track_focus(&self.view_focus)
             .on_modifiers_changed(cx.listener(Self::hover_modifiers))
             .on_scroll(cx.listener(|s, _, w, cx| {
@@ -3185,7 +3222,7 @@ impl Render for Desk {
             .when(self.audio.busy() || self.audio.playing(), |d| {
                 d.child(self.audio_bar(w.viewport_size().width < px(720.), cx))
             })
-            .when_some(self.deleting.clone(), |d, (p, _)| {
+            .when_some(self.deleting.clone(), |d, (p, _, _)| {
                 d.child(
                     div()
                         .flex()
@@ -3203,7 +3240,7 @@ impl Render for Desk {
                     .bg(panel)
                     .px_4()
                     .py_1()
-                    .text_color(lilac)
+                    .text_color(self.muted_text())
                     .flex()
                     .justify_between()
                     .gap_3()
@@ -3339,6 +3376,9 @@ fn sample_tabs(desk: Entity<Desk>, mut samples: Vec<u128>, w: &mut Window, cx: &
 }
 fn main() -> std::process::ExitCode {
     let first = std::env::args_os().nth(1);
+    if first.as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+        return mcp_session::start();
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--figure-stdio")) {
         return figures::worker();
     }
@@ -3366,7 +3406,15 @@ fn run(folder: Option<std::path::PathBuf>) {
     run_with(folder, None)
 }
 fn run_with(folder: Option<std::path::PathBuf>, request: Option<vault::launch::Request>) {
+    run_session(folder, request, None)
+}
+fn run_session(
+    folder: Option<std::path::PathBuf>,
+    request: Option<vault::launch::Request>,
+    session: Option<mcp_session::Session>,
+) {
     gpui_platform::application().run(move |cx| {
+        fonts::init(cx);
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let mut status = "Выберите папку с Markdown".to_string();
@@ -3400,7 +3448,14 @@ fn run_with(folder: Option<std::path::PathBuf>, request: Option<vault::launch::R
             display_id,
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
-                title: Some("CheKakObs".into()),
+                title: Some(
+                    if session.is_some() {
+                        "CheKakObs · MCP"
+                    } else {
+                        "CheKakObs"
+                    }
+                    .into(),
+                ),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3419,6 +3474,9 @@ fn run_with(folder: Option<std::path::PathBuf>, request: Option<vault::launch::R
                 settings::theme(appearance.light, cx);
                 let mut s = Desk::build(v.into(), appearance, workspace, status, w, cx);
                 s.startup_with(layouts, w, cx);
+                if let Some(session) = session {
+                    session.attach(w, cx);
+                }
                 cx.spawn_in(w, async move |this, cx| {
                     loop {
                         cx.background_executor()

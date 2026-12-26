@@ -45,20 +45,7 @@ pub(super) fn folder_items(
                     {
                         return;
                     }
-                    let Some(query) = s.v.folder_query(&folder) else {
-                        return;
-                    };
-                    let end = query.len();
-                    s.parked_query = None;
-                    s.search_open = true;
-                    s.search_panel = Default::default();
-                    s.offset = 0;
-                    s.q.update(cx, |q, cx| {
-                        q.set_value(query, w, cx);
-                        q.focus(w, cx);
-                        q.set_selected_range(end..end, cx);
-                    });
-                    cx.notify();
+                    s.search_tree_folder(&folder, w, cx);
                 });
             }),
         );
@@ -85,6 +72,39 @@ pub(super) fn folder_items(
 }
 
 impl Desk {
+    pub(super) fn tree_window_available(&self, path: &str) -> bool {
+        self.v.contains_note(path)
+            || (self.workspace.canvas && self.v.is_board(path))
+            || (self.workspace.bases && self.v.is_base(path))
+            || self.v.local_media(path).is_some()
+    }
+
+    pub(super) fn search_tree_folder(
+        &mut self,
+        folder: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.workspace.search_enabled || self.q.read(cx).is_composing() {
+            return false;
+        }
+        let Some(query) = self.v.folder_query(folder) else {
+            return false;
+        };
+        let end = query.len();
+        self.parked_query = None;
+        self.search_open = true;
+        self.search_panel = Default::default();
+        self.offset = 0;
+        self.q.update(cx, |q, cx| {
+            q.set_value(query, w, cx);
+            q.focus(w, cx);
+            q.set_selected_range(end..end, cx);
+        });
+        cx.notify();
+        true
+    }
+
     pub(super) fn create_in_folder(
         &mut self,
         folder: &str,
@@ -259,11 +279,7 @@ pub(super) fn file_items(
         return menu.item(item("Снять выделение", Clear));
     }
     menu = menu.item(item("Открыть", Open));
-    if note
-        || (s.workspace.canvas && s.v.is_board(path))
-        || (s.workspace.bases && s.v.is_base(path))
-        || s.v.local_media(path).is_some()
-    {
+    if s.tree_window_available(path) {
         menu = menu.item(item("Открыть в новом окне", Window));
     }
     if note {

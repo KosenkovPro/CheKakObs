@@ -1117,6 +1117,15 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.try_search_tag(name, toggle, w, cx);
+    }
+    fn try_search_tag(
+        &mut self,
+        name: &str,
+        toggle: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let h = w.window_handle();
         if self.search.input.read(cx).is_composing()
             || self.blank.input.read(cx).is_composing()
@@ -1126,7 +1135,7 @@ impl Popout {
             || self.blank.quick.is_some()
             || self.picture.is_some()
         {
-            return;
+            return false;
         }
         let Ok(Some((enabled, case))) = self.desk.read_with(cx, |d, cx| {
             if !d.has_window(h) || d.jump_busy(cx) || d.window_slides.contains_key(&h.window_id()) {
@@ -1141,12 +1150,12 @@ impl Popout {
             }
             Some((d.workspace.search_enabled, d.case_sensitive))
         }) else {
-            return;
+            return false;
         };
         if !enabled {
             self.format_error = Some("Поиск выключен".into());
             cx.notify();
-            return;
+            return false;
         }
         if self.format_error.as_deref() == Some("Поиск выключен") {
             self.format_error = None;
@@ -1166,5 +1175,61 @@ impl Popout {
             q.focus(w, cx);
         });
         self.start_search(0, true, cx);
+        true
+    }
+}
+
+impl Popout {
+    pub(super) fn mcp_window_tags(
+        &mut self,
+        target: Target,
+        id: EntityId,
+        name: &str,
+        args: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use crate::tags::TagResult;
+        let h = w.window_handle();
+        if self.search.input.read(cx).is_composing()
+            || self.blank.input.read(cx).is_composing()
+            || self.palette.is_some()
+            || self.picture.is_some()
+            || self.field_sheet.is_some()
+            || self.link_choice.is_some()
+            || self.blank.quick.is_some()
+        {
+            return Err("Finish window input first");
+        }
+        let term = self.search.input.read(cx).value();
+        let reply = self
+            .desk
+            .update(cx, |d, cx| {
+                if Target::current(d, h) != Some(target)
+                    || d.window_slides.contains_key(&h.window_id())
+                {
+                    return Err("Focus the requested note first");
+                }
+                if let Target::Blank(i) = target {
+                    let link = d
+                        .linked_tab(h, i)
+                        .filter(|l| l.source == id)
+                        .ok_or("Linked tab changed")?;
+                    if link.editor().is_some_and(|e| e.read(cx).is_composing()) {
+                        return Err("Finish linked input first");
+                    }
+                }
+                d.dispatch_tags(Some(h.window_id()), &term, name, args, w, cx)
+            })
+            .map_err(|_| "Workspace closed")??;
+        match reply {
+            TagResult::Reply(value) => Ok(value),
+            TagResult::Search(tag, toggle) => {
+                if !self.try_search_tag(&tag, toggle, w, cx) {
+                    return Err("Window search unavailable");
+                }
+                Ok(serde_json::json!({"dispatched":true,"tag":tag}))
+            }
+        }
     }
 }

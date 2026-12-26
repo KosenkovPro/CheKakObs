@@ -69,23 +69,38 @@ impl Surface<'_> {
         if *line != row || !snapshot.media.standalone.contains(&range.start) {
             return None;
         }
-        let path = vault
-            .video_target(self.path, &target)
-            .or_else(|| vault.audio_target(self.path, &target))?
-            .ok()?;
-        let time = vault::MediaTime::parse(&target).ok()?;
-        let media = vault::MediaEmbed::new(path, time, raw.strip_prefix('!')?, &target);
         Some(Press {
             row,
             at: pos,
-            attachment: Rc::new(Attachment {
-                owner: self.e.entity_id(),
-                source: snapshot.source.clone(),
-                path: self.path.into(),
-                marker: range.start,
-                media,
-            }),
+            attachment: self.media_attachment(vault, snapshot, range.start, raw, &target)?,
         })
+    }
+
+    fn media_attachment(
+        &self,
+        vault: &vault::Vault,
+        snapshot: &Snapshot,
+        marker: usize,
+        raw: &str,
+        target: &str,
+    ) -> Option<Rc<Attachment>> {
+        let path = vault
+            .video_target(self.path, target)
+            .or_else(|| vault.audio_target(self.path, target))?
+            .ok()?;
+        let media = vault::MediaEmbed::new(
+            path,
+            vault::MediaTime::parse(target).ok()?,
+            raw.strip_prefix('!')?,
+            target,
+        );
+        Some(Rc::new(Attachment {
+            owner: self.e.entity_id(),
+            source: snapshot.source.clone(),
+            path: self.path.into(),
+            marker,
+            media,
+        }))
     }
 
     pub(super) fn press_media(&self, v: &vault::Vault, ev: &MouseDownEvent, cx: &App) -> bool {
@@ -145,5 +160,71 @@ impl Desk {
             self.play_inline(anchor, file, time, w, cx);
         }
         cx.notify();
+    }
+}
+
+impl Tab {
+    pub(crate) fn media_rows(
+        &self,
+        vault: &vault::Vault,
+        cx: &App,
+    ) -> Result<Vec<(usize, Rc<Attachment>)>, &'static str> {
+        let surface = self.surface();
+        let data = surface.live.0.borrow();
+        let snapshot = data
+            .as_ref()
+            .filter(|s| ropes_are_instances(surface.e.read(cx).text(), &s.source))
+            .ok_or("Wait for Live Preview")?;
+        Ok(snapshot
+            .media
+            .embeds
+            .iter()
+            .filter_map(|(row, range, raw)| {
+                if !snapshot.media.standalone.contains(&range.start) {
+                    return None;
+                }
+                let offset = range.start + 1;
+                let first = snapshot.spans.partition_point(|(s, _)| s.start < offset);
+                let target = snapshot.spans[first..]
+                    .iter()
+                    .take_while(|(s, _)| s.start == offset)
+                    .find_map(|(_, style)| match style {
+                        LiveStyle::Link(target) => Some(target),
+                        _ => None,
+                    })?;
+                let first = snapshot
+                    .parts
+                    .partition_point(|(s, _)| s.start < range.start);
+                if !snapshot.parts[first..]
+                    .iter()
+                    .take_while(|(r, _)| r.start == range.start)
+                    .any(|(r, ch)| r.len() == 1 && *ch == Some('▶'))
+                {
+                    return None;
+                }
+                Some((
+                    *row,
+                    surface.media_attachment(vault, snapshot, range.start, raw, target)?,
+                ))
+            })
+            .collect())
+    }
+}
+impl Attachment {
+    pub(crate) fn reveal(&self, editor: &Entity<EditorState>, cx: &mut App) {
+        editor.update(cx, |e, cx| {
+            let row = e.text().byte_to_line_idx(self.marker, LineType::LF);
+            let ancestors = e
+                .display_map()
+                .folded_ranges()
+                .iter()
+                .filter(|r| r.start_line < row && row < r.end_line)
+                .map(|r| r.start_line)
+                .collect::<Vec<_>>();
+            for line in ancestors {
+                e.set_folded(line, false, cx);
+            }
+            e.restore_viewport(e.scroll_offset(), Some((self.marker, 0)), cx);
+        });
     }
 }

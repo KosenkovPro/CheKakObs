@@ -711,14 +711,14 @@ impl Popout {
                     Ok((before, after)) => {
                         body = body.child(
                             div()
-                                .font_family("Consolas")
+                                .font_family(crate::fonts::mono())
                                 .text_sm()
                                 .child(format!("− {before}")),
                         );
                         if !after.is_empty() {
                             body = body.child(
                                 div()
-                                    .font_family("Consolas")
+                                    .font_family(crate::fonts::mono())
                                     .text_color(d.accent())
                                     .child(format!("+ {after}")),
                             );

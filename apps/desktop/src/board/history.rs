@@ -497,7 +497,7 @@ impl Desk {
             });
             area = area.child(plan.impact().to_owned());
             content = content
-                .font_family("Consolas")
+                .font_family(crate::fonts::mono())
                 .child(report[start..end].to_owned());
             if h.direction.is_none() {
                 footer = footer.child(button(145032, "К списку", Action::Back));

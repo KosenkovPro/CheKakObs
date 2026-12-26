@@ -126,6 +126,7 @@ impl Desk {
                                 .history_scroll
                                 .scroll_to_item(index, ScrollStrategy::Nearest);
                         }
+                        s.sidebar.history_stamp = Arc::new(());
                         s.history = Some(items);
                     }
                     h.entry = entry;
@@ -189,8 +190,8 @@ impl Desk {
                 let snapshot = data.snapshot.clone();
                 let source = h.entry.path.clone();
                 let request = Arc::downgrade(&r.request);
-                let job =
-                    self.start_recovery(true, move |v| v.restore_preview(&source, &snapshot), cx);
+                let job = self
+                    .start_recovery(move |v| v.restore_preview_prepared(&source, &snapshot), cx);
                 let Some(review) = self.review.as_mut() else {
                     return;
                 };
@@ -288,7 +289,7 @@ impl Desk {
                     tabs = tabs.child(
                         div()
                             .rounded_md()
-                            .when(full == h.full, |d| d.bg(self.selected()))
+                            .when(full == h.full, |d| d.bg(self.panel_active()))
                             .child(button(
                                 156102 + usize::from(full),
                                 label,
@@ -309,7 +310,7 @@ impl Desk {
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
-                    .font_family("Consolas");
+                    .font_family(crate::fonts::mono());
                 let pages = if h.full {
                     let text = &data.snapshot.text;
                     if text.is_empty() {
@@ -376,5 +377,126 @@ impl Desk {
             .bg(rgba(0x00000080))
             .p_4()
             .child(panel)
+    }
+}
+
+impl Desk {
+    pub(crate) fn mcp_history_preview(
+        &mut self,
+        session: &mut recovery_panel::RecoverySession,
+        op: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use serde_json::json;
+        let r = self.review.as_ref().ok_or("Comparison closed")?;
+        let h = r.history.as_ref().ok_or("Finish conflict review first")?;
+        if !self
+            .tabs
+            .get(self.active)
+            .is_some_and(|t| t.e.entity_id() == r.id && t.n.path == h.entry.path)
+        {
+            return Err("Snapshot owner changed");
+        }
+        let phase = if h.saving {
+            "writing"
+        } else if h.saved.is_some() {
+            "saved"
+        } else {
+            match h.loaded {
+                None => "loading",
+                Some(Ok(_)) => "preview",
+                Some(Err(_)) => "error",
+            }
+        };
+        let token = session.snapshot(
+            &r.request,
+            json!([
+                "history",
+                phase,
+                r.page,
+                h.full,
+                h.saved,
+                h.entry.path,
+                r.notice
+            ]),
+            a,
+        )?;
+        let data = h.loaded.as_ref().and_then(|v| v.as_ref().ok());
+        let pages = data.map_or(0, |v| {
+            if h.full {
+                v.pages.len()
+            } else {
+                v.diff_pages.len()
+            }
+        });
+        if op.is_empty() {
+            let mut out = json!({"panel":"history","phase":phase,"token":token,"path":h.entry.path,"draft":h.entry.draft,
+                "modified":h.entry.local_time(),"mode":if h.full{"text"}else{"diff"},"page":r.page,"pages":pages,
+                "status":r.notice,"savedPath":h.saved,"error":h.loaded.as_ref().and_then(|v|v.as_ref().err())});
+            if let Some(data) = data {
+                let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+                if h.full {
+                    if offset != 0 || a.get("itemOffset").is_some() {
+                        return Err("Use operation page for full text");
+                    }
+                    let text = &data.snapshot.text;
+                    let from = data.pages[r.page].byte;
+                    let to = data.pages.get(r.page + 1).map_or(text.len(), |s| s.byte);
+                    out["text"] = json!(&text[from..to]);
+                } else {
+                    let diff = &data.diff;
+                    let total = fragments(diff, &data.diff_pages, r.page).count();
+                    if offset > total {
+                        return Err("Offset exceeds comparison page length");
+                    }
+                    let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+                    let rows=fragments(diff,&data.diff_pages,r.page).skip(offset).take(limit).map(|(line,from,to)|
+                        json!({"left":line.left,"right":line.right,"text":&line.text[from..to],"continued":from>0,"more":to<line.text.len()}));
+                    let (items, next) = crate::mcp_session::record_page(a, offset, total, rows)?;
+                    out["items"] = json!(items);
+                    out["total"] = json!(total);
+                    out["nextOffset"] = json!(next);
+                    out["added"] = json!(diff.added);
+                    out["removed"] = json!(diff.removed);
+                }
+            }
+            return Ok(out);
+        }
+        if h.saving {
+            return Err("Wait for the copy to finish");
+        }
+        let action = match op {
+            "close" | "back" => Action::Close,
+            "refresh" => Action::Refresh,
+            "open"
+                if h.saved
+                    .as_ref()
+                    .is_some_and(|path| self.v.contains_note(path)) =>
+            {
+                Action::OpenRestored
+            }
+            "diff" | "text" if data.is_some() => Action::HistoryText(op == "text"),
+            "page" if data.is_some() => Action::Page(
+                a["page"]
+                    .as_u64()
+                    .filter(|n| *n < pages as u64)
+                    .ok_or("Invalid preview page")? as usize,
+            ),
+            "copy" if phase == "preview" && a["path"] == h.entry.path => Action::RestoreHistory,
+            _ => return Err("Action unavailable in history review"),
+        };
+        self.review_action(action, w, cx);
+        if op == "copy"
+            && !self
+                .review
+                .as_ref()
+                .and_then(|r| r.history.as_ref())
+                .is_some_and(|h| h.saving)
+        {
+            return Err("Copy did not start");
+        }
+        Ok(json!({"dispatched":true}))
     }
 }

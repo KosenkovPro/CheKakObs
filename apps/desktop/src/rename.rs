@@ -1,4 +1,5 @@
 use super::*;
+mod mcp;
 use std::collections::BTreeSet;
 type MoveResult = (Vec<(String, String)>, String);
 use gpui_component::menu::PopupMenu;
@@ -45,6 +46,7 @@ pub(super) struct Rename {
     group: Option<BTreeSet<String>>,
     review_destination: bool,
     review_page: usize,
+    plan_generation: u64,
     pub input: Entity<InputState>,
     pub plan: Option<vault::RenamePlan>,
 }
@@ -97,6 +99,7 @@ impl Desk {
             group: None,
             review_destination: false,
             review_page: 0,
+            plan_generation: 0,
             inline: None,
             input,
             plan: None,
@@ -398,6 +401,7 @@ impl Desk {
                     && self.v.auto_links().unwrap_or(false)
                     && plan.warnings().is_empty();
                 r.review_page = 0;
+                r.plan_generation += 1;
                 r.plan = Some(plan);
                 self.status = "Проверьте изменения ссылок".into();
                 if auto {

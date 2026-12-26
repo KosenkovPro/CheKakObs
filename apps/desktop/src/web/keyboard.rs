@@ -7,6 +7,7 @@ pub(super) struct Bindings {
     last: Option<BTreeMap<String, Vec<String>>>,
     keys: Rc<RefCell<BTreeSet<String>>>,
     dock: Rc<RefCell<BTreeSet<String>>>,
+    free_f11: Rc<Cell<bool>>,
 }
 
 fn navigation(cmd: &Cmd) -> bool {
@@ -69,6 +70,10 @@ impl Desk {
             return;
         }
         self.web.shortcuts.refresh(&self.workspace);
+        self.web
+            .shortcuts
+            .free_f11
+            .set(self.resolve_shortcut("F11").is_none());
         let visible = !self.web_obscured()
             && self.graph.is_none()
             && self.review.is_none()
@@ -93,13 +98,19 @@ impl Desk {
             page.shortcuts = Some(flag.clone());
             let keys = self.web.shortcuts.keys.clone();
             let dock = self.web.shortcuts.dock.clone();
+            let video = page.video.is_some();
+            let free_f11 = self.web.shortcuts.free_f11.clone();
+            let fullscreen = page.fullscreen.clone();
             let (send, receive) = async_channel::bounded::<(AnyWindowHandle, String)>(8);
             // WebView2 waits synchronously for Handled. Never re-enter GPUI,
             // switch windows or destroy a controller from this callback.
             if let Err(e) = browser.tab_shortcuts(move |key, repeat| {
                 let Some(host) = flag.get() else { return false };
                 let allowed = if host == owner { &keys } else { &dock };
-                if !allowed.borrow().contains(&key) {
+                let screen_key = video
+                    && host != owner
+                    && ((key == "F11" && free_f11.get()) || (key == "Escape" && fullscreen.get()));
+                if !screen_key && !allowed.borrow().contains(&key) {
                     return false;
                 }
                 repeat || send.try_send((host, key)).is_ok()
@@ -121,6 +132,16 @@ impl Desk {
                         .update(cx, |_, w, cx| {
                             let _ = desk.update(cx, |d, cx| {
                                 let Some(i) = d.web.locate(&life) else { return };
+                                if host != owner
+                                    && d.web.items[i].host == Some(host)
+                                    && d.web.items[i].video.is_some()
+                                    && (key == "Escape"
+                                        || (key == "F11" && d.resolve_shortcut("F11").is_none()))
+                                {
+                                    let enable = key == "F11" && !d.web.items[i].fullscreen.get();
+                                    d.video_fullscreen(i, enable, w, cx);
+                                    return;
+                                }
                                 if host != owner {
                                     if d.web.items[i].host == Some(host)
                                         && !d.web.items[i].opening

@@ -61,6 +61,14 @@ pub(super) struct Embeds {
 }
 
 impl Embeds {
+    pub(crate) fn media_ready(&self, t: &Tab, cx: &App) -> bool {
+        self.draft_render.is_none()
+            && self
+                .viewport
+                .as_ref()
+                .is_some_and(|p| p.matches_source(t.e.read(cx).committed_text()))
+    }
+
     fn clear_reader(&mut self, path: &str, epoch: &Arc<()>) {
         let bases = std::mem::take(&mut self.bases);
         *self = Self::default();
@@ -1230,7 +1238,7 @@ impl Desk {
                 page = page.child(decorate(
                     row.child(
                         div()
-                            .font_family("Consolas")
+                            .font_family(crate::fonts::mono())
                             .text_size(px(15.))
                             .line_height(px(22.))
                             .min_h(px(22.))

@@ -42,7 +42,7 @@ fn encode(format: Format, value: &str) -> Result<String> {
     }
 }
 
-pub(crate) fn fill_blank(
+pub fn fill_blank(
     src: &str,
     key: &str,
     format: Format,
@@ -259,11 +259,7 @@ fn replace_block_item(
 }
 
 /// Delete a whole property or a single list item, preserving every surviving token.
-pub(crate) fn removal(
-    src: &str,
-    key: &str,
-    index: Option<usize>,
-) -> Result<(Range<usize>, String)> {
+pub fn removal(src: &str, key: &str, index: Option<usize>) -> Result<(Range<usize>, String)> {
     let data = fields(src)?;
     let field = data
         .iter()

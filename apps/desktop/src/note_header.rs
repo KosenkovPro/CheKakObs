@@ -72,11 +72,7 @@ impl Desk {
     }
 
     pub(super) fn inactive_note(&self, p: &Pane, target: PaneTarget, cx: &Context<Self>) -> Div {
-        let font = if self.appearance.mono {
-            "Consolas"
-        } else {
-            "Segoe UI"
-        };
+        let font = crate::fonts::note(self.appearance.mono);
         let size = px(self.appearance.font as f32);
         let id = p.mirror.entity_id();
         div()

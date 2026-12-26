@@ -370,7 +370,7 @@ impl Popout {
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(line.code.is_some(), |b| {
-                    b.bg(d.panel()).font_family("Consolas").py_0()
+                    b.bg(d.panel()).font_family(crate::fonts::mono()).py_0()
                 });
             if let Some(c) = &line.callout {
                 row = row
@@ -653,5 +653,58 @@ impl Popout {
                 }
             }))
             .into_any_element()
+    }
+}
+
+impl Popout {
+    pub(super) fn mcp_window_find(
+        &mut self,
+        id: EntityId,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        let h = w.window_handle();
+        if self.id != Some(id)
+            || self.blank.active.is_some()
+            || self.field_sheet.is_some()
+            || self.palette.is_some()
+            || self.link_choice.is_some()
+            || self.picture.is_some()
+            || self.blank.quick.is_some()
+            || self.search.input.read(cx).is_composing()
+        {
+            return Err("Focus the selected note and close dialogs first");
+        }
+        let reading = self.readers.contains_key(&id);
+        let path = self
+            .desk
+            .read_with(cx, |d, cx| {
+                if d.mcp_dialog_open()
+                    || d.window_slides.contains_key(&h.window_id())
+                    || palette::Target::current(d, h) != Some(palette::Target::Editor(id))
+                {
+                    return Err("Window unavailable");
+                }
+                let tab = d
+                    .window_tab(h)
+                    .filter(|t| t.e.entity_id() == id && !t.opening && !t.e.read(cx).is_composing())
+                    .ok_or("Note unavailable")?;
+                Ok(tab.n.path.clone())
+            })
+            .map_err(|_| "Owner closed")??;
+        if reading {
+            return self.mcp_reading_find(id, &path, name, a, w, cx);
+        }
+        self.desk
+            .update(cx, |d, cx| {
+                let tab = d
+                    .window_tab(h)
+                    .filter(|t| t.e.entity_id() == id)
+                    .ok_or("Note unavailable")?;
+                d.editor_find(tab, name, a, w, cx)
+            })
+            .map_err(|_| "Owner closed")?
     }
 }

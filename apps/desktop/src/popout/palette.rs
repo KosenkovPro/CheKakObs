@@ -1335,3 +1335,235 @@ impl Popout {
         cx.notify();
     }
 }
+
+impl Popout {
+    pub(crate) fn mcp_command(
+        &mut self,
+        id: EntityId,
+        slot: Option<usize>,
+        name: &str,
+        args: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        let handle = w.window_handle();
+        let target = slot.map(Target::Blank).unwrap_or(Target::Editor(id));
+        if matches!(name, "desktop_tags" | "desktop_tags_control") {
+            return self.mcp_window_tags(target, id, name, args, w, cx);
+        }
+        if let Some(i) = slot {
+            if self.blank.active != Some(i)
+                || self.blank.input.read(cx).is_composing()
+                || self.blank.quick.is_some()
+            {
+                return Err("Focus the linked tab and finish input first");
+            }
+            if matches!(name, "desktop_find" | "desktop_find_control") {
+                if self.palette.is_some()
+                    || self.picture.is_some()
+                    || self.field_sheet.is_some()
+                    || self.link_choice.is_some()
+                    || self.search.input.read(cx).is_composing()
+                {
+                    return Err("Close window dialogs first");
+                }
+                return self
+                    .desk
+                    .update(cx, |d, cx| {
+                        if Target::current(d, handle) != Some(target)
+                            || d.window_slides.contains_key(&handle.window_id())
+                        {
+                            return Err("Window target unavailable");
+                        }
+                        let link = d
+                            .linked_tab(handle, i)
+                            .filter(|l| l.source == id)
+                            .ok_or("Linked tab changed")?;
+                        d.link_find(&link, name, args, w, cx)
+                    })
+                    .map_err(|_| "Workspace closed")?;
+            }
+        }
+        if matches!(name, "desktop_find" | "desktop_find_control") {
+            return self.mcp_window_find(id, name, args, w, cx);
+        }
+        if matches!(name, "desktop_media_embeds" | "desktop_open_embed") {
+            return self.mcp_embeds(id, name, args, w, cx);
+        }
+        if matches!(name, "desktop_picture" | "desktop_picture_control") {
+            let picture = self
+                .picture
+                .as_ref()
+                .filter(|p| self.id == Some(id) && p.id == id && args["path"] == p.path)
+                .ok_or("Picture not open in requested note")?;
+            if args["detached"] == true {
+                return Err("Use either view or detached");
+            }
+            if args["operation"] == "close" {
+                self.close_picture(cx);
+                return Ok(serde_json::json!({"closed":true}));
+            }
+            let state = self
+                .desk
+                .read_with(cx, |d, _| {
+                    picture.viewport.mcp(name, args, &d.pictures, &picture.path)
+                })
+                .map_err(|_| "Owner closed")??;
+            if name == "desktop_picture_control" {
+                cx.notify();
+            }
+            return Ok(state);
+        }
+        if !matches!(name, "desktop_commands" | "desktop_execute") {
+            return self.mcp_picker(target, name, args, w, cx);
+        }
+        if (slot.is_none() && self.id != Some(id))
+            || self.blank.active != slot
+            || self.field_sheet.is_some()
+            || self.palette.is_some()
+            || self.link_choice.is_some()
+            || self.picture.is_some()
+            || self.search.input.read(cx).is_composing()
+        {
+            return Err("Focus the requested note and close popout dialogs first");
+        }
+        let reading = slot.is_none() && self.readers.contains_key(&id);
+        let (page, action) = self
+            .desk
+            .read_with(cx, |desk, cx| {
+                if desk.mcp_dialog_open()
+                    || Target::current(desk, handle) != Some(target)
+                    || desk.window_slides.contains_key(&handle.window_id())
+                {
+                    return Err("Window target unavailable");
+                }
+                let (tab, _) = target.note(desk, handle).ok_or("Note closed")?;
+                if tab.e.entity_id() != id || tab.opening || tab.e.read(cx).is_composing() {
+                    return Err("Editor busy");
+                }
+                let count = tab_count(desk, handle);
+                let available = |c: &hotkeys::Command| {
+                    let cmd = c.action();
+                    let allowed = match cmd {
+                        Cmd::Folder | Cmd::Extension(..) => false,
+                        Cmd::Reopen => self.closed.available(),
+                        Cmd::GoBack => self.trail.available(true),
+                        Cmd::GoForward => self.trail.available(false),
+                        _ => true,
+                    };
+                    allowed
+                        && (!reading || reader_command(&cmd))
+                        && target.accepts(desk, handle, &cmd, cx, count)
+                };
+                if name == "desktop_commands" {
+                    return Ok((
+                        Some(crate::mcp_session::command_page(desk, args, available)),
+                        None,
+                    ));
+                }
+                let cmd = hotkeys::COMMANDS
+                    .iter()
+                    .find(|c| args["id"] == c.id && available(c))
+                    .ok_or("Unknown or unavailable window command")?
+                    .action();
+                Ok((None, Some((cmd, tab.e.clone()))))
+            })
+            .map_err(|_| "Workspace closed")??;
+        if let Some(page) = page {
+            return Ok(page);
+        }
+        let (cmd, editor) = action.ok_or("Missing action")?;
+        if slot.is_none() && !reading && (formatting(&cmd) || matches!(cmd, Cmd::CursorLink(_))) {
+            editor.update(cx, |e, cx| e.focus(w, cx));
+        }
+        if !self.window_command(cmd, Source::Key(false), w, cx) {
+            return Err("Window declined command");
+        }
+        cx.notify();
+        Ok(serde_json::json!({"dispatched":true}))
+    }
+}
+
+impl Popout {
+    fn mcp_picker(
+        &mut self,
+        target: Target,
+        name: &str,
+        args: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use serde_json::json;
+        let h = w.window_handle();
+        let p = self.palette.as_ref().ok_or("No popout picker open")?;
+        if p.target != target
+            || p.slash.is_some()
+            || self
+                .blank
+                .active
+                .map(Target::Blank)
+                .or_else(|| self.id.map(Target::Editor))
+                != Some(target)
+        {
+            return Err("Focus the requested note and finish slash input first");
+        }
+        let rows = self
+            .desk
+            .read_with(cx, |d, cx| {
+                (p.valid(d, h) && !d.mcp_dialog_open()).then(|| p.rows(d, h, cx))
+            })
+            .map_err(|_| "Workspace closed")?
+            .ok_or("Picker target changed")?;
+        let input = p.input.read(cx);
+        let query = input.value().to_string();
+        let busy = input.is_composing();
+        let (token, template) = crate::mcp_session::picker_snapshot(
+            p.input.entity_id(),
+            &query,
+            &rows,
+            p.review.as_deref(),
+        );
+        let blocked = |cmd: &Cmd| matches!(cmd, Cmd::Folder | Cmd::Extension(..));
+        if name == "desktop_picker" {
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = args["limit"].as_u64().unwrap_or(25) as usize;
+            let entries=rows.iter().enumerate().skip(offset).take(limit).map(|(index,(label,cmd))|
+                json!({"index":index,"label":label.chars().take(512).collect::<String>(),"available":!blocked(cmd)&&!busy})
+            ).collect::<Vec<_>>();
+            return Ok(
+                json!({"query":query,"token":token,"template":template,"pending":busy,"error":p.error,"canCreate":false,
+                "rows":entries,"total":rows.len(),"nextOffset":(offset+limit<rows.len()).then_some(offset+limit)}),
+            );
+        }
+        if busy || args["token"] != token {
+            return Err("Picker busy or changed. Inspect desktop_picker again.");
+        }
+        match name {
+            "desktop_dismiss" => self.close_palette(w, cx),
+            "desktop_confirm_template" if p.review.is_some() => self.choose_template(None, w, cx),
+            "desktop_filter" if p.review.is_none() => {
+                let value = args["query"].as_str().ok_or("Missing query")?;
+                if value.chars().any(char::is_control) {
+                    return Err("Use a single line");
+                }
+                p.input
+                    .clone()
+                    .update(cx, |input, cx| input.set_value(value.to_owned(), w, cx));
+                if let Some(p) = &mut self.palette {
+                    p.index = 0;
+                    p.scroll.scroll_to_item(0);
+                }
+            }
+            "desktop_choose" if p.review.is_none() => {
+                let index = args["index"].as_u64().ok_or("Missing index")? as usize;
+                let (_, cmd) = rows.get(index).ok_or("Unknown row")?;
+                if blocked(cmd) || !self.window_command(cmd.clone(), Source::Palette, w, cx) {
+                    return Err("Unavailable row");
+                }
+            }
+            _ => return Err("Action unavailable in this picker"),
+        }
+        cx.notify();
+        Ok(json!({"dispatched":true}))
+    }
+}

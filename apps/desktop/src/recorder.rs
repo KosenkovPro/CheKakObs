@@ -1,11 +1,18 @@
 use super::*;
 mod controls;
 mod device;
-pub(crate) use controls::Bar;
+pub(crate) use controls::{Bar, PlaybackSession};
 pub(super) use device::VideoSound;
 
+// An asynchronous container probe follows the latest requested occurrence.
+// If that occurrence disappears, never fall back to opening an unrelated tab.
+enum ProbeDestination {
+    Tab,
+    Main(web::Anchor),
+    Window(web::WindowAnchor),
+}
 struct Loading {
-    reader: Option<web::WindowAnchor>,
+    destination: ProbeDestination,
     token: Arc<()>,
     path: String,
     paused: bool,
@@ -134,7 +141,14 @@ impl Audio {
     }
     pub(super) fn bind_video_probe(&mut self, reader: web::WindowAnchor) {
         if let Some(loading) = &mut self.loading {
-            loading.reader = Some(reader);
+            loading.destination = ProbeDestination::Window(reader);
+        }
+    }
+    pub(super) fn move_inline_playback(&mut self, anchor: web::Anchor) {
+        self.window = None;
+        self.anchor = Some(anchor.clone());
+        if let Some(loading) = &mut self.loading {
+            loading.destination = ProbeDestination::Main(anchor);
         }
     }
     pub(super) fn playback_error(&self, path: &str, time: vault::MediaTime) -> Option<&str> {
@@ -257,7 +271,7 @@ impl Desk {
         self.audio.anchor = anchor.clone();
         let token = Arc::new(());
         self.audio.loading = Some(Loading {
-            reader: None,
+            destination: anchor.map_or(ProbeDestination::Tab, ProbeDestination::Main),
             token: token.clone(),
             path: path.clone(),
             paused,
@@ -308,12 +322,14 @@ impl Desk {
                             s.audio.anchor = None;
                             s.audio.window = None;
                             s.status.clear();
-                            if let Some(reader) = loading.reader {
-                                reader.open_later(loading.path, time, cx);
-                            } else if let Some(anchor) = anchor {
-                                s.play_inline(anchor, loading.path, time, w, cx);
-                            } else {
-                                s.open_video(loading.path, time, w, cx);
+                            match loading.destination {
+                                ProbeDestination::Window(reader) => {
+                                    reader.open_later(loading.path, time, cx)
+                                }
+                                ProbeDestination::Main(anchor) => {
+                                    s.play_inline(anchor, loading.path, time, w, cx)
+                                }
+                                ProbeDestination::Tab => s.open_video(loading.path, time, w, cx),
                             }
                             cx.notify();
                             return;

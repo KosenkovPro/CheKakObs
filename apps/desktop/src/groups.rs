@@ -893,7 +893,7 @@ impl Desk {
         let divider = div()
             .id("group-divider")
             .flex_none()
-            .bg(self.selected())
+            .bg(self.chrome_line())
             .hover(move |d| d.bg(accent))
             .when(p.state.down, |d| d.h(px(5.)).cursor(CursorStyle::ResizeRow))
             .when(!p.state.down, |d| {

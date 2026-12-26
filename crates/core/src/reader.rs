@@ -1,7 +1,44 @@
-//! Read-only boundary for local integrations. No profile, settings or history access.
+//! VaultReader is read-only. Only a separate BodyEditor can commit revisions.
 use super::*;
 use same_file::Handle;
 use std::{collections::BTreeMap, io::Read};
+
+/// Explicit write capability confined to the folder opened by the launcher.
+pub struct BodyEditor(VaultReader);
+
+impl BodyEditor {
+    pub fn open(root: &Path, reader: &VaultReader) -> Result<Self> {
+        let writer = VaultReader::open(root)?;
+        if writer.identity != reader.identity || writer.root != reader.root {
+            return Err(UNAVAILABLE.into());
+        }
+        Ok(Self(writer))
+    }
+
+    pub fn apply(
+        &mut self,
+        edit: &proposal::Proposal,
+        cancel: impl Fn() -> bool,
+    ) -> Result<String> {
+        let v = &mut self.0;
+        let path = &edit.path;
+        v.select(path)?;
+        let (mut text, revision) = v.read(path)?;
+        let range = edit.edit_range(path, &revision, &text)?;
+        text.replace_range(range, &edit.after);
+        v.check()?;
+        if cancel() || text.starts_with('\u{feff}') {
+            return Err(UNAVAILABLE.into());
+        }
+        v.index.save_checked(path, &revision, |old| {
+            let data = encode(&text, old.starts_with('\u{feff}'), old.contains("\r\n"))?;
+            if data.len() > LIMIT as usize || cancel() {
+                return Err(UNAVAILABLE.into());
+            }
+            Ok(data)
+        })
+    }
+}
 
 const LIMIT: u64 = 8 << 20;
 const UNAVAILABLE: &str = "Заметка недоступна";
@@ -77,6 +114,9 @@ impl VaultReader {
             index: Vault::default(),
             search: SearchIndex::default(),
         })
+    }
+    pub fn matches_vault(&self, vault: &Vault) -> bool {
+        self.root == vault.root && self.check().is_ok()
     }
     fn check(&self) -> Result<()> {
         if Handle::from_path(&self.root).map_err(err)? != self.identity

@@ -1089,7 +1089,7 @@ impl Desk {
                             .bg(bg)
                             .rounded_md()
                             .p_2()
-                            .font_family("Consolas")
+                            .font_family(crate::fonts::mono())
                             .text_sm()
                             .child(value.clone()),
                     );
@@ -1229,9 +1229,7 @@ pub(super) fn replace_property_token(
         }
     }
     input.update(cx, |editor, cx| {
-        editor.set_selections(vec![(span, false)], cx);
-        editor.replace(token, w, cx);
-        if editor.text() != &expected {
+        if !editor.replace_exact_edit(span, token, w, cx) || editor.text() != &expected {
             return Err("Редактор не применил точную замену. Проверьте текст заметки".into());
         }
         if preserve {

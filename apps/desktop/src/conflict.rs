@@ -53,6 +53,7 @@ pub(super) struct Review {
 }
 const PAGE: usize = 80;
 
+mod mcp;
 mod merge;
 
 impl Desk {
@@ -363,14 +364,21 @@ impl Desk {
             t.n.path,
             t.conflict.as_ref()?
         );
+        let light = self.appearance.light;
+        let fill = rgb(if light { 0xffe6e8 } else { 0x512236 });
+        let ink = rgb(if light { 0x782131 } else { 0xffedf3 });
+        let action = rgb(if light { 0xffcbd0 } else { 0x883b56 });
+        let hover = rgb(if light { 0xffb5bd } else { 0xa34b6a });
         let button = div()
             .id("review-conflict")
+            .role(Role::Button)
+            .aria_label("Сравнить версии")
             .relative()
             .cursor_pointer()
             .rounded_md()
             .flex_none()
-            .bg(rgb(0x883b56))
-            .hover(|d| d.bg(rgb(0xa34b6a)))
+            .bg(action)
+            .hover(move |d| d.bg(hover))
             .px_3()
             .py_1()
             .child("Сравнить версии")
@@ -390,8 +398,8 @@ impl Desk {
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .bg(rgb(0x512236))
-                .text_color(rgb(0xffedf3))
+                .bg(fill)
+                .text_color(ink)
                 .px_3()
                 .py_1()
                 .child(button)
@@ -421,7 +429,7 @@ impl Desk {
                 div()
                     .flex_none()
                     .rounded_md()
-                    .when(t.e.entity_id() == r.id, |d| d.bg(self.selected()))
+                    .when(t.e.entity_id() == r.id, |d| d.bg(self.panel_active()))
                     .child(button(156000 + i, &t.n.path, Action::Show(t.e.entity_id()))),
             )
         }
@@ -470,7 +478,7 @@ impl Desk {
                 modes = modes.child(
                     div()
                         .rounded_md()
-                        .when(r.mode == mode, |d| d.bg(self.selected()))
+                        .when(r.mode == mode, |d| d.bg(self.panel_active()))
                         .child(button(155010 + i, label, Action::Compare(mode))),
                 )
             }
@@ -491,7 +499,7 @@ impl Desk {
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
-                    .font_family("Consolas");
+                    .font_family(crate::fonts::mono());
                 rows = text_page(rows, text, &r.preview_pages, r.page);
                 if text.is_empty() {
                     rows = rows.child("Пустой файл");
@@ -525,7 +533,7 @@ impl Desk {
                     .overflow_scroll()
                     .flex_1()
                     .min_h_0()
-                    .font_family("Consolas")
+                    .font_family(crate::fonts::mono())
                     .when(diff.lines.is_empty(), |d| {
                         d.child("Текст совпадает. Проверьте формат файла и состояние записи.")
                     });

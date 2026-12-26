@@ -159,7 +159,10 @@ impl Preferences {
                 }
                 let preview = preview.clone();
                 let job = desk.update(cx, |d, cx| {
-                    d.start_recovery(false, move |v| v.recover_preview_copy(&preview), cx)
+                    d.start_recovery(
+                        move |v| v.recover_preview_copy(&preview).map(|name| (name, None)),
+                        cx,
+                    )
                 });
                 let job = match job {
                     Ok(job) => job,
@@ -353,7 +356,7 @@ impl Preferences {
                             .p_3()
                             .max_h(px(260.))
                             .overflow_scroll()
-                            .font_family("Consolas")
+                            .font_family(crate::fonts::mono())
                             .child(if p.text.is_empty() {
                                 "Пустой файл".to_owned()
                             } else {

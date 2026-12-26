@@ -563,18 +563,23 @@ impl Desk {
             .position(|(_, active, _)| *active && web.is_none());
         let mut tabs = self.branch_strip(i, p, selected, cx);
         let button = |id: usize, title: String, active: bool, pick: Pick| {
-            let highlight = self.selected();
+            let highlight = self.chrome_hover();
             div()
                 .id(("branch-tab", id))
                 .flex_none()
                 .max_w(px(188.))
                 .truncate()
+                .mt_1()
+                .h(px(36.))
                 .py_2()
                 .px_2()
                 .cursor_pointer()
-                .rounded_md()
-                .when(active, |d| d.bg(highlight))
-                .hover(move |d| d.bg(highlight))
+                .rounded_t_md()
+                .when(active, |d| d.bg(self.tab_surface()))
+                .when(!active, |d| {
+                    d.text_color(self.muted_text())
+                        .hover(move |d| d.bg(highlight))
+                })
                 .child(title)
                 .on_click(
                     cx.listener(move |desk, _, w, cx| desk.pick_branch(i, pick.clone(), w, cx)),
@@ -760,7 +765,7 @@ impl Desk {
             let divider = div()
                 .id(("branch-divider", i))
                 .flex_none()
-                .bg(self.selected())
+                .bg(self.chrome_line())
                 .hover(|d| d.bg(self.accent()))
                 .when(p.state.down, |d| d.h(px(5.)).cursor(CursorStyle::ResizeRow))
                 .when(!p.state.down, |d| {

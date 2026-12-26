@@ -152,9 +152,7 @@ pub(super) fn replace_edit(
     let mut selections = e.selections();
     let scroll = e.requested_scroll_offset();
     let anchor = remap_view(old, new, &mut selections, e.viewport_anchor());
-    e.set_selected_range(range, cx);
-    e.replace(text.to_owned(), w, cx);
-    if e.value().as_ref() != new {
+    if !e.replace_exact_edit(range, text.to_owned(), w, cx) || e.value().as_ref() != new {
         e.set_value(new.to_owned(), w, cx);
     }
     e.set_selections(selections, cx);

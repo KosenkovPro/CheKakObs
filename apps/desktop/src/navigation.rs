@@ -844,6 +844,9 @@ impl Desk {
                 || (e.keystroke.modifiers.control && e.keystroke.key == "w")
             {
                 self.show_picture(None, w, cx)
+            } else {
+                self.pictures.viewport.key(&e.keystroke.key);
+                cx.notify();
             }
             return;
         }
@@ -1021,7 +1024,7 @@ impl Desk {
         if self.property_key(e, w, cx) {
             return;
         }
-        if self.footnote_key(e, w, cx) {
+        if self.tag_filter_key(None, e, w, cx) || self.footnote_key(e, w, cx) {
             return;
         }
         if let Some(q) = &self.outline_panel

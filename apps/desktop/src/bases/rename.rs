@@ -174,7 +174,7 @@ impl Desk {
         false
     }
 
-    fn refresh_renamed_base(
+    pub(super) fn refresh_renamed_base(
         &mut self,
         path: &str,
         plan: &RenamePlan,
@@ -1230,7 +1230,7 @@ impl Desk {
                 .overflow_scroll()
                 .p_3()
                 .bg(self.panel())
-                .font_family("Consolas")
+                .font_family(crate::fonts::mono())
                 .whitespace_nowrap();
             if let Some(preview) = &edit.preview {
                 source = source.child(self.filter_report(preview, cx));

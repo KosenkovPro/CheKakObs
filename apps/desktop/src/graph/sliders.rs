@@ -101,7 +101,10 @@ impl Sliders {
 }
 
 impl Graph {
-    fn parameters(&self) -> [f32; 7] {
+    pub(super) fn parameter_limits(i: usize) -> (f32, f32) {
+        (SETTINGS[i].min, SETTINGS[i].max)
+    }
+    pub(super) fn parameters(&self) -> [f32; 7] {
         let o = &self.options;
         [
             self.radius,

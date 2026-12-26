@@ -337,11 +337,19 @@ impl Vault {
         if let Source::Media(m) = &preview.source.0 {
             return m.restore(self, &preview.dest);
         }
+        self.recover_note_copy_prepared(preview)
+            .map(|(name, _)| name)
+    }
+    pub fn recover_note_copy_prepared(
+        &mut self,
+        preview: &RecoveryPreview,
+    ) -> Result<(String, Option<Note>)> {
         let raw = self.recovery_raw(&preview.source)?;
         if self.revision(preview.source.path(), raw.as_bytes()) != preview.revision {
             return Err("Версия изменилась. Откройте её заново".into());
         }
         self.destination(&preview.dest)?;
-        self.free_copy(&preview.dest, &raw)
+        let name = self.free_copy(&preview.dest, &raw)?;
+        Ok(self.prepare_recovered_note(name, &raw))
     }
 }

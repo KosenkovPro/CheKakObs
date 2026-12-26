@@ -292,3 +292,90 @@ impl Desk {
         bar
     }
 }
+
+#[derive(Default)]
+pub(crate) struct PlaybackSession {
+    source: Weak<()>,
+    serial: u64,
+}
+
+impl PlaybackSession {
+    fn snapshot(&mut self, audio: &Audio) -> serde_json::Value {
+        use serde_json::json;
+        if !audio.playing() {
+            return json!({"state":"idle","error":audio.failure.as_ref().map(|(path,_,e)|json!({"path":path,"message":e}))});
+        }
+        let source = Arc::downgrade(&audio.session);
+        if !self.source.ptr_eq(&source) {
+            self.serial += 1;
+            self.source = source;
+        }
+        let mut state = if let Some(p) = &audio.player {
+            json!({"state":if p.paused() {"paused"} else {"playing"},"path":p.path,"paused":p.paused(),
+                "firstFrame":audio.first,"endFrame":p.frames(),"frame":p.position(),"framesPerSecond":p.source_rate()})
+        } else if let Some(l) = &audio.loading {
+            json!({"state":"loading","path":l.path,"paused":l.paused})
+        } else {
+            return json!({"state":"idle"});
+        };
+        state["session"] = json!(self.serial.to_string());
+        state["volumePercent"] = json!(audio.level.get());
+        state
+    }
+
+    pub(crate) fn handle(
+        &mut self,
+        d: &mut Desk,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> chekakobs_mcp::Reply {
+        let state = self.snapshot(&d.audio);
+        if name == "desktop_playback" {
+            return Ok(state);
+        }
+        if !d.audio.playing() || a["path"] != state["path"] || a["session"] != state["session"] {
+            return Err("Playback changed. Refresh desktop_playback.");
+        }
+        let operation = a["operation"].as_str().ok_or("Missing operation")?;
+        if (operation == "seek") != a.get("frame").is_some()
+            || (operation == "volume") != a.get("percent").is_some()
+        {
+            return Err("Only seek takes frame and only volume takes percent");
+        }
+        let op = match operation {
+            "pause" | "resume" => {
+                if state["paused"] == (operation == "pause") {
+                    return Ok(state);
+                }
+                Op::Pause
+            }
+            "stop" => Op::Stop,
+            "mute" => Op::Mute,
+            "volume" => Op::Change(
+                a["percent"].as_u64().ok_or("Missing percent")? as i32 - d.audio.level.get() as i32,
+            ),
+            "copyTime" if d.audio.can_copy_time() => Op::Copy,
+            "seek" => {
+                let player = d.audio.player.as_ref().ok_or("Wait for playback to load")?;
+                let frame = a["frame"].as_u64().ok_or("Missing frame")? as u32;
+                if !(d.audio.first..player.frames()).contains(&frame) {
+                    return Err("Outside playback segment");
+                }
+                Op::Seek(frame)
+            }
+            _ => return Err("Playback control unavailable"),
+        };
+        d.control_playback(
+            Control {
+                session: self.source.clone(),
+                op,
+            },
+            w,
+            cx,
+        )
+        .map_err(|_| "Playback control failed")?;
+        Ok(self.snapshot(&d.audio))
+    }
+}

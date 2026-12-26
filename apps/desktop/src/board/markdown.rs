@@ -57,7 +57,7 @@ impl Desk {
                     item = item
                         .bg(shade)
                         .rounded_sm()
-                        .font_family("Consolas")
+                        .font_family(crate::fonts::mono())
                         .text_size(px(14. * scale))
                         .p(px(6. * scale))
                         .child(render(block.text.clone()));

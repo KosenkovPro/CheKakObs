@@ -8,6 +8,8 @@ pub(super) enum Icon {
     New,
     Graph,
     Bookmark,
+    PinView,
+    SwitchEditor,
     Terminal,
     Layout,
     Calendar,
@@ -20,6 +22,12 @@ pub(super) enum Icon {
     Sync,
     Settings,
     FolderPlus,
+    SortFiles,
+    LocateFile,
+    FoldFolders,
+    UnfoldFolders,
+    ChevronRight,
+    ChevronDown,
     Folder,
     Read,
     Add,
@@ -67,6 +75,23 @@ impl Desk {
                 use Icon::*;
                 let rays: &[&[(i8, i8)]] = match icon {
                     Search => &[&[(15, 15), (21, 21)]],
+                    SortFiles => &[
+                        &[(6, 3), (6, 21)],
+                        &[(2, 17), (6, 21), (10, 17)],
+                        &[(11, 5), (21, 5)],
+                        &[(11, 10), (18, 10)],
+                        &[(11, 15), (15, 15)],
+                    ],
+                    LocateFile => &[
+                        &[(12, 1), (12, 6)],
+                        &[(12, 18), (12, 23)],
+                        &[(1, 12), (6, 12)],
+                        &[(18, 12), (23, 12)],
+                    ],
+                    FoldFolders => &[&[(5, 4), (12, 10), (19, 4)], &[(5, 20), (12, 14), (19, 20)]],
+                    UnfoldFolders => &[&[(5, 9), (12, 3), (19, 9)], &[(5, 15), (12, 21), (19, 15)]],
+                    ChevronRight => &[&[(8, 5), (15, 12), (8, 19)]],
+                    ChevronDown => &[&[(5, 8), (12, 15), (19, 8)]],
                     Confirm => &[&[(4, 12), (9, 17), (20, 6)]],
                     Globe => &[
                         &[(3, 12), (21, 12)],
@@ -90,6 +115,25 @@ impl Desk {
                         &[(6, 8), (10, 16)],
                         &[(8, 6), (16, 8)],
                         &[(18, 11), (14, 16)],
+                    ],
+                    PinView => &[
+                        &[
+                            (15, 3),
+                            (21, 9),
+                            (18, 9),
+                            (13, 14),
+                            (13, 19),
+                            (5, 11),
+                            (10, 11),
+                            (15, 6),
+                            (15, 3),
+                        ],
+                        &[(9, 15), (3, 21)],
+                    ],
+                    SwitchEditor => &[
+                        &[(10, 5), (3, 5), (3, 20), (17, 20), (17, 14)],
+                        &[(9, 14), (21, 2)],
+                        &[(13, 2), (21, 2), (21, 10)],
                     ],
                     Bookmark => &[&[
                         (5, 21),
@@ -273,6 +317,7 @@ impl Desk {
                 }
                 let circles: &[(i8, i8, f32)] = match icon {
                     Search => &[(10, 10, 7.)],
+                    LocateFile => &[(12, 12, 8.), (12, 12, 2.)],
                     Globe => &[(12, 12, 9.)],
                     Graph => &[(5, 6, 3.), (19, 8, 3.), (12, 19, 3.)],
                     Tag => &[(8, 8, 1.3)],
@@ -325,7 +370,7 @@ impl Desk {
         action: Cmd,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let label = hotkeys::Command::lookup(&action)
             .map(|c| c.label(&self.workspace))
             .or_else(|| matches!(action, Cmd::Menu).then(|| "Меню вкладки".into()));

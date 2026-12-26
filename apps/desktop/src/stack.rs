@@ -29,6 +29,7 @@ fn label(path: &str, light: bool) -> Option<Arc<RenderImage>> {
         if db.is_empty() {
             db.load_system_fonts();
         }
+        db.set_sans_serif_family(crate::fonts::svg_face(&db));
         Arc::new(db)
     });
     let text = path
@@ -43,7 +44,7 @@ fn label(path: &str, light: bool) -> Option<Arc<RenderImage>> {
         .replace('>', "&gt;");
     let color = if light { "#272433" } else { "#eeeaf9" };
     let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="320"><text transform="translate(6 0) rotate(90)" font-family="Segoe UI, sans-serif" font-size="14" fill="{color}">{text}</text></svg>"#
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="320"><text transform="translate(6 0) rotate(90)" font-family="sans-serif" font-size="14" fill="{color}">{text}</text></svg>"#
     );
     let opt = usvg::Options {
         fontdb: fonts.clone(),
@@ -148,7 +149,7 @@ impl Desk {
     ) -> Stateful<Div> {
         let path = item.title.to_owned();
         let tip = path.clone();
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let d = div().id(("file-spine", position));
         #[cfg(all(test, windows))]
         let d = smoke::toolbar_point(d, 185000 + position);
@@ -163,8 +164,8 @@ impl Desk {
             .border_r_1()
             .border_color(hover)
             .overflow_hidden()
-            .when(item.active, |d| d.bg(hover))
-            .hover(move |d| d.bg(hover))
+            .when(item.active, |d| d.bg(self.tab_surface()))
+            .when(!item.active, |d| d.hover(move |d| d.bg(hover)))
             .cursor_pointer()
             .child(self.labels.title(item.title, position))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))

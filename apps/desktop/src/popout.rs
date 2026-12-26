@@ -18,6 +18,7 @@ mod reader;
 mod reader_actions;
 mod recording;
 mod references;
+pub(crate) use references::PAGE as OUTLINE_PAGE;
 
 #[derive(Default)]
 pub(super) struct WindowLayout {
@@ -102,6 +103,41 @@ impl Popout {
             reader,
         })
     }
+}
+
+pub(super) fn selected_link_editor(d: &Desk, w: &Window, cx: &App, index: usize) -> bool {
+    let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
+        return false;
+    };
+    let p = view.read(cx);
+    let h = w.window_handle();
+    p.blank.active == Some(index)
+        && palette::Target::current(d, h) == Some(palette::Target::Blank(index))
+        && !d.window_slides.contains_key(&h.window_id())
+        && p.field_sheet.is_none()
+        && p.palette.is_none()
+        && p.link_choice.is_none()
+        && p.picture.is_none()
+        && p.blank.quick.is_none()
+        && !p.blank.input.read(cx).is_composing()
+        && !p.search.input.read(cx).is_composing()
+}
+
+pub(super) fn selected_editor(d: &Desk, w: &Window, cx: &App, id: EntityId) -> bool {
+    let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
+        return false;
+    };
+    let p = view.read(cx);
+    let h = w.window_handle();
+    p.id == Some(id)
+        && palette::Target::current(d, h) == Some(palette::Target::Editor(id))
+        && !p.readers.contains_key(&id)
+        && !d.window_slides.contains_key(&h.window_id())
+        && p.field_sheet.is_none()
+        && p.palette.is_none()
+        && p.link_choice.is_none()
+        && p.picture.is_none()
+        && !p.search.input.read(cx).is_composing()
 }
 
 pub(super) fn window_input(w: &Window, cx: &App) -> Option<Entity<InputState>> {
@@ -1341,7 +1377,7 @@ impl Render for Popout {
                 return div()
                     .relative()
                     .size_full()
-                    .font_family("Segoe UI")
+                    .font_family(crate::fonts::UI)
                     .text_color(rgb(if s.appearance.light {
                         0x272433
                     } else {
@@ -1528,6 +1564,7 @@ impl Render for Popout {
             }
             d.sync_rail_index(w, cx);
             d.sync_tag_views(cx);
+            d.sync_tag_filter(Some(h.window_id()),w,cx);
             let query = self.search.input.read(cx).value();
             (
                 d.window_links(h, self.owner, cx),
@@ -1573,11 +1610,7 @@ impl Render for Popout {
             w.set_window_title(&title);
             self.title = title;
         }
-        let font = if s.appearance.mono {
-            "Consolas"
-        } else {
-            "Segoe UI"
-        };
+        let font = crate::fonts::note(s.appearance.mono);
         let size = px(s.appearance.font as f32);
         let hover = s.selected();
         let dirty = t.is_some_and(|t| t.e.read(cx).value().as_ref() != t.n.text);
@@ -1627,7 +1660,7 @@ impl Render for Popout {
         .size_full()
         .flex()
         .flex_col()
-        .font_family("Segoe UI")
+        .font_family(crate::fonts::UI)
         .text_sm()
         .bg(rgb(if s.appearance.light {
             0xffffff
@@ -1721,6 +1754,9 @@ impl Render for Popout {
             if s.picture.is_some() {
                 if e.keystroke.key == "escape" {
                     s.close_picture(cx);
+                } else if let Some(picture) = &s.picture {
+                    picture.viewport.key(&e.keystroke.key);
+                    cx.notify();
                 }
                 cx.stop_propagation();
                 w.prevent_default();

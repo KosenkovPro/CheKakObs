@@ -11,6 +11,13 @@ pub(super) struct Region {
 }
 
 impl Region {
+    pub(super) fn from_rect(rect: [u16; 4]) -> Self {
+        Self {
+            rect: Some(rect),
+            ..Default::default()
+        }
+    }
+
     fn update(&mut self, pos: Point<Pixels>, start: bool, end: bool) {
         let fit = self.bounds.get();
         if start {

@@ -24,8 +24,9 @@ pub(super) struct State {
     pub(super) details: Option<(usize, usize, String)>,
     pub(super) history_scroll: UniformListScrollHandle,
     pub(super) history_request: Option<Arc<()>>,
-    history_error: Option<String>,
-    history_owner: Option<(EntityId, String)>,
+    pub(super) history_error: Option<String>,
+    pub(super) history_stamp: Arc<()>,
+    pub(super) history_owner: Option<(EntityId, String)>,
     pub(super) interrupted: Option<String>,
     pub(super) cleanup: Option<Arc<vault::HistoryPlan>>,
 }
@@ -340,6 +341,7 @@ impl Desk {
     }
 
     pub(super) fn load_history(&mut self, full: bool, cx: &mut Context<Self>) {
+        self.sidebar.history_stamp = Arc::new(());
         self.sidebar.history_owner = None;
         self.sidebar.history_request = None;
         self.sidebar.history_error = None;
@@ -464,7 +466,7 @@ impl Desk {
             if !visible.contains(&key) {
                 continue;
             }
-            let hover = self.selected();
+            let hover = self.chrome_hover();
             let item = div()
                 .id(("sidebar-tab", tab as usize))
                 .role(Role::Button)
@@ -477,10 +479,8 @@ impl Desk {
                 .justify_center()
                 .cursor_pointer()
                 .rounded_sm()
-                .when(kind == tab, |e| {
-                    e.bg(hover).border_b_2().border_color(self.accent())
-                })
-                .hover(move |e| e.bg(hover))
+                .when(kind == tab, |e| e.bg(self.panel_active()))
+                .when(kind != tab, |e| e.hover(move |e| e.bg(hover)))
                 .child(self.glyph(icon, 16.))
                 .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
                 .on_click(cx.listener(move |s, _, w, cx| {

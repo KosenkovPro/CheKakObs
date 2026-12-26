@@ -600,3 +600,82 @@ impl Desk {
         true
     }
 }
+
+impl Desk {
+    pub(crate) fn main_outgoing_mcp(
+        &mut self,
+        session: &mut crate::mcp_session::references::Session,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use crate::mcp_session::references::{self as refs, Data, Effect, WAIT};
+        if self.mcp_dialog_open() || !self.outgoing_ready(cx) || cx.has_active_drag() {
+            return Err(WAIT);
+        }
+        let (t, editor) = self.outgoing_source().ok_or(WAIT)?;
+        if editor.read(cx).is_composing() {
+            return Err(WAIT);
+        }
+        let links = &self.sidebar.links;
+        if matches!(name, "desktop_suggestions" | "desktop_suggestion_control") {
+            if !links.saved || !links.query.is_empty() {
+                return Err("Save the source note and clear the outgoing filter first");
+            }
+            let state = crate::suggestions::mcp::State {
+                tab: t,
+                source: &links.stamp,
+                panel: self.sidebar.suggestions.as_ref(),
+                writable: self.outgoing_writable(cx),
+                active: self.visible_note().map(|t| t.e.entity_id()),
+            };
+            let request = self.suggestion_request(session, state, name, a)?;
+            return self.run_main_suggestion(request, w, cx);
+        }
+        let (text, rows) = self.sidebar.cache.as_ref().ok_or(WAIT)?;
+        let path = t.n.path.clone();
+        let panel = refs::Panel {
+            active: self.visible_note().map(|t| t.e.entity_id()),
+            path: &path,
+            source: &links.stamp,
+            input: links.input.as_ref().ok_or(WAIT)?,
+            scroll: &links.scroll,
+            pinned: self.pinned_path().is_some(),
+            start: self.sidebar.page,
+            limit: PAGE,
+            paged: true,
+            expanded: self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
+            data: Data::Links(text, rows, &links.filtered),
+        };
+        match session.dispatch(panel, name, a, w, cx)? {
+            Effect::Done(reply) => return Ok(reply),
+            Effect::Pin(_) => self.toggle_panel_pin(RightTab::Outgoing),
+            Effect::Page(start) => self.outgoing_page(start, cx),
+            Effect::Details(i, start) => self.link_details(i, start, cx),
+            Effect::Link(target, beside) => self.action(
+                if beside {
+                    Cmd::LinkBeside(path, target)
+                } else {
+                    Cmd::Link(path, target)
+                },
+                w,
+                cx,
+            ),
+            Effect::Hit(hit, true) => {
+                let range = hit.selection_in(text).ok_or(WAIT)?;
+                self.duplicate_range(
+                    t.e.entity_id(),
+                    editor.read(cx).committed_text().clone(),
+                    range,
+                    w,
+                    cx,
+                )
+            }
+            Effect::Hit(hit, false) => self.action(Cmd::LinkSource(path, Arc::new(hit)), w, cx),
+            _ => return Err(WAIT),
+        }
+        cx.notify();
+        Ok(refs::dispatched())
+    }
+}

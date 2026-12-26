@@ -96,6 +96,11 @@ impl Mention {
         self.canvas.as_ref().map(|(_, number, row)| (*number, *row))
     }
 
+    /// Disk revision for one editable occurrence (not the projection hash).
+    pub fn source_revision(&self) -> Option<&str> {
+        self.edit.as_ref().map(|edit| edit.rev.as_str())
+    }
+
     pub fn can_link(&self) -> bool {
         self.edit.is_some()
     }
@@ -558,14 +563,31 @@ impl Vault {
     pub fn link_mention(&self, hit: &Mention) -> Result<Note> {
         self.link_mention_with(hit, LinkFormat::default())
     }
+    /// Build exactly the same markup for review and commit. The commit still
+    /// rereads both disk revisions and verifies resolution after substitution.
+    pub fn mention_preview(&self, n: &Note, hit: &Mention, format: LinkFormat) -> Result<String> {
+        let edit = hit.edit.as_ref().ok_or("Недоступная замена")?;
+        if edit.source != n.path
+            || edit.rev != n.rev
+            || n.text.get(edit.range.clone()) != Some(hit.text.as_str())
+        {
+            return Err("Исходный текст изменился".into());
+        }
+        self.mention_markup(hit, format)
+    }
+
+    /// Format the captured spelling for a hover preview without opening a note.
+    pub fn mention_markup(&self, hit: &Mention, format: LinkFormat) -> Result<String> {
+        let edit = hit.edit.as_ref().ok_or("Недоступная замена")?;
+        self.new_link(&edit.source, &edit.target, "", Some(&hit.text), format)
+    }
     pub fn link_mention_with(&self, hit: &Mention, format: LinkFormat) -> Result<Note> {
         let e = hit.edit.as_ref().ok_or("Недоступная замена")?;
         let mut n = self.read(&e.source)?;
         if n.rev != e.rev || self.changed(&e.target, &e.target_rev) {
             return Err("Конфликт · обновите упоминания".into());
         }
-        let original = &n.text[e.range.clone()];
-        let wiki = self.new_link(&e.source, &e.target, "", Some(original), format)?;
+        let wiki = self.mention_preview(&n, hit, format)?;
         n.text.replace_range(e.range.clone(), &wiki);
         if !graph::inline_links(&n.text).any(|(r, _, raw)| {
             r.start == e.range.start

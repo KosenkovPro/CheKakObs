@@ -11,7 +11,7 @@ mod located;
 mod read;
 pub use catalog::{Catalog, CatalogKey, preview_fields};
 pub use changes::{Action, Format, change};
-pub(crate) use changes::{fill_blank, removal};
+pub use changes::{fill_blank, removal};
 pub(crate) use located::located_fields;
 pub use read::property_values;
 pub(crate) use read::{MAX_HEADER, alias_header, aliases, nested};

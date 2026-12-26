@@ -4,6 +4,7 @@ mod edit;
 mod geometry;
 mod history;
 mod markdown;
+mod mcp;
 mod options;
 mod search;
 mod selection;

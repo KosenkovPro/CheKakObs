@@ -1,0 +1,307 @@
+use super::*;
+use crate::mcp_session::{check_parameters, digest_hex, record_page};
+use chekakobs_mcp::Reply;
+use serde_json::{Value, json};
+
+const STALE: &str = "Outline changed. Refresh desktop_outline.";
+
+pub(crate) struct Panel {
+    pub owner: EntityId,
+    pub window: Option<(AnyWindowHandle, bool)>,
+    pub source: Arc<()>,
+    pub input: Entity<InputState>,
+    pub scroll: ScrollHandle,
+    pub filter: String,
+    pub display_limit: usize,
+    pub active: bool,
+    pub pinned: bool,
+    pub saved: bool,
+    pub current: Option<usize>,
+    pub dirty_hash: Option<String>,
+}
+
+impl Desk {
+    fn outline_parts(
+        &mut self,
+        window: Option<(AnyWindowHandle, bool)>,
+    ) -> Result<(&mut Tree, Option<&mut usize>), &'static str> {
+        if let Some((h, _)) = window {
+            let (tree, limit) = self.window_outline_parts(h).ok_or(STALE)?;
+            Ok((tree, Some(limit)))
+        } else {
+            Ok((
+                &mut self.panel_note_mut(RightTab::Outline).ok_or(STALE)?.outline,
+                None,
+            ))
+        }
+    }
+}
+impl Desk {
+    pub(crate) fn mcp_outline(
+        &mut self,
+        name: &str,
+        a: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
+        let t = self
+            .panel_note(RightTab::Outline)
+            .ok_or("Select a note first")?;
+        let owner = t.e.entity_id();
+        let live = self
+            .live_outline(owner, cx)
+            .ok_or("Open the Outline panel and wait for headings")?;
+        let tree = &t.outline;
+        let input = self.outline_panel.as_ref().ok_or("Open Outline first")?;
+        if !self.outline_valid(owner, &live.token, cx)
+            || input.read(cx).value().as_ref() != tree.filter_text
+        {
+            return Err("Finish input and wait for Outline to refresh");
+        }
+
+        let pinned = self.panel_path(RightTab::Outline).is_some();
+
+        let active = self
+            .visible_note()
+            .is_some_and(|doc| doc.e.entity_id() == owner);
+        let saved =
+            tree.revision == t.n.rev && t.conflict.is_none() && self.linked_editor(owner).is_none();
+        let panel = Panel {
+            owner,
+            window: None,
+            source: live.token.clone(),
+            input: input.clone(),
+            scroll: tree.list_scroll().clone(),
+            filter: tree.filter_text.clone(),
+            display_limit: tree.limit,
+            active,
+            pinned,
+            saved,
+            current: tree.current,
+            dirty_hash: (!saved).then(|| digest_hex(&live.text.to_string())),
+        };
+        self.dispatch_outline(panel, name, a, w, cx)
+    }
+    pub(crate) fn dispatch_outline(
+        &mut self,
+        panel: Panel,
+        name: &str,
+        a: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
+        let Panel {
+            owner,
+            window,
+            source,
+            input,
+            scroll,
+            filter,
+            display_limit,
+            active,
+            pinned,
+            saved,
+            current,
+            dirty_hash,
+        } = panel;
+        let t = self.link_source(owner).ok_or(STALE)?;
+        let tree = if let Some((h, _)) = window {
+            self.window_outline_tree(h).ok_or(STALE)?
+        } else {
+            &t.outline
+        };
+        let query = filter.trim().to_lowercase();
+        let following = tree.following();
+        let token = digest_hex(
+            &json!([
+                format!("{owner:?}"),
+                a.get("view"),
+                format!("{:p}", Arc::as_ptr(&source)),
+                dirty_hash,
+                window.map(|(h, reading)| format!("{:?}/{reading}", h.window_id())),
+                t.n.path,
+                t.n.rev,
+                filter,
+                tree.folded,
+                tree.page_start(),
+                display_limit,
+                pinned,
+                following,
+                active,
+                saved
+            ])
+            .to_string(),
+        );
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        if (name != "desktop_outline"
+            || offset != 0
+            || a.get("itemOffset").is_some()
+            || a.get("token").is_some())
+            && a["token"] != token
+        {
+            return Err(STALE);
+        }
+        if name == "desktop_outline" {
+            let total = tree.visible(&query).count();
+            let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+            let (items,next)=record_page(a,offset,total,tree.visible_from(&query,offset).take(limit).map(|(i,h)|{
+                json!({"line":h.row+1,"level":h.level,"depth":h.depth,"title":h.title,"parent":tree.parent(i),
+                    "folded":tree.folded.contains(&i),"current":current==Some(i)})
+            }))?;
+
+            return Ok(
+                json!({"path":t.n.path,"revision":t.n.rev,"saved":saved,"active":active,"pinned":pinned,
+                "following":following,"filter":filter,"token":token,"items":items,"total":total,"nextOffset":next,
+                "displayStart":if query.is_empty(){tree.page_start()}else{0},"displayLimit":display_limit,
+                "scrollY":-f32::from(scroll.offset().y),"maxScrollY":f32::from(scroll.max_offset().y)}),
+            );
+        }
+        if a["path"] != t.n.path
+            || self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || cx.has_active_drag()
+        {
+            return Err(STALE);
+        }
+        let heading = |field: &str| {
+            let row = a[field]
+                .as_u64()
+                .and_then(|n| n.checked_sub(1))
+                .ok_or("Specify a one-based heading line")? as usize;
+            tree.visible(&query)
+                .find(|(_, h)| h.row == row)
+                .ok_or("Heading hidden or unavailable")
+        };
+        if name == "desktop_move_section" {
+            if window.is_some() && !active {
+                return Err("Focus the pinned note in this window and refresh desktop_outline");
+            }
+            if !saved || !query.is_empty() || a["revision"] != t.n.rev {
+                return Err("Use a saved, unfiltered outline with the current revision");
+            }
+            let (_, from) = heading("fromLine")?;
+            let (_, onto) = heading("ontoLine")?;
+            let drag = |h: &vault::Heading| DragHeading {
+                owner,
+                main: window.is_none().then(|| source.clone()),
+                window: window.map(|(w, r)| (w.window_id(), source.clone(), r)),
+                revision: t.n.rev.clone(),
+                title: h.title.clone(),
+                row: h.row,
+                level: h.level,
+            };
+            let from = drag(from);
+            let dest = drag(onto);
+            let moved = if window.is_some() {
+                self.drop_window_heading(&from, &dest, w, cx)
+            } else {
+                self.drop_outline_row(&from, owner, dest.row, w, cx)
+            };
+            if !moved {
+                return Err("Section move rejected. Check heading levels and note revision.");
+            }
+            let revision = self
+                .tabs
+                .iter()
+                .find(|t| t.e.entity_id() == owner)
+                .map(|t| &t.n.rev);
+            return Ok(json!({"moved":true,"revision":revision}));
+        }
+        let op = a["operation"].as_str().ok_or("Missing operation")?;
+        check_parameters(
+            a,
+            match op {
+                "filter" => &["view", "query"],
+                "go" | "duplicate" | "fold" | "unfold" => &["view", "line"],
+                "follow" | "pin" => &["view", "enabled"],
+                "scroll" => &["view", "pixels"],
+                _ => &["view"],
+            },
+        )?;
+        let enabled = || a["enabled"].as_bool().ok_or("Specify enabled");
+        match op {
+            "filter" => {
+                let text = a["query"]
+                    .as_str()
+                    .filter(|s| !s.chars().any(char::is_control))
+                    .ok_or("Specify a single-line filter")?;
+                input.update(cx, |field, cx| field.set_value(text.to_owned(), w, cx));
+                if window.is_none() {
+                    self.panel_note_mut(RightTab::Outline)
+                        .ok_or(STALE)?
+                        .outline
+                        .sync_filter(cx);
+                }
+            }
+            "go" | "duplicate" => {
+                let (_, h) = heading("line")?;
+                if let Some((win, _)) = window {
+                    self.window_outline_go(win, source, h.row, op == "duplicate", cx)?;
+                } else {
+                    self.go_heading(owner, h.row, &source, op == "duplicate", w, cx);
+                }
+            }
+            "pin" => {
+                if pinned != enabled()? {
+                    if let Some((win, _)) = window {
+                        self.window_reference_pin(win, (!pinned).then_some(owner), cx);
+                    } else {
+                        self.toggle_panel_pin(RightTab::Outline);
+                    }
+                }
+            }
+            "scroll" => {
+                let pixels = a["pixels"].as_u64().ok_or("Specify pixels")?;
+                scroll.set_offset(point(px(0.), -px(pixels as f32).min(scroll.max_offset().y)));
+            }
+            "more" => {
+                let (tree, limit) = self.outline_parts(window)?;
+                let start = if query.is_empty() {
+                    tree.page_start()
+                } else {
+                    0
+                };
+                if tree
+                    .visible_from(&query, start)
+                    .nth(display_limit)
+                    .is_some()
+                {
+                    if let Some(limit) = limit {
+                        *limit += crate::popout::OUTLINE_PAGE;
+                    } else {
+                        tree.limit += OutlineState::PAGE;
+                    }
+                }
+            }
+            _ if !query.is_empty() => return Err("Clear the heading filter first"),
+            "fold" | "unfold" => {
+                let (i, _) = heading("line")?;
+                if !tree.parent(i) {
+                    return Err("Heading has no children");
+                }
+                if tree.folded.contains(&i) != (op == "fold") {
+                    self.outline_parts(window)?.0.toggle(Some(i));
+                }
+            }
+            "foldAll" | "unfoldAll" => {
+                let (tree, _) = self.outline_parts(window)?;
+                tree.folded.clear();
+                if op == "foldAll" {
+                    tree.toggle(None);
+                } else {
+                    tree.clamp_page();
+                }
+            }
+            "follow" => {
+                if following != enabled()? {
+                    tree.follow_action(0, display_limit, &scroll);
+                }
+            }
+            "reveal" => tree.follow_action(1, display_limit, &scroll),
+            "previous" => tree.follow_action(2, display_limit, &scroll),
+            _ => return Err("Unknown outline action"),
+        }
+        cx.notify();
+        Ok(json!({"dispatched":true}))
+    }
+}

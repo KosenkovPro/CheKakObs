@@ -12,7 +12,7 @@ pub(super) struct ColorEdit {
     _subscription: Subscription,
 }
 
-fn parse_rgb(text: &str) -> Option<u32> {
+pub(super) fn parse_rgb(text: &str) -> Option<u32> {
     let code = text.trim();
     let code = code.strip_prefix('#').unwrap_or(code);
     if !code.bytes().all(|b| b.is_ascii_hexdigit()) {

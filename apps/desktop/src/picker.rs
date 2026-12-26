@@ -666,7 +666,7 @@ impl Desk {
             cx.notify()
         }
     }
-    fn choose(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.choose_with_tab(i, QuickTarget::Current, w, cx)
     }
     fn choose_with_tab(
@@ -806,7 +806,7 @@ impl Desk {
         self.dismiss_picker(w, cx);
         self.action(cmd, w, cx)
     }
-    fn create_from_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn create_from_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.picker.as_mut() else {
             return;
         };
@@ -1442,7 +1442,7 @@ impl Desk {
             .child(div().mt_2().text_sm().child("Свойства после вставки"))
             .child(
                 div()
-                    .font_family("Consolas")
+                    .font_family(crate::fonts::mono())
                     .text_sm()
                     .rounded_md()
                     .bg(selected)

@@ -908,7 +908,7 @@ impl Desk {
             };
             let menu = action.clone();
             let editor_id = t.e.entity_id();
-            let hover = self.selected();
+            let hover = self.chrome_hover();
             let desk = cx.weak_entity();
             let drag = DragTab {
                 editor: t.e.entity_id(),
@@ -951,20 +951,20 @@ impl Desk {
                             .gap_2()
                             .bg(self.panel())
                             .border_r_1()
-                            .border_color(hover)
+                            .border_color(self.chrome_line())
                             .overflow_hidden()
                     })
                     .whitespace_nowrap()
                     .when(active, |d| {
                         d.bg(if vertical {
-                            hover
-                        } else if self.appearance.light {
-                            rgb(0xffffff)
+                            self.panel_active()
                         } else {
-                            rgb(0x1e1e20)
+                            self.tab_surface()
                         })
                     })
-                    .when(!active, |d| d.hover(move |d| d.bg(hover)))
+                    .when(!active, |d| {
+                        d.text_color(self.muted_text()).hover(move |d| d.bg(hover))
+                    })
                     .when(
                         if other {
                             self.split

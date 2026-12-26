@@ -13,6 +13,9 @@ pub(crate) struct Page {
 }
 
 impl Page {
+    pub(super) fn matches_source(&self, source: &Rope) -> bool {
+        ropes_are_instances(&self.source, source)
+    }
     pub(crate) fn new(source: &Rope, lines: &[vault::ReadingLine]) -> Rc<Self> {
         Rc::new(Self::build(source, lines))
     }

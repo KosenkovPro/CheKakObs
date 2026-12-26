@@ -91,6 +91,69 @@ pub(crate) trait Host: Sized + 'static {
         cx.notify();
     }
 
+    fn mcp_reading_find(
+        &mut self,
+        owner: EntityId,
+        path: &str,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use serde_json::json;
+        let f = self
+            .find_slot()
+            .as_mut()
+            .filter(|f| f.owner == owner)
+            .ok_or("Open find-in-note first")?;
+        if f.input.read(cx).is_composing() {
+            return Err("Finish IME composition first");
+        }
+        let query = f.input.read(cx).value().to_string();
+        let count = f.count.get();
+        let current = (count > 0).then(|| f.selected.get() + 1);
+        let token = crate::mcp_session::digest_hex(
+            &json!([
+                format!(
+                    "{owner:?}/{:?}/{:?}",
+                    w.window_handle().window_id(),
+                    f.input.entity_id()
+                ),
+                path,
+                a.get("view"),
+                query,
+                f.sensitive,
+                count,
+                current
+            ])
+            .to_string(),
+        );
+        if name == "desktop_find" {
+            return Ok(
+                json!({"path":path,"token":token,"mode":"reading","query":query,"caseSensitive":f.sensitive,"total":count,"current":current,"invalid":f.invalid,"replaceable":false}),
+            );
+        }
+        let op = crate::mcp_find::action(a, path, &token)?;
+        match op {
+            "search" => {
+                if a.get("wholeWord").is_some() {
+                    return Err("Whole-word mode requires an editor");
+                }
+                let text = crate::mcp_find::query(a)?;
+                f.sensitive = a["caseSensitive"].as_bool().unwrap_or(f.sensitive);
+                f.input
+                    .update(cx, |field, cx| field.set_value(text.to_owned(), w, cx));
+                f.compile(cx);
+                cx.notify();
+            }
+            "close" => self.find_action(Op::Dismiss, w, cx),
+            "next" | "previous" if count > 0 => self.find_action(Op::Step(op == "next"), w, cx),
+            "next" | "previous" => return Err("No matches in the rendered page"),
+            _ => return Err("Switch to an editor to replace text"),
+        }
+        Ok(json!({"dispatched":true}))
+    }
+
     fn find_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(f) = self.find_slot() else {
             return false;
@@ -136,6 +199,7 @@ impl Find {
                 .ok()
         };
         self.invalid = !query.is_empty() && self.pattern.is_none();
+        self.target.set(None);
         self.selected.set(0);
         self.count.set(0);
         self.reveal.set(true);

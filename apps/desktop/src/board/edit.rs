@@ -1191,7 +1191,7 @@ impl Desk {
                 .min_h_0()
                 .overflow_scroll()
                 .p_3()
-                .font_family("Consolas")
+                .font_family(crate::fonts::mono())
                 .when(!matches!(edit.draft.as_ref(),Draft::Object(_)|Draft::Duplicate(_)|Draft::Arrange(_,_)),|d|d.child("Было"))
                 .child(div().child(
                     if let (Draft::Card(c), Some(_)) = (edit.draft.as_ref(), edit.geometry) {

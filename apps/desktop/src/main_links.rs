@@ -399,16 +399,60 @@ impl Desk {
         true
     }
 
+    pub(crate) fn focus_link_source(
+        &mut self,
+        source: EntityId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(t) = self.link_source(source).filter(|t| !t.opening) else {
+            return false;
+        };
+        if let Some(h) = t.popout {
+            self.select_window(h, source, cx);
+        } else {
+            let path = t.n.path.clone();
+            w.activate_window();
+            self.action(Cmd::Open(path), w, cx);
+        }
+        true
+    }
+
+    pub(crate) fn link_tool(
+        &self,
+        id: impl Into<ElementId>,
+        icon: Icon,
+        label: &'static str,
+        tip: String,
+    ) -> Stateful<Div> {
+        let hover = self.chrome_hover();
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_none()
+            .size(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .child(self.glyph(icon, 18.))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+    }
+
     pub(super) fn main_link_view(
         &self,
         link: &Rc<Linked>,
         target: PaneTarget,
         cx: &Context<Self>,
     ) -> Div {
-        let path = link.path(self).to_owned();
+        let breadcrumb = note_path::NotePath::linked(self, target, link, cx);
         let source = link.source;
         let expected = Rc::downgrade(link);
         let edit = expected.clone();
+        let writer = expected.clone();
         let label = hotkeys::Command::lookup(&Cmd::Read)
             .map(|cmd| cmd.label(&self.workspace))
             .unwrap_or_default();
@@ -417,79 +461,76 @@ impl Desk {
         } else {
             "Закрепить"
         };
-        let hover = self.selected();
         let mut body = div().flex().flex_col().flex_1().min_h_0().min_w_0().child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .bg(self.panel())
-                .child(div().flex_1().min_w_0().truncate().child(path))
+                .min_w_0()
+                .flex_none()
+                .h(px(36.))
+                .mb_2()
+                .when(self.workspace.header, |row| {
+                    row.child(self.pane_tool(target, 12, Icon::Back, Cmd::GoBack, cx))
+                        .child(self.pane_tool(target, 13, Icon::Forward, Cmd::GoForward, cx))
+                        .child(breadcrumb.trail())
+                })
+                .when(!self.workspace.header, |row| row.child(div().flex_1()))
+                .when(self.linked_sources.contains_key(&source), |row| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(self.muted_text())
+                            .child("Сохранённая версия · редактор закрыт"),
+                    )
+                })
                 .child(
-                    div()
-                        .id(("main-link-edit", source))
-                        .role(Role::Button)
-                        .aria_label("Редактировать здесь")
-                        .flex_none()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_color(self.accent())
-                        .hover(move |d| d.bg(hover))
-                        .child("Редактировать здесь")
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(label.clone()).build(w, cx)
-                        })
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            if s.pane_link(target)
-                                .is_some_and(|l| edit.ptr_eq(&Rc::downgrade(l)))
-                            {
-                                s.edit_main_link(target, w, cx);
-                            }
-                        })),
+                    self.link_tool(
+                        ("main-link-edit", link.visit_id),
+                        Icon::New,
+                        "Редактировать здесь",
+                        format!("Редактировать здесь · {label}"),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if s.pane_link(target)
+                            .is_some_and(|l| edit.ptr_eq(&Rc::downgrade(l)))
+                        {
+                            s.edit_main_link(target, w, cx);
+                        }
+                    })),
                 )
                 .child(
-                    div()
-                        .id(("main-link-pin", source))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(hover))
-                        .child(pin)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(current) = s.pane_link(target)
-                                && expected.ptr_eq(&Rc::downgrade(current))
-                            {
-                                current.pinned.set(!current.pinned.get());
-                                cx.notify();
-                            }
-                        })),
+                    self.link_tool(
+                        ("main-link-pin", link.visit_id),
+                        Icon::PinView,
+                        pin,
+                        pin.into(),
+                    )
+                    .when(link.pinned.get(), |d| d.bg(self.panel_active()))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(current) = s.pane_link(target)
+                            && expected.ptr_eq(&Rc::downgrade(current))
+                        {
+                            current.pinned.set(!current.pinned.get());
+                            cx.notify();
+                        }
+                    })),
                 )
                 .child(
-                    div()
-                        .id(("main-link-writer", source))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(hover))
-                        .child("К редактору")
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            if !s.pane_link(target).is_some_and(|l| l.source == source) {
-                                return;
-                            }
-                            if let Some(t) = s.link_source(source) {
-                                if let Some(h) = t.popout {
-                                    s.select_window(h, source, cx);
-                                } else {
-                                    s.action(Cmd::Open(t.n.path.clone()), w, cx);
-                                }
-                            }
-                        })),
+                    self.link_tool(
+                        ("main-link-writer", link.visit_id),
+                        Icon::SwitchEditor,
+                        "К редактору",
+                        "К редактору".into(),
+                    )
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if s.pane_link(target)
+                            .is_some_and(|l| writer.ptr_eq(&Rc::downgrade(l)))
+                        {
+                            s.focus_link_source(source, w, cx);
+                        }
+                    })),
                 ),
         );
         if let Some(message) = self.link_source(source).and_then(|t| t.conflict.as_ref()) {
@@ -539,11 +580,7 @@ impl Desk {
                                 .size_full()
                                 .appearance(false)
                                 .bordered(false)
-                                .font_family(if self.appearance.mono {
-                                    "Consolas"
-                                } else {
-                                    "Segoe UI"
-                                })
+                                .font_family(crate::fonts::note(self.appearance.mono))
                                 .text_size(px(self.appearance.font as f32))
                                 .aria_label("Связанная заметка · только чтение"),
                         ),

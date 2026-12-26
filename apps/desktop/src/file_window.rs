@@ -652,7 +652,7 @@ impl Desk {
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family(crate::fonts::UI)
             .text_sm()
             .bg(rgb(if self.appearance.light {
                 0xffffff

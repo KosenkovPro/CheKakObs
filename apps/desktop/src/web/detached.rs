@@ -20,6 +20,42 @@ impl Desk {
         self.detach_page(i, w, cx)
     }
     pub(super) fn detach_page(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.detach_with_mode(i, false, w, cx)
+    }
+    pub(super) fn video_fullscreen(
+        &mut self,
+        i: usize,
+        enabled: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(p) = self
+            .web
+            .items
+            .get(i)
+            .filter(|p| p.video.is_some() && !p.opening)
+        else {
+            return;
+        };
+        if let Some(host) = p.host {
+            let _ = host.update(cx, |_, window, _| {
+                if window.is_fullscreen() != enabled {
+                    window.toggle_fullscreen();
+                }
+                window.activate_window();
+                window.refresh();
+            });
+        } else if enabled {
+            self.detach_with_mode(i, true, w, cx);
+        }
+    }
+    fn detach_with_mode(
+        &mut self,
+        i: usize,
+        fullscreen: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(p) = self.web.items.get_mut(i) else {
             return;
         };
@@ -111,6 +147,9 @@ impl Desk {
                 let _ = handle.update(cx, |_, w, _| {
                     if p.portable.is_some() {
                         p.host = Some(w.window_handle());
+                        if fullscreen && !w.is_fullscreen() {
+                            w.toggle_fullscreen();
+                        }
                         return;
                     }
                     #[cfg(windows)]
@@ -118,6 +157,9 @@ impl Desk {
                         match view.attach(w) {
                             Ok(()) => {
                                 p.host = Some(w.window_handle());
+                                if fullscreen && !w.is_fullscreen() {
+                                    w.toggle_fullscreen();
+                                }
                                 return;
                             }
                             Err(e) => p.message = format!("WebView2 · {e}"),
@@ -172,6 +214,7 @@ impl Desk {
             return false;
         }
         p.host = None;
+        p.fullscreen.set(false);
         // A system close returns the controller without replacing a background
         // document. An explicit return also reveals the original tab if safe.
         if reveal
@@ -232,6 +275,11 @@ impl Detached {
         });
     }
     fn perform(&self, op: Op, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(op, Op::Fullscreen) {
+            w.toggle_fullscreen();
+            w.refresh();
+            return;
+        }
         if matches!(op, Op::Dock) {
             if self.return_page(w.window_handle(), true, cx) {
                 w.remove_window();
@@ -296,6 +344,10 @@ impl Render for Detached {
         if w.is_window_active() {
             s.tab_visits.web(self.key.clone());
         }
+        let video = p.video.is_some();
+        let fullscreen = video && w.is_fullscreen();
+        let free_f11 = video && s.resolve_shortcut("F11").is_none();
+        p.fullscreen.set(fullscreen);
         let mut bar = div().flex().flex_none().items_center().p_1().bg(s.panel());
         if p.video.is_none() {
             bar = bar
@@ -354,6 +406,9 @@ impl Render for Detached {
                         );
                     }))
             }))
+            .when(video, |b| {
+                b.child(self.button(7, "На весь экран", Op::Fullscreen, cx))
+            })
             .child(self.button(6, label, Op::Dock, cx));
         let area = empty
             .flex()
@@ -364,11 +419,23 @@ impl Render for Detached {
             } else {
                 0xeeeaf9
             }))
-            .child(bar);
+            .when(!fullscreen, |d| d.child(bar));
         div().size_full().child(
             p.content(area, i, false, &s.workspace.web_folder)
                 .track_focus(&self.focus)
-                .capture_key_down(cx.listener(|s, event: &KeyDownEvent, w, cx| {
+                .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
+                    if video
+                        && event.keystroke.modifiers == Modifiers::default()
+                        && ((event.keystroke.key == "escape" && w.is_fullscreen())
+                            || (free_f11 && event.keystroke.key == "f11"))
+                    {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        if !event.is_held {
+                            s.perform(Op::Fullscreen, w, cx);
+                        }
+                        return;
+                    }
                     let Some(key) = hotkeys::chord(&event.keystroke) else {
                         return;
                     };

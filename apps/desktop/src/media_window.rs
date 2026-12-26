@@ -3,11 +3,85 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use vault::{LocalMedia, MediaWindowState};
 
 #[derive(Default)]
-struct Viewport {
-    scale: std::cell::Cell<Option<f32>>,
-    scroll: ScrollHandle,
+pub(super) struct Viewport {
+    dimensions: std::cell::Cell<Option<[u32; 2]>>,
+    pub(super) scale: std::cell::Cell<Option<f32>>,
+    pub(super) scroll: ScrollHandle,
 }
 impl Viewport {
+    pub(super) fn set_size(&self, size: [u32; 2]) {
+        self.dimensions.set(Some(size));
+    }
+    fn fit(&self) -> Option<f32> {
+        let [width, height] = self.dimensions.get()?;
+        let size = self.scroll.bounds().size;
+        let fit =
+            (f32::from(size.width) / width as f32).min(f32::from(size.height) / height as f32);
+        (fit > 0.).then_some(fit)
+    }
+    pub(super) fn key(&self, key: &str) {
+        let Some(fit) = self.fit() else { return };
+        match key {
+            "+" | "=" => self.zoom(2, fit),
+            "-" => self.zoom(-2, fit),
+            "1" => self.zoom(1, fit),
+            "0" => self.zoom(0, fit),
+            "left" | "right" | "down" | "up" => {
+                let mut pos = self.scroll.offset();
+                match key {
+                    "left" => pos.x += px(60.),
+                    "right" => pos.x -= px(60.),
+                    "up" => pos.y += px(60.),
+                    _ => pos.y -= px(60.),
+                }
+                self.pan(pos);
+            }
+            _ => {}
+        }
+    }
+    fn pan(&self, pos: Point<Pixels>) {
+        let max = self.scroll.max_offset();
+        self.scroll.set_offset(point(
+            pos.x.clamp(-max.x, px(0.)),
+            pos.y.clamp(-max.y, px(0.)),
+        ));
+    }
+    fn zoom(&self, step: i32, fit: f32) {
+        let old = self.scale.get().unwrap_or(fit);
+        self.scale.set(match step {
+            0 => None,
+            1 => Some(1.),
+            _ => Some(
+                (self.scale.get().unwrap_or(fit) * if step > 0 { 1.25 } else { 0.8 })
+                    .clamp(0.01, 8.),
+            ),
+        });
+        let scroll = &self.scroll;
+        if let Some(scale) = self.scale.get() {
+            if let Some([width, height]) = self.dimensions.get() {
+                let center = |span: Pixels, offset: Pixels, n: u32| {
+                    let span = f32::from(span);
+                    let old_size = n as f32 * old;
+                    let fraction = if old_size <= span {
+                        0.5
+                    } else {
+                        (span * 0.5 - f32::from(offset)) / old_size
+                    };
+                    let size = n as f32 * scale;
+                    px((span * 0.5 - size * fraction).clamp((span - size).min(0.), 0.))
+                };
+                let bounds = scroll.bounds().size;
+                let offset = scroll.offset();
+                scroll.set_offset(point(
+                    center(bounds.width, offset.x, width),
+                    center(bounds.height, offset.y, height),
+                ));
+            }
+        } else {
+            scroll.set_offset(point(px(0.), px(0.)));
+        }
+    }
+
     fn restore(saved: Option<&MediaWindowState>) -> Rc<Self> {
         let view = Rc::new(Self::default());
         if let Some(state) = saved
@@ -334,44 +408,7 @@ impl Viewer {
     }
     fn zoom(&mut self, step: i32, fit: f32, cx: &mut Context<Self>) {
         self.drag = None;
-        let old = self.viewport.scale.get().unwrap_or(fit);
-        self.viewport.scale.set(match step {
-            0 => None,
-            1 => Some(1.),
-            _ => Some(
-                (self.viewport.scale.get().unwrap_or(fit) * if step > 0 { 1.25 } else { 0.8 })
-                    .clamp(0.01, 8.),
-            ),
-        });
-        let scroll = &self.viewport.scroll;
-        if let Some(scale) = self.viewport.scale.get() {
-            if let Some([width, height]) = self.desk.upgrade().and_then(|d| {
-                d.read(cx)
-                    .pictures
-                    .board_image(&self.path.borrow())
-                    .map(|(_, size)| size)
-            }) {
-                let center = |span: Pixels, offset: Pixels, n: u32| {
-                    let span = f32::from(span);
-                    let old_size = n as f32 * old;
-                    let fraction = if old_size <= span {
-                        0.5
-                    } else {
-                        (span * 0.5 - f32::from(offset)) / old_size
-                    };
-                    let size = n as f32 * scale;
-                    px((span * 0.5 - size * fraction).clamp((span - size).min(0.), 0.))
-                };
-                let bounds = scroll.bounds().size;
-                let offset = scroll.offset();
-                scroll.set_offset(point(
-                    center(bounds.width, offset.x, width),
-                    center(bounds.height, offset.y, height),
-                ));
-            }
-        } else {
-            scroll.set_offset(point(px(0.), px(0.)));
-        }
+        self.viewport.zoom(step, fit);
         cx.notify()
     }
 }
@@ -450,6 +487,7 @@ impl Render for Viewer {
             body = body.child("Файл больше недоступен")
         } else if self.kind == LocalMedia::Picture {
             if let Some((image, [width, height])) = d.pictures.board_image(&path) {
+                self.viewport.set_size([width, height]);
                 let viewport = w.viewport_size();
                 fit = (f32::from(viewport.width) / width as f32)
                     .min((f32::from(viewport.height) - 42.).max(1.) / height as f32);
@@ -596,5 +634,90 @@ impl Render for Viewer {
                 v.zoom(step, fit, cx)
             }
         }))
+    }
+}
+
+impl Viewport {
+    pub(crate) fn mcp(
+        &self,
+        name: &str,
+        a: &serde_json::Value,
+        pictures: &pictures::Cache,
+        path: &str,
+    ) -> chekakobs_mcp::Reply {
+        let dimensions = pictures.board_image(path).map(|(_, size)| size);
+        let max = self.scroll.max_offset();
+        if name == "desktop_picture_control" {
+            if dimensions.is_none() || dimensions != self.dimensions.get() || self.fit().is_none() {
+                return Err("Wait for image rendering");
+            }
+            let op = a["operation"].as_str().ok_or("Missing operation")?;
+            if (op == "pan") != a.get("x").is_some() || (op == "pan") != a.get("y").is_some() {
+                return Err("Only pan takes x and y");
+            }
+            match op {
+                "zoomIn" => self.key("+"),
+                "zoomOut" => self.key("-"),
+                "fit" => self.key("0"),
+                "native" => self.key("1"),
+                "pan" => {
+                    let x = px(a["x"].as_u64().ok_or("Specify x")? as f32);
+                    let y = px(a["y"].as_u64().ok_or("Specify y")? as f32);
+                    self.pan(point(-x, -y));
+                }
+                _ => return Err("Unavailable image action"),
+            }
+        }
+        let offset = self.scroll.offset();
+        let error = pictures.board_error(path);
+        Ok(
+            serde_json::json!({"path":path,"dimensions":dimensions,"error":error,"ready":dimensions.is_some() && dimensions==self.dimensions.get() && self.fit().is_some(),
+            "fit":self.scale.get().is_none(),"scale":self.scale.get().or_else(||self.fit()),
+            "x":-f32::from(offset.x),"y":-f32::from(offset.y),"maxX":f32::from(max.x),"maxY":f32::from(max.y)}),
+        )
+    }
+}
+impl Desk {
+    pub(crate) fn mcp_picture(
+        &mut self,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> chekakobs_mcp::Reply {
+        let path = a["path"].as_str().ok_or("Missing path")?;
+        let close = a["operation"] == "close";
+        if a["detached"] == true {
+            if a.get("view").is_some() || self.v.local_media(path) != Some(LocalMedia::Picture) {
+                return Err("Expected standalone image window");
+            }
+            let slot = self.media_out.get(path).ok_or("Image window unavailable")?;
+            let window = slot.window.ok_or("Window opening")?;
+            return window
+                .update(cx, |_, win, _| {
+                    if close {
+                        win.remove_window();
+                        return Ok(serde_json::json!({"closed":true}));
+                    }
+                    let state = slot.viewport.mcp(name, a, &self.pictures, path)?;
+                    if name == "desktop_picture_control" {
+                        win.refresh();
+                    }
+                    Ok(state)
+                })
+                .map_err(|_| "Image window closed")?;
+        }
+        if self.zoom.as_deref() != Some(path) {
+            return Err("Image not open in main overlay");
+        }
+        if close {
+            self.show_picture(None, w, cx);
+            return Ok(serde_json::json!({"closed":true}));
+        }
+        let state = self.pictures.viewport.mcp(name, a, &self.pictures, path)?;
+        if name == "desktop_picture_control" {
+            cx.notify();
+        }
+        Ok(state)
     }
 }

@@ -17,6 +17,15 @@ pub(crate) struct Rail {
 }
 
 impl Rail {
+    pub(crate) fn pinned_to(&self, id: EntityId) -> bool {
+        self.pin == Some(id)
+    }
+    pub(super) fn set_pin(&mut self, pin: Option<EntityId>) {
+        self.pin = pin;
+        self.jump = Arc::new(());
+        self.error = None;
+    }
+
     pub(crate) fn is_mentions(&self) -> bool {
         matches!(self.kind, RightTab::Backlinks | RightTab::Mentions)
     }
@@ -92,7 +101,9 @@ impl Desk {
             .get(&w.window_handle().window_id())
             .is_some_and(|r| {
                 r.visible
-                    && if r.is_mentions() {
+                    && if r.kind == RightTab::Tags {
+                        self.tag_filter_focused(Some(w.window_handle().window_id()), w, cx)
+                    } else if r.is_mentions() {
                         r.panel.filter.read(cx).focus_handle(cx).is_focused(w)
                     } else {
                         r.index.focused(w, cx)
@@ -304,9 +315,7 @@ impl Desk {
                             return;
                         }
                         if let Some(r) = d.window_mentions.get_mut(&h.window_id()) {
-                            r.pin = (!pinned).then_some(note);
-                            r.jump = Arc::new(());
-                            r.error = None;
+                            r.set_pin((!pinned).then_some(note));
                         }
                         d.watch_backlinks(cx);
                         cx.notify();

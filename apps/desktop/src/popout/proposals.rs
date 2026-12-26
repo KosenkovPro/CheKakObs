@@ -52,7 +52,7 @@ impl Desk {
             stamp: r.suggestions.as_ref().map(|p| p.stamp()),
         };
         let writable = page.writable(self, t, cx);
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let mut view =
             self.render_suggestions(r.suggestions.as_ref(), writable, |id, label, cmd| {
                 let page = page.clone();
@@ -215,5 +215,63 @@ impl Desk {
             _ => return Err("Действие недоступно".into()),
         }
         Ok(())
+    }
+}
+
+impl Desk {
+    pub(crate) fn window_suggestions_mcp(
+        &mut self,
+        session: &mut crate::mcp_session::references::Session,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use crate::suggestions::mcp::{Request, State, suggestion_reply};
+        let h = w.window_handle();
+        if self.jump_busy(cx) || cx.has_active_drag() {
+            return Err("Finish current operation first");
+        }
+        let source = self
+            .suggestion_source(h, cx)
+            .ok_or("Open outgoing and save the source note first")?;
+        let rail = self
+            .window_mentions
+            .get(&h.window_id())
+            .ok_or("Window closed")?;
+        let page = Page {
+            window: h,
+            source: source.clone(),
+            stamp: rail.suggestions.as_ref().map(|p| p.stamp()),
+        };
+        let t = page
+            .current(self, cx)
+            .ok_or("Wait for outgoing links to refresh")?;
+        let state = State {
+            tab: t,
+            source: &source,
+            panel: rail.suggestions.as_ref(),
+            writable: page.writable(self, t, cx),
+            active: self.window_tab(h).map(|t| t.e.entity_id()),
+        };
+        match self.suggestion_request(session, state, name, a)? {
+            Request::Read(value) => Ok(value),
+            Request::Run(cmd, duplicate) => {
+                let host = Root::read(w, cx)
+                    .view()
+                    .clone()
+                    .downcast::<Popout>()
+                    .map_err(|_| "Window closed")?
+                    .read(cx)
+                    .owner;
+                let writing = matches!(&cmd, Cmd::Suggest(Op::Link(..)));
+                let result = self.window_suggestion_action(&page, host, cmd, duplicate, w, cx);
+                if let Some(rail) = self.window_mentions.get_mut(&h.window_id()) {
+                    rail.error = result.as_ref().err().cloned()
+                }
+                cx.notify();
+                suggestion_reply(result, writing, self.window_tab(h))
+            }
+        }
     }
 }

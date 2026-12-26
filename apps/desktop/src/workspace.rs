@@ -303,9 +303,44 @@ impl Desk {
     }
     pub(super) fn panel(&self) -> Rgba {
         rgb(if self.appearance.light {
-            0xf0eef5
+            0xf6f6f6
         } else {
-            0x262628
+            0x262626
+        })
+    }
+    pub(super) fn tab_surface(&self) -> Rgba {
+        rgb(if self.appearance.light {
+            0xffffff
+        } else {
+            0x1e1e20
+        })
+    }
+    pub(super) fn chrome_hover(&self) -> Rgba {
+        rgb(if self.appearance.light {
+            0xeaeaea
+        } else {
+            0x303030
+        })
+    }
+    pub(super) fn panel_active(&self) -> Rgba {
+        rgb(if self.appearance.light {
+            0xe0e0e0
+        } else {
+            0x393939
+        })
+    }
+    pub(super) fn chrome_line(&self) -> Rgba {
+        rgb(if self.appearance.light {
+            0xdcdcdc
+        } else {
+            0x383838
+        })
+    }
+    pub(super) fn muted_text(&self) -> Rgba {
+        rgb(if self.appearance.light {
+            0x606060
+        } else {
+            0xb3b3b3
         })
     }
     pub(super) fn left_toolbar(&self, search: bool, cx: &Context<Self>) -> Div {
@@ -357,20 +392,10 @@ impl Desk {
                 .id(("left-tab", id))
                 .rounded_md()
                 .flex_none()
-                .when(active, |d| {
-                    d.bg(self.selected())
-                        .border_b_2()
-                        .border_color(self.accent())
-                })
+                .when(active, |d| d.bg(self.panel_active()))
                 .child(self.tool(id, icon, cmd, cx));
             bar = bar.child(self.panel_tab(item, side, key, title, &visible, cx));
         }
-        bar.child(div().flex_1()).when(
-            self.workspace.files_enabled && !self.bookmarks && !search,
-            |d| {
-                d.child(self.tool(80060, Icon::New, Cmd::New, cx))
-                    .child(self.tool(80061, Icon::FolderPlus, Cmd::NewFolder, cx))
-            },
-        )
+        bar
     }
 }

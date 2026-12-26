@@ -5,7 +5,7 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct WindowAnchor {
     request: std::rc::Weak<()>,
-    window: AnyWindowHandle,
+    pub(super) window: AnyWindowHandle,
     editor: EntityId,
     row: usize,
     source: WindowSource,
@@ -48,17 +48,15 @@ impl WindowAnchor {
         window: AnyWindowHandle,
         owner: AnyWindowHandle,
         editor: EntityId,
-        press: live::video::Press,
+        row: usize,
+        attachment: Rc<live::video::Attachment>,
     ) -> Self {
         Self {
             request,
             window,
             editor,
-            row: press.row,
-            source: WindowSource::Live {
-                owner,
-                attachment: press.attachment,
-            },
+            row,
+            source: WindowSource::Live { owner, attachment },
         }
     }
     pub(crate) fn in_window(&self, window: AnyWindowHandle) -> bool {

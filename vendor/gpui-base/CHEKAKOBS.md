@@ -21,3 +21,7 @@ The prose path calibrates Latin, Cyrillic and mixed rows separately on demand. I
 The local Windows prose calibration checks isolated and adjacent advances and longer sample runs before reducing the fit margin. Unstable advances retain the original margin, and an ambiguous fit still uses native measurement. DisplayMap::wrap_width is public so the desktop test can compare the actual live wrap offsets with independent small reference buffers at the same width.
 
 Bulk folding now uses FoldMap::apply_initial_folds with a temporary list of requested lines. Each lookup uses binary search in the sorted candidates. Unmatched lines are discarded, and the final folded ranges are sorted once before rebuilding the projection. This affects fold_all and fold_at_level.
+CheKakObs adds replace_exact_edit in input/base/state.rs to submit an exact code editor replacement as one isolated undo transaction without interactive pairing.
+
+CheKakObs uses Unicode case-insensitive literal matching in input/editor/search.rs, retaining original byte offsets and whole-word boundaries.
+The editor also exposes reveal_search_from for resuming navigation after a checked replacement.

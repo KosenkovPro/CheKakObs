@@ -1,4 +1,5 @@
 use super::*;
+mod mcp;
 use std::sync::Weak;
 use vault::{
     SearchOrder,
@@ -6,6 +7,12 @@ use vault::{
 };
 
 const PAGE: usize = 20;
+
+// A view can fail to reload even after a successful disk commit.
+pub(super) struct SavedMention {
+    revision: String,
+    warning: Option<String>,
+}
 #[derive(Clone)]
 pub(super) enum Op {
     Refresh,
@@ -83,6 +90,10 @@ impl Panel {
         self.expanded = options.expanded;
         self.collapsed = options.collapsed;
         self.folded = options.folded;
+    }
+    fn set_collapsed(&mut self, collapsed: bool) {
+        self.collapsed = collapsed;
+        self.exceptions = Default::default();
     }
     fn clear_details(&mut self) {
         self.detail = [None, None];
@@ -376,7 +387,7 @@ impl Desk {
         j: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> vault::Result<()> {
+    ) -> vault::Result<SavedMention> {
         let p = match owner {
             Some(id) => self
                 .rail_by_id(id)
@@ -427,7 +438,7 @@ impl Desk {
         hit: &vault::mentions::Mention,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> vault::Result<()> {
+    ) -> vault::Result<SavedMention> {
         if self.review.is_some()
             || self.move_progress.is_some()
             || self.rename.is_some()
@@ -467,13 +478,14 @@ impl Desk {
         } else {
             save()?
         };
+        let revision = next.rev.clone();
         let mut warning = None;
         if let Some(index) = self.tabs.iter().position(|t| t.n.path == next.path) {
             let t = &mut self.tabs[index];
             t.n = next;
             t.outline.clear_restore();
             self.after_saved_edit(index, cx);
-            return Ok(());
+            return Ok(SavedMention { revision, warning });
         } else if let Some(t) = self
             .linked_sources
             .values_mut()
@@ -490,7 +502,7 @@ impl Desk {
         self.invalidate_live_source(source);
         self.poll_live_notes(false, cx);
         self.poll_window_readers(cx);
-        warning.map_or(Ok(()), Err)
+        Ok(SavedMention { revision, warning })
     }
     fn request_mentions(
         &mut self,
@@ -587,10 +599,7 @@ impl Desk {
                 p.expanded = !p.expanded;
                 p.reset()
             }
-            Collapse => {
-                p.collapsed = !p.collapsed;
-                p.exceptions = Default::default();
-            }
+            Collapse => p.set_collapsed(!p.collapsed),
             ToggleSource(section, path) => {
                 if !p.exceptions[section].remove(&path) {
                     p.exceptions[section].insert(path);
@@ -624,21 +633,58 @@ impl Desk {
                     self.status = "Список изменился · выберите упоминание ещё раз".into();
                     return;
                 }
-                let result = self.convert_mention(owner, i, j, w, cx);
-                if let Some(rail) = self
-                    .window_mentions
-                    .values_mut()
-                    .find(|r| Some(r.id()) == owner)
-                {
-                    rail.error = result.as_ref().err().cloned();
-                }
-                self.status = result.map_or_else(|e| e, |()| "Упоминание связано".into());
-                if let Some(p) = self.mentions_mut(owner) {
-                    p.reset()
-                }
+                let _ = self.commit_mention(owner, i, j, w, cx);
             }
         }
         cx.notify()
+    }
+    fn commit_mention(
+        &mut self,
+        owner: Option<EntityId>,
+        i: usize,
+        j: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<SavedMention> {
+        let result = self.convert_mention(owner, i, j, w, cx);
+        let message = match &result {
+            Ok(saved) => saved.warning.clone(),
+            Err(error) => Some(error.clone()),
+        };
+        if let Some(rail) = self
+            .window_mentions
+            .values_mut()
+            .find(|r| Some(r.id()) == owner)
+        {
+            rail.error = message.clone();
+        }
+        self.status = message.unwrap_or_else(|| "Упоминание связано".into());
+        if let Some(p) = self.mentions_mut(owner) {
+            p.reset()
+        }
+        cx.notify();
+        result
+    }
+    pub(super) fn mention_link_button(
+        &self,
+        id: usize,
+        hit: &vault::mentions::Mention,
+        button: AnyElement,
+    ) -> impl IntoElement {
+        let vault = Arc::downgrade(&self.v);
+        let format = self.workspace.links;
+        let candidate = hit.clone();
+        div()
+            .id(("mention-link-preview", id))
+            .tooltip(move |w, cx| {
+                let markup = vault
+                    .upgrade()
+                    .ok_or_else(|| "Обновите упоминания".to_owned())
+                    .and_then(|v| v.mention_markup(&candidate, format))
+                    .unwrap_or_else(|message| message);
+                gpui_component::tooltip::Tooltip::new(markup).build(w, cx)
+            })
+            .child(button)
     }
     pub(super) fn mentions_view(
         &self,
@@ -764,6 +810,9 @@ impl Desk {
                 let g = p.source(section, i, g);
                 let id = base + (i - start) * 70;
                 let closed = p.collapsed ^ p.exceptions[section].contains(&g.path);
+                if i > start {
+                    view = view.child(div().h(px(1.)).bg(self.chrome_line()).my_1());
+                }
                 view = view.child(
                     div()
                         .flex()
@@ -780,9 +829,11 @@ impl Desk {
                             {
                                 let path = g.path.clone();
                                 let stamp = p.stamp.clone();
-                                let hover = self.selected();
+                                let hover = self.chrome_hover();
                                 div()
                                     .id(id)
+                                    .role(Role::Button)
+                                    .aria_label(format!("{} · {}", path, g.count))
                                     .truncate()
                                     .py_1()
                                     .px_2()
@@ -859,13 +910,13 @@ impl Desk {
                     view = view.child(controls);
                 }
                 for (j, h) in g.hits.iter().enumerate() {
-                    let hover = self.selected();
+                    let hover = self.chrome_hover();
                     let range = h.before.len()..h.before.len() + h.text.len();
                     let label = StyledText::new(format!("{}{}{}", h.before, h.text, h.after))
                         .with_highlights([(
                             range,
                             HighlightStyle {
-                                background_color: Some(hover.into()),
+                                background_color: Some(self.selected().into()),
                                 color: Some(self.accent().into()),
                                 ..Default::default()
                             },
@@ -875,7 +926,7 @@ impl Desk {
                     let stamp = p.stamp.clone();
                     view = view.child(
                         div()
-                            .id(("mention", id + j))
+                            .id(("mention", id + j)).role(Role::Button).aria_label(format!("{} · строка {} · {}",g.path,h.row+1,h.text))
                             .when(owner.is_some() && i == 0 && j == 0, |d| {
                                 #[cfg(all(test, windows))]
                                 let d = smoke::toolbar_point(d, marker + section);
@@ -927,11 +978,13 @@ impl Desk {
                             .mention_tab(owner)
                             .is_some_and(|t| t.n.path == p.target)
                     {
-                        view = view.child(div().text_color(self.accent()).child(button(
-                            id + j + 1,
-                            "Связать".into(),
-                            Link(i, j, p.stamp.clone()),
-                        )))
+                        let button =
+                            button(id + j + 1, "Связать".into(), Link(i, j, p.stamp.clone()));
+                        view = view.child(
+                            div()
+                                .text_color(self.accent())
+                                .child(self.mention_link_button(id + j, h, button)),
+                        )
                     }
                 }
                 if !g.navigable() && self.v.is_board(&g.path) {

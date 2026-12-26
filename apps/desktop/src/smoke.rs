@@ -514,6 +514,7 @@ fn restart_outline(desk: Entity<Desk>, stage: String, w: &mut Window, cx: &mut A
                 let snapshot = t.outline.snapshot(&t.n);
                 assert!(t.outline.scroll.max_offset().y > gpui::px(870.));
                 let expected = vault::OutlineState {
+                    follow_paused: false,
                     start: 0,
                     filter: None,
                     folded: vec![0, 3],

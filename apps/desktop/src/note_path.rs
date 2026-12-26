@@ -7,6 +7,7 @@ use gpui_component::{
 #[derive(Clone, Copy)]
 enum Origin {
     Group(PaneTarget),
+    Linked(PaneTarget, EntityId, u64),
     Window {
         owner: AnyWindowHandle,
         child: AnyWindowHandle,
@@ -22,7 +23,7 @@ pub(super) struct NotePath {
     path: Arc<str>,
     files: bool,
     hover: Rgba,
-    accent: Rgba,
+    muted: Rgba,
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -45,6 +46,19 @@ enum Action {
 impl NotePath {
     pub(super) fn group(s: &Desk, target: PaneTarget, path: &str, cx: &Context<Desk>) -> Self {
         Self::new(s, cx.weak_entity(), Origin::Group(target), path)
+    }
+    pub(super) fn linked(
+        s: &Desk,
+        target: PaneTarget,
+        link: &popout::linked::Linked,
+        cx: &Context<Desk>,
+    ) -> Self {
+        Self::new(
+            s,
+            cx.weak_entity(),
+            Origin::Linked(target, link.source, link.visit_id),
+            link.path(s),
+        )
     }
     pub(super) fn detached(
         s: &Desk,
@@ -73,8 +87,8 @@ impl NotePath {
             origin,
             path: path.into(),
             files: s.workspace.files_enabled,
-            hover: s.selected(),
-            accent: s.accent(),
+            hover: s.chrome_hover(),
+            muted: s.muted_text(),
         }
     }
     fn valid(&self, s: &Desk) -> bool {
@@ -83,6 +97,12 @@ impl NotePath {
         }
         let path = self.path.as_ref();
         match self.origin {
+            Origin::Linked(target, source, visit) => s.pane_link(target).is_some_and(|link| {
+                link.source == source
+                    && link.visit_id == visit
+                    && s.link_source(source)
+                        .is_some_and(|t| !t.opening && t.n.path == path)
+            }),
             Origin::Group(PaneTarget::Active) => {
                 !s.special_view()
                     && s.graph.is_none()
@@ -253,7 +273,7 @@ impl NotePath {
             });
         };
         match self.origin {
-            Origin::Group(_) => run(w, cx),
+            Origin::Group(_) | Origin::Linked(..) => run(w, cx),
             Origin::Window { owner, .. } => {
                 let _ = owner.update(cx, |_, w, cx| run(w, cx));
             }
@@ -406,7 +426,7 @@ impl NotePath {
             .max_w(relative(0.52))
             .items_center()
             .overflow_hidden()
-            .text_color(self.accent);
+            .text_color(self.muted);
         for (i, &end) in folders
             .iter()
             .enumerate()

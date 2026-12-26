@@ -44,7 +44,7 @@ pub(super) struct Player<A = Anchor> {
     pub(super) page: Page,
     anchor: A,
     rect: Rc<Cell<Option<[i32; 4]>>>,
-    shown: Rc<Cell<bool>>,
+    pub(super) shown: Rc<Cell<bool>>,
 }
 
 impl Desk {
@@ -132,27 +132,7 @@ impl Desk {
                             s.window_video_action(child, owner, target.clone(), expand, cx);
                             return;
                         }
-                        if !s
-                            .web
-                            .inline
-                            .as_ref()
-                            .is_some_and(|p| target.ptr_eq(&Rc::downgrade(&p.page.life)))
-                        {
-                            return;
-                        }
-                        if expand && !s.sync(w, cx) {
-                            return;
-                        }
-                        let Some(old) = s.web.inline.take() else {
-                            return;
-                        };
-                        old.page.hide();
-                        if expand {
-                            let id = s.web.items.len();
-                            s.web.items.push(old.page);
-                            s.select_web(id, w, cx);
-                        }
-                        cx.notify();
+                        s.inline_video_action(&target, expand, w, cx);
                     })),
             );
         }
@@ -341,5 +321,75 @@ impl<A> Player<A> {
                 .into_any_element(),
             )
         }
+    }
+}
+
+impl Desk {
+    pub(super) fn inline_video_action(
+        &mut self,
+        target: &std::rc::Weak<()>,
+        expand: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.web.inline.as_ref().is_some_and(|p| {
+            target.ptr_eq(&Rc::downgrade(&p.page.life)) && (!expand || p.anchor.valid(self, cx))
+        }) {
+            return false;
+        }
+        if expand && !self.sync(w, cx) {
+            return false;
+        }
+        let Some(old) = self.web.inline.take() else {
+            return false;
+        };
+        old.page.hide();
+        if expand {
+            let id = self.web.items.len();
+            self.web.items.push(old.page);
+            self.select_web(id, w, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn control_embed(
+        &mut self,
+        player: u64,
+        expand: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(p) = self
+            .web
+            .inline
+            .as_ref()
+            .filter(|p| p.page.player_id == player)
+        {
+            let target = Rc::downgrade(&p.page.life);
+            return self.inline_video_action(&target, expand, w, cx);
+        }
+        let Some(p) = self
+            .web
+            .windows
+            .values()
+            .find(|p| p.page.player_id == player)
+        else {
+            return false;
+        };
+        if expand
+            && (!p.anchor.valid(self, cx)
+                || (p.page.browser.is_none() && p.page.portable.is_none()))
+        {
+            return false;
+        }
+        self.window_video_action(
+            p.anchor.window,
+            w.window_handle(),
+            Rc::downgrade(&p.page.life),
+            expand,
+            cx,
+        );
+        true
     }
 }

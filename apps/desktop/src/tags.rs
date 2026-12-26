@@ -1,4 +1,7 @@
 use super::*;
+mod filter;
+mod mcp;
+pub(crate) use mcp::TagResult;
 use std::collections::BTreeSet;
 use std::sync::{
     Weak,
@@ -28,6 +31,9 @@ impl std::ops::Deref for Panel {
 
 pub(crate) struct View {
     stamp: Arc<()>,
+    epoch: u64,
+    filter: filter::Filter,
+    reverse: bool,
     pub rows: Vec<Row>,
     collapsed: BTreeSet<String>,
     tree: bool,
@@ -55,6 +61,9 @@ impl Default for View {
     fn default() -> Self {
         Self {
             stamp: Arc::new(()),
+            epoch: 0,
+            filter: Default::default(),
+            reverse: false,
             rows: vec![],
             collapsed: BTreeSet::new(),
             tree: true,
@@ -73,6 +82,7 @@ enum Tool {
     Branch(String),
     Tree,
     Sort,
+    Reverse,
     Expand,
     Fold,
     Refresh,
@@ -110,7 +120,10 @@ impl View {
     pub(crate) fn snapshot(&self) -> vault::WindowTags {
         let mut bytes = 0;
         let collapsed = self
-            .collapsed
+            .filter
+            .saved
+            .as_ref()
+            .map_or(&self.collapsed, |s| &s.0)
             .iter()
             .filter(|s| !s.is_empty() && vault::WindowPanel::filter_valid(s))
             .take(4096)
@@ -123,19 +136,34 @@ impl View {
         vault::WindowTags {
             tree: self.tree,
             frequency: self.frequency,
-            limit: self.limit.min(vault::OutlineState::MAX_ROWS),
+            reverse: self.reverse,
+            limit: self
+                .filter
+                .saved
+                .as_ref()
+                .map_or(self.limit, |s| s.1)
+                .min(vault::OutlineState::MAX_ROWS),
             collapsed,
         }
     }
     fn restore(&mut self, state: vault::WindowTags) {
         self.tree = state.tree;
         self.frequency = state.frequency;
+        self.reverse = state.reverse;
         self.limit = state.limit;
         self.collapsed = state.collapsed.into_iter().collect();
     }
     fn rebuild(&mut self, catalog: &Catalog) {
         self.stamp = Arc::new(());
-        self.rows = catalog.rows(self.tree, self.frequency, &self.collapsed);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.epoch = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.rows = catalog.filtered_rows(
+            self.tree,
+            self.frequency,
+            self.reverse,
+            &self.collapsed,
+            &self.filter.query,
+        );
     }
 }
 
@@ -378,6 +406,7 @@ impl Desk {
         match tool {
             Tool::Tree => p.tree = !p.tree,
             Tool::Sort => p.frequency = !p.frequency,
+            Tool::Reverse => p.reverse = !p.reverse,
             Tool::Expand => p.collapsed.clear(),
             Tool::Fold => p.collapsed = panel.catalog.branches(),
             Tool::Branch(key) => {
@@ -405,16 +434,25 @@ impl Desk {
         let Some(p) = panel.view(window) else {
             return div().child("Обновление…");
         };
-        let color = self.selected();
+        let color = self.panel_active();
+        let hover = self.chrome_hover();
         let button = |id: &'static str, label: &'static str, tool: Tool| {
             let stamp = p.stamp.clone();
             div()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(match tool {
+                    Tool::Refresh => "Обновить теги",
+                    Tool::Reverse => "Изменить направление сортировки",
+                    Tool::Tree => "Переключить дерево и список",
+                    Tool::Sort => "Сменить поле сортировки",
+                    _ => label,
+                })
                 .px_2()
                 .py_1()
                 .cursor_pointer()
                 .rounded_md()
-                .hover(move |d| d.bg(color))
+                .hover(move |d| d.bg(hover))
                 .child(label)
                 .on_click(
                     cx.listener(move |s, _, _, cx| s.tag_tool(window, &stamp, tool.clone(), cx)),
@@ -458,15 +496,31 @@ impl Desk {
                         },
                         Tool::Sort,
                     ))
+                    .child(button(
+                        "reverse-tags",
+                        if p.frequency != p.reverse {
+                            "↓"
+                        } else {
+                            "↑"
+                        },
+                        Tool::Reverse,
+                    ))
                     .when(p.tree, |d| {
                         d.child(button("fold-tags", "Свернуть", Tool::Fold))
                             .child(button("expand-tags", "Раскрыть", Tool::Expand))
                     }),
             );
+        if let Some(q) = &p.filter.input {
+            list = list.child(div().px_2().child(Input::new(q).cleanable(true)));
+        }
         if panel.loading {
             list = list.child(div().px_2().child("Обновление…"));
         } else if p.rows.is_empty() {
-            list = list.child(div().px_2().child("Нет тегов"));
+            list = list.child(div().px_2().child(if p.filter.query.is_empty() {
+                "Нет тегов"
+            } else {
+                "Ничего не найдено"
+            }));
         }
         if panel.catalog.skipped != 0 {
             list = list.child(
@@ -476,11 +530,7 @@ impl Desk {
                     .child(format!("Пропущено файлов · {}", panel.catalog.skipped)),
             );
         }
-        let selected = term
-            .split_whitespace()
-            .filter_map(|s| s.strip_prefix("tag:"))
-            .map(|s| s.trim_start_matches('#').to_lowercase())
-            .collect::<BTreeSet<_>>();
+        let selected = selected_tags(term);
         for (i, row) in p.rows.iter().take(p.limit).enumerate() {
             let name = row.name.clone();
             let key = row.key.clone();
@@ -498,11 +548,21 @@ impl Desk {
                 item = item.child(
                     div()
                         .id(("fold-tag", i))
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "{} #{}",
+                            if p.collapsed.contains(&key) {
+                                "Раскрыть"
+                            } else {
+                                "Свернуть"
+                            },
+                            name
+                        ))
                         .px_2()
                         .py_1()
                         .cursor_pointer()
                         .rounded_md()
-                        .hover(move |d| d.bg(color))
+                        .hover(move |d| d.bg(hover))
                         .child(if p.collapsed.contains(&key) {
                             "▸"
                         } else {
@@ -522,11 +582,18 @@ impl Desk {
                 );
             }
             let stamp = p.stamp.clone();
-            let tip = format!("#{name} · Ctrl+клик для выбора нескольких тегов");
+            let modifier = if cfg!(target_os = "macos") {
+                "⌘"
+            } else {
+                "Ctrl"
+            };
+            let tip = format!("#{name} · {modifier}+клик для выбора нескольких тегов");
             list = list.child(
                 item.child(
                     div()
                         .id(("select-tag", i))
+                        .role(Role::Button)
+                        .aria_label(format!("#{} · {}", name, row.count))
                         .flex()
                         .items_center()
                         .gap_1()
@@ -537,7 +604,9 @@ impl Desk {
                         .px_2()
                         .rounded_md()
                         .when(selected.contains(&row.key), |d| d.bg(color))
-                        .hover(move |d| d.bg(color))
+                        .when(!selected.contains(&row.key), |d| {
+                            d.hover(move |d| d.bg(hover))
+                        })
                         .tooltip(move |w, cx| {
                             gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                         })
@@ -545,7 +614,7 @@ impl Desk {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(self.accent())
+                                .text_color(self.muted_text())
                                 .child(row.count.to_string()),
                         )
                         .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
@@ -569,6 +638,13 @@ impl Desk {
         }
         list
     }
+}
+
+fn selected_tags(term: &str) -> BTreeSet<String> {
+    term.split_whitespace()
+        .filter_map(|s| s.strip_prefix("tag:"))
+        .map(|s| s.trim_start_matches('#').to_lowercase())
+        .collect()
 }
 
 pub(crate) fn tag_query(raw: &str, name: &str, toggle: bool) -> String {

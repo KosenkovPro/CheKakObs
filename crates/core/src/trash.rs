@@ -166,6 +166,9 @@ impl Vault {
         Ok(r.raw)
     }
     pub fn undelete(&mut self, item: &Deleted) -> Result<String> {
+        self.undelete_prepared(item).map(|(path, _)| path)
+    }
+    pub fn undelete_prepared(&mut self, item: &Deleted) -> Result<(String, Option<Note>)> {
         let bin = self.bin()?;
         if item.source.parent() != Some(&bin) {
             return Err("Недоступная запись корзины".into());
@@ -209,7 +212,7 @@ impl Vault {
                 let _ = fs::remove_file(stage);
             }
         }
-        Ok(name)
+        Ok(self.prepare_recovered_note(name, &r.raw))
     }
 }
 

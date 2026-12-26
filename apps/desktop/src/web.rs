@@ -4,6 +4,7 @@ mod detached;
 mod inline;
 #[cfg(windows)]
 mod keyboard;
+mod mcp;
 mod portable;
 #[cfg(windows)]
 mod site;
@@ -29,6 +30,7 @@ pub(super) enum Op {
     Clip,
     Close,
     Dock,
+    Fullscreen,
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Event {
@@ -73,6 +75,9 @@ pub(super) struct Page {
     filter: SharedFilter,
     pub url: String,
     pub video: Option<String>,
+    player_id: u64,
+    presented: std::cell::Cell<bool>,
+    fullscreen: Rc<std::cell::Cell<bool>>,
     time: vault::MediaTime,
     pub title: String,
     pub message: String,
@@ -116,6 +121,7 @@ impl Page {
         if self.host.is_some() {
             return;
         }
+        self.presented.set(false);
         if let Some(player) = &self.portable {
             player.pause()
         }
@@ -466,7 +472,11 @@ impl Desk {
         }
         let weak = Rc::downgrade(&life);
         let (wake, commands) = async_channel::bounded(1);
+        static NEXT_PLAYER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let page = Page {
+            player_id: NEXT_PLAYER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            presented: Default::default(),
+            fullscreen: Default::default(),
             filter,
             title: video
                 .as_deref()
@@ -595,6 +605,10 @@ impl Desk {
     fn page_op(&mut self, i: usize, op: Op, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.web.items[i];
         match op {
+            Op::Fullscreen if p.video.is_some() => {
+                self.video_fullscreen(i, true, w, cx);
+                return;
+            }
             Op::Dock => {
                 self.dock_web(i, w, cx);
                 return;
@@ -693,13 +707,17 @@ impl Desk {
         let mut bar = div().flex().items_center().gap_1().px_2().bg(self.panel());
         let button = |id, label: &str, op| self.btn(id, label.to_owned(), Cmd::WebOp(op), cx);
         if let Some(path) = &p.video {
-            bar = bar.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("Видео · {path}{}", p.time.fragment())),
-            );
+            bar = bar
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("Видео · {path}{}", p.time.fragment())),
+                )
+                .when(p.portable.is_some() || p.browser.is_some(), |b| {
+                    b.child(button(140010, "На весь экран", Op::Fullscreen))
+                });
         } else {
             bar = bar
                 .child(button(140001, "←", Op::Back))
@@ -766,6 +784,7 @@ impl Desk {
 impl Page {
     fn content(&self, mut area: Div, i: usize, hidden: bool, folder: &str) -> Div {
         let p = self;
+        p.presented.set(!hidden);
         if !p.message.is_empty() {
             area = area.child(div().px_4().py_2().child(p.message.clone()))
         }

@@ -69,7 +69,7 @@ impl Desk {
         let mirror = linked.and_then(|l| l.editor());
         let editor = mirror.as_ref().unwrap_or(&t.e).read(cx);
         let id = t.e.entity_id();
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let mut row = div()
             .flex()
             .flex_none()

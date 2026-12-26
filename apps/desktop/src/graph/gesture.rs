@@ -57,7 +57,11 @@ impl Graph {
         (self.options.local.as_ref() != Some(&node.path)).then_some((i, drag.delta))
     }
 
-    fn set_position(&mut self, i: usize, delta: Option<Point<Pixels>>) -> vault::Result<()> {
+    pub(super) fn set_position(
+        &mut self,
+        i: usize,
+        delta: Option<Point<Pixels>>,
+    ) -> vault::Result<()> {
         let index = self.index.as_ref().ok_or("Граф недоступен")?;
         let n = self.layout.nodes.get(i).ok_or("Узел больше не виден")?;
         let path = &index.nodes[n.id].path;
@@ -127,12 +131,22 @@ impl Desk {
             g.focused = if g.focused == Some(i) { None } else { Some(i) };
             return;
         }
+        self.activate_graph_node(i, e.modifiers.control, w, cx);
+    }
+    pub(super) fn activate_graph_node(
+        &mut self,
+        i: usize,
+        toggle: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(g) = &self.graph else { return };
         let Some(index) = &g.index else { return };
         let node = &index.nodes[g.layout.nodes[i].id];
         let path = node.path.clone();
         let kind = node.kind;
         if kind == Kind::Tag {
-            self.select_tag(path.trim_start_matches('#'), e.modifiers.control, w, cx)
+            self.select_tag(path.trim_start_matches('#'), toggle, w, cx)
         } else if matches!(kind, Kind::Note | Kind::Canvas)
             || (kind == Kind::Attachment && self.v.local_media(&path).is_some())
         {

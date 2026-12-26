@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod mcp;
 use std::sync::Weak;
 use vault::mentions::Suggestions;
 
@@ -117,50 +118,47 @@ impl Desk {
         Ok(panel)
     }
     pub(super) fn suggest(&mut self, op: Op, w: &mut Window, cx: &mut Context<Self>) {
+        if let Err(message) = self.try_suggest(op, w, cx) {
+            self.status = message;
+        }
+        cx.notify();
+    }
+    pub(crate) fn try_suggest(
+        &mut self,
+        op: Op,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
         match op {
             Op::Close => self.sidebar.suggestions = None,
-            Op::Page(offset) => {
-                if let Some(p) = &mut self.sidebar.suggestions {
-                    p.page(offset);
-                }
-            }
+            Op::Page(offset) => self
+                .sidebar
+                .suggestions
+                .as_mut()
+                .ok_or("Обновите список упоминаний")?
+                .page(offset),
             Op::Link(i, stamp) => {
                 if !self.outgoing_writable(cx) {
-                    self.status = "Перейдите в сохранённую исходную заметку".into();
-                    return;
+                    return Err("Перейдите в сохранённую исходную заметку".into());
                 }
-                let Some(panel) = self
+                let panel = self
                     .sidebar
                     .suggestions
                     .as_ref()
-                    .filter(|p| Arc::ptr_eq(&p.stamp, &stamp) && p.current(self))
-                else {
-                    self.status = "Обновите список упоминаний".into();
-                    return;
-                };
-                let Some((target, hit)) = panel.pick(i, &stamp) else {
-                    return;
-                };
+                    .filter(|p| p.current(self))
+                    .ok_or("Обновите список упоминаний")?;
+                let (target, hit) = panel.pick(i, &stamp).ok_or("Обновите список упоминаний")?;
                 let source = panel.path.clone();
-                match self.apply_mention(&source, &target, &hit, w, cx) {
-                    Ok(()) => {
-                        self.sidebar.suggestions = None;
-                        self.status = format!("Добавлена ссылка · {target}");
-                    }
-                    Err(e) => self.status = e,
-                }
+                self.apply_mention(&source, &target, &hit, w, cx)?;
+                self.sidebar.suggestions = None;
+                self.status = format!("Добавлена ссылка · {target}");
             }
             Op::Search => {
-                let Some(t) = self.link_tab() else {
-                    return;
-                };
-                match self.start_suggestions(t, None, cx) {
-                    Ok(panel) => self.sidebar.suggestions = Some(panel),
-                    Err(message) => self.status = message,
-                }
+                let t = self.link_tab().ok_or("Откройте исходную заметку")?;
+                self.sidebar.suggestions = Some(self.start_suggestions(t, None, cx)?);
             }
         }
-        cx.notify();
+        Ok(())
     }
 
     pub(super) fn suggestions_view(&self, cx: &Context<Self>) -> Div {
@@ -197,7 +195,23 @@ impl Desk {
             Ok(hits) => hits,
             Err(e) => return view.child(e.clone()),
         };
-        view = view.child(format!("Без ссылки · {}", hits.items.len()));
+        let total = hits.items.len();
+        view = view.child(
+            div()
+                .px_2()
+                .py_1()
+                .text_color(self.muted_text())
+                .child(if total == 0 {
+                    "Упоминаний без ссылок не найдено".to_owned()
+                } else {
+                    format!(
+                        "Без ссылки · {}–{} из {}",
+                        p.offset + 1,
+                        (p.offset + PAGE).min(total),
+                        total
+                    )
+                }),
+        );
         if hits.skipped > 0 {
             view = view.child(format!("Пропущено целей · {}", hits.skipped));
         }
@@ -220,8 +234,27 @@ impl Desk {
                 hit.text,
                 hit.after.trim_end()
             );
-            view = view
-                .child(div().text_color(self.accent()).child(path.clone()))
+            let target = path.clone();
+            let item = div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .gap_1()
+                .pb_2()
+                .border_b_1()
+                .border_color(self.chrome_line())
+                .child(
+                    div()
+                        .id(("suggest-target", i))
+                        .px_2()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(self.muted_text())
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(target.clone()).build(w, cx)
+                        })
+                        .child(path.clone()),
+                )
                 .child(action(
                     162000 + id,
                     line,
@@ -233,9 +266,10 @@ impl Desk {
                 Cmd::Open(path.clone()),
             ));
             if writable && hit.can_link() {
-                actions = actions.child(button(id + 2, "Связать", Op::Link(i, p.stamp.clone())));
+                let button = button(id + 2, "Связать", Op::Link(i, p.stamp.clone()));
+                actions = actions.child(self.mention_link_button(162000 + id, hit, button));
             }
-            view = view.child(actions);
+            view = view.child(item.child(actions));
         }
         if p.offset + PAGE < hits.items.len() {
             view = view.child(button(3, "Далее →", Op::Page(p.offset + PAGE)));

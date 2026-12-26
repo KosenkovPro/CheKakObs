@@ -1,5 +1,7 @@
 //! Search open views without opening another copy of a document.
 use super::*;
+mod mcp;
+pub(super) use mcp::Views;
 use grid::Pick;
 use popout::linked::SlotIdentity;
 

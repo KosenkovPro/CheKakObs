@@ -5294,6 +5294,33 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.silent_replace_text = false;
     }
 
+    /// CheKakObs: replace an exact UTF-8 byte range in a code editor without
+    /// interactive auto-pairing, skipping delimiters or coalescing with typing.
+    /// The batch path records the original selections and emits normal events.
+    pub fn replace_exact_edit(
+        &mut self,
+        range: Range<usize>,
+        replacement: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_code_editor()
+            || !self.is_editable()
+            || self.is_composing()
+            || range.start > range.end
+            || range.end > self.text.len()
+            || !self.text.is_char_boundary(range.start)
+            || !self.text.is_char_boundary(range.end)
+            || self.normalize_token_range(range.clone()) != range
+            || replacement.contains(['\r', '\0'])
+        {
+            return false;
+        }
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_ranges(&[(range, replacement)], window, cx);
+        true
+    }
+
     /// Apply a batch of edits as one atomic history transaction.
     ///
     /// `edits` are `(byte range in the current pre-edit document, replacement)`

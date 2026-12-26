@@ -1,9 +1,11 @@
 use super::*;
 mod cell;
+pub(crate) use cell::CellPlan;
 mod cell_links;
 mod create;
 mod embedded;
 mod empty;
+mod mcp;
 mod refresh;
 pub(super) use create::InsertTarget;
 mod rename;
@@ -35,6 +37,32 @@ pub(super) struct View {
     external: Option<String>,
 }
 impl View {
+    fn move_page(&mut self, offset: usize) {
+        self.found = None;
+        self.cell_load = None;
+        self.offset = offset;
+        self.refresh_images();
+        self.scroll = ScrollHandle::default();
+    }
+    fn set_order(&mut self, order: Option<(usize, bool)>) -> bool {
+        let Some(Ok(doc)) = &mut self.data else {
+            return false;
+        };
+        let Ok(table) = &mut doc.table else {
+            return false;
+        };
+        if let Some((column, desc)) = order {
+            if column >= table.headers.len() {
+                return false;
+            }
+            table.sort(Some(column), desc);
+        } else {
+            table.restore_saved_order();
+        }
+        self.sort = order;
+        self.move_page(0);
+        true
+    }
     fn capture(&self, state: &mut vault::BaseState) {
         if state.view != self.index {
             state.view = self.index;
@@ -512,7 +540,7 @@ impl Desk {
                     .overflow_scroll()
                     .p_3()
                     .bg(panel)
-                    .font_family("Consolas")
+                    .font_family(crate::fonts::mono())
                     .whitespace_nowrap()
                     .child(doc.source.clone()),
             );
@@ -623,23 +651,12 @@ impl Desk {
                                 cx.stop_propagation()
                             }
                             if let Some(v) = s.panel_mut(at, &id)
-                                && let Some(Ok(doc)) = &mut v.data
-                                && let Ok(t) = &mut doc.table
-                                && i < t.headers.len()
+                                && v.set_order(match v.sort {
+                                    Some((c, true)) if c == i => None,
+                                    Some((c, false)) if c == i => Some((i, true)),
+                                    _ => Some((i, false)),
+                                })
                             {
-                                if v.sort == Some((i, true)) {
-                                    t.restore_saved_order();
-                                    v.sort = None;
-                                } else {
-                                    let desc = v.sort == Some((i, false));
-                                    t.sort(Some(i), desc);
-                                    v.sort = Some((i, desc));
-                                }
-                                v.cell_load = None;
-                                v.found = None;
-                                v.offset = 0;
-                                v.refresh_images();
-                                v.scroll = ScrollHandle::default();
                                 cx.notify()
                             }
                         }));
@@ -920,11 +937,7 @@ impl Desk {
                                 cx.stop_propagation()
                             }
                             if let Some(v) = s.panel_mut(at, &id) {
-                                v.found = None;
-                                v.cell_load = None;
-                                v.offset = offset;
-                                v.refresh_images();
-                                v.scroll = ScrollHandle::default();
+                                v.move_page(offset);
                                 cx.notify()
                             }
                         })),

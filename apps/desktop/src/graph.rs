@@ -1,6 +1,7 @@
 use super::*;
 mod colors;
 mod gesture;
+pub(super) mod mcp;
 mod sliders;
 use std::{
     cell::Cell,
@@ -603,6 +604,8 @@ impl Desk {
         use Control::*;
         let mut panel = div()
             .id("graph-options")
+            .border_l_1()
+            .border_color(self.chrome_line())
             .w(px(235.))
             .flex_none()
             .h_full()
@@ -850,6 +853,7 @@ impl Desk {
         let bounds = g.bounds.clone();
         let data = g.layout.clone();
         let light = self.appearance.light;
+        let accent = self.accent();
         let frame = g.frame;
         let (zoom, pan, hover, arrows, radius, thickness, fade) = (
             g.zoom,
@@ -947,17 +951,31 @@ impl Desk {
                                 }
                             })
                             .collect::<Vec<_>>();
+                        let node_radius = |i: usize, hot: bool| {
+                            let size_factor = if data.nodes.len() > 1000 && !hot {
+                                0.42
+                            } else {
+                                1.
+                            };
+                            px((5. + (data.nodes[i].degree as f32).sqrt().min(9.))
+                                * radius
+                                * size_factor)
+                        };
                         let mut highlighted = vec![false; points.len()];
+                        if let Some(focus) = hover {
+                            for &(a, z, _) in &data.edges {
+                                if a == focus || z == focus {
+                                    highlighted[a] = true;
+                                    highlighted[z] = true;
+                                }
+                            }
+                        }
                         let mut edges = PathBuilder::stroke(px(thickness));
                         let mut active = PathBuilder::stroke(px(thickness + 0.7));
                         let mut drawn = 0;
                         for &(a, z, _) in &data.edges {
                             let hot = hover == Some(a) || hover == Some(z);
                             let (p, q) = (points[a], points[z]);
-                            if hot {
-                                highlighted[a] = true;
-                                highlighted[z] = true
-                            }
                             if !hot && (drawn >= 25000 || (!b.contains(&p) && !b.contains(&q))) {
                                 continue;
                             }
@@ -970,17 +988,29 @@ impl Desk {
                                 let len = f32::from(d.x).hypot(f32::from(d.y)).max(1.);
                                 let u = d * (1. / len);
                                 let perp = point(-u.y, u.x);
-                                let end = q - u * (9. * radius);
+                                let tip = f32::from(node_radius(z, hot || highlighted[z]));
+                                if len
+                                    <= tip + 7. + f32::from(node_radius(a, hot || highlighted[a]))
+                                {
+                                    continue;
+                                }
+                                let end = q - u * tip;
                                 line.move_to(end - u * 7. + perp * 4.);
                                 line.line_to(end);
                                 line.line_to(end - u * 7. - perp * 4.);
                             }
                         }
                         if let Ok(path) = edges.build() {
-                            w.paint_path(path, rgb(0x514b63))
+                            let color = match (light, hover.is_some()) {
+                                (true, false) => 0xc8c8cc,
+                                (true, true) => 0xe9e9eb,
+                                (false, false) => 0x48484c,
+                                (false, true) => 0x303034,
+                            };
+                            w.paint_path(path, rgb(color))
                         }
                         if let Ok(path) = active.build() {
-                            w.paint_path(path, rgb(0xb69bfa))
+                            w.paint_path(path, accent)
                         }
                         let mut labels = 0;
                         let mut occupied = std::collections::HashSet::new();
@@ -1002,45 +1032,58 @@ impl Desk {
                                 continue;
                             }
                             let color = if hot {
-                                if light { 0x7042c4 } else { 0xe0caff }
+                                accent
                             } else if let Some(active) = &applied
                                 && let Some(j) = active.selection.group_ids[n.id]
                             {
-                                active.groups[j].color
+                                rgb(active.groups[j].color)
                             } else {
-                                match node.kind {
+                                rgb(match node.kind {
                                     Kind::Note => {
                                         if light {
-                                            0x554870
+                                            0x66666b
                                         } else {
-                                            0xc3b9da
+                                            0xb3b3b8
                                         }
                                     }
                                     Kind::Missing => {
                                         if light {
-                                            0xaea5c1
+                                            0xb0b0b4
                                         } else {
-                                            0x706981
+                                            0x646469
                                         }
                                     }
-                                    Kind::Tag => 0x68dccc,
-                                    Kind::Canvas => 0xf2bc74,
-                                    Kind::Attachment => 0x83b9ef,
-                                }
+                                    Kind::Tag => {
+                                        if light {
+                                            0x208377
+                                        } else {
+                                            0x68dccc
+                                        }
+                                    }
+                                    Kind::Canvas => {
+                                        if light {
+                                            0xa6691b
+                                        } else {
+                                            0xf2bc74
+                                        }
+                                    }
+                                    Kind::Attachment => {
+                                        if light {
+                                            0x3479ac
+                                        } else {
+                                            0x83b9ef
+                                        }
+                                    }
+                                })
                             };
-                            let size_factor = if data.nodes.len() > 1000 && !hot {
-                                0.42
-                            } else {
-                                1.
-                            };
-                            let r =
-                                px((5. + (n.degree as f32).sqrt().min(9.)) * radius * size_factor);
+                            let mut color = color;
+                            if hover.is_some() && !hot {
+                                color.a = 0.36;
+                            }
+                            let r = node_radius(i, hot);
                             w.paint_quad(
-                                fill(
-                                    Bounds::new(p - point(r, r), size(r * 2., r * 2.)),
-                                    rgb(color),
-                                )
-                                .corner_radii(r),
+                                fill(Bounds::new(p - point(r, r), size(r * 2., r * 2.)), color)
+                                    .corner_radii(r),
                             );
                             if n.pinned || moving.is_some_and(|(id, _)| id == i) {
                                 let dot = (r * 0.36).max(px(1.5));
@@ -1052,19 +1095,25 @@ impl Desk {
                                     .corner_radii(dot),
                                 );
                             }
-                            if hover != Some(i)
-                                && (labels >= 160 || zoom < fade || (!hot && scale < 0.24))
+                            if (hover.is_some() && !hot)
+                                || (hover != Some(i)
+                                    && (labels >= 160 || (!hot && (zoom < fade || scale < 0.24))))
                             {
                                 continue;
                             }
-                            let name = node.path.trim_end_matches(".md").replace(['\n', '\r'], " ");
+                            let label = if hover == Some(i) || node.kind == Kind::Tag {
+                                node.path.as_str()
+                            } else {
+                                node.path.rsplit('/').next().unwrap_or(&node.path)
+                            };
+                            let name = label.trim_end_matches(".md").replace(['\n', '\r'], " ");
                             let mut run = w.text_style().to_run(name.len());
                             run.color = rgb(if light {
-                                0x342e49
+                                0x353538
                             } else if hot {
                                 0xffffff
                             } else {
-                                0xd7d1e8
+                                0xcacacd
                             })
                             .into();
                             let line =

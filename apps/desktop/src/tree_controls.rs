@@ -11,7 +11,9 @@ impl Desk {
         let desk = cx.weak_entity();
         let sort = Button::new("tree-sort")
             .ghost()
-            .label("⇅")
+            .compact()
+            .w(px(28.))
+            .child(self.glyph(Icon::SortFiles, 17.))
             .tooltip("Сортировка файлов")
             .accessibility_label("Сортировка файлов")
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
@@ -36,29 +38,8 @@ impl Desk {
                             .checked(order == current)
                             .on_click(move |_, _, cx| {
                                 let _ = desk.update(cx, |s, cx| {
-                                    if !source.ptr_eq(&Arc::downgrade(&s.v))
-                                        || order == s.workspace.tree_order.unwrap_or_default()
-                                    {
-                                        return;
-                                    }
-                                    let mut next = s.workspace.clone();
-                                    next.tree_order = (order != Name).then_some(order);
-                                    match s.v.save_workspace(&s.workspace, &next) {
-                                        Ok(()) => {
-                                            s.workspace = next;
-                                            s.tree_cache = None;
-                                            s.refresh_at(
-                                                s.v.clone(),
-                                                s.tree_cursor.clone().or_else(|| {
-                                                    s.active_tree_path().map(str::to_owned)
-                                                }),
-                                                cx,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            s.status = e;
-                                            cx.notify()
-                                        }
+                                    if source.ptr_eq(&Arc::downgrade(&s.v)) {
+                                        s.set_tree_order(order, cx);
                                     }
                                 });
                             }),
@@ -69,39 +50,75 @@ impl Desk {
         div()
             .flex()
             .items_center()
-            .px_2()
+            .justify_center()
+            .flex_none()
+            .flex_wrap()
+            .px_1()
+            .child(self.tool(80060, Icon::New, Cmd::New, cx))
+            .child(self.tool(80061, Icon::FolderPlus, Cmd::NewFolder, cx))
             .child(sort)
             .child(
                 Button::new("tree-reveal")
                     .ghost()
-                    .label("◎")
+                    .compact()
+                    .w(px(28.))
+                    .child(self.glyph(Icon::LocateFile, 17.))
                     .tooltip("Показать активный файл")
                     .accessibility_label("Показать активный файл")
                     .on_click(cx.listener(|s, _, w, cx| s.reveal_current(w, cx))),
             )
             .children(
                 [
-                    (true, "⊟", "Свернуть все папки"),
-                    (false, "⊞", "Развернуть все папки"),
+                    (true, Icon::FoldFolders, "Свернуть все папки"),
+                    (false, Icon::UnfoldFolders, "Развернуть все папки"),
                 ]
                 .into_iter()
                 .map(|(fold, icon, title)| {
                     Button::new(title)
                         .ghost()
-                        .label(icon)
+                        .compact()
+                        .w(px(28.))
+                        .child(self.glyph(icon, 17.))
                         .tooltip(title)
                         .accessibility_label(title)
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.collapsed.clear();
-                            if fold {
-                                s.collapsed.clone_from(s.v.all_folder_paths())
-                            }
-                            s.tree_cursor = None;
-                            s.selection = Default::default();
-                            s.refresh(cx);
+                            s.fold_tree(fold, cx);
                         }))
                 }),
             )
+    }
+
+    pub(super) fn set_tree_order(&mut self, order: TreeOrder, cx: &mut Context<Self>) -> bool {
+        if self.workspace.tree_order.unwrap_or_default() == order {
+            return true;
+        }
+        let mut next = self.workspace.clone();
+        next.tree_order = (order != TreeOrder::Name).then_some(order);
+        if let Err(e) = self.v.save_workspace(&self.workspace, &next) {
+            self.status = e;
+            cx.notify();
+            return false;
+        }
+        self.workspace = next;
+        self.tree_cache = None;
+        self.refresh_at(
+            self.v.clone(),
+            self.tree_cursor
+                .clone()
+                .or_else(|| self.active_tree_path().map(str::to_owned)),
+            cx,
+        );
+        true
+    }
+
+    pub(super) fn fold_tree(&mut self, fold: bool, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        if fold {
+            self.collapsed.clone_from(self.v.all_folder_paths());
+        }
+        self.tree_cursor = None;
+        self.selection = Default::default();
+        self.refresh(cx);
     }
 
     pub(super) fn tree_key(

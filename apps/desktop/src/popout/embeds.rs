@@ -6,6 +6,7 @@ pub(super) struct Picture {
     pub(super) id: EntityId,
     pub(super) path: String,
     focus: FocusHandle,
+    pub(super) viewport: std::rc::Rc<media_window::Viewport>,
 }
 pub(super) struct History {
     id: EntityId,
@@ -26,7 +27,12 @@ impl Popout {
         self.clear_preview(w, cx);
         let focus = cx.focus_handle();
         focus.focus(w, cx);
-        self.picture = Some(Picture { id, path, focus });
+        self.picture = Some(Picture {
+            id,
+            path,
+            focus,
+            viewport: Default::default(),
+        });
         cx.notify();
     }
     pub(super) fn close_picture(&mut self, cx: &mut Context<Self>) {
@@ -37,7 +43,7 @@ impl Popout {
     pub(super) fn picture_view(&self, d: &Desk, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let picture = self.picture.as_ref()?;
         Some(
-            d.picture_layer(&picture.path)
+            d.picture_layer(&picture.path, &picture.viewport)
                 .track_focus(&picture.focus)
                 .on_click(cx.listener(|p, _, _, cx| p.close_picture(cx))),
         )
@@ -110,7 +116,8 @@ impl Popout {
                     w.window_handle(),
                     self.owner,
                     id,
-                    press,
+                    press.row,
+                    press.attachment,
                 );
                 self.play_window_media(anchor, &path, time, w, cx);
             }
@@ -156,10 +163,8 @@ impl Popout {
                         if !d.audio.current(path, time) {
                             d.play_audio(Ok(path.to_owned()), time, None, main, cx)?;
                         }
-                        if anchor.editing() {
-                            d.audio.anchor = None;
-                            d.audio.window = Some(anchor.clone());
-                        }
+                        d.audio.anchor = None;
+                        d.audio.window = anchor.editing().then(|| anchor.clone());
                         if vault::mixed_container(path) {
                             d.audio.bind_video_probe(anchor);
                         }
@@ -302,5 +307,79 @@ impl Popout {
         w.prevent_default();
         cx.stop_propagation();
         true
+    }
+}
+
+impl Popout {
+    pub(super) fn mcp_embeds(
+        &mut self,
+        id: EntityId,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use crate::mcp_session::embeds::ResultPage;
+        if self.id != Some(id)
+            || self.blank.active.is_some()
+            || self.field_sheet.is_some()
+            || self.palette.is_some()
+            || self.picture.is_some()
+            || self.link_choice.is_some()
+            || self.search.input.read(cx).is_composing()
+        {
+            return Err("Focus the note and finish current input first");
+        }
+        let h = w.window_handle();
+        let outcome = self
+            .desk
+            .read_with(cx, |d, cx| {
+                let t = d
+                    .window_tab(h)
+                    .filter(|t| t.e.entity_id() == id)
+                    .ok_or("Window note changed")?;
+                let reader = match self.readers.get(&id) {
+                    Some(r) if r.current_for(t, cx) => Some((r.rows.as_slice(), &r.sources)),
+                    Some(_) => return Err("Wait for reader refresh"),
+                    None => None,
+                };
+                let result = d.media_catalog(t, reader, name, a, cx)?;
+                if let ResultPage::Open(target) = &result
+                    && let Some(live) = &target.live
+                    && !live.valid_window(d, h, cx)
+                {
+                    return Err("Move the caret outside the embed and refresh Live Preview");
+                }
+                Ok(result)
+            })
+            .map_err(|_| "Owner closed")??;
+        let target = match outcome {
+            ResultPage::List(page) => return Ok(page),
+            ResultPage::Open(target) => target,
+        };
+        self.media_request = std::rc::Rc::new(());
+        let request = std::rc::Rc::downgrade(&self.media_request);
+        let anchor = if let Some(live) = target.live {
+            live.reveal(&target.editor, cx);
+            web::WindowAnchor::live(request, h, self.owner, id, target.row, live)
+        } else {
+            let reader = self.readers.get_mut(&id).ok_or("Reader closed")?;
+            Desk::reveal_reading_row(&mut reader.rows, target.row);
+            reader.scroll.scroll_to_top_of_item(target.row);
+            web::WindowAnchor::new(
+                request,
+                h,
+                id,
+                target.row,
+                &reader.rows[target.row],
+                Arc::downgrade(&reader.sources),
+            )
+            .ok_or("Reading source changed")?
+        };
+        self.play_window_media(anchor, &target.path, target.time, w, cx);
+        if self.format_error.is_some() {
+            return Err("Embedded media unavailable");
+        }
+        Ok(serde_json::json!({"dispatched":true}))
     }
 }

@@ -138,7 +138,7 @@ impl Row<'_> {
     ) -> Stateful<Div> {
         let k = self.file(index).unwrap();
         let (path, active) = self.files[k];
-        let hover = s.selected();
+        let hover = s.chrome_hover();
         let title = path.to_owned();
         let tip = title.clone();
         let other = self.other;
@@ -148,11 +148,15 @@ impl Row<'_> {
             .max_w(px(210.))
             .truncate()
             .px_2()
+            .mt_1()
+            .h(px(36.))
             .py_2()
-            .rounded_md()
+            .rounded_t_md()
             .cursor_pointer()
-            .when(active, |d| d.bg(hover))
-            .hover(move |d| d.bg(hover))
+            .when(active, |d| d.bg(s.tab_surface()))
+            .when(!active, |d| {
+                d.text_color(s.muted_text()).hover(move |d| d.bg(hover))
+            })
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .child(file_title(path))
             .on_click(cx.listener(move |s, _, w, cx| s.activate_file(title.clone(), other, w, cx)));
@@ -295,8 +299,10 @@ impl Desk {
         let name = if p.title.is_empty() { &p.url } else { &p.title };
         div()
             .flex_none()
-            .rounded_md()
-            .when(self.web.active == Some(i), |d| d.bg(self.selected()))
+            .mt_1()
+            .h(px(36.))
+            .rounded_t_md()
+            .when(self.web.active == Some(i), |d| d.bg(self.tab_surface()))
             .child(self.btn(
                 145000 + i,
                 format!(

@@ -172,9 +172,25 @@ impl Catalog {
             .collect()
     }
     pub fn rows(&self, tree: bool, frequency: bool, collapsed: &BTreeSet<String>) -> Vec<Row> {
+        self.filtered_rows(tree, frequency, false, collapsed, "")
+    }
+
+    /// Order siblings independently so a parent always precedes its children.
+    pub fn filtered_rows(
+        &self,
+        tree: bool,
+        frequency: bool,
+        reverse: bool,
+        collapsed: &BTreeSet<String>,
+        query: &str,
+    ) -> Vec<Row> {
+        let term = query.trim().trim_start_matches('#').to_lowercase();
         let mut groups: BTreeMap<&str, Vec<Row>> = BTreeMap::new();
-        for (key, entry) in &self.entries {
-            if !tree && entry.own == 0 {
+        // Full paths sort after their prefixes. Visiting children first lets
+        // us retain exactly the ancestors of matches before allocating rows.
+        for (key, entry) in self.entries.iter().rev() {
+            let branch = tree && groups.contains_key(key.as_str());
+            if (!tree && entry.own == 0) || (!branch && !term.is_empty() && !key.contains(&term)) {
                 continue;
             }
             let parent = if tree {
@@ -188,15 +204,23 @@ impl Catalog {
             groups.entry(parent).or_default().push(Row {
                 key: key.clone(),
                 name: label.clone(),
-                branch: tree && entry.branches > 0,
+                branch,
                 depth: if tree { key.matches('/').count() } else { 0 },
                 count: if tree { entry.sources.len() } else { entry.own },
             });
         }
         let mut out = vec![];
-        if frequency {
-            for rows in groups.values_mut() {
-                rows.sort_by_key(|r| std::cmp::Reverse(r.count));
+        for rows in groups.values_mut() {
+            // Preserve alphabetical tie-breaking for both count directions.
+            if frequency || !reverse {
+                rows.reverse();
+            }
+            if frequency {
+                if reverse {
+                    rows.sort_by_key(|r| r.count)
+                } else {
+                    rows.sort_by_key(|r| std::cmp::Reverse(r.count))
+                }
             }
         }
         let mut stack = groups.remove("").unwrap_or_default();

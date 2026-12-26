@@ -20,7 +20,7 @@ impl Snapshot {
 pub(super) struct Selection {
     pub files: BTreeSet<String>,
     pub revealed_folder: Option<String>,
-    anchor: Option<String>,
+    pub(super) anchor: Option<String>,
 }
 pub(super) fn selectable(v: &Vault, path: &str, collapsed: &BTreeSet<String>) -> bool {
     if let Some(dir) = path.strip_suffix('/') {

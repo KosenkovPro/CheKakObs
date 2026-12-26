@@ -120,7 +120,7 @@ mod search;
 pub use exclusions::Exclusions;
 pub use index::{QueryWatch, SearchIndex, SearchStats};
 pub use preferences::{Appearance, CanvasOptions, Workspace};
-pub use reader::VaultReader;
+pub use reader::{BodyEditor, VaultReader};
 pub use reading::{
     CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveLink, LiveNotes, LiveRow, MediaEmbed,
     ReadingBuffers, ReadingLine, ReadingOrigin, ReadingPage, ReadingSeed, ReadingSources, Task,

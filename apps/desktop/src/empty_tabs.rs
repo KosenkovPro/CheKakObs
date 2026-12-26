@@ -592,7 +592,7 @@ impl Desk {
         spine: Option<usize>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let tabs = self.blank_order(other).0;
         let side = self.split.as_ref().map(|p| p.state.second_active);
         let selected = tabs.iter().position(|&b| b);
@@ -664,7 +664,11 @@ impl Desk {
                             .w(px(32.))
                             .h_full()
                             .pt_3()
-                            .bg(if active { hover } else { self.panel() })
+                            .bg(if active {
+                                self.panel_active()
+                            } else {
+                                self.panel()
+                            })
                             .border_r_1()
                             .border_color(hover)
                             .overflow_hidden()
@@ -682,13 +686,7 @@ impl Desk {
                             .rounded_t_md()
                             .child(div().min_w_0().truncate().child(label))
                     })
-                    .when(active && spine.is_none(), |d| {
-                        d.bg(rgb(if self.appearance.light {
-                            0xffffff
-                        } else {
-                            0x1e1e20
-                        }))
-                    })
+                    .when(active && spine.is_none(), |d| d.bg(self.tab_surface()))
                     .when(!active, |d| d.hover(move |d| d.bg(hover)))
                     .when(active && spine.is_none(), |d| {
                         d.child(

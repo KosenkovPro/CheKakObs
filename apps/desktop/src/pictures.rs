@@ -34,6 +34,7 @@ type Entries = BTreeMap<String, (Stamp, vault::Result<Decoded>)>;
 
 #[derive(Default)]
 pub(super) struct Cache {
+    pub(super) viewport: std::rc::Rc<media_window::Viewport>,
     zoom: Option<String>,
     pub(super) window_zoom: std::collections::HashMap<WindowId, String>,
     enlarged: BTreeSet<String>,
@@ -304,6 +305,7 @@ impl Desk {
         if let Some(file) = path.as_deref() {
             self.visit_document(file);
         }
+        self.pictures.viewport = Default::default();
         self.zoom = path;
         if self.zoom.is_some() {
             self.view_focus.focus(w, cx)
@@ -314,18 +316,47 @@ impl Desk {
     }
 
     pub(super) fn picture_overlay(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
-        self.picture_layer(path)
+        self.picture_layer(path, &self.pictures.viewport)
             .on_click(cx.listener(|s, _, w, cx| s.show_picture(None, w, cx)))
     }
 
-    pub(super) fn picture_layer(&self, path: &str) -> Stateful<Div> {
+    pub(super) fn picture_layer(
+        &self,
+        path: &str,
+        viewport: &std::rc::Rc<media_window::Viewport>,
+    ) -> Stateful<Div> {
         let mut label = path.to_owned();
         let content = match self.pictures.entries.get(path) {
             Some((_, Ok(data))) => {
                 label.push_str(&format!("  ·  {} × {}", data.width, data.height));
-                img(data.image.clone())
+                viewport.set_size([data.width, data.height]);
+                let scale = viewport.scale.get();
+                if let Some(z) = scale {
+                    label.push_str(&format!("  ·  {:.0}%", z * 100.));
+                }
+                div()
+                    .id("expanded-image-scroll")
                     .size_full()
-                    .object_fit(ObjectFit::Contain)
+                    .overflow_scroll()
+                    .track_scroll(&viewport.scroll)
+                    .child(
+                        div()
+                            .min_w_full()
+                            .min_h_full()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(scale.is_none(), |d| d.size_full())
+                            .when_some(scale, |d, z| {
+                                d.w(px(data.width as f32 * z)).h(px(data.height as f32 * z))
+                            })
+                            .child(
+                                img(data.image.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
                     .into_any_element()
             }
             Some((_, Err(e))) => div().child(e.clone()).into_any_element(),
@@ -355,6 +386,26 @@ impl Desk {
                     .gap_3()
                     .items_center()
                     .child(div().flex_1().min_w_0().truncate().child(label))
+                    .children(
+                        [("-", "−"), ("+", "+"), ("1", "100%"), ("0", "Вписать")].map(
+                            |(key, title)| {
+                                let view = viewport.clone();
+                                div()
+                                    .id(("picture-scale", key.as_bytes()[0] as usize))
+                                    .role(Role::Button)
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .rounded_md()
+                                    .hover(|d| d.bg(rgba(0xffffff25)))
+                                    .child(title)
+                                    .on_click(move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        view.key(key);
+                                        w.refresh();
+                                    })
+                            },
+                        ),
+                    )
                     .child(div().cursor_pointer().child("Закрыть  ×  Esc")),
             )
             .child(

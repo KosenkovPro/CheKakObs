@@ -35,6 +35,11 @@ pub(super) enum Setting {
     Wrap,
     ScrollTogether,
     Retention,
+    SetIndent(u8),
+    SetWidth(u16),
+    SetRetention(vault::Retention),
+    SetLinkPath(vault::LinkPath),
+    SetReplacement(vault::Replacement),
     Indent,
     Hard,
     Readable,
@@ -286,6 +291,11 @@ impl Desk {
             Wrap => p.wrap = !p.wrap,
             ScrollTogether => return self.change_sync_scroll(cx),
             Retention => p.retention = p.retention.next_period(),
+            SetIndent(size) => p.indent = size,
+            SetWidth(width) => p.line_width = (width != 760).then_some(width),
+            SetRetention(period) => p.retention = period,
+            SetLinkPath(path) => p.links.path = path,
+            SetReplacement(value) => p.extract_replacement = value,
             Indent => {
                 p.indent = match p.indent {
                     2 => 4,
@@ -697,30 +707,7 @@ impl Preferences {
                     .child("Нажмите + для назначения. Нажмите на сочетание, чтобы убрать его."),
             );
         }
-        let commands = COMMANDS.iter().map(|&cmd| {
-            (
-                hotkeys::Binding::Command(cmd),
-                cmd.title.to_owned(),
-                cmd.keys(p),
-                p.hotkeys.contains_key(cmd.id),
-            )
-        });
-        let named = layouts.named.keys().filter(|_| p.workspaces).map(|name| {
-            let keys = layouts
-                .shortcuts
-                .get(name)
-                .into_iter()
-                .flatten()
-                .map(String::as_str)
-                .collect();
-            (
-                hotkeys::Binding::Layout(name.clone()),
-                format!("Раскладка · Открыть «{name}»"),
-                keys,
-                layouts.shortcuts.contains_key(name),
-            )
-        });
-        for (i, (cmd, title, keys, custom)) in commands.chain(named).enumerate() {
+        for (i, (cmd, title, keys, custom)) in shortcut_rows(layouts, p).enumerate() {
             if q.is_empty() {
                 if match self.filter {
                     1 => keys.is_empty(),
@@ -1212,7 +1199,7 @@ impl Render for Preferences {
                 1,
                 "Шрифт заметки",
                 "Для всех хранилищ".into(),
-                if a.mono { "Consolas" } else { "Segoe UI" }.into(),
+                crate::fonts::label(a.mono).into(),
                 Some(Mono),
             ),
             (
@@ -2148,7 +2135,7 @@ impl Render for Preferences {
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .font_family("Segoe UI")
+            .font_family(crate::fonts::UI)
             .text_sm()
             .child(nav)
             .child(body)

@@ -764,7 +764,6 @@ impl Popout {
                 .p_4()
                 .child("Исходная вкладка закрыта. Откройте заметку заново через быстрый переход.");
         };
-        let hover = d.selected();
         let breadcrumb = d.link_source(link.source).map(|tab| {
             note_path::NotePath::detached(
                 d,
@@ -783,9 +782,10 @@ impl Popout {
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
+                .min_w_0()
+                .flex_none()
+                .h(px(36.))
+                .mb_2()
                 .when(d.workspace.header, |row| {
                     row.child(self.travel_button(true, d, cx))
                         .child(self.travel_button(false, d, cx))
@@ -801,28 +801,19 @@ impl Popout {
                     )
                 })
                 .child(
-                    div()
-                        .id("edit-linked-here")
-                        .role(Role::Button)
-                        .aria_label("Редактировать здесь")
-                        .flex_none()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_color(d.accent())
-                        .hover(move |b| b.bg(hover))
-                        .child("Редактировать здесь")
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(label.clone()).build(w, cx)
-                        })
-                        .on_click(cx.listener(move |p, _, w, cx| {
-                            if p.link_focus == Some(mirror_id)
-                                && let Some(i) = p.blank.active
-                            {
-                                p.edit_linked(i, w, cx);
-                            }
-                        })),
+                    d.link_tool(
+                        "edit-linked-here",
+                        Icon::New,
+                        "Редактировать здесь",
+                        format!("Редактировать здесь · {label}"),
+                    )
+                    .on_click(cx.listener(move |p, _, w, cx| {
+                        if p.link_focus == Some(mirror_id)
+                            && let Some(i) = p.blank.active
+                        {
+                            p.edit_linked(i, w, cx);
+                        }
+                    })),
                 )
                 .when_some(
                     d.link_source(link.source).and_then(|t| t.conflict.as_ref()),
@@ -867,11 +858,7 @@ impl Popout {
                                 .size_full()
                                 .appearance(false)
                                 .bordered(false)
-                                .font_family(if d.appearance.mono {
-                                    "Consolas"
-                                } else {
-                                    "Segoe UI"
-                                })
+                                .font_family(crate::fonts::note(d.appearance.mono))
                                 .text_size(px(d.appearance.font as f32))
                                 .aria_label("Связанная заметка · только чтение"),
                         ),

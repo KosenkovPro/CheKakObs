@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use vault::OutlineState;
 mod follow;
 mod live;
+pub(crate) mod mcp;
 pub(crate) use follow::reveal_row;
 pub(crate) use live::Live;
 
@@ -153,7 +154,8 @@ impl Tree {
                     .min(OutlineState::MAX_SCROLL),
             })
             .filter(vault::OutlineFilter::valid);
-        if filter.is_none()
+        if self.following()
+            && filter.is_none()
             && self.folded.is_empty()
             && self.page_start() == 0
             && scroll_y == 0
@@ -177,6 +179,7 @@ impl Tree {
             .min(len.max(OutlineState::PAGE))
             .min(OutlineState::MAX_ROWS);
         Some(OutlineState {
+            follow_paused: !self.following(),
             start: self.page_start(),
             filter,
             folded: folded
@@ -227,7 +230,7 @@ impl Tree {
                     .set_offset(point(px(0.), -px(filter.scroll_y as f32)));
             }
             self.folded = state.folded.into_iter().collect();
-            self.restore_start(state.start);
+            self.restore_start(state.start, state.follow_paused);
             self.limit = state.limit.min(self.headings.len().max(OutlineState::PAGE));
             self.scroll
                 .set_offset(point(px(0.), -px(state.scroll_y as f32)));
@@ -507,9 +510,9 @@ impl Desk {
         row: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(i) = self.panel_index(RightTab::Outline) else {
-            return;
+            return false;
         };
         let t = &self.tabs[i];
         let valid = t.e.entity_id() == owner
@@ -534,10 +537,12 @@ impl Desk {
         if !valid {
             self.status = "Перенос отменён · проверьте заметку и уровень заголовка".into();
             cx.notify();
-            return;
+            return false;
         }
         if self.focus_sidebar_note(RightTab::Outline, owner, w, cx) {
             self.drop_heading(&source.revision, source.row, row, w, cx)
+        } else {
+            false
         }
     }
     pub(super) fn drop_heading(
@@ -547,14 +552,14 @@ impl Desk {
         onto: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if from == onto || !self.workspace.outline {
-            return;
+            return false;
         }
         let Some(id) = self.tabs.get(self.active).map(|t| t.e.entity_id()) else {
-            return;
+            return false;
         };
-        match self.move_section_for(id, revision, from, onto, w, cx) {
+        let result = match self.move_section_for(id, revision, from, onto, w, cx) {
             Ok(step) => {
                 let row = step.destination;
                 let t = &mut self.tabs[self.active];
@@ -563,10 +568,15 @@ impl Desk {
                 }
                 self.status = "Раздел перемещён · Ctrl+Z для отмены".into();
                 self.jump_outline(row as u32, w, cx);
+                true
             }
-            Err(error) => self.status = error,
-        }
+            Err(error) => {
+                self.status = error;
+                false
+            }
+        };
         cx.notify();
+        result
     }
 
     fn section_tab(
@@ -623,9 +633,11 @@ impl Desk {
             let next = change.note;
             let range = change.range;
             t.e.update(cx, |e, cx| {
-                e.set_selected_range(range.clone(), cx);
-                e.replace(next.text[range].to_owned(), w, cx);
-                if e.value().as_ref() != next.text {
+                // Keep a section move separate from the user's previous typing.
+                let replacement = next.text[range.clone()].to_owned();
+                if !e.replace_exact_edit(range, replacement, w, cx)
+                    || e.value().as_ref() != next.text
+                {
                     e.set_value(next.text.clone(), w, cx);
                 }
             });
@@ -908,7 +920,7 @@ impl Desk {
         input: &Entity<InputState>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let owner = t.e.entity_id();
         let tree = &t.outline;
         let query = input.read(cx).value();
@@ -985,7 +997,7 @@ impl Desk {
             })
     }
     pub(super) fn outline_view(&self, t: &Tab, cx: &Context<Self>) -> impl IntoElement {
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let owner = t.e.entity_id();
         let tree = &t.outline;
         let Some(live) = self.live_outline(owner, cx) else {
@@ -994,8 +1006,14 @@ impl Desk {
         let saved =
             tree.revision == t.n.rev && t.conflict.is_none() && self.linked_editor(owner).is_none();
         let query = tree.filter_text.trim().to_lowercase();
-        let (start, reveal) =
-            tree.follow_page(tree.current, &query, tree.limit, cx.has_active_drag());
+        let (start, reveal) = tree.follow_page(
+            tree.current,
+            &query,
+            tree.limit,
+            cx.has_active_drag(),
+            self.visible_note()
+                .is_some_and(|active| active.e.entity_id() == owner),
+        );
         let mut view = div().flex().flex_col().gap_1();
         if tree.visible(&query).next().is_none() {
             return view.child(div().text_xs().py_2().child(if query.is_empty() {
@@ -1029,7 +1047,10 @@ impl Desk {
                 break;
             }
             let row = h.row;
-            let arrow = div().w(px(18.)).flex_shrink_0().text_color(self.accent());
+            let arrow = div()
+                .w(px(18.))
+                .flex_shrink_0()
+                .text_color(self.muted_text());
             let fold = live.token.clone();
             let arrow = if tree.parent(i) && query.is_empty() {
                 arrow
@@ -1109,7 +1130,9 @@ impl Desk {
                             .py_1()
                             .px_1()
                             .rounded_sm()
-                            .when(tree.current == Some(i), |d| d.bg(hover).text_color(accent))
+                            .when(tree.current == Some(i), |d| {
+                                d.bg(self.panel_active()).text_color(accent)
+                            })
                             .cursor_pointer()
                             .hover(move |d| d.bg(hover))
                             .child(div().truncate().child(title))
@@ -1135,7 +1158,7 @@ impl Desk {
                                         }
                                     })
                                     .on_drop(cx.listener(move |s, source: &DragHeading, w, cx| {
-                                        s.drop_outline_row(source, owner, row, w, cx)
+                                        let _ = s.drop_outline_row(source, owner, row, w, cx);
                                     }))
                             })
                             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {

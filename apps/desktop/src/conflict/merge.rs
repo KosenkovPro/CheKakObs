@@ -229,11 +229,10 @@ impl Tab {
             // The original checkpoint stays in the archive, including when
             // another automatic checkpoint was made while the worker ran.
             self.draft = None;
-            self.e.update(app, |ed, cx| {
-                ed.set_selections(vec![(0..len, false)], cx);
-                ed.replace(copy.text.clone(), win, cx);
+            let applied = self.e.update(app, |ed, cx| {
+                ed.replace_exact_edit(0..len, copy.text.clone(), win, cx)
             });
-            if self.e.read(app).text() != copy.text.as_str() {
+            if !applied || self.e.read(app).text() != copy.text.as_str() {
                 return Err(
                     "Редактор не принял объединённый текст. Локальная версия в черновиках.".into(),
                 );

@@ -1,4 +1,6 @@
 use super::*;
+mod mcp;
+pub(crate) use mcp::RecoverySession;
 use std::ops::Deref;
 
 pub(super) trait Entry:
@@ -9,7 +11,11 @@ pub(super) trait Entry:
     fn path(&self) -> &str;
     fn same(&self, other: &Self) -> bool;
     fn list(d: &mut Desk) -> Option<&mut List<Self>>;
-    fn restore(&self, v: &mut Vault, preview: &vault::RecoveryPreview) -> vault::Result<String>;
+    fn restore(
+        &self,
+        v: &mut Vault,
+        preview: &vault::RecoveryPreview,
+    ) -> vault::Result<(String, Option<Note>)>;
 }
 impl Entry for Snapshot {
     const TRASH: bool = false;
@@ -25,8 +31,12 @@ impl Entry for Snapshot {
     fn list(d: &mut Desk) -> Option<&mut List<Self>> {
         d.drafts.as_mut()
     }
-    fn restore(&self, v: &mut Vault, preview: &vault::RecoveryPreview) -> vault::Result<String> {
-        v.recover_preview_copy(preview)
+    fn restore(
+        &self,
+        v: &mut Vault,
+        preview: &vault::RecoveryPreview,
+    ) -> vault::Result<(String, Option<Note>)> {
+        v.recover_note_copy_prepared(preview)
     }
 }
 impl Entry for vault::Deleted {
@@ -43,11 +53,15 @@ impl Entry for vault::Deleted {
     fn list(d: &mut Desk) -> Option<&mut List<Self>> {
         d.trash.as_mut()
     }
-    fn restore(&self, v: &mut Vault, preview: &vault::RecoveryPreview) -> vault::Result<String> {
+    fn restore(
+        &self,
+        v: &mut Vault,
+        preview: &vault::RecoveryPreview,
+    ) -> vault::Result<(String, Option<Note>)> {
         if !preview.original_folder() {
             return Err("Исходная папка недоступна".into());
         }
-        v.undelete(self)
+        v.undelete_prepared(self)
     }
 }
 
@@ -91,6 +105,7 @@ enum Action {
     Restore,
     Copy,
 }
+pub(super) type Receipt = std::rc::Rc<std::cell::OnceCell<vault::Result<String>>>;
 type RecoveryJob = Task<Option<vault::Result<(String, Option<Note>)>>>;
 
 impl Desk {
@@ -98,20 +113,10 @@ impl Desk {
     // confirmed write, and the exit guard counts writes from earlier sessions.
     pub(super) fn start_recovery(
         &mut self,
-        open: bool,
-        operation: impl FnOnce(&mut Vault) -> vault::Result<String> + Send + 'static,
+        operation: impl FnOnce(&mut Vault) -> vault::Result<(String, Option<Note>)> + Send + 'static,
         cx: &mut Context<Self>,
     ) -> vault::Result<RecoveryJob> {
-        let job = self.start_prepared_recovery(
-            move |v| {
-                let result = operation(v).map(|path| {
-                    let note = if open { v.read(&path).ok() } else { None };
-                    (path, note)
-                });
-                (result, ())
-            },
-            cx,
-        )?;
+        let job = self.start_prepared_recovery(move |v| (operation(v), ()), cx)?;
         Ok(cx.spawn(async move |_, _| job.await.map(|(result, ())| result)))
     }
 
@@ -137,6 +142,7 @@ impl Desk {
         self.check_recovery_write()?;
         let base = self.v.clone();
         let session = self.vault_session.clone();
+        let receipt = self.recovery_receipt.take();
         self.pending_recoveries.push(base.clone());
         self.status = "Проверяем и восстанавливаем файл…".into();
         cx.notify();
@@ -161,6 +167,14 @@ impl Desk {
                         // Let the watcher merge the copy into the newer index.
                         *note = None;
                     }
+                }
+                if let Some(receipt) = receipt {
+                    let _ = receipt.set(
+                        result
+                            .as_ref()
+                            .map(|(path, _)| path.clone())
+                            .map_err(Clone::clone),
+                    );
                 }
                 d.status = match &result {
                     Ok((path, _)) => format!("Восстановлено · {path}"),
@@ -583,9 +597,8 @@ impl<T: Entry> List<T> {
                 list.stamp = Arc::new(());
                 let token = Arc::downgrade(&list.stamp);
                 let job = d.start_recovery(
-                    true,
                     move |v| match action {
-                        Action::Copy => v.recover_preview_copy(&preview),
+                        Action::Copy => v.recover_note_copy_prepared(&preview),
                         _ => entry.restore(v, &preview),
                     },
                     cx,
@@ -635,13 +648,16 @@ impl<T: Entry> List<T> {
     }
 
     pub(super) fn view(&self, d: &Desk, width: Pixels, cx: &Context<Desk>) -> Stateful<Div> {
-        let hover = d.selected();
+        let hover = d.chrome_hover();
+        let active = d.panel_active();
+        let muted = d.muted_text();
         let accent = d.accent();
         let button = |id: usize, label: String, action: Action| {
             let stamp = self.stamp.clone();
             div()
                 .id(("recovery-action", id))
                 .role(Role::Button)
+                .aria_label(label.clone())
                 .cursor_pointer()
                 .rounded_sm()
                 .text_sm()
@@ -674,7 +690,7 @@ impl<T: Entry> List<T> {
                 div()
                     .flex()
                     .items_center()
-                    .child(div().flex_1().text_color(accent).child(title))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(d.btn(61001, "Обновить".into(), reload, cx))
                     .child(d.btn(61002, "×".into(), Cmd::Cancel, cx)),
             );
@@ -706,7 +722,7 @@ impl<T: Entry> List<T> {
             let items = self.items.clone();
             let indices = self.matches.clone();
             let stamp = self.stamp.clone();
-            panel = panel.child(div().text_xs().text_color(accent).child(format!(
+            panel = panel.child(div().text_xs().text_color(muted).child(format!(
                 "Версий {} из {} · ↑ ↓ · Enter",
                 indices.len(),
                 items.len()
@@ -726,6 +742,7 @@ impl<T: Entry> List<T> {
                                 div()
                                     .id(("recovery-entry", i))
                                     .role(Role::Button)
+                                    .aria_label(format!("{} · {}", path, v.label()))
                                     .cursor_pointer()
                                     .h(px(52.))
                                     .w_full()
@@ -733,14 +750,14 @@ impl<T: Entry> List<T> {
                                     .px_2()
                                     .py_1()
                                     .rounded_sm()
-                                    .when(row == cursor, |b| b.bg(hover).text_color(accent))
-                                    .hover(move |b| b.bg(hover))
+                                    .when(row == cursor, |b| b.bg(active).text_color(accent))
+                                    .when(row != cursor, |b| b.hover(move |b| b.bg(hover)))
                                     .child(div().truncate().child(path.clone()))
                                     .child(
                                         div()
                                             .truncate()
                                             .text_xs()
-                                            .text_color(accent)
+                                            .text_color(muted)
                                             .child(v.label()),
                                     )
                                     .tooltip(move |w, cx| {
@@ -797,14 +814,10 @@ impl<T: Entry> List<T> {
         let size = PAGE_BYTES;
         let pages = preview.text.len().div_ceil(size).max(1);
         let page = self.page.min(pages - 1);
-        let from = preview.text.floor_char_boundary(page * size);
-        let to = preview
-            .text
-            .floor_char_boundary(((page + 1) * size).min(preview.text.len()));
         let text = if preview.text.is_empty() {
             "Пустая заметка".into()
         } else {
-            preview.text[from..to].to_owned()
+            preview_page(&preview.text, page).to_owned()
         };
         panel = panel.child(
             div()
@@ -815,7 +828,8 @@ impl<T: Entry> List<T> {
                 .track_scroll(&self.text_scroll)
                 .rounded_sm()
                 .p_2()
-                .bg(hover)
+                .bg(d.panel_active())
+                .font_family(crate::fonts::mono())
                 .child(text),
         );
         if pages > 1 {
@@ -859,4 +873,10 @@ impl<T: Entry> List<T> {
         }
         panel
     }
+}
+
+fn preview_page(text: &str, page: usize) -> &str {
+    let start = text.floor_char_boundary(page * PAGE_BYTES);
+    let end = text.floor_char_boundary(((page + 1) * PAGE_BYTES).min(text.len()));
+    &text[start..end]
 }

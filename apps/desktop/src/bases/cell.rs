@@ -46,6 +46,7 @@ impl Change {
         }
     }
 }
+#[derive(Clone)]
 struct Preview {
     before: String,
     after: String,
@@ -295,17 +296,28 @@ impl Desk {
             .as_ref()
             .and_then(|v| v.cell.as_ref())
             .ok_or("Нет правки")?;
+        let preview = cell.preview.as_ref().ok_or("Проверьте правку")?;
+        if !cell.reviewed || cell.input.read(cx).value() != preview.value {
+            return Err("Проверьте новое значение".into());
+        }
+        let draft = cell.draft.clone();
+        let preview = preview.clone();
+        self.commit_cell_patch(&draft, &preview, w, cx)
+    }
+    fn commit_cell_patch(
+        &mut self,
+        draft: &CellDraft,
+        preview: &Preview,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<Change> {
         let Preview {
             before,
             after,
             value,
             change,
-        } = cell.preview.as_ref().ok_or("Проверьте правку")?;
-        if !cell.reviewed || cell.input.read(cx).value() != *value {
-            return Err("Проверьте новое значение".into());
-        }
+        } = preview;
         let change = *change;
-        let draft = &cell.draft;
         self.check_cell_target(draft, cx)?;
         if !self.tabs.iter().any(|t| t.n.path == draft.note.path) {
             draft.check_closed_note(&self.v)?;
@@ -473,22 +485,7 @@ impl Desk {
                     }
                 }
                 Ok(change) => {
-                    self.bases = self.base_states();
-                    if let Some(state) = self
-                        .bases
-                        .iter()
-                        .find(|s| self.base.as_ref().is_some_and(|v| v.path == s.path))
-                    {
-                        self.base = Some(self.load_base(state, cx));
-                    } else if let Some(view) = &mut self.base {
-                        view.cell = None;
-                    }
-                    self.status = match change {
-                        Change::Edit(_) => "Свойство заметки сохранено",
-                        Change::RemoveProperty => "Свойство удалено из заметки",
-                        Change::RemoveItem(_) => "Элемент удалён из списка",
-                    }
-                    .into();
+                    self.refresh_committed_cell(change, cx);
                     self.view_focus.focus(w, cx);
                 }
             },
@@ -624,7 +621,7 @@ impl Desk {
                 .child("Изменится YAML заметки. Файл базы останется прежним.")
                 .child(
                     div()
-                        .font_family("Consolas")
+                        .font_family(crate::fonts::mono())
                         .whitespace_nowrap()
                         .child(format!("Было\n{before}\nСтанет\n{after}")),
                 )
@@ -754,5 +751,183 @@ impl Desk {
             .items_center()
             .justify_center()
             .child(form.child(footer).id("base-cell-form").overflow_scroll())
+    }
+}
+
+pub(crate) struct CellPlan {
+    draft: CellDraft,
+    preview: Preview,
+    generation: std::sync::Weak<()>,
+    token: String,
+}
+
+impl Desk {
+    fn refresh_committed_cell(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.bases = self.base_states();
+        if let Some(state) = self
+            .bases
+            .iter()
+            .find(|s| self.base.as_ref().is_some_and(|v| v.path == s.path))
+        {
+            self.base = Some(self.load_base(state, cx));
+        } else if let Some(view) = &mut self.base {
+            view.cell = None;
+        }
+        self.status = match change {
+            Change::Edit(_) => "Свойство заметки сохранено",
+            Change::RemoveProperty => "Свойство удалено из заметки",
+            Change::RemoveItem(_) => "Элемент удалён из списка",
+        }
+        .into();
+    }
+}
+
+impl Desk {
+    pub(crate) fn mcp_plan_cell(
+        &self,
+        a: &serde_json::Value,
+        cx: &App,
+    ) -> Result<(CellPlan, serde_json::Value), &'static str> {
+        let (doc, generation) = self.mcp_base_context(a)?;
+        if self.base.as_ref().is_some_and(|v| v.source) {
+            return Err("Switch from source to the rendered view");
+        }
+        let path = a["path"].as_str().ok_or("Missing base")?;
+        let index = |field: &str| {
+            a[field]
+                .as_u64()
+                .map(|n| n as usize)
+                .ok_or("Missing cell index")
+        };
+        let row = index("row")?;
+        let column = index("column")?;
+        let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
+        let target = table.rows.get(row).ok_or("Unknown row")?;
+        if a["notePath"] != target.path || table.note_key(column) != a["property"].as_str() {
+            return Err("Wrong note or computed column. Refresh desktop_base.");
+        }
+        let request = doc
+            .cell_request(path, row, column)
+            .map_err(|_| "Cell unavailable")?;
+        let draft = self
+            .v
+            .read_base_cell(request)
+            .map_err(|_| "Cannot read cell. Refresh the base.")?;
+        if draft.note.rev != a["noteRevision"]
+            || draft.note.path != a["notePath"]
+            || draft.key != a["property"]
+        {
+            return Err("Cell target changed. Refresh the base and note.");
+        }
+        self.check_cell_target(&draft, cx)
+            .map_err(|_| "Note is busy, modified or unavailable")?;
+        if !self.tabs.iter().any(|t| t.n.path == draft.note.path) {
+            draft
+                .check_closed_note(&self.v)
+                .map_err(|_| "Resolve the saved note draft first")?;
+        }
+        let params = |specific: &[&str]| {
+            let mut keys = vec!["row", "column", "notePath", "noteRevision", "property"];
+            keys.extend_from_slice(specific);
+            mcp_session::check_parameters(a, &keys)
+        };
+        let change = match a["operation"].as_str() {
+            Some("add") => {
+                params(&["value", "format"])?;
+                let kind = match a["format"].as_str() {
+                    Some("text") => Format::Text,
+                    Some("number") => Format::Number,
+                    Some("boolean") => Format::Boolean,
+                    Some("date") => Format::Date,
+                    Some("datetime") => Format::DateTime,
+                    Some("list") => Format::List,
+                    _ => return Err("Choose a supported property format"),
+                };
+                Change::Edit(Action::Add(kind))
+            }
+            Some("set") => {
+                params(&["item", "value"])?;
+                Change::Edit(Action::Value(index("item")?))
+            }
+            Some("append") => {
+                params(&["value"])?;
+                Change::Edit(Action::Append)
+            }
+            Some("removeItem") => {
+                params(&["item"])?;
+                Change::RemoveItem(index("item")?)
+            }
+            Some("removeProperty") => {
+                params(&[])?;
+                Change::RemoveProperty
+            }
+            _ => return Err("Unknown cell operation"),
+        };
+        let value: SharedString = if matches!(change, Change::Edit(_)) {
+            a["value"]
+                .as_str()
+                .ok_or("Missing property value")?
+                .to_owned()
+                .into()
+        } else {
+            SharedString::default()
+        };
+        let (span, replacement) = change
+            .patch(&draft, &value)
+            .map_err(|_| "Unsupported YAML change, invalid value or no change")?;
+        let (before, after) = properties::preview_yaml(&draft.note.text, span, &replacement);
+        draft.verify(&self.v).map_err(|_| "Note or base changed")?;
+        let review = serde_json::json!({"request":a,"target":draft.note.path,"property":draft.key,"before":before,"after":after});
+        let preview = Preview {
+            before,
+            after,
+            value,
+            change,
+        };
+        let token = a["token"].as_str().ok_or("Missing base token")?.to_owned();
+        Ok((
+            CellPlan {
+                draft,
+                preview,
+                generation,
+                token,
+            },
+            review,
+        ))
+    }
+    pub(crate) fn mcp_commit_cell(
+        &mut self,
+        path: &str,
+        plan: CellPlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<String, &'static str> {
+        if !self.finish_periodic(cx) {
+            return Err("Pending save failed");
+        }
+        let view = self
+            .base
+            .as_ref()
+            .filter(|v| {
+                v.path == path
+                    && v.mcp_idle()
+                    && !v.source
+                    && plan.generation.ptr_eq(&Arc::downgrade(&v.generation))
+            })
+            .ok_or("View changed or busy")?;
+        let revision = view
+            .data
+            .as_ref()
+            .and_then(|d| d.as_ref().ok())
+            .and_then(|d| d.file_revision())
+            .ok_or("Base unavailable")?;
+        if view.mcp_token(revision) != plan.token {
+            return Err("Sort or view changed. Prepare again.");
+        }
+        let change = self
+            .commit_cell_patch(&plan.draft, &plan.preview, w, cx)
+            .map_err(|_| "Save unconfirmed. Re-read the note and base before trying again.")?;
+        self.refresh_committed_cell(change, cx);
+        Ok(plan.draft.note.path)
     }
 }

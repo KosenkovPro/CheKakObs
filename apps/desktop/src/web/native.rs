@@ -365,6 +365,12 @@ impl Browser {
                     }
                     let mut code = 0;
                     args.VirtualKey(&mut code)?;
+                    if code == 0x1b && modifiers == gpui::Modifiers::default() {
+                        if handle("Escape".into(), status.WasKeyDown.as_bool()) {
+                            args.SetHandled(true)?;
+                        }
+                        return Ok(());
+                    }
                     let key = match code {
                         0x09 => "tab".to_owned(),
                         0x0d => "enter".to_owned(),
@@ -432,6 +438,56 @@ impl Browser {
                     }))),
                 _=>Ok(())
             }
+        }
+    }
+}
+
+impl Browser {
+    pub(super) fn local_video(
+        &self,
+        action: super::mcp::Action,
+        time: vault::MediaTime,
+        reply: std::sync::mpsc::SyncSender<chekakobs_mcp::Reply>,
+    ) -> Result<()> {
+        use super::mcp::Action;
+        // Only numeric literals and fixed expressions enter this script.
+        let command = match action {
+            Action::Inspect => String::new(),
+            Action::Play => "v.play().catch(()=>{});".into(),
+            Action::Pause => "v.pause();".into(),
+            Action::Restart => format!(
+                "v.currentTime={}/1000;v.play().catch(()=>{{}});",
+                time.milliseconds().0
+            ),
+            Action::Seek(ms) => format!(
+                "if(v.readyState<1 || {ms}/1000>=v.duration)return null;v.currentTime={ms}/1000;"
+            ),
+            Action::Speed(percent) => format!("v.playbackRate={percent}/100;"),
+            Action::Volume(percent) => format!("v.volume={percent}/100;"),
+            Action::Mute(muted) => format!("v.muted={muted};"),
+        };
+        let script=r#"(()=>{const v=document.querySelector('video');
+            if(!v || v.src.split('#')[0]!=='https://chekakobs-video.invalid/stream')return null;
+            COMMAND
+            return {playing:!v.paused&&!v.ended,ended:v.ended,positionMs:Math.round(v.currentTime*1000),
+                durationMs:Number.isFinite(v.duration)?Math.round(v.duration*1000):null,
+                speedPercent:Math.round(v.playbackRate*100),volumePercent:Math.round(v.volume*100),muted:v.muted,seeking:v.seeking,
+                readyState:v.readyState,error:v.error?.code??null};})()"#.replace("COMMAND",&command);
+        // SAFETY: this controller belongs to the GPUI thread. The completion
+        // handler owns only the reply channel and never borrows the window.
+        unsafe {
+            self.0.CoreWebView2()?.ExecuteScript(
+                &HSTRING::from(script),
+                &ExecuteScriptCompletedHandler::create(Box::new(move |hr, json| {
+                    let state = hr
+                        .ok()
+                        .and_then(|_| serde_json::from_str::<serde_json::Value>(&json).ok())
+                        .filter(|value| value.is_object())
+                        .ok_or("Video not ready or position unavailable");
+                    let _ = reply.try_send(state);
+                    Ok(())
+                })),
+            )
         }
     }
 }

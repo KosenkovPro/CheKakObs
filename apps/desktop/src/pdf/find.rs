@@ -579,3 +579,34 @@ impl Desk {
             })
     }
 }
+
+impl Find {
+    pub(super) fn mcp_state(&self, page: u32, cx: &App) -> serde_json::Value {
+        let query = self.input.read(cx).value();
+        serde_json::json!({"query":query.chars().take(512).collect::<String>(),"queryTruncated":query.chars().nth(512).is_some(),
+            "pending":self.pending,"error":self.error,"matches":self.hits.len(),"index":self.hits.get(self.index).map(|_|self.index),
+            "hasSelection":self.text(page).is_some(),"caseSensitive":self.options.case_sensitive,"wholeWords":self.options.whole_words,
+            "diacritics":self.options.diacritics,"highlightAll":self.highlight_all})
+    }
+}
+impl Desk {
+    pub(super) fn mcp_pdf_search(
+        &mut self,
+        query: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_pdf(w, cx);
+        let Some(f) = &mut self.pdf.find else { return };
+        f.options.case_sensitive = a["caseSensitive"]
+            .as_bool()
+            .unwrap_or(f.options.case_sensitive);
+        f.options.whole_words = a["wholeWords"].as_bool().unwrap_or(f.options.whole_words);
+        f.options.diacritics = a["diacritics"].as_bool().unwrap_or(f.options.diacritics);
+        f.highlight_all = a["highlightAll"].as_bool().unwrap_or(f.highlight_all);
+        f.input
+            .update(cx, |field, cx| field.set_value(query.to_owned(), w, cx));
+        self.match_pdf(cx);
+    }
+}

@@ -38,11 +38,7 @@ fn draw(kind: FigureKind, source: &str, light: bool) -> Option<Vec<u8>> {
         if db.is_empty() {
             db.load_system_fonts()
         }
-        let face = if cfg!(windows) {
-            "Segoe UI"
-        } else {
-            "DejaVu Sans"
-        };
+        let face = crate::fonts::svg_face(&db);
         db.set_sans_serif_family(face);
         opt.font_family = face.into();
         opt.fontdb = std::sync::Arc::new(db);

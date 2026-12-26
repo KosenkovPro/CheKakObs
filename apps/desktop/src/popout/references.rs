@@ -4,7 +4,7 @@ use mentions::Rail;
 use palette::Target;
 use ropey::{LineType, extra::esoterica::ropes_are_instances};
 
-const PAGE: usize = 100;
+pub(crate) const PAGE: usize = 100;
 const EXCERPTS: usize = 12;
 
 struct Source {
@@ -135,6 +135,7 @@ impl Index {
             &t.n.rev
         };
         Some(vault::WindowOutline {
+            follow_paused: !self.tree.following(),
             start: self.tree.page_start(),
             path: s.path.clone(),
             revision: revision.clone(),
@@ -366,7 +367,7 @@ impl Desk {
                                 && saved.folded.iter().all(|&i| index.tree.parent(i))
                             {
                                 index.tree.folded = saved.folded.into_iter().collect();
-                                index.tree.restore_start(saved.start);
+                                index.tree.restore_start(saved.start, saved.follow_paused);
                                 index.limit = saved.limit.max(PAGE);
                                 index
                                     .scroll
@@ -537,7 +538,7 @@ impl Desk {
             .overflow_y_scroll()
             .track_scroll(&index.scroll);
         let query = index.filter(cx);
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let accent = self.accent();
         let mut count = 0;
         if r.kind == RightTab::Properties {
@@ -597,7 +598,7 @@ impl Desk {
                         })),
                 );
             }
-            let cursor = match Target::current(self, h) {
+            let cursor_row = match Target::current(self, h) {
                 Some(Target::Blank(k)) => self
                     .linked_tab(h, k)
                     .filter(|l| l.source == s.id)
@@ -609,10 +610,15 @@ impl Desk {
                     None => Some(t.e.read(cx).cursor_position().line as usize),
                 },
                 _ => None,
-            }
-            .and_then(|row| tree.at_row(row));
-            let (start, reveal) =
-                tree.follow_page(cursor, &query, index.limit, cx.has_active_drag());
+            };
+            let cursor = cursor_row.and_then(|row| tree.at_row(row));
+            let (start, reveal) = tree.follow_page(
+                cursor,
+                &query,
+                index.limit,
+                cx.has_active_drag(),
+                cursor_row.is_some(),
+            );
             if query.is_empty() {
                 let stamp = s.token.clone();
                 body = body.child(tree.follow_controls(
@@ -624,6 +630,7 @@ impl Desk {
                     cx,
                 ));
             }
+            let hover = self.chrome_hover();
             for (i, heading) in tree.visible_from(&query, start).take(index.limit + 1) {
                 count += 1;
                 if count > index.limit {
@@ -632,15 +639,16 @@ impl Desk {
                 let mut row = div()
                     .flex()
                     .items_center()
-                    .pl(px((heading.depth.min(6) * 12) as f32))
-                    .when(reveal == Some(i), |d| outline::reveal_row(d, &index.scroll))
-                    .when(cursor == Some(i), |d| d.text_color(accent).bg(hover));
+                    .ml(px(10. * heading.depth as f32))
+                    .when(reveal == Some(i), |d| outline::reveal_row(d, &index.scroll));
                 if tree.parent(i) && query.is_empty() {
                     let token = s.token.clone();
                     row = row.child(
                         div()
                             .id(("fold-heading", i))
-                            .w(px(20.))
+                            .w(px(18.))
+                            .flex_shrink_0()
+                            .text_color(self.muted_text())
                             .cursor_pointer()
                             .child(if tree.folded.contains(&i) {
                                 "▸"
@@ -652,7 +660,12 @@ impl Desk {
                             })),
                     );
                 } else {
-                    row = row.child(div().w(px(20.)));
+                    row = row.child(
+                        div()
+                            .w(px(18.))
+                            .flex_shrink_0()
+                            .text_color(self.muted_text()),
+                    );
                 }
                 let token = s.token.clone();
                 let desk = cx.weak_entity();
@@ -701,6 +714,11 @@ impl Desk {
                             .flex_1()
                             .min_w_0()
                             .py_1()
+                            .px_1()
+                            .rounded_sm()
+                            .when(cursor == Some(i), |d| {
+                                d.bg(self.panel_active()).text_color(accent)
+                            })
                             .truncate()
                             .cursor_pointer()
                             .hover(move |d| d.bg(hover))
@@ -760,6 +778,10 @@ impl Desk {
                         .child(
                             div()
                                 .id(("window-expand-link", i))
+                                .role(Role::Button)
+                                .aria_label(format!("Упоминания · {}", label))
+                                .rounded_sm()
+                                .hover(move |d| d.bg(hover))
                                 .p_1()
                                 .cursor_pointer()
                                 .child(if open.is_some() { "▾" } else { "▸" })
@@ -772,6 +794,10 @@ impl Desk {
                         .child(
                             div()
                                 .id(("window-follow", i))
+                                .role(Role::Button)
+                                .aria_label(format!("Перейти · {}", target))
+                                .rounded_sm()
+                                .px_1()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
@@ -786,7 +812,12 @@ impl Desk {
                                     d.rail_link(h, token.clone(), target.clone(), other(e), cx)
                                 })),
                         )
-                        .child(div().text_color(accent).child(link.count.to_string())),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(self.muted_text())
+                                .child(link.count.to_string()),
+                        ),
                 );
                 if let Some((_, offset)) = open {
                     let end = (offset + EXCERPTS).min(link.count);
@@ -805,6 +836,8 @@ impl Desk {
                         list = list.child(
                             div()
                                 .id(("window-occurrence", j))
+                                .role(Role::Button)
+                                .aria_label(label.clone())
                                 .ml_3()
                                 .py_1()
                                 .rounded_sm()
@@ -898,6 +931,16 @@ impl Popout {
         cx: &mut Context<Self>,
     ) -> bool {
         let h = w.window_handle();
+        if self
+            .desk
+            .read_with(cx, |d, cx| d.tag_filter_focused(Some(h.window_id()), w, cx))
+            .unwrap_or(false)
+        {
+            let _ = self
+                .desk
+                .update(cx, |d, cx| d.tag_filter_key(Some(h.window_id()), e, w, cx));
+            return true;
+        }
         let Ok(true) = self.desk.read_with(cx, |d, cx| {
             d.window_mentions
                 .get(&h.window_id())
@@ -997,19 +1040,19 @@ impl Desk {
             && !self.v.changed(&t.n.path, revision))
         .then_some(t)
     }
-    fn drop_window_heading(
+    pub(crate) fn drop_window_heading(
         &mut self,
         source: &outline::DragHeading,
         dest: &outline::DragHeading,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let h = w.window_handle();
         let Some((window, token, reading)) = &source.window else {
-            return;
+            return false;
         };
         if *window != h.window_id() || source.row == dest.row {
-            return;
+            return false;
         }
         let result = (|| -> vault::Result<()> {
             if !source.accepts_window(dest)
@@ -1047,10 +1090,12 @@ impl Desk {
             });
             Ok(())
         })();
+        let moved = result.is_ok();
         if let Some(r) = self.window_mentions.get_mut(window) {
             r.error = result.err();
         }
         cx.notify();
+        moved
     }
 
     fn reveal_window_section(
@@ -1146,5 +1191,197 @@ impl Popout {
             Err(_) => Some("Окно недоступно".into()),
         };
         cx.notify();
+    }
+}
+
+impl Desk {
+    pub(crate) fn validate_reference_window(
+        &self,
+        id: EntityId,
+        pop: &Popout,
+        w: &Window,
+        cx: &App,
+    ) -> Result<(), &'static str> {
+        let h = w.window_handle();
+        if pop.id != Some(id)
+            || pop.blank.active.is_some()
+            || pop.field_sheet.is_some()
+            || pop.palette.is_some()
+            || pop.link_choice.is_some()
+            || pop.picture.is_some()
+            || pop.blank.quick.is_some()
+            || pop.search.input.read(cx).is_composing()
+            || self.window_slides.contains_key(&h.window_id())
+            || Target::current(self, h) != Some(Target::Editor(id))
+            || self.mcp_dialog_open()
+            || !self
+                .link_source(id)
+                .is_some_and(|t| t.in_window(h) && !t.opening && !t.e.read(cx).is_composing())
+        {
+            return Err("Focus the requested note and finish input first");
+        }
+        Ok(())
+    }
+    pub(crate) fn window_outline_panel(
+        &self,
+        id: EntityId,
+        pop: &Popout,
+        w: &Window,
+        cx: &App,
+    ) -> Result<outline::mcp::Panel, &'static str> {
+        self.validate_reference_window(id, pop, w, cx)?;
+        let h = w.window_handle();
+        let rail = self
+            .window_mentions
+            .get(&h.window_id())
+            .filter(|r| r.kind == RightTab::Outline)
+            .ok_or("Open Outline in the requested window")?;
+        let index = &rail.index;
+        let s = index.source.as_ref().ok_or("Wait for headings")?;
+        let t = self
+            .rail_source(h, &s.token, cx)
+            .ok_or("Wait for Outline to refresh")?;
+        let active = s.id == id;
+        let reader = pop.readers.get(&id);
+        let row = if !active {
+            None
+        } else if let Some(r) = reader {
+            outline::reading_heading_row(&r.scroll, &r.rows)
+        } else {
+            Some(t.e.read(cx).cursor_position().line as usize)
+        };
+        let saved = s.saved_outline && t.conflict.is_none();
+        Ok(outline::mcp::Panel {
+            owner: s.id,
+            window: Some((h, reader.is_some())),
+            source: s.token.clone(),
+            input: index.input.clone(),
+            scroll: index.scroll.clone(),
+            filter: index.input.read(cx).value().to_string(),
+            display_limit: index.limit,
+            active,
+            pinned: rail.pinned_to(s.id),
+            saved,
+            current: row.and_then(|row| index.tree.at_row(row)),
+            dirty_hash: (!saved).then(|| crate::mcp_session::digest_hex(&s.text.to_string())),
+        })
+    }
+    pub(crate) fn window_outline_tree(&self, h: AnyWindowHandle) -> Option<&outline::Tree> {
+        Some(&self.window_mentions.get(&h.window_id())?.index.tree)
+    }
+    pub(crate) fn window_outline_parts(
+        &mut self,
+        h: AnyWindowHandle,
+    ) -> Option<(&mut outline::Tree, &mut usize)> {
+        let index = &mut self.window_mentions.get_mut(&h.window_id())?.index;
+        Some((&mut index.tree, &mut index.limit))
+    }
+    pub(crate) fn window_outline_go(
+        &self,
+        h: AnyWindowHandle,
+        token: Arc<()>,
+        row: usize,
+        duplicate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let s = self
+            .window_mentions
+            .get(&h.window_id())
+            .and_then(|r| r.index.source.as_ref())
+            .ok_or("Outline closed")?;
+        let at = s.text.line_to_byte_idx(row, LineType::LF);
+        self.rail_position(h, token, row as u32, at..at, duplicate, cx);
+        Ok(())
+    }
+    pub(crate) fn window_reference_pin(
+        &mut self,
+        h: AnyWindowHandle,
+        pin: Option<EntityId>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(rail) = self.window_mentions.get_mut(&h.window_id()) {
+            rail.set_pin(pin);
+        }
+        self.watch_backlinks(cx);
+    }
+}
+
+impl Desk {
+    pub(super) fn suggestion_source(&self, h: AnyWindowHandle, cx: &App) -> Option<Arc<()>> {
+        let r = self.window_mentions.get(&h.window_id())?;
+        let source = r.index.source.as_ref()?;
+        let t = self.rail_source(h, &source.token, cx)?;
+        (r.kind == RightTab::Outgoing && t.e.read(cx).value().as_ref() == t.n.text)
+            .then(|| source.token.clone())
+    }
+    pub(crate) fn window_references(
+        &mut self,
+        session: &mut crate::mcp_session::references::Session,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use crate::footnotes::rows::Action;
+        use crate::mcp_session::references::{self as refs, Data, Effect, WAIT};
+        let h = w.window_handle();
+        if self.jump_busy(cx) || cx.has_active_drag() {
+            return Err(WAIT);
+        }
+        let r = self.window_mentions.get(&h.window_id()).ok_or(WAIT)?;
+        let index = &r.index;
+        let source = index.source.as_ref().ok_or(WAIT)?;
+        let token = source.token.clone();
+        let t = self.rail_source(h, &token, cx).ok_or(WAIT)?;
+        let indices;
+        let data = match r.kind {
+            RightTab::Footnotes => Data::Notes(&index.notes),
+            RightTab::Outgoing => {
+                indices = index
+                    .outgoing(&index.filter(cx))
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>();
+                Data::Links(&index.text, &index.links, &indices)
+            }
+            _ => return Err("Open footnotes or outgoing in the requested window"),
+        };
+        let panel = refs::Panel {
+            active: self.window_tab(h).map(|t| t.e.entity_id()),
+            path: &t.n.path,
+            source: &token,
+            input: &index.input,
+            scroll: &index.scroll,
+            pinned: r.pinned_to(source.id),
+            start: 0,
+            limit: index.limit,
+            paged: false,
+            expanded: index.expanded,
+            data,
+        };
+        match session.dispatch(panel, name, a, w, cx)? {
+            Effect::Done(reply) => return Ok(reply),
+            Effect::Pin(on) => self.window_reference_pin(h, on.then_some(source.id), cx),
+            Effect::More => self.index_action(h, &token, cx, |x| x.limit += PAGE),
+            Effect::Details(i, start) => {
+                self.index_action(h, &token, cx, |x| x.expanded = start.map(|j| (i, j)))
+            }
+            Effect::Note(Action::Page(i, to)) => {
+                self.index_action(h, &token, cx, |x| x.expanded = Some((i, to)))
+            }
+            Effect::Note(Action::Jump(row, range, edit)) => {
+                self.note_position(h, token, row, range, edit, cx)
+            }
+            Effect::Note(Action::Duplicate(row, range)) => {
+                self.rail_position(h, token, row, range, true, cx)
+            }
+            Effect::Link(target, beside) => self.rail_link(h, token, target, beside, cx),
+            Effect::Hit(hit, duplicate) => {
+                let range = hit.selection_in(&index.text).ok_or(WAIT)?;
+                self.rail_position(h, token, hit.row, range, duplicate, cx)
+            }
+            Effect::Page(_) => return Err(WAIT),
+        }
+        cx.notify();
+        Ok(refs::dispatched())
     }
 }

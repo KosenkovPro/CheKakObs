@@ -5,7 +5,7 @@ use super::*;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Start {
     row: usize,
-    byte: usize,
+    pub(super) byte: usize,
     continued: bool,
 }
 const PAGE_BYTES: usize = 32768;

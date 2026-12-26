@@ -36,6 +36,8 @@ impl OutlineFilter {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutlineState {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_paused: bool,
     #[serde(default, skip_serializing_if = "first_outline_page")]
     pub start: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -418,6 +420,8 @@ pub struct PdfState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowOutline {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_paused: bool,
     #[serde(default, skip_serializing_if = "first_outline_page")]
     pub start: usize,
     pub path: String,
@@ -431,6 +435,8 @@ pub struct WindowOutline {
 pub struct WindowTags {
     pub tree: bool,
     pub frequency: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
     pub limit: usize,
     pub collapsed: Vec<String>,
 }
@@ -1962,6 +1968,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Layout>(&legacy).unwrap(), layout);
         let mut with_outline = layout.clone();
         let outline = OutlineState {
+            follow_paused: true,
             start: 0,
             filter: Some(OutlineFilter {
                 query: "Задача".into(),
@@ -1980,10 +1987,17 @@ mod tests {
         );
         let mut legacy_outline = serde_json::to_value(&outline).unwrap();
         legacy_outline.as_object_mut().unwrap().remove("filter");
+        legacy_outline
+            .as_object_mut()
+            .unwrap()
+            .remove("follow_paused");
+        let legacy_state = serde_json::from_value::<OutlineState>(legacy_outline).unwrap();
+        assert!(legacy_state.filter.is_none());
+        assert!(!legacy_state.follow_paused);
         assert!(
-            serde_json::from_value::<OutlineState>(legacy_outline)
+            serde_json::to_value(legacy_state)
                 .unwrap()
-                .filter
+                .get("follow_paused")
                 .is_none()
         );
         for case in 0..11 {

@@ -431,3 +431,61 @@ impl Desk {
         (header.child(controls), body, s.scroll.clone())
     }
 }
+
+impl Desk {
+    pub(crate) fn main_footnotes_mcp(
+        &mut self,
+        session: &mut crate::mcp_session::references::Session,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use crate::mcp_session::references::{self as refs, Data, Effect, WAIT};
+        if self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag() {
+            return Err("Finish current operation first");
+        }
+        let (t, editor) = self.footnote_source().ok_or(WAIT)?;
+        if editor.read(cx).is_composing() {
+            return Err(WAIT);
+        }
+        let (token, action) = {
+            let list = self.footnote_list.borrow();
+            let s = list
+                .current
+                .as_ref()
+                .filter(|s| s.pending.is_none() && s.matches(t, &editor, cx))
+                .ok_or(WAIT)?;
+            let p = refs::Panel {
+                active: self.visible_note().map(|t| t.e.entity_id()),
+                path: &s.path,
+                source: &s.token,
+                input: list.input.as_ref().ok_or(WAIT)?,
+                scroll: &s.scroll,
+                pinned: self.panel_path(RightTab::Footnotes).is_some(),
+                start: 0,
+                limit: s.limit,
+                paged: false,
+                expanded: s.expanded,
+                data: Data::Notes(&s.rows),
+            };
+            (s.token.clone(), session.dispatch(p, name, a, w, cx)?)
+        };
+        match action {
+            Effect::Done(reply) => return Ok(reply),
+            Effect::Note(action) => self.footnote_action(&token, action, w, cx),
+            Effect::More => {
+                self.footnote_list
+                    .borrow_mut()
+                    .current
+                    .as_mut()
+                    .ok_or(WAIT)?
+                    .limit += PAGE
+            }
+            Effect::Pin(_) => self.toggle_panel_pin(RightTab::Footnotes),
+            _ => return Err(WAIT),
+        }
+        cx.notify();
+        Ok(refs::dispatched())
+    }
+}

@@ -11,11 +11,18 @@ pub(super) struct Follow {
 }
 
 impl Tree {
+    pub(crate) fn following(&self) -> bool {
+        !self.follow.paused.get()
+    }
+
     pub(crate) fn page_start(&self) -> usize {
         self.follow.start.get()
     }
 
-    pub(crate) fn restore_start(&self, start: usize) {
+    pub(crate) fn restore_start(&self, start: usize, paused: bool) {
+        self.follow.paused.set(paused);
+        self.follow.force.set(false);
+        self.reveal.set(None);
         self.follow.start.set(
             if start < self.headings.len() && self.visible_from("", start).next().is_some() {
                 start
@@ -39,6 +46,7 @@ impl Tree {
         query: &str,
         limit: usize,
         dragging: bool,
+        owner_active: bool,
     ) -> (usize, Option<usize>) {
         if !query.is_empty() {
             return (0, None);
@@ -48,7 +56,19 @@ impl Tree {
             return (self.page_start(), None);
         }
         let moved = self.reveal.take();
-        let changed = state.last.replace(current) != current;
+        // The panel can be pinned and its owner switched out before the
+        // first paint. Consume that initial cursor without scrolling the
+        // background outline. Explicit navigation and moves still win.
+        // A detached background panel has no cursor sample. Keep the
+        // last known heading until its editor becomes active again.
+        let changed = if owner_active {
+            state.last.replace(current) != current
+        } else {
+            if current.is_some() {
+                state.last.set(current);
+            }
+            false
+        };
         let restored = state.restored.replace(false);
         let force = state.force.replace(false);
         if moved.is_none() && !force && (restored || !changed || state.paused.get()) {

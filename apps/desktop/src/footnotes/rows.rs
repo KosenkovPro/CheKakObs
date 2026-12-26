@@ -7,7 +7,7 @@ pub(crate) enum Action {
 }
 pub(crate) struct Entry {
     pub(crate) note: vault::Footnote,
-    title: String,
+    pub(crate) title: String,
     search: String,
 }
 impl Entry {
@@ -24,7 +24,7 @@ pub(crate) struct Entries {
 impl Entries {
     // Reuse the matching indices across paints. Replacing the parsed snapshot
     // also replaces its cache, so indices never refer to a different document.
-    fn results(&self, query: &str) -> std::cell::Ref<'_, Vec<usize>> {
+    pub(crate) fn results(&self, query: &str) -> std::cell::Ref<'_, Vec<usize>> {
         if self.filter.borrow().0 != query {
             let hits = self
                 .data
@@ -89,7 +89,7 @@ impl Desk {
         cx: &Context<Self>,
     ) -> (Vec<Div>, usize) {
         let accent = self.accent();
-        let hover = self.selected();
+        let hover = self.chrome_hover();
         let mut rows = vec![];
         let hits = (!query.is_empty()).then(|| notes.results(query));
         let count = hits.as_ref().map_or(notes.data.len(), |v| v.len());
@@ -109,17 +109,22 @@ impl Desk {
                     action(d, target, w, cx)
                 })
             };
-            let mut item = div().border_b_1().border_color(hover).pb_2().child(
-                div()
-                    .id(("window-footnote", i))
-                    .role(Role::Button)
-                    .p_2()
-                    .cursor_pointer()
-                    .rounded_md()
-                    .hover(move |d| d.bg(hover))
-                    .child(entry.title.clone())
-                    .on_click(jump(n.row, n.body.clone(), true)),
-            );
+            let mut item = div()
+                .border_b_1()
+                .border_color(self.chrome_line())
+                .pb_2()
+                .child(
+                    div()
+                        .id(("window-footnote", i))
+                        .aria_label(entry.title.clone())
+                        .role(Role::Button)
+                        .p_2()
+                        .cursor_pointer()
+                        .rounded_md()
+                        .hover(move |d| d.bg(hover))
+                        .child(entry.title.clone())
+                        .on_click(jump(n.row, n.body.clone(), true)),
+                );
             let mut uses = div().flex().flex_wrap().gap_1().text_color(accent);
             let start = expanded.filter(|(k, _)| *k == i).map_or(0, |(_, at)| at);
             for (j, (row, range)) in n.uses.iter().enumerate().skip(start).take(EXCERPTS) {
@@ -130,6 +135,7 @@ impl Desk {
                         .px_1()
                         .cursor_pointer()
                         .hover(move |d| d.bg(hover))
+                        .aria_label(format!("Упоминание {} на строке {}", j + 1, row + 1))
                         .child(format!("↩ {} · стр. {}", j + 1, row + 1))
                         .on_click(jump(*row, range.clone(), false)),
                 );
@@ -150,6 +156,11 @@ impl Desk {
                     uses = uses.child(
                         div()
                             .id((SharedString::from(format!("window-use-{key}")), i))
+                            .aria_label(if key == "prev" {
+                                "Предыдущие упоминания"
+                            } else {
+                                "Следующие упоминания"
+                            })
                             .role(Role::Button)
                             .px_1()
                             .cursor_pointer()

@@ -434,11 +434,33 @@ impl Vault {
         })
     }
     pub fn restore_preview(&mut self, path: &str, preview: &SnapshotPreview) -> Result<String> {
+        self.restore_preview_prepared(path, preview)
+            .map(|(name, _)| name)
+    }
+
+    pub fn restore_preview_prepared(
+        &mut self,
+        path: &str,
+        preview: &SnapshotPreview,
+    ) -> Result<(String, Option<Note>)> {
         let raw = self.raw_snapshot(path, &preview.source)?;
         if self.revision(path, raw.as_bytes()) != preview.revision {
             return Err("Снимок изменился. Обновите сравнение".into());
         }
-        self.copy_as_new(path, &raw)
+        let name = self.copy_as_new(path, &raw)?;
+        Ok(self.prepare_recovered_note(name, &raw))
+    }
+
+    // The copy has a new path-specific revision. Never populate the editor
+    // from a second read of a pathname another program may already have reused.
+    pub(super) fn prepare_recovered_note(&self, name: String, raw: &str) -> (String, Option<Note>) {
+        let rev = self.revision(&name, raw.as_bytes());
+        let note = if self.changed(&name, &rev) {
+            None
+        } else {
+            Self::decode_note(&name, raw, rev).ok()
+        };
+        (name, note)
     }
 
     // Create a sibling without replacing an existing file, even if it appeared after scanning.

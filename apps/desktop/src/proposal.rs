@@ -84,16 +84,18 @@ impl Desk {
                 Err(e) => self.status = e,
                 Ok(range) => {
                     let tab = &self.tabs[self.active];
-                    let start = tab.n.text[..range.start].encode_utf16().count();
-                    let end = start + p.edit.before.encode_utf16().count();
-                    tab.e.update(cx, |state, cx| {
-                        state.set_selections(vec![(range.clone(), false)], cx);
-                        state.replace_text_in_range(Some(start..end), &p.edit.after, w, cx);
-                        state.set_selections(
-                            vec![(range.start..range.start + p.edit.after.len(), false)],
-                            cx,
-                        );
-                    });
+                    let inserted = range.start..range.start + p.edit.after.len();
+                    if !tab.e.update(cx, |state, cx| {
+                        if !state.replace_exact_edit(range, p.edit.after, w, cx) {
+                            return false;
+                        }
+                        state.set_selections(vec![(inserted, false)], cx);
+                        true
+                    }) {
+                        self.status = "Редактор отклонил замену".into();
+                        cx.notify();
+                        return;
+                    }
                     self.status = "Замена в редакторе · Ctrl+Z для отмены".into();
                 }
             }
