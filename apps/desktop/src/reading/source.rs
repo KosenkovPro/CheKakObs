@@ -157,11 +157,43 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
+        self.resolve_source_action(
+            location,
+            &target.origin,
+            target.row,
+            target.table.as_ref(),
+            action,
+            w,
+            cx,
+        )
+    }
+
+    pub(crate) fn jump_card_footnote(
+        &mut self,
+        location: Location,
+        origin: &vault::ReadingOrigin,
+        row: u32,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        self.resolve_source_action(location, origin, row, None, Action::Jump, w, cx)
+    }
+
+    fn resolve_source_action(
+        &mut self,
+        location: Location,
+        origin: &vault::ReadingOrigin,
+        source_row: u32,
+        table: Option<&(std::ops::Range<usize>, Arc<str>)>,
+        action: Action,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
         let stale = "Страница изменилась. Повторите действие в режиме чтения";
         if self.jump_busy(cx) {
             return Err("Завершите ввод или текущую операцию перед переходом".into());
         }
-        let path = &target.origin.path;
+        let path = &origin.path;
         if matches!(action, Action::Reveal) {
             if !self.workspace.files_enabled {
                 return Err("Проводник выключен".into());
@@ -184,11 +216,11 @@ impl Desk {
             prepared = Some(note);
             (text, rev, None)
         };
-        if rev != target.origin.revision {
+        if rev != origin.revision {
             return Err(stale.into());
         }
         if matches!(action, Action::Link | Action::Embed | Action::Bookmark) {
-            let mark = vault::Bookmark::reading_target(path, &text, target.row)?;
+            let mark = vault::Bookmark::reading_target(path, &text, source_row)?;
             if matches!(action, Action::Link | Action::Embed) {
                 let mut link =
                     self.v
@@ -210,9 +242,9 @@ impl Desk {
             }
             return Ok(());
         }
-        let mut row = target.row;
+        let mut row = source_row;
         let range = if let Action::Cell(start, end) = action {
-            let (source, raw) = target.table.as_ref().ok_or(stale)?;
+            let (source, raw) = table.ok_or(stale)?;
             if start < source.start
                 || end > source.end
                 || text.get(source.clone()) != Some(raw.as_ref())

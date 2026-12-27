@@ -45,7 +45,21 @@ impl Desk {
                             }),
                     );
                 }
-                menu
+                let follow = state.workspace.follow_active_file;
+                let desk = desk.clone();
+                menu.item(
+                    PopupMenuItem::new("Показывать активный файл автоматически")
+                        .checked(follow)
+                        .on_click(move |_, _, cx| {
+                            let _ = desk.update(cx, |s, cx| {
+                                if source.ptr_eq(&Arc::downgrade(&s.v))
+                                    && s.workspace.follow_active_file == follow
+                                {
+                                    s.set_follow_file(!follow, cx);
+                                }
+                            });
+                        }),
+                )
             });
         div()
             .flex()
@@ -88,6 +102,67 @@ impl Desk {
             )
     }
 
+    pub(super) fn set_follow_file(&mut self, enabled: bool, cx: &mut Context<Self>) -> bool {
+        if enabled == self.workspace.follow_active_file {
+            return true;
+        }
+        let mut next = self.workspace.clone();
+        next.follow_active_file = enabled;
+        if let Err(e) = self.v.save_workspace(&self.workspace, &next) {
+            self.status = e;
+            cx.notify();
+            return false;
+        }
+        self.workspace = next;
+        self.followed_file = None;
+        cx.notify();
+        true
+    }
+
+    // Follow transitions only. Manual folding and scrolling last until the
+    // next document change. Never park search or move focus out of an editor.
+    pub(super) fn follow_tree_file(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if !self.workspace.follow_active_file || !self.workspace.files_enabled {
+            self.followed_file = None;
+            return;
+        }
+        let Some(path) = self.active_tree_path() else {
+            self.followed_file = None;
+            return;
+        };
+        if self.followed_file.as_deref() == Some(path) {
+            return;
+        }
+        if !self.left
+            || self.bookmarks
+            || self.main_search_visible(w, cx)
+            || !self.term.is_empty()
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+            || self.tree_focus.is_focused(w)
+            || !self.selection.files.is_empty()
+        {
+            return;
+        }
+        let path = path.to_owned();
+        let before = self.collapsed.len();
+        if self.v.expand_tree_path(&path, &mut self.collapsed).is_err() {
+            return;
+        }
+        self.followed_file = Some(path.clone());
+        self.tree_cursor = Some(path.clone());
+        if before == self.collapsed.len()
+            && let Some(index) = self.paths.iter().position(|p| p == &path)
+        {
+            self.tree_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+            cx.notify();
+        } else {
+            self.refresh_at(self.v.clone(), Some(path), cx);
+        }
+    }
+
     pub(super) fn set_tree_order(&mut self, order: TreeOrder, cx: &mut Context<Self>) -> bool {
         if self.workspace.tree_order.unwrap_or_default() == order {
             return true;
@@ -111,7 +186,14 @@ impl Desk {
         true
     }
 
+    pub(super) fn keep_manual_tree_position(&mut self) {
+        if self.workspace.follow_active_file {
+            self.followed_file = self.active_tree_path().map(str::to_owned);
+        }
+    }
+
     pub(super) fn fold_tree(&mut self, fold: bool, cx: &mut Context<Self>) {
+        self.keep_manual_tree_position();
         self.collapsed.clear();
         if fold {
             self.collapsed.clone_from(self.v.all_folder_paths());
@@ -193,12 +275,13 @@ impl Desk {
                 } else if let Some((parent, _)) = path.rsplit_once('/') {
                     self.create_in_folder(&format!("{parent}/"), &cmd, w, cx);
                 } else if self.enabled(&cmd) {
-                    self.start_picker(
+                    self.start_picker_in(
                         if m.shift {
                             picker::Mode::NewFolder
                         } else {
                             picker::Mode::NewNote
                         },
+                        Some(String::new()),
                         w,
                         cx,
                     );

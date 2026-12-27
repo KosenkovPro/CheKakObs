@@ -11,6 +11,10 @@ pub enum LineAction {
     RawUp,
     RawDown,
     RawDuplicate,
+    SelectLines,
+    DeleteLines,
+    InsertAbove,
+    InsertBelow,
 }
 
 struct Group {
@@ -31,6 +35,12 @@ pub fn reorder_lines(
     let starts: Vec<_> = std::iter::once(0)
         .chain(src.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
+    if matches!(
+        action,
+        SelectLines | DeleteLines | InsertAbove | InsertBelow
+    ) {
+        return physical_lines(src, selections, &starts, action);
+    }
     let count = starts.len() - usize::from(src.ends_with('\n'));
     let row_at = |pos: usize| starts.partition_point(|&i| i <= pos) - 1;
     let raw_line =
@@ -424,5 +434,124 @@ pub fn reorder_lines(
         range: start..end,
         text: result,
         selections: mapped,
+    })
+}
+
+// Physical lines never include list descendants implicitly. Keep the final
+// empty editor row addressable and preserve the primary selection's order.
+fn physical_lines(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    starts: &[usize],
+    action: LineAction,
+) -> Result<FormatEdit> {
+    use LineAction::*;
+    let base = src.len() - properties::body(src).len();
+    let row_at = |offset| starts.partition_point(|&s| s <= offset) - 1;
+    let after = |row: usize| starts.get(row + 1).copied().unwrap_or(src.len());
+    let content_end = |row: usize| {
+        let end = after(row);
+        let raw = &src[starts[row]..end];
+        end - if raw.ends_with("\r\n") {
+            2
+        } else {
+            usize::from(raw.ends_with('\n'))
+        }
+    };
+    let mut groups = Vec::new();
+    for (index, (range, reversed)) in selections.iter().enumerate() {
+        src.get(range.clone()).ok_or("Недопустимое выделение")?;
+        let first = row_at(range.start);
+        let last = row_at(range.end - usize::from(!range.is_empty()));
+        groups.push((first, last, index, *reversed));
+    }
+    groups.sort_unstable();
+    let mut blocks: Vec<(usize, usize, usize, bool)> = Vec::new();
+    for (first, last, index, reversed) in groups {
+        if let Some(prev) = blocks.last_mut()
+            && first <= prev.1 + usize::from(action == DeleteLines)
+        {
+            prev.1 = prev.1.max(last);
+            if index < prev.2 {
+                prev.2 = index;
+                prev.3 = reversed;
+            }
+        } else {
+            blocks.push((first, last, index, reversed));
+        }
+    }
+    let &(first, _, _, _) = blocks.first().ok_or("Нет выбранных строк")?;
+    templates::check_body_position(src, starts[first])?;
+    if starts[first] < base
+        || (base == 0 && src.lines().next().is_some_and(|s| s.trim_end() == "---"))
+    {
+        return Err("Проверьте границы свойств заметки".into());
+    }
+    let mut mapped = Vec::new();
+    let mut start = None;
+    let mut cursor = 0;
+    let mut text = String::new();
+    for (first, last, index, reversed) in blocks {
+        if action == SelectLines {
+            mapped.push((index, (starts[first]..after(last), reversed)));
+            continue;
+        }
+        let (lo, hi, insert) = if action == DeleteLines {
+            let mut lo = starts[first];
+            // Deleting an unterminated last line consumes the preceding EOL,
+            // except the mandatory separator after the YAML closing marker.
+            if last + 1 == starts.len() && lo > base {
+                lo = content_end(first - 1);
+            }
+            (lo, after(last), "")
+        } else {
+            let row = if action == InsertAbove { first } else { last };
+            let at = if action == InsertAbove {
+                starts[row]
+            } else {
+                content_end(row)
+            };
+            let local = if row + 1 == starts.len() {
+                row.saturating_sub(1)
+            } else {
+                row
+            };
+            let eol = if src[starts[local]..after(local)].ends_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            (at, at, eol)
+        };
+        if start.is_some() {
+            text.push_str(&src[cursor..lo]);
+        }
+        let begin = *start.get_or_insert(lo);
+        let caret = begin
+            + text.len()
+            + if action == InsertBelow {
+                insert.len()
+            } else {
+                0
+            };
+        mapped.push((index, (caret..caret, false)));
+        text.push_str(insert);
+        cursor = hi;
+    }
+    if action == DeleteLines
+        && start == Some(0)
+        && text
+            .lines()
+            .next()
+            .or_else(|| src[cursor..].lines().next())
+            .is_some_and(|line| line.trim_end() == "---")
+    {
+        return Err("Удаление создаст границу свойств".into());
+    }
+    mapped.sort_unstable_by_key(|(index, _)| *index);
+    Ok(FormatEdit {
+        range: start.unwrap_or(0)..cursor,
+        text,
+        selections: mapped.into_iter().map(|(_, selection)| selection).collect(),
     })
 }

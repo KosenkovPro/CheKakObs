@@ -52,7 +52,9 @@ impl Popout {
             return;
         }
         let vault = d.v.clone();
+        let strict = d.workspace.strict_line_breaks;
         let full = force
+            || strict != r.sources.strict_line_breaks
             || r.queued
             || r.revision.is_empty()
             || r.error.is_some()
@@ -66,7 +68,7 @@ impl Popout {
         let revision = t.n.rev.clone();
         let seed = t.n.reading_seed();
         let source = e.committed_text().clone();
-        let buffers = d.reading_buffers(&path, cx);
+        let buffers = d.page_buffers(&path, cx);
         let inputs = d
             .tabs
             .iter()
@@ -145,6 +147,7 @@ impl Popout {
                 let current = d.window_tab(h).is_some_and(|t| t.e.entity_id() == id)
                     && s.blank.active.is_none();
                 let stale = r.queued
+                    || strict != d.workspace.strict_line_breaks
                     || !Arc::ptr_eq(&vault, &d.v)
                     || t.n.path != path
                     || t.n.rev != revision

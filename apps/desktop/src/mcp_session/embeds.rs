@@ -9,9 +9,67 @@ pub(crate) struct Target {
     pub live: Option<Rc<Attachment>>,
     pub editor: Entity<EditorState>,
 }
+pub(crate) struct PdfOccurrence {
+    pub row: usize,
+    pub target: vault::PdfTarget,
+    pub slot: Option<Rc<live::pdfs::Slot>>,
+    pub editor: Entity<EditorState>,
+    pub action: Option<crate::pdf::CardAction>,
+}
+impl PdfOccurrence {
+    pub fn reveal_live(&self, cx: &mut App) {
+        let at = self
+            .editor
+            .read(cx)
+            .text()
+            .line_to_byte_idx(self.row, ropey::LineType::LF);
+        live::video::reveal_embed(at, &self.editor, cx);
+    }
+}
+fn pdf_action(
+    a: &Value,
+    target: &vault::PdfTarget,
+    count: Option<u32>,
+) -> Result<Option<crate::pdf::CardAction>, &'static str> {
+    use crate::pdf::CardAction::*;
+    let op = a["operation"].as_str().unwrap_or("open");
+    if (op == "page") != a.get("page").is_some() {
+        return Err("Only page takes a page number");
+    }
+    Ok(Some(match op {
+        "reveal" => return Ok(None),
+        "open" => Step(0),
+        "previous" if target.page > 1 => Step(-1),
+        "next" if count.is_some_and(|n| target.page < n) => Step(1),
+        "page" => {
+            let n = a["page"].as_u64().ok_or("Missing page")?;
+            if !count.is_some_and(|total| (1..=total as u64).contains(&n)) {
+                return Err("Reveal the PDF and check its page count first");
+            }
+            if n == u64::from(target.page) {
+                return Ok(None);
+            }
+            Step(
+                i32::try_from(n as i64 - i64::from(target.page))
+                    .map_err(|_| "Page too far away")?,
+            )
+        }
+        "original" => Original,
+        "copyLink" => Link,
+        "copyEmbed" => Embed,
+        _ => return Err("Check embedded PDF operation or page count"),
+    }))
+}
+
 pub(crate) enum ResultPage {
+    Pdf(PdfOccurrence),
     List(Value),
     Open(Target),
+    Picture {
+        row: usize,
+        path: String,
+        marker: Option<usize>,
+    },
 }
 const STALE: &str = "Embed or document changed. Read desktop_media_embeds again.";
 
@@ -20,6 +78,7 @@ impl Desk {
         &self,
         t: &Tab,
         reader: Option<(&[vault::ReadingLine], &Arc<vault::ReadingSources>)>,
+        pages: Option<&std::collections::BTreeMap<usize, vault::PdfTarget>>,
         name: &str,
         a: &Value,
         cx: &App,
@@ -33,30 +92,73 @@ impl Desk {
         let mut add = |row: usize,
                        origin: &str,
                        line: usize,
-                       media: &vault::MediaEmbed,
-                       live: Option<Rc<Attachment>>| {
-            let kind = match self.v.local_media(&media.path) {
+                       path: &str,
+                       time: Option<vault::MediaTime>,
+                       live: Option<Rc<Attachment>>,
+                       marker: Option<usize>| {
+            let kind = match self.v.local_media(path) {
+                Some(vault::LocalMedia::Picture) if time.is_none() => "image",
+                _ if time.is_none() => return,
                 Some(vault::LocalMedia::Video) => "video",
-                Some(vault::LocalMedia::Audio) if vault::mixed_container(&media.path) => "mixed",
+                Some(vault::LocalMedia::Audio) if vault::mixed_container(path) => "mixed",
                 Some(vault::LocalMedia::Audio) => "audio",
                 _ => return,
             };
-            let (start, end) = media.time.milliseconds();
-            records.push(json!({"row":row,"origin":origin,"line":line+1,"path":media.path,"kind":kind,"startMs":start,"endMs":end}));
-            if a["row"] == row && a["path"] == media.path {
-                selected = Some(Target {
-                    row,
-                    path: media.path.clone(),
-                    time: media.time,
-                    live,
-                    editor: t.e.clone(),
+            let mut item = json!({"row":row,"origin":origin,"line":line+1,"path":path,"kind":kind});
+            if let Some(time) = time {
+                let (start, end) = time.milliseconds();
+                item["startMs"] = json!(start);
+                item["endMs"] = json!(end);
+            }
+            records.push(item);
+            if a["row"] == row && a["path"] == path {
+                selected = Some(match time {
+                    Some(time) => ResultPage::Open(Target {
+                        row,
+                        path: path.to_owned(),
+                        time,
+                        live,
+                        editor: t.e.clone(),
+                    }),
+                    None => ResultPage::Picture {
+                        row,
+                        path: path.to_owned(),
+                        marker,
+                    },
                 });
             }
         };
         if let Some((rows, _)) = reader {
             for (row, line) in rows.iter().enumerate() {
-                if let (Some(media), Some(origin)) = (&line.media, &line.origin) {
-                    add(row, &origin.path, line.source_row as usize, media, None);
+                let Some(origin) = &line.origin else { continue };
+                if let Some(media) = &line.media {
+                    add(
+                        row,
+                        &origin.path,
+                        line.source_row as usize,
+                        &media.path,
+                        Some(media.time),
+                        None,
+                        None,
+                    );
+                }
+                for pic in line
+                    .picture
+                    .iter()
+                    .chain(line.spans.iter().filter_map(|(_, span)| match span {
+                        vault::Inline::Picture(pic) => Some(pic),
+                        _ => None,
+                    }))
+                {
+                    add(
+                        row,
+                        &origin.path,
+                        line.source_row as usize,
+                        &pic.path,
+                        None,
+                        None,
+                        None,
+                    );
                 }
             }
         } else {
@@ -68,11 +170,74 @@ impl Desk {
                     row,
                     &t.n.path,
                     row,
-                    &attachment.media,
+                    &attachment.media.path,
+                    Some(attachment.media.time),
                     Some(attachment.clone()),
+                    None,
                 );
             }
+            for (row, marker, path) in t.picture_rows(cx)? {
+                add(row, &t.n.path, row, &path, None, None, Some(marker));
+            }
         }
+        // Preview cache entries arrive asynchronously and can be evicted during pagination.
+        // Sign the occurrence and current page, then attach transient page counts.
+        let mut counts = std::collections::BTreeMap::new();
+        let mut add_pdf = |row: usize,
+                           origin: &str,
+                           line: usize,
+                           target: &vault::PdfTarget,
+                           initial: u32,
+                           slot: Option<Rc<live::pdfs::Slot>>|
+         -> Result<(), &'static str> {
+            if self.v.local_media(&target.path) != Some(vault::LocalMedia::Pdf) {
+                return Ok(());
+            }
+            let count = self.pdf.page_count(target);
+            records.push(json!({"row":row,"origin":origin,"line":line+1,"kind":"pdf","path":target.path,"page":target.page,"originalPage":initial}));
+            counts.insert(row, count);
+            if a["row"] == row && a["path"] == target.path {
+                selected = Some(ResultPage::Pdf(PdfOccurrence {
+                    row,
+                    target: target.clone(),
+                    editor: t.e.clone(),
+                    slot,
+                    action: pdf_action(a, target, count)?,
+                }));
+            }
+            Ok(())
+        };
+        if let Some((rows, _)) = reader {
+            for (row, line) in rows.iter().enumerate() {
+                if let (Some(original), Some(origin)) = (&line.pdf, &line.origin) {
+                    let target = pages.and_then(|m| m.get(&row)).unwrap_or(original);
+                    add_pdf(
+                        row,
+                        &origin.path,
+                        line.source_row as usize,
+                        target,
+                        line.pdf_initial.unwrap_or(original.page),
+                        None,
+                    )?;
+                }
+            }
+        } else {
+            for slot in t.live_pdf_slots() {
+                if let Some(target) = slot.target()
+                    && slot.valid(self, cx)
+                {
+                    add_pdf(
+                        slot.row,
+                        &t.n.path,
+                        slot.row,
+                        &target,
+                        slot.original_page().unwrap_or(target.page),
+                        Some(slot),
+                    )?;
+                }
+            }
+        }
+        records.sort_by_key(|r| r["row"].as_u64());
         let mode = if reader.is_some() { "reading" } else { "live" };
         let generation = reader.map(|(_, sources)| format!("{:p}", Arc::as_ptr(sources)));
         let token = digest_hex(
@@ -87,25 +252,43 @@ impl Desk {
             .to_string(),
         );
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
-        if (name == "desktop_open_embed" || offset > 0 || a.get("token").is_some())
+        if (name == "desktop_open_embed"
+            || offset > 0
+            || a.get("token").is_some()
+            || a.get("itemOffset").is_some())
             && a["token"] != token
         {
             return Err(STALE);
         }
         if name == "desktop_open_embed" {
             let target = selected.ok_or(STALE)?;
+            if !matches!(target, ResultPage::Pdf(_))
+                && (a.get("page").is_some()
+                    || a.get("operation").is_some() && a["operation"] != "open")
+            {
+                return Err("This operation requires an embedded PDF");
+            }
             if let Some((rows, sources)) = reader {
-                let origin = rows[target.row].origin.as_ref().ok_or(STALE)?;
+                let row = a["row"].as_u64().ok_or(STALE)? as usize;
+                let origin = rows[row].origin.as_ref().ok_or(STALE)?;
                 if !self.current_link_origin(&t.n.path, &origin.path, sources, cx) {
                     return Err(STALE);
                 }
             }
-            if self.audio.busy()
-                && self.v.local_media(&target.path) == Some(vault::LocalMedia::Audio)
+            if let ResultPage::Open(ref player) = target
+                && self.audio.busy()
+                && self.v.local_media(&player.path) == Some(vault::LocalMedia::Audio)
             {
                 return Err("Finish recording first");
             }
-            return Ok(ResultPage::Open(target));
+            return Ok(target);
+        }
+        for record in &mut records {
+            if record["kind"] == "pdf"
+                && let Some(row) = record["row"].as_u64()
+            {
+                record["pages"] = json!(counts.get(&(row as usize)).copied().flatten());
+            }
         }
         let total = records.len();
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
@@ -140,8 +323,40 @@ impl Desk {
         } else {
             None
         };
-        let target = match self.media_catalog(t, reader, name, a, cx)? {
+        let target = match self.media_catalog(t, reader, None, name, a, cx)? {
             ResultPage::List(page) => return Ok(page),
+            ResultPage::Pdf(pdf) => {
+                let host = if let Some(slot) = &pdf.slot {
+                    pdf.reveal_live(cx);
+                    crate::pdf::InlineHost::Editor(Rc::downgrade(slot))
+                } else {
+                    Self::reveal_reading_row(&mut self.page, pdf.row);
+                    t.reading_scroll.scroll_to_top_of_item(pdf.row);
+                    crate::pdf::InlineHost::Reader(
+                        PaneTarget::Active,
+                        pdf.row,
+                        Arc::downgrade(&self.embeds.sources),
+                    )
+                };
+                if let Some(action) = pdf.action {
+                    host.activate(self, &pdf.target, action, w, cx)
+                }
+                cx.notify();
+                return Ok(json!({"dispatched":true,"kind":"pdf"}));
+            }
+            ResultPage::Picture { row, path, marker } => {
+                if self.zoom.is_some() {
+                    return Err("Close the current picture first");
+                }
+                if let Some(marker) = marker {
+                    live::video::reveal_embed(marker, &t.e, cx);
+                } else {
+                    Self::reveal_reading_row(&mut self.page, row);
+                    t.reading_scroll.scroll_to_top_of_item(row);
+                }
+                self.show_picture(Some(path), w, cx);
+                return Ok(json!({"dispatched":true,"kind":"image"}));
+            }
             ResultPage::Open(target) => target,
         };
         let pane = PaneTarget::Active;

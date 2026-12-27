@@ -16,6 +16,7 @@ pub(super) enum Expr {
 
 pub(super) struct Parser<'a> {
     tokens: std::iter::Peekable<std::vec::IntoIter<&'a str>>,
+    formula_tokens: Option<Vec<(&'a str, &'a str)>>,
 }
 pub(super) fn string(s: &str) -> Result<String> {
     if s.starts_with('"') {
@@ -58,10 +59,60 @@ impl<'a> Parser<'a> {
         }
         Ok(tokens)
     }
+    pub(super) fn rename_formula(source: &'a str, old: &str, new: &str) -> Result<Option<String>> {
+        let mut parser = Self {
+            tokens: Self::tokens(source)?.into_iter().peekable(),
+            formula_tokens: Some(Vec::new()),
+        };
+        parser.expression(0, 0)?;
+        if parser.tokens.next().is_some() {
+            return Err("Лишний символ в выражении".into());
+        }
+        let mut text = String::new();
+        let mut cursor = 0;
+        for (root, token) in parser.formula_tokens.unwrap_or_default() {
+            let quoted = token.starts_with(['"', '\'']);
+            let name = if quoted {
+                string(token)?
+            } else {
+                token.to_owned()
+            };
+            if name == new {
+                return Err(format!("Уже есть ссылка на formula.{new}"));
+            }
+            if name != old {
+                continue;
+            }
+            // Both slices come from tokens of this source. Preserve whitespace
+            // and the original notation when the new key is an identifier.
+            let at = token.as_ptr() as usize - source.as_ptr() as usize;
+            if quoted {
+                text.push_str(&source[cursor..at]);
+                text.push_str(&serde_json::to_string(new).map_err(super::err)?);
+            } else if identifier(new) && Parser::tokens(new).is_ok_and(|v| v == [new]) {
+                text.push_str(&source[cursor..at]);
+                text.push_str(new);
+            } else {
+                let end = root.as_ptr() as usize - source.as_ptr() as usize + root.len();
+                text.push_str(&source[cursor..end]);
+                text.push('[');
+                text.push_str(&serde_json::to_string(new).map_err(super::err)?);
+                text.push(']');
+            }
+            cursor = at + token.len();
+        }
+        if cursor == 0 {
+            return Ok(None);
+        }
+        text.push_str(&source[cursor..]);
+        Parser::parse(&text)?;
+        Ok(Some(text))
+    }
     fn parse(source: &'a str) -> Result<Expr> {
         let tokens = Self::tokens(source)?;
         let mut parser = Self {
             tokens: tokens.into_iter().peekable(),
+            formula_tokens: None,
         };
         let result = parser.expression(0, 0)?;
         if let Some(t) = parser.tokens.next() {
@@ -190,7 +241,13 @@ impl<'a> Parser<'a> {
                     }
                     self.call(t, vec![], depth)?
                 } else if matches!(t, "file" | "note" | "formula" | "this") && self.eat("[") {
-                    let k = string(self.next()?)?;
+                    let token = self.next()?;
+                    let k = string(token)?;
+                    if t == "formula"
+                        && let Some(refs) = &mut self.formula_tokens
+                    {
+                        refs.push((t, token));
+                    }
                     self.expect("]")?;
                     Expr::Key(format!("{t}.{k}"))
                 } else if matches!(t, "file" | "note" | "formula" | "this") && self.eat(".") {
@@ -202,6 +259,11 @@ impl<'a> Parser<'a> {
                     if self.eat("(") {
                         self.call(&key, vec![], depth)?
                     } else {
+                        if t == "formula"
+                            && let Some(refs) = &mut self.formula_tokens
+                        {
+                            refs.push((t, k));
+                        }
                         Expr::Key(key)
                     }
                 } else {

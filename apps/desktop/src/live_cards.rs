@@ -8,7 +8,14 @@ struct Region {
     page: std::sync::Weak<vault::LiveNotes>,
     card: usize,
     row: usize,
-    link: Option<usize>,
+    item: Item,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Page(usize),
+    Task,
+    Link(usize),
+    Marker(usize),
 }
 type Images = std::collections::HashMap<vault::LiveAsset, live_media::Tile>;
 type Placed = (Bounds<Pixels>, live_media::Tile);
@@ -19,7 +26,9 @@ struct Block {
     lines: Vec<(Point<Pixels>, WrappedLine)>,
 }
 pub(super) enum Action {
+    Page { card: usize, from: usize, to: usize },
     Task(vault::Task),
+    Marker(vault::LiveMarker, bool),
     Link(String, String, Modifiers),
 }
 
@@ -41,6 +50,19 @@ fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
         .links
         .iter()
         .map(|link| (link.range.clone(), link_style));
+    let markers = row.markers.iter().map(|m| {
+        let style = if matches!(m.kind, vault::LiveMarkerKind::Tag(_)) {
+            HighlightStyle {
+                background_color: Some(rgba(if light { 0x8866dd22 } else { 0xb899ff33 }).into()),
+                underline: None,
+                ..link_style
+            }
+        } else {
+            link_style
+        };
+        (m.range.clone(), style)
+    });
+    let links = combine_highlights(links, markers);
     let mut runs = Vec::new();
     let mut start = 0;
     for (range, style) in combine_highlights(formats, links) {
@@ -62,10 +84,10 @@ fn link_areas(
     line: &WrappedLine,
     origin: Point<Pixels>,
     lh: Pixels,
-    links: &[vault::LiveLink],
-) -> Vec<(usize, Bounds<Pixels>)> {
+    row: &vault::LiveRow,
+) -> Vec<(Item, Bounds<Pixels>)> {
     let mut areas = vec![];
-    if links.is_empty() {
+    if row.links.is_empty() && row.markers.is_empty() {
         return areas;
     }
     let layout = &line.unwrapped_layout;
@@ -78,9 +100,20 @@ fn link_areas(
         .chain([line.len()])
     {
         let base = layout.x_for_index(start);
-        for (i, link) in links.iter().enumerate() {
-            let l = link.range.start.max(start);
-            let r = link.range.end.min(end);
+        let items = row
+            .links
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (Item::Link(i), &l.range))
+            .chain(
+                row.markers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| (Item::Marker(i), &m.range)),
+            );
+        for (i, range) in items {
+            let l = range.start.max(start);
+            let r = range.end.min(end);
             if l >= r {
                 continue;
             }
@@ -189,7 +222,7 @@ fn place_inline(
     }
 }
 
-type Source = (Arc<vault::LiveNotes>, usize);
+type Source = (Arc<vault::LiveNotes>, usize, usize);
 
 #[derive(Default)]
 pub(super) struct Cards {
@@ -215,8 +248,12 @@ impl Cards {
         pictures: &pictures::Cache,
     ) -> bool {
         let mut images = Images::new();
-        for (page, index) in &source {
-            for (_, key) in page.cards[*index].rows.iter().flat_map(|r| &r.assets) {
+        for (page, index, sheet) in &source {
+            for (_, key) in page.cards[*index]
+                .page_rows(*sheet)
+                .iter()
+                .flat_map(|r| &r.assets)
+            {
                 if !images.contains_key(key)
                     && let Some(tile) = (match key {
                         vault::LiveAsset::Formula(f) => cache.tile(f, 0),
@@ -238,7 +275,7 @@ impl Cards {
             && old
                 .iter()
                 .zip(&source)
-                .all(|((a, i), (b, j))| i == j && Arc::ptr_eq(a, b))
+                .all(|((a, i, p), (b, j, q))| i == j && p == q && Arc::ptr_eq(a, b))
         {
             return false;
         }
@@ -265,13 +302,77 @@ impl Cards {
         blocks.clear();
         let style = w.text_style();
         let light = self.light.get();
-        for (page, index) in self.source.borrow().iter() {
+        for (page, index, sheet) in self.source.borrow().iter() {
             let card = &page.cards[*index];
             let mut y = px(6.);
             let mut placed = vec![];
             let mut lines = vec![];
             let mut regions = vec![];
-            for (row_index, row) in card.rows.iter().enumerate() {
+            let controls = |w: &Window,
+                            y: Pixels,
+                            lines: &mut Vec<(Point<Pixels>, WrappedLine)>,
+                            regions: &mut Vec<Region>| {
+                let count = card.page_count();
+                if count < 2 {
+                    return y;
+                }
+                let compact = width < px(248.);
+                let mut label = style.clone();
+                let button = (width * 0.32).min(px(82.));
+                let middle = (width - button * 2.).max(px(1.));
+                let current = *sheet;
+                let entries = [
+                    (
+                        px(0.),
+                        button,
+                        if compact { "‹" } else { "‹ Назад" }.to_owned(),
+                        current.checked_sub(1),
+                    ),
+                    (button, middle, format!("{} / {}", current + 1, count), None),
+                    (
+                        button + middle,
+                        button,
+                        if compact { "›" } else { "Далее ›" }.to_owned(),
+                        (current + 1 < count).then_some(current + 1),
+                    ),
+                ];
+                for (x, space, text, destination) in entries {
+                    let enabled = destination.is_some();
+                    label.color = rgb(match (light, enabled) {
+                        (true, true) => 0x653893,
+                        (true, false) => 0x867f90,
+                        (false, true) => 0xc9adff,
+                        (false, false) => 0x98939e,
+                    })
+                    .into();
+                    let run = label.to_run(text.len());
+                    let font = (lh * 0.55)
+                        .min(space / (text.chars().count() as f32 * 0.63))
+                        .max(px(1.));
+                    if let Ok(shaped) =
+                        w.text_system()
+                            .shape_text(text.into(), font, &[run], None, None)
+                    {
+                        for line in shaped {
+                            let dx = ((space - line.size(lh).width) * 0.5).max(px(0.));
+                            lines.push((point(x + dx, y), line));
+                        }
+                    }
+                    if let Some(to) = destination {
+                        regions.push(Region {
+                            area: Bounds::new(point(x, y), size(space, lh)),
+                            page: Arc::downgrade(page),
+                            card: *index,
+                            row: card.page_start(current),
+                            item: Item::Page(to),
+                        });
+                    }
+                }
+                y + lh + px(4.)
+            };
+            y = controls(w, y, &mut lines, &mut regions);
+            for (relative, row) in card.page_rows(*sheet).iter().enumerate() {
+                let row_index = card.page_start(*sheet) + relative;
                 let x = px(12. + row.depth as f32 * 10.).min(width * 0.4);
                 let available = (width - x - px(8.)).max(px(1.));
                 let images = self.images.borrow();
@@ -315,7 +416,7 @@ impl Cards {
                             page: Arc::downgrade(page),
                             card: *index,
                             row: row_index,
-                            link: None,
+                            item: Item::Task,
                         });
                     }
                     for mut l in shaped {
@@ -330,13 +431,13 @@ impl Cards {
                                 &mut placed,
                             );
                         }
-                        for (link, area) in link_areas(&l, point(x, y), lh, &row.links) {
+                        for (item, area) in link_areas(&l, point(x, y), lh, row) {
                             regions.push(Region {
                                 area,
                                 page: Arc::downgrade(page),
                                 card: *index,
                                 row: row_index,
-                                link: Some(link),
+                                item,
                             });
                         }
                         let h = l.size(lh).height;
@@ -344,6 +445,9 @@ impl Cards {
                         y += h;
                     }
                 }
+            }
+            if y > lh * 8. {
+                y = controls(w, y, &mut lines, &mut regions);
             }
             blocks.entry(card.line).or_default().push(Block {
                 images: placed,
@@ -372,7 +476,7 @@ impl Cards {
         self.hits
             .borrow()
             .iter()
-            .find(|h| h.link.is_none())
+            .find(|h| h.item == Item::Task)
             .map(|h| h.area.center())
     }
     #[cfg(test)]
@@ -381,9 +485,36 @@ impl Cards {
             .borrow()
             .iter()
             .rev()
-            .find(|h| h.link.is_some())
+            .find(|h| matches!(h.item, Item::Link(_)))
             .map(|h| h.area.center())
     }
+    pub(super) fn link_at(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(vault::PreviewTarget, preview::CardAnchor)> {
+        let hits = self.hits.borrow();
+        let hit = hits.iter().find(|h| h.area.contains(&position))?;
+        let Item::Link(index) = hit.item else {
+            return None;
+        };
+        let page = hit.page.upgrade()?;
+        let link = page
+            .cards
+            .get(hit.card)?
+            .rows
+            .get(hit.row)?
+            .links
+            .get(index)?;
+        Some((
+            vault::PreviewTarget::Link(link.from.clone(), link.target.clone()),
+            (
+                hit.page.clone(),
+                hit.card,
+                page.cards[hit.card].row_page(hit.row)?,
+            ),
+        ))
+    }
+
     pub(super) fn press(&self, ev: &MouseDownEvent) -> bool {
         self.held.borrow_mut().take();
         if ev.button != MouseButton::Left
@@ -397,7 +528,7 @@ impl Cards {
         let Some(hit) = hits.iter().find(|h| h.area.contains(&ev.position)) else {
             return false;
         };
-        if hit.link.is_none() && ev.modifiers != Modifiers::default() {
+        if matches!(hit.item, Item::Task | Item::Page(_)) && ev.modifiers != Modifiers::default() {
             return false;
         }
         self.held
@@ -415,7 +546,7 @@ impl Cards {
         }
         if !self.hits.borrow().iter().any(|up| {
             up.card == down.card
-                && up.link == down.link
+                && up.item == down.item
                 && up.row == down.row
                 && up.page.ptr_eq(&down.page)
                 && up.area == down.area
@@ -425,11 +556,21 @@ impl Cards {
         }
         let page = down.page.upgrade()?;
         let row = &page.cards[down.card].rows[down.row];
-        let action = if let Some(i) = down.link {
-            let link = &row.links[i];
-            Action::Link(link.from.clone(), link.target.clone(), modifiers)
-        } else {
-            Action::Task(row.task.clone()?)
+        let action = match down.item {
+            Item::Page(to) => Action::Page {
+                card: down.card,
+                from: page.cards[down.card].row_page(down.row)?,
+                to,
+            },
+            Item::Link(i) => {
+                let link = &row.links[i];
+                Action::Link(link.from.clone(), link.target.clone(), modifiers)
+            }
+            Item::Task => Action::Task(row.task.clone()?),
+            Item::Marker(i) => Action::Marker(
+                row.markers.get(i)?.clone(),
+                modifiers.control || modifiers.platform,
+            ),
         };
         Some((page, action))
     }
@@ -512,6 +653,8 @@ mod tests {
     #[test]
     fn link_style_composes_with_markdown_in_both_themes() {
         let row = vault::LiveRow {
+            continuation: false,
+            markers: vec![],
             assets: vec![],
             text: "Ж ссылка!".into(),
             heading: false,

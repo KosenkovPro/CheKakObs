@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod list;
 mod position;
 use file_window::FileState;
 pub(super) use position::Place;
@@ -63,6 +64,7 @@ impl Desk {
         if self.closed.len() >= HISTORY_LIMIT {
             self.closed.remove(0);
         }
+        self.closed_epoch += 1;
         self.closed.push(entry);
     }
     pub(super) fn remember_note(&mut self, view: View, index: usize, other: bool) -> usize {
@@ -113,39 +115,40 @@ impl Desk {
         }
     }
     pub(super) fn reopen_tab(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard_file_edit(cx) {
-            return;
-        }
-        if !self.sync(w, cx) {
-            return;
-        }
-        let Some(entry) = self.closed.pop() else {
+        self.restore_closed(0, false, w, cx);
+    }
+    fn restore_closed(
+        &mut self,
+        index: usize,
+        chosen: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(slot) = self.closed.len().checked_sub(index + 1) else {
             self.status = "Нет закрытых вкладок".into();
             cx.notify();
-            return;
+            return false;
         };
-        match entry {
-            Closed::Blank(ref link, ref place, ref quick) => {
-                if let Err(message) = self.reopen_blank(link.as_ref(), place, quick.clone(), w, cx)
-                {
-                    self.status = message;
-                    self.closed.insert(0, entry);
+        let epoch = self.closed_epoch;
+        if !self.guard_file_edit(cx) || !self.sync(w, cx) || epoch != self.closed_epoch {
+            return false;
+        }
+        let entry = self.closed.remove(slot);
+        let result = match &entry {
+            Closed::Blank(link, place, quick) => {
+                self.reopen_blank(link.as_ref(), place, quick.clone(), w, cx)
+            }
+            Closed::Note(view, place) => self.reopen_note(view, place, w, cx),
+            Closed::File(view, place) => self.reopen_file(view, place, w, cx),
+            Closed::Video(path, time) => {
+                self.open_video(path.clone(), *time, w, cx);
+                if self.video_index(path, *time).is_some() {
+                    Ok(())
+                } else {
+                    Err(self.status.clone())
                 }
             }
-            Closed::Note(ref view, ref place) => {
-                if let Err(message) = self.reopen_note(view, place, w, cx) {
-                    self.status = message;
-                    self.closed.insert(0, entry);
-                }
-            }
-            Closed::File(ref view, ref place) => {
-                if let Err(message) = self.reopen_file(view, place, w, cx) {
-                    self.status = message;
-                    self.closed.insert(0, entry);
-                }
-            }
-            Closed::Video(path, time) => self.open_video(path, time, w, cx),
-            Closed::Web(url) => self.open_web(&url, w, cx),
+            Closed::Web(url) => self.try_open_web(url, w, cx),
             Closed::Graph(state)
                 if self.workspace.graph
                     && state
@@ -159,12 +162,25 @@ impl Desk {
                 } else if self.graph.is_none() {
                     self.leave_board();
                     self.leave_base();
-                    self.restore_graph(*state, w, cx)
+                    self.restore_graph(*state.clone(), w, cx)
                 }
+                Ok(())
             }
-            _ => self.status = "Документ недоступен или модуль отключён".into(),
+            _ => Err("Документ недоступен или модуль отключён".into()),
+        };
+        let accepted = result.is_ok();
+        if let Err(message) = result {
+            self.status = message;
+            let position = if chosen {
+                slot.min(self.closed.len())
+            } else {
+                0
+            };
+            self.closed.insert(position, entry);
         }
-        cx.notify()
+        self.closed_epoch += 1;
+        cx.notify();
+        accepted
     }
     pub(super) fn remember_file(&mut self) -> Option<usize> {
         let path = self.active_file_path()?;

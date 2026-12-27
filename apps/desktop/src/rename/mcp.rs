@@ -36,12 +36,38 @@ impl Desk {
         };
         // Only preview_move installs a plan. Replanning the very same path
         // issues a fresh generation even when the displayed text is identical.
+        let folders = r
+            .plan
+            .as_ref()
+            .map(|plan| {
+                self.workspace
+                    .destination_changes(plan)
+                    .into_iter()
+                    .map(|(kind, from, to)| json!({"key":kind.key(),"from":from,"to":to}))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let rules = r
+            .plan
+            .iter()
+            .flat_map(|plan| {
+                self.workspace
+                    .clip_rules
+                    .iter()
+                    .filter_map(move |(site, rule)| {
+                        let target = rule.planned(plan)?;
+                        Some(json!({"kind":"clipRule","site":site,"from":rule,"to":target}))
+                    })
+            })
+            .collect::<Vec<_>>();
         let token = digest_hex(
             &json!([
                 format!("{:?}", r.input.entity_id()),
                 r.plan_generation,
                 phase,
                 r.source,
+                folders,
+                rules,
                 value
             ])
             .to_string(),
@@ -59,7 +85,8 @@ impl Desk {
             let plan = r.plan.as_ref();
             let warnings = plan.map_or(0, |p| p.warnings().len());
             let moves = plan.map_or(0, |p| p.batch_moves().len().max(1));
-            let total = selected + warnings + moves + plan.map_or(0, |p| p.details().len());
+            let total =
+                selected + warnings + moves + rules.len() + plan.map_or(0, |p| p.details().len());
             if offset > total {
                 return Err("Offset exceeds review length");
             }
@@ -68,7 +95,8 @@ impl Desk {
                 .flatten()
                 .chain(group.is_none().then_some(&r.source))
                 .map(|path| json!({"kind":"selected","path":path}));
-            let records = paths.chain(plan.into_iter().flat_map(|p| {
+            let rule_count = rules.len();
+            let records = paths.chain(rules).chain(plan.into_iter().flat_map(|p| {
                 let changes = p
                     .batch_moves()
                     .chain((p.batch_moves().len() == 0).then(|| (p.from(), p.to())));
@@ -86,7 +114,7 @@ impl Desk {
             let (items, next) = record_page(a, offset, total, records.skip(offset).take(limit))?;
             return Ok(
                 json!({"phase":phase,"token":token,"busy":busy,"inline":r.inline.is_some(),"value":value,
-                "selectedCount":selected,"moveCount":moves,"warningCount":warnings,"linkCount":plan.map(|p|p.count()),
+                "clipRuleCount":rule_count,"destinationChanges":folders,"selectedCount":selected,"moveCount":moves,"warningCount":warnings,"linkCount":plan.map(|p|p.count()),
                 "affectedFiles":plan.map(|p|p.files().count()),"items":items,"nextOffset":next,"total":total,
                 "status":self.status.chars().take(1024).collect::<String>()}),
             );

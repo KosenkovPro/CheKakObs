@@ -5,9 +5,16 @@ mod inline;
 #[cfg(windows)]
 mod keyboard;
 mod mcp;
+mod page_agent;
 mod portable;
 #[cfg(windows)]
 mod site;
+#[cfg(not(windows))]
+mod site_portable;
+#[cfg(not(windows))]
+pub(super) use site_portable::Preview;
+#[cfg(not(windows))]
+pub(super) mod site_worker;
 #[cfg(windows)]
 pub(super) use site::Preview;
 #[cfg(windows)]
@@ -85,6 +92,7 @@ pub(super) struct Page {
     pub loaded: bool,
     pub blocked: usize,
     generation: u64,
+    reader_pending: bool,
     browser: Option<Rc<Browser>>,
     portable: Option<portable::Player>,
     events: mpsc::Receiver<Event>,
@@ -145,6 +153,7 @@ impl Page {
                 Event::VideoReady => self.message.clear(),
                 Event::Blocked => self.blocked += 1,
                 Event::Loading => {
+                    self.reader_pending = false;
                     self.blocked = 0;
                     self.loaded = false;
                     self.generation = self.generation.wrapping_add(1);
@@ -162,6 +171,7 @@ impl Page {
                     self.message.clear()
                 }
                 Event::Failed(s) => {
+                    self.reader_pending = false;
                     self.detach_when_ready = None;
                     self.failed = true;
                     self.loaded = false;
@@ -169,6 +179,7 @@ impl Page {
                     self.text = None;
                 }
                 Event::Text(g, text) if g == self.generation && self.loaded => {
+                    self.reader_pending = false;
                     let (selection, too_long, body) = text.unwrap_or_default();
                     self.text = (!body.trim().is_empty()).then_some(body);
                     self.message = if too_long {
@@ -290,38 +301,46 @@ impl Desk {
             || self.hover.is_some()
     }
     pub(super) fn open_web(&mut self, raw: &str, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.workspace.web {
-            self.status = "Веб-просмотр выключен".into();
+        if let Err(message) = self.try_open_web(raw, w, cx) {
+            self.status = message;
             cx.notify();
-            return;
         }
-        let url = match vault::web::address(raw) {
-            Ok(s) => s,
-            Err(e) => {
-                self.status = e;
-                cx.notify();
-                return;
-            }
-        };
+    }
+
+    pub(super) fn try_open_web(
+        &mut self,
+        raw: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if !self.workspace.web {
+            return Err("Веб-просмотр выключен".into());
+        }
+        let url = vault::web::address(raw)?;
         #[cfg(windows)]
-        self.open_view(url, None, Default::default(), w, cx);
+        {
+            let count = self.web.items.len();
+            self.open_view(url, None, Default::default(), w, cx);
+            if self.web.items.len() == count {
+                return Err(self.status.clone());
+            }
+        }
         #[cfg(not(windows))]
         {
             let _ = w;
-            match vault::web::Filter::parse(&self.workspace.web_domains) {
-                Ok(filter) if filter.blocks(&url) => self.status="Домен заблокирован в настройках".into(),
-                Err(e) => self.status=e,
-                Ok(_) => {
-                    if rfd::MessageDialog::new()
-                        .set_title("Внешний браузер")
-                        .set_description(format!("Открыть в браузере системы?\n{url}\nФильтр вложенных ресурсов CheKakObs в нём не действует."))
-                        .set_buttons(rfd::MessageButtons::OkCancel).show()==rfd::MessageDialogResult::Ok{
-                        cx.open_url(&url);
-                    }
-                }
+            if vault::web::Filter::parse(&self.workspace.web_domains)?.blocks(&url) {
+                return Err("Домен заблокирован в настройках".into());
             }
+            if rfd::MessageDialog::new()
+                .set_title("Внешний браузер")
+                .set_description(format!("Открыть в браузере системы?\n{url}\nФильтр вложенных ресурсов CheKakObs в нём не действует."))
+                .set_buttons(rfd::MessageButtons::OkCancel).show()!=rfd::MessageDialogResult::Ok{
+                return Err("Открытие страницы отменено".into())
+            }
+            cx.open_url(&url);
             cx.notify();
         }
+        Ok(())
     }
     pub(super) fn video_window(&self, path: &str) -> Option<AnyWindowHandle> {
         self.web
@@ -364,6 +383,12 @@ impl Desk {
             cx.notify();
         }
     }
+    pub(super) fn video_index(&self, path: &str, time: vault::MediaTime) -> Option<usize> {
+        self.web
+            .items
+            .iter()
+            .position(|page| page.video.as_deref() == Some(path) && page.time == time)
+    }
     pub(super) fn open_video(
         &mut self,
         path: String,
@@ -371,12 +396,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(i) = self
-            .web
-            .items
-            .iter()
-            .position(|p| p.video.as_ref() == Some(&path) && p.time == time)
-        {
+        if let Some(i) = self.video_index(&path, time) {
             self.focus_web_tab(i, w, cx);
             return;
         }
@@ -496,6 +516,7 @@ impl Desk {
             blocked: 0,
             text: None,
             generation: 0,
+            reader_pending: false,
             browser: None,
             events,
             #[cfg(windows)]
@@ -602,6 +623,28 @@ impl Desk {
         let Some(i) = self.web.active else { return };
         self.page_op(i, op, w, cx)
     }
+    fn save_reader_copy(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        let p = self.web.items.get_mut(i)?;
+        let text = p.text.as_deref()?;
+        let path = match Arc::make_mut(&mut self.v).save_page_in(
+            &self.workspace.web_folder, &p.url, &p.title, text,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                p.message = error;
+                cx.notify();
+                return None;
+            }
+        };
+        p.generation = p.generation.wrapping_add(1);
+        p.message = format!("Копия сохранена · {path}");
+        if p.host.is_none() {
+            self.open(path.clone(), w, cx);
+        }
+        cx.notify();
+        Some(path)
+    }
+
     fn page_op(&mut self, i: usize, op: Op, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.web.items[i];
         match op {
@@ -658,31 +701,19 @@ impl Desk {
                 }
             }
             Op::Save => {
-                if let Some(text) = &p.text {
-                    match Arc::make_mut(&mut self.v).save_page_in(
-                        &self.workspace.web_folder,
-                        &p.url,
-                        &p.title,
-                        text,
-                    ) {
-                        Ok(path) => {
-                            p.message = format!("Копия сохранена · {path}");
-                            if p.host.is_none() {
-                                self.open(path, w, cx);
-                            }
-                        }
-                        Err(e) => p.message = e,
-                    }
-                }
+                self.save_reader_copy(i,w,cx);
             }
             #[cfg(windows)]
             _ => {
                 if let Some(view) = &p.browser {
-                    if matches!(op, Op::Reader) && !p.loaded {
+                    if matches!(op, Op::Reader) && (!p.loaded || p.reader_pending) {
                         return;
                     }
                     if let Err(e) = view.run(op, p.tx.clone(), p.generation) {
                         p.message = e.to_string()
+                    } else if matches!(op, Op::Reader) {
+                        p.reader_pending = true;
+                        p.message = "Подготовка текста…".into();
                     }
                 }
             }

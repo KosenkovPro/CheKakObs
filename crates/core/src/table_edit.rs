@@ -1,8 +1,13 @@
 use crate::{FormatEdit, Result, cell_content, markdown_rows};
 use std::ops::Range;
 mod area;
+mod tsv;
 pub(crate) use area::escape_pipes;
-pub use area::{CellSelection, copy_cells, in_cell, replace_cells, selected_cells};
+pub use area::{
+    CellSelection, TableCopy, copy_cells, copy_table_part, in_cell, is_cell_rectangle,
+    rectangle_origin, replace_cells, selected_cells, table_selection,
+};
+pub use tsv::table_from_tsv;
 
 /// Paste a single line into one or more cells without creating columns.
 /// Multiline/TSV input remains the responsibility of the range editor.
@@ -73,6 +78,9 @@ pub enum TableAction {
     ColumnLeft,
     ColumnRight,
     RemoveColumn,
+    ClearRow,
+    ClearColumn,
+    AlignDefault,
     AlignLeft,
     AlignCenter,
     AlignRight,
@@ -81,6 +89,8 @@ pub enum TableAction {
     SortAscending,
     SortDescending,
     AppendRow,
+    NextCellDown,
+    CellBreak,
 }
 
 #[derive(Clone)]
@@ -164,6 +174,34 @@ pub fn edit_table(
     }
     let mut index = at - first;
     let n = row.cells.len();
+    if action == CellBreak {
+        // A cell selected by navigation keeps its contents. An explicit caret
+        // places the break inside the cell without splitting the source row.
+        let at = sel.end;
+        let mut edit = checked(
+            src,
+            at..at,
+            "<br>".into(),
+            rows[0].source.start,
+            rows.len(),
+            n,
+            (index, col),
+        )?;
+        let cursor = at + "<br>".len();
+        edit.selections = vec![(cursor..cursor, false)];
+        return Ok(edit);
+    }
+    if action == NextCellDown {
+        let below = if index == 0 { 2 } else { index + 1 };
+        if let Some(next) = rows.get(below) {
+            let target = cell_content(src, next.cells[col].clone()).ok_or(msg)?;
+            return Ok(FormatEdit {
+                range: sel.start..sel.start,
+                text: String::new(),
+                selections: vec![(target, false)],
+            });
+        }
+    }
     let mut lines = rows
         .iter()
         .map(|r| Line {
@@ -174,7 +212,7 @@ pub fn edit_table(
         })
         .collect::<Vec<_>>();
     match action {
-        RowAbove | RowBelow | AppendRow => {
+        RowAbove | RowBelow | AppendRow | NextCellDown => {
             if action == RowAbove && index == 0 {
                 return Err("Нельзя вставить строку над заголовком".into());
             }
@@ -312,14 +350,29 @@ pub fn edit_table(
             }
             col = next;
         }
-        AlignLeft | AlignCenter | AlignRight => {
+        ClearRow => {
+            if index < 2 {
+                return Err("Выберите строку данных".into());
+            }
+            lines[index].cells.fill("  ");
+        }
+        ClearColumn => {
+            if lines.len() == 2 {
+                return Err("В таблице нет строк данных".into());
+            }
+            for line in &mut lines[2..] {
+                line.cells[col] = "  ";
+            }
+        }
+        AlignDefault | AlignLeft | AlignCenter | AlignRight => {
             lines[1].cells[col] = match action {
+                AlignDefault => " --- ",
                 AlignLeft => " :--- ",
                 AlignRight => " ---: ",
                 _ => " :---: ",
             };
         }
-        InsertTable => unreachable!(),
+        CellBreak | InsertTable => unreachable!(),
     }
     let mut text = String::new();
     for (i, line) in lines.iter().enumerate() {
@@ -395,6 +448,20 @@ mod tests {
         let mut out = src.to_owned();
         out.replace_range(edit.range, &edit.text);
         (out, edit.selections[0].0.clone())
+    }
+    #[test]
+    fn enter_skips_separator_and_preserves_column() {
+        let (same, selected) = apply(NOTE, NOTE.find("Где").unwrap(), NextCellDown);
+        assert_eq!(same, NOTE);
+        assert_eq!(&same[selected], r"[[А\|сюда]]");
+        let (grown, caret) = apply(NOTE, NOTE.find("сад").unwrap(), NextCellDown);
+        assert!(grown.contains("Жук | сад | 1\n|  |  |  |\n\n# Конец"));
+        assert!(caret.is_empty());
+        assert_eq!(&grown[caret.start - 2..caret.start + 2], "|  |");
+        let at = NOTE.find("ад").unwrap();
+        let (broken, caret) = apply(NOTE, at, CellBreak);
+        assert_eq!(broken, NOTE.replace("сад", "с<br>ад"));
+        assert_eq!(caret, at + 4..at + 4);
     }
     #[test]
     fn table_edit_move_column_and_restore() {

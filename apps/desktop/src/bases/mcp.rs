@@ -38,6 +38,79 @@ impl Desk {
             let mut answer = json!({"path":v.path,"revision":revision,"token":token,"viewIndex":v.index,"views":doc.views,
                 "page":v.offset/PAGE,"pageSize":PAGE,"sourceVisible":v.source,"externalChange":v.external.is_some(),
                 "sort":v.sort.map(|(column,descending)|json!({"column":column,"descending":descending}))});
+            if let Some(section) = a.get("section") {
+                if section != "formulas" {
+                    return Err("Unknown base section");
+                }
+                let catalog = doc
+                    .formula_catalog()
+                    .map_err(|_| "Unsupported formula definitions")?;
+                let query = match a.get("filter") {
+                    None => "",
+                    Some(v) => v.as_str().ok_or("Expected a formula filter")?,
+                };
+                let focus = a
+                    .get("formulaName")
+                    .map(|v| v.as_str().ok_or("Expected exact formula name"))
+                    .transpose()?;
+                let issues = match a.get("issuesOnly") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or("Expected boolean issuesOnly")?,
+                };
+                if focus.is_some() && (a.get("filter").is_some() || a.get("issuesOnly").is_some()) {
+                    return Err("Specify filter/issue criteria or formulaName");
+                }
+                let snapshot =
+                    mcp_session::digest_hex(&json!([token, query, focus, issues]).to_string());
+                let continuing = offset > 0 || a.get("itemOffset").is_some();
+                if (a.get("snapshot").is_some()
+                    || (continuing && (focus.is_some() || !query.is_empty() || issues)))
+                    && a["snapshot"] != snapshot
+                {
+                    return Err("Formula query changed. Restart at offset zero.");
+                }
+                let matches = if let Some(name) = focus {
+                    vec![
+                        catalog
+                            .entries
+                            .get_key_value(name)
+                            .ok_or("Unknown formula")?,
+                    ]
+                } else {
+                    catalog
+                        .matching(query)
+                        .filter(|(_, info)| !issues || info.has_issue())
+                        .collect::<Vec<_>>()
+                };
+                let total = matches.len();
+                if offset > total {
+                    return Err("Invalid formula offset");
+                }
+                let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+                let records = matches
+                    .into_iter()
+                    .skip(offset)
+                    .take(limit)
+                    .map(|(name, info)| {
+                        let mut record = json!(info);
+                        record["name"] = json!(name);
+                        record["key"] = json!(format!("formula.{name}"));
+                        if focus.is_some() {
+                            record["affectedViews"] = json!(catalog.affected(name));
+                        }
+                        record
+                    });
+                let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+                return Ok(
+                    json!({"path":v.path,"revision":revision,"token":token,"section":"formulas","snapshot":snapshot,"total":total,"items":items,"nextOffset":next,"incomplete":catalog.incomplete}),
+                );
+            }
+            if ["filter", "formulaName", "snapshot", "issuesOnly"]
+                .iter()
+                .any(|key| a.get(*key).is_some())
+            {
+                return Err("Formula options require section=formulas");
+            }
             if offset == 0 && a.get("itemOffset").is_none() {
                 if let Ok(filters) = doc.filters() {
                     answer["filters"] = json!({"common":filters.common,"local":filters.local});
@@ -365,6 +438,15 @@ impl Desk {
                     _ => return Err("Custom summary requires name, expression and create"),
                 };
                 self.v.plan_base_summary_edit(path, doc, &rules, definition)
+            }
+            "renameFormula" => {
+                params(&["name", "newName"])?;
+                self.v
+                    .plan_base_rename_formula(path, doc, string("name")?, string("newName")?)
+            }
+            "removeFormula" => {
+                params(&["name"])?;
+                self.v.plan_base_remove_formula(path, doc, string("name")?)
             }
             "formula" => {
                 params(&["name", "expression", "create", "show"])?;

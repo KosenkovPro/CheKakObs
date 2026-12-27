@@ -174,11 +174,52 @@ pub(super) fn next(
 
 #[derive(Clone, Copy)]
 pub(super) enum Cells {
+    SelectRow,
+    SelectColumn,
+    SelectTable,
     CopyRange,
+    CopyRow,
+    CopyColumn,
+    CopyTable,
     ClearContents,
     PasteBlock,
+    PasteTable,
+    ConvertTable,
 }
 
+/// Keep the current selection as the undo origin, even for an action on a
+/// handle outside it. A single exact edit cannot run typing auto-pairs.
+pub(crate) fn apply_edit(
+    editor: &Entity<EditorState>,
+    src: &str,
+    edit: vault::FormatEdit,
+    w: &mut Window,
+    cx: &mut App,
+) -> vault::Result<bool> {
+    if !edit.body_only(src) {
+        return Err("Проверьте границы таблицы и свойств заметки".into());
+    }
+    let selection_only = edit.range.is_empty() && edit.text.is_empty();
+    let changed = src.get(edit.range.clone()) != Some(edit.text.as_str());
+    editor.update(cx, |field, cx| {
+        if field.is_composing() || !field.is_editable() || field.value().as_ref() != src {
+            return Err("Редактор или текст таблицы изменился".into());
+        }
+        field.focus(w, cx);
+        if changed && !field.replace_exact_edit(edit.range, edit.text, w, cx) {
+            return Err("Редактор отклонил изменение таблицы".into());
+        }
+        if changed || selection_only {
+            field.set_selections(edit.selections, cx);
+        }
+        Ok(changed)
+    })
+}
+
+pub(super) const TABLE_CLIP: &str = "CheKakObs/table-tsv/v1";
+fn table_clip(text: String) -> ClipboardItem {
+    ClipboardItem::new_string_with_metadata(text, TABLE_CLIP.to_owned())
+}
 pub(super) fn read_cells(cx: &mut Context<Desk>) -> Option<String> {
     clipboard(cx).and_then(|item| item.text())
 }
@@ -187,8 +228,8 @@ pub(super) fn clipboard(cx: &mut Context<Desk>) -> Option<ClipboardItem> {
     cx.read_from_clipboard()
 }
 #[cfg(not(test))]
-pub(super) fn write_cells(text: String, cx: &mut Context<Desk>) {
-    cx.write_to_clipboard(ClipboardItem::new_string(text))
+pub(super) fn write_cells(text: String, cx: &mut App) {
+    cx.write_to_clipboard(table_clip(text))
 }
 
 #[cfg(test)]
@@ -200,6 +241,6 @@ pub(super) fn clipboard(_cx: &mut Context<Desk>) -> Option<ClipboardItem> {
     TEST_CLIP.with_borrow(Clone::clone)
 }
 #[cfg(test)]
-pub(super) fn write_cells(text: String, _cx: &mut Context<Desk>) {
-    TEST_CLIP.with_borrow_mut(|v| *v = Some(ClipboardItem::new_string(text)))
+pub(super) fn write_cells(text: String, _cx: &mut App) {
+    TEST_CLIP.with_borrow_mut(|v| *v = Some(table_clip(text)))
 }

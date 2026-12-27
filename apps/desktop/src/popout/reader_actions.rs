@@ -8,9 +8,9 @@ impl Popout {
         replay: Option<bool>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(reader) = self.readers.get(&id) else {
-            return;
+            return false;
         };
         if reader.loading
             || reader.after_task.is_some()
@@ -22,7 +22,7 @@ impl Popout {
                     .is_some_and(|shown| shown.same_snapshot(&task))
             })
         {
-            return;
+            return false;
         }
         let h = w.window_handle();
         let root = reader.path.clone();
@@ -47,6 +47,7 @@ impl Popout {
             })
         });
         self.refresh_reader(w, cx);
+        let applied = matches!(&result, Ok(Ok(Ok(_))));
         match result {
             Ok(Ok(Ok(next))) => {
                 if let Some(reader) = self.readers.get_mut(&id) {
@@ -59,6 +60,7 @@ impl Popout {
             _ => self.format_error = Some("Главное окно недоступно".into()),
         }
         cx.notify();
+        applied
     }
 
     pub(super) fn reader_picture(

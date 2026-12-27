@@ -62,7 +62,7 @@ impl Desk {
         view: vault::View,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) -> vault::Result<()> {
+    ) -> vault::Result<bool> {
         if !self.guard_file_edit(cx) {
             return Err("Завершите правку файла перед переходом".into());
         }
@@ -127,7 +127,7 @@ impl Desk {
         }
         editor.update(cx, |e, cx| e.focus(w, cx));
         self.visit_document(&path);
-        Ok(())
+        Ok(exact)
     }
 
     pub(super) fn duplicate_main_link(&self, cx: &App) -> Option<Rc<Linked>> {
@@ -233,15 +233,29 @@ impl Desk {
         &self,
         link: &Linked,
         beside: bool,
-        click: Option<(usize, Modifiers)>,
+        click: Option<(usize, Modifiers, Point<Pixels>)>,
         cx: &App,
     ) -> vault::Result<Cmd> {
         self.linked_input(link, cx).and_then(|(from, editor)| {
             let e = editor.read(cx);
             let text = e.value();
-            if let Some((at, mods)) = click {
-                let dest = vault::cursor_link(&text, &[(at..at, false)])?;
-                Ok(Cmd::clicked_link(from, dest, mods, true))
+            if let Some((at, mods, position)) = click {
+                let selection = [(at..at, false)];
+                match vault::cursor_link(&text, &selection) {
+                    Ok(dest) => Ok(Cmd::clicked_link(from, dest, mods, true)),
+                    Err(err) => {
+                        if !mods.alt
+                            && self.workspace.search_enabled
+                            && let Ok((range, name)) = vault::cursor_tag(&text, &selection)
+                            && ((at > range.start && at < range.end)
+                                || e.range_to_bounds(&range)
+                                    .is_some_and(|b| b.contains(&position)))
+                        {
+                            return Ok(Cmd::SearchTag(name, mods.shift));
+                        }
+                        Err(err)
+                    }
+                }
             } else {
                 let dest = vault::cursor_link(&text, &e.selections())?;
                 Ok(if beside {
@@ -257,7 +271,7 @@ impl Desk {
         mirror: &Entity<EditorState>,
         event: &ClickEvent,
         cx: &App,
-    ) -> Option<(usize, Modifiers)> {
+    ) -> Option<(usize, Modifiers, Point<Pixels>)> {
         use gpui_component::input::InputHitArea;
         let ClickEvent::Mouse(mouse) = event else {
             return None;
@@ -285,7 +299,7 @@ impl Desk {
         {
             return None;
         }
-        Some((offset, mods))
+        Some((offset, mods, down.position))
     }
 
     pub(super) fn find_linked_note(&self, link: &Linked, w: &mut Window, cx: &mut App) -> bool {
@@ -331,7 +345,7 @@ impl Desk {
         &mut self,
         target: PaneTarget,
         beside: bool,
-        click: Option<(usize, Modifiers)>,
+        click: Option<(usize, Modifiers, Point<Pixels>)>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -564,12 +578,11 @@ impl Desk {
                             {
                                 return;
                             }
-                            let Some((offset, mods)) = Self::linked_click(&mirror, event, cx)
-                            else {
+                            let Some(click) = Self::linked_click(&mirror, event, cx) else {
                                 return;
                             };
                             cx.stop_propagation();
-                            s.follow_linked_cursor(target, false, Some((offset, mods)), w, cx);
+                            s.follow_linked_cursor(target, false, Some(click), w, cx);
                         }))
                         .when(self.workspace.readable, |d| {
                             d.max_w(px(self.workspace.readable_width() as f32))

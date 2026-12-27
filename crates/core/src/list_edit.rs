@@ -11,6 +11,8 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListKey {
     Enter,
+    Continue,
+    Backspace,
     Indent,
     Outdent,
     Renumber,
@@ -69,6 +71,22 @@ impl<'a> Item<'a> {
             0
         };
         format!("{n:0width$}")
+    }
+    fn continuation(&self) -> String {
+        // Only the list marker contributes to CommonMark's content column.
+        // Padding a checkbox as well would turn its continuation into code.
+        let mut prefix = format!("{}{}", self.quote, self.indent);
+        let mut column = width(&prefix, 4) + self.marker.len();
+        let marker_end = column;
+        for b in self.space.bytes() {
+            column += if b == b'\t' { 4 - column % 4 } else { 1 };
+        }
+        let padding = match column - marker_end {
+            n @ 1..=4 => n,
+            _ => 1,
+        };
+        prefix.push_str(&" ".repeat(self.marker.len() + padding));
+        prefix
     }
     fn next(&self, number: Option<u32>) -> String {
         let mut result = format!("{}{}", self.quote, self.indent);
@@ -160,6 +178,16 @@ fn structure<'a>(
     })
 }
 
+fn quote_prefix(raw: &str) -> Option<(usize, &str, &str)> {
+    let mut tail = raw;
+    let mut last = None;
+    while let Some(rest) = tail.trim_start_matches(' ').strip_prefix('>') {
+        last = Some(raw.len() - rest.len() - 1);
+        tail = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
+    }
+    Some((last?, &raw[..raw.len() - tail.len()], tail))
+}
+
 pub fn list_edit(
     src: &str,
     selections: &[(Range<usize>, bool)],
@@ -185,7 +213,7 @@ pub fn list_edit(
         src.get(r.clone())?;
         templates::check_body_position(src, r.start).ok()?;
         let first = row_at(r.start);
-        if key == ListKey::Enter && first != row_at(r.end) {
+        if matches!(key, ListKey::Enter | ListKey::Continue) && first != row_at(r.end) {
             return None;
         }
         selected.extend(first..=row_at(r.end.saturating_sub(usize::from(!r.is_empty()))));
@@ -215,7 +243,52 @@ pub fn list_edit(
             .get(comments.partition_point(|r| r.end <= pos))
             .is_some_and(|r| r.contains(&pos))
     };
-    if key == ListKey::Renumber {
+    if key == ListKey::Backspace {
+        // Only intercept a collapsed caret exactly at a structural boundary.
+        // Never eat a literal bracketed label or part of the user's text.
+        for (r, _) in selections {
+            if !r.is_empty() {
+                return None;
+            }
+            let row = row_at(r.start);
+            let start = starts[row];
+            let raw = line(row);
+            let pos = r.start - start;
+            if blocked
+                .iter()
+                .any(|b| b.start < r.start && r.start <= b.end)
+            {
+                return None;
+            }
+            let from = if let Some(item) = items.get(&row) {
+                let marker = item.marker_at(0);
+                let after_marker = marker + item.marker.len() + item.space.len();
+                if pos == after_marker {
+                    marker
+                } else if pos == item.body
+                    && item.task.is_some()
+                    && matches!(raw[after_marker..pos].trim_end(), "[ ]" | "[x]" | "[X]")
+                {
+                    after_marker
+                } else {
+                    return None;
+                }
+            } else {
+                if !quotes
+                    .iter()
+                    .any(|q| q.start <= r.start && r.start <= q.end)
+                {
+                    return None;
+                }
+                let (last, prefix, _) = quote_prefix(raw)?;
+                if pos != prefix.len() {
+                    return None;
+                }
+                last
+            };
+            changes.push((start + from..r.start, String::new()));
+        }
+    } else if key == ListKey::Renumber {
         // A caret targets its own list. Touch a nested list only when a
         // selected item belongs to it, never just because its parent changed.
         let lists: BTreeSet<_> = selected
@@ -250,7 +323,7 @@ pub fn list_edit(
                 selections: cursors,
             });
         }
-    } else if key == ListKey::Enter {
+    } else if matches!(key, ListKey::Enter | ListKey::Continue) {
         let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
         let mut splits = BTreeSet::new();
         let mut numbered = BTreeMap::<usize, (usize, bool)>::new();
@@ -271,7 +344,9 @@ pub fn list_edit(
                 if r.start < start + item.body {
                     return None;
                 }
-                if raw[item.body..].trim().is_empty() && r.start == r.end {
+                if key == ListKey::Continue {
+                    format!("{newline}{}", item.continuation())
+                } else if raw[item.body..].trim().is_empty() && r.start == r.end {
                     // A second Enter leaves a list. A nested empty item
                     // returns to its parent, preserving the outer list style.
                     replace = start..start + raw.len();
@@ -298,6 +373,31 @@ pub fn list_edit(
                     }
                     format!("{newline}{}", item.next(number))
                 }
+            } else if let Some(item) = items.range(..row).rev().map(|(_, item)| item).find(|item| {
+                row <= item.last || (row == item.last + 1 && raw == item.continuation())
+            }) && !hidden(item.marker_at(starts[item.row]))
+                && let Some(rest) = raw.strip_prefix(item.quote)
+                && rest.starts_with([' ', '\t'])
+                && !rest.trim_start().starts_with('>')
+            {
+                let leading = raw.len() - rest.trim_start_matches([' ', '\t']).len();
+                if r.start < start + leading {
+                    return None;
+                }
+                if key == ListKey::Continue {
+                    format!("{newline}{}", item.continuation())
+                } else {
+                    if !splits.insert(item.row) {
+                        return None;
+                    }
+                    let number = item.number().map(|n| n + 1);
+                    if number.is_some()
+                        && numbered.insert(item.row, (changes.len(), false)).is_some()
+                    {
+                        return None;
+                    }
+                    format!("{newline}{}", item.next(number))
+                }
             } else {
                 if !quotes
                     .iter()
@@ -305,18 +405,11 @@ pub fn list_edit(
                 {
                     return None;
                 }
-                let mut tail = raw;
-                let mut last = None;
-                while let Some(rest) = tail.trim_start_matches(' ').strip_prefix('>') {
-                    last = Some(raw.len() - rest.len() - 1);
-                    tail = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
-                }
-                let last = last?;
-                let prefix = &raw[..raw.len() - tail.len()];
+                let (last, prefix, tail) = quote_prefix(raw)?;
                 if r.start < start + prefix.len() {
                     return None;
                 }
-                if tail.trim().is_empty() && r.start == r.end {
+                if key == ListKey::Enter && tail.trim().is_empty() && r.start == r.end {
                     replace = start + last..start + raw.len();
                     String::new()
                 } else {
@@ -473,5 +566,6 @@ pub fn list_edit(
     if changes.windows(2).any(|p| p[0].0.end > p[1].0.start) {
         return None;
     }
-    lines::apply_prefixes(src, &cursors, changes, false).ok()
+    let guard_yaml = key == ListKey::Backspace && changes.first()?.0.start == 0;
+    lines::apply_prefixes(src, &cursors, changes, guard_yaml).ok()
 }

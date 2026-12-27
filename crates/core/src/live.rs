@@ -101,6 +101,76 @@ pub struct LiveFold {
 }
 type LiveSpans = Vec<(Range<usize>, LiveStyle)>;
 
+fn navigation(body: &str, visible: &str, add: &mut impl FnMut(Range<usize>, LiveStyle)) {
+    let mut tags = Vec::new();
+    crate::tags::inline_tags(body, visible, 0, &mut tags);
+    let mut tags = tags.into_iter().peekable();
+    // Tags in a link caption or destination must never steal the link click.
+    // Both iterators are in source order, including unsupported URL schemes.
+    for (r, _, target) in
+        crate::web_links::clickable(body, visible, &crate::defined_links::Defined::parse(body))
+    {
+        while let Some(t) = tags.next_if(|t| t.span.start < r.end) {
+            if t.span.end <= r.start {
+                add(t.span, LiveStyle::Tag(t.name));
+            }
+        }
+        if (!target.contains(':') && !target.starts_with("//"))
+            || (!body[..r.start].ends_with('!') && crate::web::address(target).is_ok())
+        {
+            add(r, LiveStyle::Link(crate::references::logical(target)));
+        }
+    }
+    for t in tags {
+        add(t.span, LiveStyle::Tag(t.name));
+    }
+}
+
+/// Source mode needs link and tag hits, without inline rendering or block layout.
+pub fn source_navigation(source: &str) -> LiveSpans {
+    let base = source.len() - properties::body(source).len();
+    if base == 0 && (source.starts_with("---\n") || source.starts_with("---\r\n")) {
+        return vec![];
+    }
+    let (projected, _) = crate::delimiters::project(source);
+    let body = &projected[base..];
+    let mut spans = Vec::new();
+    navigation(
+        body,
+        &crate::references::mask_code(body),
+        &mut |r, style| {
+            if !r.is_empty() {
+                spans.push((base + r.start..base + r.end, style));
+            }
+        },
+    );
+    spans.sort_by_key(|(r, _)| r.start);
+    spans
+}
+
+pub fn cursor_tag(
+    source: &str,
+    selections: &[(Range<usize>, bool)],
+) -> crate::Result<(Range<usize>, String)> {
+    let [(selection, _)] = selections else {
+        return Err("Оставьте один курсор внутри тега".into());
+    };
+    if source.get(selection.clone()).is_none() {
+        return Err("Недопустимое положение курсора".into());
+    }
+    source_navigation(source)
+        .into_iter()
+        .find_map(|(range, style)| match style {
+            LiveStyle::Tag(name)
+                if range.start <= selection.start && selection.end <= range.end =>
+            {
+                Some((range, name))
+            }
+            _ => None,
+        })
+        .ok_or_else(|| "Под курсором нет тега".into())
+}
+
 pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
     let body = properties::body(source);
     if source.starts_with("---\n") && source.len() == body.len() {
@@ -153,28 +223,7 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
         add(r.end - 2..r.end, LiveStyle::Marker);
     }
     let visible = crate::references::mask_code(body);
-    let mut tags = Vec::new();
-    crate::tags::inline_tags(body, &visible, 0, &mut tags);
-    let mut tags = tags.into_iter().peekable();
-    // Tags in a link caption or destination must never steal the link click.
-    // Both iterators are in source order, including unsupported URL schemes.
-    for (r, _, target) in
-        crate::web_links::clickable(body, &visible, &crate::defined_links::Defined::parse(body))
-    {
-        while let Some(t) = tags.next_if(|t| t.span.start < r.end) {
-            if t.span.end <= r.start {
-                add(t.span, LiveStyle::Tag(t.name));
-            }
-        }
-        if (!target.contains(':') && !target.starts_with("//"))
-            || (!body[..r.start].ends_with('!') && crate::web::address(target).is_ok())
-        {
-            add(r, LiveStyle::Link(crate::references::logical(target)));
-        }
-    }
-    for t in tags {
-        add(t.span, LiveStyle::Tag(t.name));
-    }
+    navigation(body, &visible, &mut add);
     let tasks = crate::reading::visible_tasks(body, &visible);
     let mut offset = 0;
     let first = source[..base].bytes().filter(|b| *b == b'\n').count();
@@ -455,22 +504,32 @@ pub fn live_projection(
                 {
                     if let Some((_, caption)) = inner.split_once('|')
                         && embed
-                        && crate::pictures::dimensions(caption).is_some()
+                        && let Some(title) = crate::pictures::sized_caption(caption)
                     {
-                        2..2 + crate::references::address(inner).len()
+                        if title.is_empty() {
+                            2..2 + crate::references::address(inner).len()
+                        } else {
+                            let start = raw.len() - 2 - caption.len();
+                            start..start + title.len()
+                        }
                     } else {
                         let start = inner.find('|').map_or(0, |i| i + 1);
                         2 + start..raw.len() - 2
                     }
                 } else if let Some(label) = crate::defined_links::caption(raw) {
-                    label
+                    if embed
+                        && let Some(title) = crate::pictures::sized_caption(&raw[label.clone()])
+                        && !title.is_empty()
+                    {
+                        label.start..label.start + title.len()
+                    } else {
+                        label
+                    }
                 } else if let Some(end) = raw.find("](") {
                     let caption = &raw[1..end];
-                    let title = if embed
-                        && let Some((alt, size)) = caption.rsplit_once('|')
-                        && crate::pictures::dimensions(size).is_some()
+                    let title = if embed && let Some(alt) = crate::pictures::sized_caption(caption)
                     {
-                        alt.strip_suffix('\\').unwrap_or(alt)
+                        alt
                     } else {
                         caption
                     };

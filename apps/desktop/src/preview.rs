@@ -1,12 +1,28 @@
 use super::*;
 use vault::PreviewTarget;
+mod agent;
+mod cards;
 mod card;
+mod links;
+mod markers;
+pub(crate) use markers::NoteAction;
 
 pub(super) struct Content {
     pub path: String,
     pub text: String,
     pub lines: Vec<vault::ReadingLine>,
     pub picture: Option<(Arc<RenderImage>, [u32; 2])>,
+}
+
+fn visible_lines(
+    lines: &[vault::ReadingLine],
+) -> impl Iterator<Item = (usize, &vault::ReadingLine)> {
+    lines.iter().enumerate().filter(|(_, l)| {
+        !l.parent_callout
+            .and_then(|i| lines.get(i))
+            .and_then(|p| p.callout.as_ref())
+            .is_some_and(|c| c.fold == Some(true))
+    })
 }
 
 impl Content {
@@ -51,7 +67,10 @@ fn picture_size(card: Size<Pixels>, [w, h]: [u32; 2]) -> Size<Pixels> {
     size(px((w as f32 * fit).max(1.)), px((h as f32 * fit).max(1.)))
 }
 
+pub(super) type CardAnchor = (std::sync::Weak<vault::LiveNotes>, usize, usize);
 struct Source {
+    card: Option<CardAnchor>,
+    reader: Option<std::sync::Weak<vault::ReadingSources>>,
     editor: Entity<EditorState>,
     text: gpui_component::input::Rope,
     window: Option<AnyWindowHandle>,
@@ -103,6 +122,7 @@ pub(super) struct Hover {
     search: Option<SearchSource>,
     vault: std::sync::Weak<Vault>,
     pub(super) generation: Arc<()>,
+    serial: u64,
     pub position: Point<Pixels>,
     pub(super) target: PreviewTarget,
     pub result: Option<vault::Result<Content>>,
@@ -153,13 +173,29 @@ impl Hover {
             return true;
         };
         let id = origin.editor.entity_id();
+        if let Some(anchor)=&origin.card
+            && !s.current_card_anchor(id,origin.window,anchor,cx) {
+            return false;
+        }
         let e = origin.editor.read(cx);
         if e.is_composing() || !ropey::extra::esoterica::ropes_are_instances(e.text(), &origin.text)
         {
             return false;
         }
+        if origin
+            .reader
+            .as_ref()
+            .is_some_and(|page| page.strong_count() == 0)
+        {
+            return false;
+        }
         match origin.window {
-            None => s.has_live_editor(id),
+            None => match &origin.reader {
+                None => s.has_live_editor(id),
+                Some(page) => s
+                    .reader_preview_editor(page)
+                    .is_some_and(|e| e.entity_id() == id),
+            },
             Some(h) => {
                 s.window_tab(h).is_some_and(|t| t.e.entity_id() == id)
                     && !s
@@ -178,7 +214,7 @@ impl Desk {
     }
     pub(super) fn editor_preview(
         &mut self,
-        target: PreviewTarget,
+        (target,card): (PreviewTarget,Option<CardAnchor>),
         e: &MouseMoveEvent,
         editor: Entity<EditorState>,
         window: Option<AnyWindowHandle>,
@@ -189,6 +225,8 @@ impl Desk {
             target,
             e,
             Some(Source {
+                reader: None,
+                card,
                 editor,
                 text,
                 window,
@@ -267,7 +305,8 @@ impl Desk {
         {
             return;
         }
-        let ctrl = source.is_some() || self.workspace.preview_ctrl;
+        let ctrl =
+            source.as_ref().is_some_and(|s| s.reader.is_none()) || self.workspace.preview_ctrl;
         if !self.workspace.page_preview
             || e.dragging()
             || (ctrl && !(e.modifiers.control || e.modifiers.platform))
@@ -296,6 +335,17 @@ impl Desk {
             h.entered.set(false);
             return;
         }
+        self.begin_hover(target, e.position, source, search, ctrl, cx)
+    }
+    fn begin_hover(
+        &mut self,
+        target: PreviewTarget,
+        position: Point<Pixels>,
+        source: Option<Source>,
+        search: Option<SearchSource>,
+        ctrl: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_hover(cx);
         let vault = self.v.clone();
         let request = target.clone();
@@ -347,7 +397,9 @@ impl Desk {
         eprintln!("Request preview {target:?}");
         #[cfg(all(test, windows))]
         smoke::group_preview::clear_interruption();
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.hover = Some(Hover {
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             desk: cx.weak_entity(),
             bounds: Default::default(),
             entered: Default::default(),
@@ -358,7 +410,7 @@ impl Desk {
             search,
             generation,
             target,
-            position: e.position,
+            position,
             result: None,
             _task: task,
             ctrl,
@@ -390,14 +442,11 @@ impl Desk {
         if lines.is_empty() {
             return body.child("Пустая заметка");
         }
-        body.children(lines.iter().enumerate().filter_map(|(i, line)| {
+        body.children(visible_lines(lines).map(|(i, line)| {
             let parent = line
                 .parent_callout
                 .and_then(|i| lines.get(i))
                 .and_then(|l| l.callout.as_ref());
-            if parent.is_some_and(|c| c.fold == Some(true)) {
-                return None;
-            }
             let mut row = div().min_h(px(if line.text.is_empty() { 8. } else { 20. }));
             if line.heading {
                 let size = match line.heading_level {
@@ -426,9 +475,12 @@ impl Desk {
                 }
             }
             if line.code.is_some() {
-                row = row.font_family(crate::fonts::mono()).bg(self.selected()).px_2();
+                row = row
+                    .font_family(crate::fonts::mono())
+                    .bg(self.selected())
+                    .px_2();
             }
-            Some(row.child(nav.inline(i, line, self.styled_range(line, 0..line.text.len()))))
+            row.child(nav.inline(i, line, self.styled_range(line, 0..line.text.len())))
         }))
     }
 

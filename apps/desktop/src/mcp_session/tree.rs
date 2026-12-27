@@ -51,6 +51,8 @@ impl TreeSession {
                 active,
                 d.tree_cursor,
                 d.selection.anchor,
+                d.workspace.follow_active_file,
+                d.workspace.links.markdown,
                 d.selection.revealed_folder
             ])
             .to_string(),
@@ -115,6 +117,7 @@ impl TreeSession {
             return Ok(
                 json!({"visible":true,"pending":false,"token":token,"order":order,"active":active,
                 "cursor":d.tree_cursor,"anchor":d.selection.anchor,"revealedFolder":d.selection.revealed_folder,
+                "followActive":d.workspace.follow_active_file,"markdownLinks":d.workspace.links.markdown,
                 "selectedCount":d.selection.files.len(),"total":total,"items":items,"nextOffset":next,
                 "scrollY":-f32::from(scroll.offset().y),"maxScrollY":f32::from(scroll.max_offset().y)}),
             );
@@ -125,6 +128,9 @@ impl TreeSession {
         let op = a["operation"].as_str().ok_or("Missing operation")?;
         let fields: &[&str] = match op {
             "sort" => &["order"],
+            "followActive" => &["enabled"],
+            "copy" => &["path", "selection", "format"],
+            "bookmark" => &["path", "selection"],
             "scroll" => &["pixels"],
             "create" => &["path", "kind"],
             "show" | "revealActive" | "selectAll" | "clear" | "collapseAll" | "expandAll" => &[],
@@ -142,6 +148,74 @@ impl TreeSession {
         }
         match op {
             "show" => d.action(Cmd::FilesPane, w, cx),
+            "followActive" => {
+                let enabled = a["enabled"].as_bool().ok_or("Specify enabled")?;
+                if !d.set_follow_file(enabled, cx) {
+                    return Err("Could not save explorer preference");
+                }
+            }
+            "copy" | "bookmark" => {
+                let rows = d.paths.clone();
+                let selection = a["selection"] == true;
+                let files: Vec<&str> = match (selection, a["path"].as_str()) {
+                    (true, None) => {
+                        let files: Vec<_> = rows
+                            .iter()
+                            .filter(|p| d.selection.files.contains(*p))
+                            .map(String::as_str)
+                            .collect();
+                        if files.is_empty() || files.len() != d.selection.files.len() {
+                            return Err("Select visible rows first");
+                        }
+                        files
+                    }
+                    (false, Some(path)) if rows.iter().any(|p| p == path) => vec![path],
+                    _ => return Err("Specify a visible path or selection=true"),
+                };
+                if op == "copy" {
+                    let format = match a["format"].as_str() {
+                        Some("path") => None,
+                        Some("link") => Some(d.workspace.links.markdown),
+                        Some("wiki") => Some(false),
+                        Some("markdown") => Some(true),
+                        _ => return Err("Specify clipboard format"),
+                    };
+                    let single;
+                    let entries = if !selection && format.is_none() {
+                        single = [files[0].trim_end_matches('/')];
+                        &single[..]
+                    } else {
+                        files.as_slice()
+                    };
+                    return Ok(if d.copy_tree_format(entries, format, cx) {
+                        json!({"state":"copied","count":files.len()})
+                    } else {
+                        json!({"state":"error","error":d.status})
+                    });
+                }
+                if !d.workspace.bookmarks_enabled {
+                    return Err("Enable bookmarks first");
+                }
+                if selection {
+                    d.mark_selection(w, cx);
+                } else if files[0].ends_with('/') {
+                    d.place_marks(
+                        vec![vault::MarkItem::Target(vault::Bookmark::Folder(
+                            files[0].to_owned(),
+                        ))],
+                        w,
+                        cx,
+                    );
+                } else {
+                    d.place_marks(vec![vault::MarkItem::File(files[0].to_owned())], w, cx);
+                }
+                cx.notify();
+                return Ok(if d.mark_edit.is_some() {
+                    json!({"state":"editing"})
+                } else {
+                    json!({"state":"unavailable","message":d.status})
+                });
+            }
             "sort" => {
                 let order = serde_json::from_value::<vault::TreeOrder>(a["order"].clone())
                     .map_err(|_| "Specify order")?;

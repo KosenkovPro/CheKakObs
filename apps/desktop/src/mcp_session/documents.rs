@@ -6,15 +6,34 @@ use sha2::{Digest, Sha256};
 pub(super) struct Reviews {
     sequence: u64,
     pending: Option<Pending>,
+    canvas_cut: Option<(String, String)>,
+    fragment_list: Option<Arc<Vault>>,
     evaluation: Option<PreviewJob>,
 }
 enum PreviewJob {
+    Fragment(Arc<Vault>),
     Table(Evaluation),
     Image(String, Vec<u8>),
 }
 impl PreviewJob {
-    fn run(self, expired: Arc<AtomicBool>, deadline: Instant) -> Reply {
+    fn run(self, expired: Arc<AtomicBool>, deadline: Instant, change: &mut Change) -> Reply {
         match self {
+            Self::Fragment(vault) => {
+                let Change::Board(plan, _) = change else {
+                    return Err("Missing canvas plan");
+                };
+                let cancelled = || expired.load(Ordering::Acquire) || Instant::now() >= deadline;
+                if cancelled() {
+                    return Err("Preview expired");
+                }
+                plan.inspect_fragment(&vault, |bytes| crate::pdf::count_pages(bytes, cancelled));
+                if cancelled() {
+                    return Err("Preview expired");
+                }
+                plan.fragment_review()
+                    .cloned()
+                    .ok_or("Missing fragment review")
+            }
             Self::Table(job) => job.run(expired, deadline),
             Self::Image(path, bytes) => {
                 if expired.load(Ordering::Acquire) || Instant::now() >= deadline {
@@ -143,15 +162,40 @@ impl Reviews {
         req: &Request,
         executor: &BackgroundExecutor,
     ) -> Reply {
+        if let Some(v) = self.fragment_list.take() {
+            reply?;
+            let a = req.args.clone();
+            let expired = req.expired.clone();
+            let deadline = req.deadline;
+            return executor.spawn(async move{
+                let file=a["fragmentsFor"].as_str().ok_or("Missing file")?;
+                let blocks=a["blocks"]==true;
+                let (rev,rows)=v.canvas_fragments(file,blocks).map_err(|_|"Expected an indexed Markdown note up to 256 KiB or a Bases definition")?;
+                if expired.load(Ordering::Acquire)||Instant::now()>=deadline{return Err("Fragment list expired");}
+                let offset=a["offset"].as_u64().unwrap_or_default() as usize;
+                if (offset>0||a.get("itemOffset").is_some()||a.get("fragmentRevision").is_some()) && a["fragmentRevision"]!=rev{
+                    return Err("File changed. Restart fragmentsFor at offset zero");
+                }
+                let limit=a["limit"].as_u64().unwrap_or(25) as usize;
+                let total=rows.len();
+                let records=rows.into_iter().skip(offset).take(limit).map(|(part,label)|json!({"subpath":part,"label":label}));
+                let (items,next)=record_page(&a,offset,total,records)?;
+                Ok(json!({"path":a["path"],"revision":a["revision"],"fragmentsFor":file,"fragmentRevision":rev,"collection":if blocks{"blocks"}else if v.is_base(file){"views"}else{"headings"},"items":items,"total":total,"nextOffset":next}))
+            }).await;
+        }
         let Some(job) = self.evaluation.take() else {
             return reply;
         };
         let mut pending = self.pending.take().ok_or("Preview missing")?;
         let expired = req.expired.clone();
         let deadline = req.deadline;
-        let result = executor
-            .spawn(async move { job.run(expired, deadline) })
-            .await?;
+        let (mut pending, result) = executor
+            .spawn(async move {
+                let result = job.run(expired, deadline, &mut pending.change);
+                (pending, result)
+            })
+            .await;
+        let result = result?;
         let mut review: Value =
             serde_json::from_str(&pending.review).map_err(|_| "Invalid review")?;
         review["evaluation"] = result;
@@ -175,6 +219,30 @@ impl Reviews {
             return property::read(d, views, a, cx);
         }
         let path = a["path"].as_str().ok_or("Missing path")?;
+        if name == "desktop_canvas" {
+            check_parameters(
+                a,
+                &[
+                    "fragmentsFor",
+                    "fragmentRevision",
+                    "blocks",
+                    "itemOffset",
+                    "offset",
+                    "limit",
+                ],
+            )?;
+            if a.get("token").is_some()
+                || !d.workspace.canvas
+                || !d
+                    .board
+                    .as_ref()
+                    .is_some_and(|v| v.ready_for_fragments(path, &a["revision"]))
+            {
+                return Err("Focus the Canvas and supply its current revision");
+            }
+            self.fragment_list = Some(d.v.clone());
+            return Ok(Value::Null);
+        }
         let owner = cx.entity_id();
         if matches!(
             name,
@@ -188,14 +256,29 @@ impl Reviews {
                 return Err("Workspace busy");
             }
             let (change, review) = if name == "desktop_canvas_plan" {
-                let (plan, generation, sample) = d.mcp_plan_canvas(a)?;
-                if let Some(bytes) = sample {
+                let clip = self
+                    .canvas_cut
+                    .as_ref()
+                    .filter(|(token, _)| a["clipToken"] == *token)
+                    .map(|(_, text)| text.as_str());
+                let (plan, generation, sample) = d.mcp_plan_canvas(a, clip, cx)?;
+                if plan.has_fragment() {
+                    self.evaluation = Some(PreviewJob::Fragment(d.v.clone()));
+                } else if let Some(bytes) = sample {
                     self.evaluation = Some(PreviewJob::Image(
                         a["value"].as_str().ok_or("Missing image path")?.to_owned(),
                         bytes,
                     ));
                 }
-                let review = json!({"request":a,"preview":plan.token(),"extraFields":plan.fields(),"removedFields":plan.removed_fields()});
+                let targets = plan
+                    .selection_targets()
+                    .iter()
+                    .map(|target| match target {
+                        vault::CanvasMatch::Node(id) => json!({"node":id}),
+                        vault::CanvasMatch::Edge(id) => json!({"edge":id}),
+                    })
+                    .collect::<Vec<_>>();
+                let review = json!({"request":a,"preview":plan.token(),"targets":targets,"extraFields":plan.fields(),"removedFields":plan.removed_fields()});
                 (Change::Board(plan, generation), review)
             } else if name == "desktop_property_plan" {
                 let (plan, review) = property::prepare(d, views, a, cx)?;
@@ -211,6 +294,8 @@ impl Reviews {
                         "filters"
                             | "summary"
                             | "formula"
+                            | "removeFormula"
+                            | "renameFormula"
                             | "grouping"
                             | "appearance"
                             | "sort"
@@ -307,7 +392,15 @@ impl Reviews {
                         );
                     }
                     Change::Board(plan, generation) => {
-                        d.mcp_commit_canvas(path, &plan, &generation, cx)?
+                        d.mcp_commit_canvas(path, &plan, &generation, cx)?;
+                        if let Some(clip) = plan.cut_fragment() {
+                            self.canvas_cut = Some((pending.plan.clone(), clip.to_owned()));
+                            d.view_focus.focus(w, cx);
+                            cx.notify();
+                            return Ok(
+                                json!({"saved":true,"path":path,"plan":pending.plan,"clipToken":pending.plan}),
+                            );
+                        }
                     }
                     Change::Base(plan, generation, added) => {
                         d.mcp_commit_base(path, &plan, &generation, added, cx)?

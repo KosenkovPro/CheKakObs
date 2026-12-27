@@ -149,6 +149,7 @@ impl Desk {
                 self.collapsed.remove(path);
             }
         }
+        self.keep_manual_tree_position();
         self.tree_cursor = Some(folder.to_owned());
         self.selection.revealed_folder = Some(folder.to_owned());
         self.refresh_at(self.v.clone(), Some(folder.to_owned()), cx);
@@ -160,7 +161,7 @@ enum FileAction {
     Open,
     Window,
     Paths,
-    Links,
+    Links(bool),
     Duplicate,
     Delete,
     Merge,
@@ -212,22 +213,25 @@ pub(super) fn file_items(
                 match action {
                     Open => s.action(Cmd::Open(path.clone()), w, cx),
                     Window => s.open_tree_window(path.clone(), w, cx),
-                    Paths | Links => {
-                        let links = matches!(action, Links);
-                        if group {
-                            s.action(
-                                if links {
-                                    Cmd::CopyTreeLinks
-                                } else {
-                                    Cmd::CopyTreePaths
-                                },
-                                w,
-                                cx,
-                            )
+                    Links(markdown) => {
+                        let paths = s.paths.clone();
+                        let files = if group {
+                            let files: Vec<_> = paths
+                                .iter()
+                                .filter(|p| s.selection.files.contains(*p))
+                                .map(String::as_str)
+                                .collect();
+                            if files.len() != s.selection.files.len() {
+                                return;
+                            }
+                            files
                         } else {
-                            s.copy_tree_files(&[&path], links, cx)
-                        }
+                            vec![path.as_str()]
+                        };
+                        s.copy_tree_format(&files, Some(markdown), cx);
                     }
+                    Paths if group => s.action(Cmd::CopyTreePaths, w, cx),
+                    Paths => s.copy_tree_files(&[&path], false, cx),
                     Clear => s.action(Cmd::ClearSelection, w, cx),
                     Move => s.action(Cmd::RenameEntry(path.clone()), w, cx),
                     Bookmark => s.action(
@@ -262,10 +266,22 @@ pub(super) fn file_items(
             });
         })
     };
+    let links = |menu: PopupMenu| {
+        let preferred = s.workspace.links.markdown;
+        let label = |markdown| {
+            if markdown {
+                "Копировать как Markdown"
+            } else {
+                "Копировать как вики-ссылку"
+            }
+        };
+        menu.item(item(label(preferred), Links(preferred)))
+            .item(item(label(!preferred), Links(!preferred)))
+    };
     if group {
         menu = menu.item(item("Копировать выбранные пути", Paths));
         if s.enabled(&Cmd::CopyTreeLinks) {
-            menu = menu.item(item("Копировать ссылки на заметки", Links))
+            menu = links(menu)
         }
         if s.enabled(&Cmd::MarkSelection) {
             menu = menu.item(item(
@@ -283,7 +299,7 @@ pub(super) fn file_items(
         menu = menu.item(item("Открыть в новом окне", Window));
     }
     if note {
-        menu = menu.item(item("Копировать ссылку на заметку", Links))
+        menu = links(menu)
     }
     menu = menu.item(item("Копировать путь в хранилище", Paths));
     if s.workspace.bookmarks_enabled {
@@ -316,22 +332,31 @@ pub(super) fn file_items(
 
 impl Desk {
     pub(super) fn copy_tree_files(&mut self, files: &[&str], links: bool, cx: &mut Context<Self>) {
+        self.copy_tree_format(files, links.then_some(self.workspace.links.markdown), cx);
+    }
+    pub(super) fn copy_tree_format(
+        &mut self,
+        files: &[&str],
+        markdown: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if files.is_empty() {
-            return;
+            return false;
         }
-        let result = if links {
-            self.v.clipboard_links(files, self.workspace.links.markdown)
+        let result = if let Some(markdown) = markdown {
+            self.v.clipboard_links(files, markdown)
         } else if files.iter().any(|p| p.contains(['\n', '\r'])) {
             Err("Имя файла содержит перевод строки".into())
         } else {
             Ok(files.join("\n"))
         };
+        let copied = result.is_ok();
         match result {
             Ok(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.status = format!(
                     "{} · {}",
-                    if links {
+                    if markdown.is_some() {
                         "Скопировано ссылок"
                     } else {
                         "Скопировано путей"
@@ -342,6 +367,7 @@ impl Desk {
             Err(e) => self.status = e,
         }
         cx.notify();
+        copied
     }
     pub(super) fn tree_command(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
         if !self.enabled(&cmd) {

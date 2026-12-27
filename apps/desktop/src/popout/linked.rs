@@ -25,6 +25,10 @@ pub(crate) struct SlotIdentity {
 }
 
 impl SlotIdentity {
+    pub(crate) fn linked_view(&self) -> Option<Rc<Linked>> {
+        self.link.upgrade()
+    }
+
     pub(crate) fn at(row: &tabs::WindowRow, index: usize) -> Self {
         Self {
             group: Arc::downgrade(&row.group),
@@ -54,6 +58,7 @@ impl PartialEq for SlotIdentity {
 impl Eq for SlotIdentity {}
 
 struct Mirror {
+    display: settings::EditorDisplay,
     editor: Entity<EditorState>,
     _subscription: Subscription,
 }
@@ -61,9 +66,7 @@ struct Mirror {
 pub(crate) struct MirrorInput {
     source: Entity<EditorState>,
     restore: Option<vault::View>,
-    numbers: bool,
-    wrap: bool,
-    tab_size: gpui_component::input::TabSize,
+    display: settings::EditorDisplay,
 }
 
 impl Linked {
@@ -129,15 +132,10 @@ impl Linked {
                 None
             }
         });
-        let numbers = d.workspace.numbers;
-        let wrap = d.workspace.wrap;
-        let tab_size = settings::tab_size(&d.workspace);
         Some(MirrorInput {
             source,
             restore,
-            numbers,
-            wrap,
-            tab_size,
+            display: settings::EditorDisplay::from(&d.workspace),
         })
     }
     pub(crate) fn sync_editor<T: 'static>(
@@ -149,21 +147,14 @@ impl Linked {
         let MirrorInput {
             source,
             restore,
-            numbers,
-            wrap,
-            tab_size,
+            display,
         } = input;
         let link = self;
         let mut slot = link.mirror.borrow_mut();
         let mirror = slot.get_or_insert_with(|| {
             let text = source.read(cx).committed_text().to_string();
             let editor = cx.new(|cx| {
-                EditorState::new(w, cx)
-                    .language("markdown")
-                    .line_number(numbers)
-                    .soft_wrap(wrap)
-                    .tab_size(tab_size)
-                    .searchable(true)
+                display.build(w, cx)
                     .replaceable(false)
                     .default_value(text)
             });
@@ -172,11 +163,16 @@ impl Linked {
             }
             let subscription = cx.observe(&source, |_, _, cx| cx.notify());
             Mirror {
+                display,
                 editor,
                 _subscription: subscription,
             }
         });
         let editor = mirror.editor.clone();
+        if display != mirror.display {
+            editor.update(cx, |e, cx| display.update(mirror.display, e, w, cx));
+            mirror.display = display;
+        }
         if source.read(cx).committed_text() != editor.read(cx).text() {
             let text = source.read(cx).committed_text().to_string();
             let old = editor.read(cx).value();

@@ -1,8 +1,69 @@
 use super::*;
 use std::path::PathBuf;
 use vault::pair::{Pair, Phase, Progress};
+mod agent;
+struct Generation(u64);
+impl Default for Generation {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+impl Panel {
+    fn visible_rows<'a>(&self, plan: &'a Pair) -> Vec<(usize, &'a vault::pair::Row)> {
+        plan.rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                if self.review {
+                    r.selected()
+                } else {
+                    match self.filter {
+                        1 => r.conflict(),
+                        2 => r.attachment(),
+                        3 => r.issue().is_some(),
+                        4 => r.selected(),
+                        5 => r.interrupted(),
+                        _ => true,
+                    }
+                }
+            })
+            .collect()
+    }
+    fn stage(&mut self) {
+        if let (Some(plan), Some(merge)) = (&mut self.plan, &self.merge) {
+            match plan.stage_merge(self.index, merge) {
+                Ok(()) => {
+                    self.merge = None;
+                    self.section = None;
+                    self.result = None;
+                    self.detail = None;
+                    self.message = "Результат добавлен в план".into();
+                    self.page = 0;
+                }
+                Err(e) => self.message = e,
+            }
+        }
+    }
+    fn preview(&mut self) {
+        if let Some(m) = &self.merge {
+            match m.preview() {
+                Ok(text) => {
+                    self.merge_page = self.page;
+                    self.result = Some(text);
+                    self.page = 0;
+                    self.message.clear();
+                }
+                Err(e) => self.message = e,
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Panel {
+    generation: Generation,
+    choosing: bool,
     token: Arc<()>,
     history: Option<vault::pair::History>,
     history_page: Option<usize>,
@@ -109,6 +170,36 @@ impl Desk {
         })
         .detach();
     }
+    fn prompt_pair(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.pairing else { return };
+        if p.busy || p.review || p.detail.is_some() || p.history_page.is_some() {
+            return;
+        }
+        p.busy = true;
+        p.choosing = true;
+        let token = p.token.clone();
+        let dialog = rfd::AsyncFileDialog::new().pick_folder();
+        cx.spawn(async move |this, cx| {
+            let choice = dialog.await;
+            let _ = this.update(cx, |desk, cx| {
+                let Some(p) = desk
+                    .pairing
+                    .as_mut()
+                    .filter(|p| Arc::ptr_eq(&p.token, &token))
+                else {
+                    return;
+                };
+                p.choosing = false;
+                p.busy = false;
+                if let Some(file) = choice {
+                    desk.scan_pair(file.path().to_owned(), cx)
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub(super) fn scan_pair(&mut self, peer: PathBuf, cx: &mut Context<Self>) {
         let Some(p) = &mut self.pairing else { return };
         if p.busy {
@@ -160,7 +251,7 @@ impl Desk {
     fn pick_pair(&mut self, i: usize, what: Pick, cx: &mut Context<Self>) {
         let Some(p) = &mut self.pairing else { return };
         let Some(plan) = &mut p.plan else { return };
-        if p.review || p.busy {
+        if p.review || p.busy || p.detail.is_some() || p.history_page.is_some() {
             return;
         }
         p.message.clear();
@@ -176,7 +267,7 @@ impl Desk {
     }
     pub(super) fn compare_pair(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(p) = &mut self.pairing else { return };
-        if p.busy || p.review || p.detail.is_some() {
+        if p.busy || p.review || p.detail.is_some() || p.history_page.is_some() {
             return;
         }
         let Some(plan) = p.plan.take() else { return };
@@ -228,13 +319,20 @@ impl Desk {
             return;
         }
         if let Some(r) = plan.rows().iter().find(|r| {
-            r.source() == Some(1) && r.deleting() && self.tabs.iter().any(|t| t.n.path == r.path())
+            r.source() == Some(1)
+                && r.deleting()
+                && self
+                    .tabs
+                    .iter()
+                    .chain(self.linked_sources.values())
+                    .any(|t| t.n.path == r.path())
         }) {
             p.message = format!("Перед удалением закройте вкладку · {}", r.path());
             cx.notify();
             return;
         }
         if !p.review {
+            p.generation = Generation::default();
             p.review = true;
             p.offset = 0;
             p.message.clear();
@@ -243,6 +341,7 @@ impl Desk {
         }
         let Some(plan) = p.plan.take() else { return };
         p.busy = true;
+        p.generation = Generation::default();
         p.writing = true;
         p.review = false;
         p.message.clear();
@@ -305,6 +404,7 @@ impl Desk {
             return;
         }
         if !p.clearing {
+            p.generation = Generation::default();
             p.clearing = true;
             cx.notify();
             return;
@@ -527,7 +627,11 @@ impl Desk {
                     }
                 }
             } else {
-                body = body.child("Сравниваем версии…")
+                body = body.child(if p.choosing {
+                    "Выберите вторую папку…"
+                } else {
+                    "Сравниваем версии…"
+                })
             }
         } else if let Some((path, copies)) = &p.detail {
             header = header.child(path.clone());
@@ -582,20 +686,8 @@ impl Desk {
                 if p.merge.is_some() {
                     actions = actions.child(button(750001, "В план", true).on_click(cx.listener(
                         |s, _, _, cx| {
-                            if let Some(p) = &mut s.pairing
-                                && let (Some(plan), Some(merge)) = (&mut p.plan, &p.merge)
-                            {
-                                match plan.stage_merge(p.index, merge) {
-                                    Ok(()) => {
-                                        p.merge = None;
-                                        p.section = None;
-                                        p.result = None;
-                                        p.detail = None;
-                                        p.message = "Результат добавлен в план".into();
-                                        p.page = 0;
-                                    }
-                                    Err(e) => p.message = e,
-                                }
+                            if let Some(p) = &mut s.pairing {
+                                p.stage();
                                 cx.notify();
                             }
                         },
@@ -732,18 +824,8 @@ impl Desk {
                 }
                 actions = actions.child(button(750002, "Проверить результат", true).on_click(
                     cx.listener(|s, _, _, cx| {
-                        if let Some(p) = &mut s.pairing
-                            && let Some(m) = &p.merge
-                        {
-                            match m.preview() {
-                                Ok(text) => {
-                                    p.merge_page = p.page;
-                                    p.result = Some(text);
-                                    p.page = 0;
-                                    p.message.clear();
-                                }
-                                Err(e) => p.message = e,
-                            }
+                        if let Some(p) = &mut s.pairing {
+                            p.preview();
                             cx.notify();
                         }
                     }),
@@ -835,13 +917,10 @@ impl Desk {
                         }
                     },
                 )));
-                actions = actions.child(button(0, "Выбрать папку…", p.peer.is_none()).on_click(
-                    cx.listener(|s, _, _, cx| {
-                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                            s.scan_pair(path, cx)
-                        }
-                    }),
-                ));
+                actions = actions.child(
+                    button(0, "Выбрать папку…", p.peer.is_none())
+                        .on_click(cx.listener(|s, _, _, cx| s.prompt_pair(cx))),
+                );
                 if let Some(peer) = p.peer.clone() {
                     actions =
                         actions.child(button(1, "Обновить", false).on_click(
@@ -949,25 +1028,7 @@ impl Desk {
                     }
                     header = header.child(tabs);
                 }
-                let rows: Vec<_> = plan
-                    .rows()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| {
-                        if p.review {
-                            r.selected()
-                        } else {
-                            match p.filter {
-                                1 => r.conflict(),
-                                2 => r.attachment(),
-                                3 => r.issue().is_some(),
-                                4 => r.selected(),
-                                5 => r.interrupted(),
-                                _ => true,
-                            }
-                        }
-                    })
-                    .collect();
+                let rows = p.visible_rows(plan);
                 if rows.is_empty() {
                     body = body.child(if !p.review && p.filter != 0 {
                         "По этому фильтру файлов нет"

@@ -39,6 +39,7 @@ impl Desk {
             Cmd::Palette => self.workspace.palette,
             Cmd::Compose(_) | Cmd::UndoComposition => self.workspace.composer,
             Cmd::Tags => self.workspace.tags,
+            Cmd::CursorTag(_) | Cmd::SearchTag(..) => self.workspace.search_enabled,
             Cmd::Footnotes => self.workspace.footnotes,
             Cmd::Outline => self.workspace.outline,
             Cmd::Properties
@@ -129,6 +130,11 @@ impl Desk {
             Cmd::CycleRight(_) => self.can_cycle_right(),
             Cmd::LoadLayout(name) => self.can_switch_layout(name),
             Cmd::NewBase => self.v.name().is_some(),
+            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldLevel(_)
+                if self.selected_link(false).is_some() =>
+            {
+                self.enabled(&Cmd::GoToLine)
+            }
             Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldLevel(_) => {
                 self.graph.is_none()
                     && !self.special_view()
@@ -159,6 +165,14 @@ impl Desk {
                         .tabs
                         .get(self.active)
                         .is_some_and(|t| t.popout.is_none())
+            }
+            Cmd::CursorTag(_) | Cmd::GoToLine => {
+                self.review.is_none()
+                    && self.move_progress.is_none()
+                    && self.visible_note().is_some_and(|t| !t.opening)
+                    && self
+                        .selected_link(false)
+                        .map_or_else(|| !self.preview(), |l| l.editor().is_some())
             }
             Cmd::FindInNote(false) if self.selected_link(false).is_some() => {
                 self.review.is_none()
@@ -206,6 +220,7 @@ impl Desk {
                         .get(self.active)
                         .is_some_and(|t| t.conflict.is_none() && t.popout.is_none())
             }
+            Cmd::BalanceGroups => self.split.is_some() && self.graph.is_none(),
             Cmd::RotateGroups | Cmd::NextGroup | Cmd::PreviousGroup => self.split.is_some(),
             Cmd::FocusGroup(direction) => self.adjacent_group(*direction).is_some(),
             Cmd::Spread(_) => self.active_file_path().is_some() && self.split.is_none(),
@@ -216,10 +231,17 @@ impl Desk {
             | Cmd::ToggleFence
             | Cmd::CopyBlockLink(_)
             | Cmd::CursorLink(_)
+            | Cmd::PastePicture
+            | Cmd::PasteText(_)
+            | Cmd::ResizeImage(_)
+            | Cmd::ToggleEmbed
+            | Cmd::EditCaption
             | Cmd::EditLink
             | Cmd::RemoveLink
             | Cmd::ReorderLines(_)
-            | Cmd::RenumberList
+            | Cmd::ListEdit(_)
+            | Cmd::Section(_)
+            | Cmd::Surround(_)
             | Cmd::CodeLanguage
             | Cmd::InsertFootnote(_)
             | Cmd::Format(_)
@@ -342,7 +364,7 @@ impl Desk {
         }
         let v = Arc::make_mut(&mut self.v);
         let path = if matches!(cmd, Cmd::New) {
-            v.untitled()?
+            v.untitled_in(&self.workspace.new_note_folder, current)?
         } else if matches!(cmd, Cmd::UniqueNote) {
             v.unique_note(&self.workspace.journal)?
         } else {

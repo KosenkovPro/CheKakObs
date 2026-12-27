@@ -1,17 +1,36 @@
 use super::{
     Cmd, Desk,
     grid::Direction::{Down as GroupDown, Left as GroupLeft, Right as GroupRight, Up as GroupUp},
-    live_table::Cells::{ClearContents, CopyRange, PasteBlock},
+    live_table::Cells::{
+        ClearContents, ConvertTable, CopyColumn, CopyRange, CopyRow, CopyTable, PasteBlock,
+        PasteTable, SelectColumn, SelectRow, SelectTable,
+    },
 };
 use gpui::{Context, Keystroke};
+use vault::ImageSize::{Reset as ImageReset, Select as ImageSelect};
+use vault::ListKey::{
+    Backspace as ListBackspace, Continue as ListContinue, Enter as ListEnter, Indent as ListIndent,
+    Outdent as ListOutdent, Renumber,
+};
+use vault::SectionAction::{
+    Demote, Next as HeadingNext, NextSibling, Parent as HeadingParent, Previous as HeadingPrevious,
+    PreviousSibling, Promote, Select as SelectSection,
+};
+const SMALL_IMAGE: vault::ImageSize = vault::ImageSize::Set(240, None);
+const MEDIUM_IMAGE: vault::ImageSize = vault::ImageSize::Set(480, None);
+const LARGE_IMAGE: vault::ImageSize = vault::ImageSize::Set(720, None);
 use vault::{
     Format::{Code, Emphasis, Highlight, Strike, Strong},
-    LineAction::{Down, Duplicate, RawDown, RawDuplicate, RawUp, Up},
+    LineAction::{
+        DeleteLines, Down, Duplicate, InsertAbove, InsertBelow, RawDown, RawDuplicate, RawUp,
+        SelectLines, Up,
+    },
     LineStyle::{Bullet, H1, H2, H3, H4, H5, H6, Numbered, Quote, Task},
     TableAction::{
-        AlignCenter, AlignLeft, AlignRight, ColumnAfter, ColumnBefore, ColumnLeft, ColumnRight,
-        DuplicateColumn, DuplicateRow, InsertTable, RemoveColumn, RemoveRow, RowAbove, RowBelow,
-        RowDown, RowUp, SortAscending, SortDescending,
+        AlignCenter, AlignDefault, AlignLeft, AlignRight, CellBreak, ClearColumn, ClearRow,
+        ColumnAfter, ColumnBefore, ColumnLeft, ColumnRight, DuplicateColumn, DuplicateRow,
+        InsertTable, NextCellDown, RemoveColumn, RemoveRow, RowAbove, RowBelow, RowDown, RowUp,
+        SortAscending, SortDescending,
     },
     Workspace,
 };
@@ -73,6 +92,7 @@ catalog! {
     "linked-popout", "Открыть связанный вид в новом окне", LinkedPopout, [];
     "popout", "Вынести редактор в отдельное окно", Popout, [];
     "split-right", "Разделить вправо", Split(false), [];
+    "balance-groups", "Выровнять все группы вкладок", BalanceGroups, [];
     "rotate-groups", "Изменить направление разделения групп", RotateGroups, [];
     "sync-scroll", "Синхронная прокрутка одной заметки в группах и окнах", SyncScroll, [];
     "recent-tabs", "Вкладки по времени последнего использования", RecentTabs, [];
@@ -92,8 +112,20 @@ catalog! {
     "copy-path", "Скопировать путь", CopyPath, [];
     "copy-uri", "Скопировать URI CheKakObs", CopyUri, [];
     "copy-vault-path", "Скопировать путь от корня хранилища", CopyVaultPath, [];
+    "search-cursor-tag", "Искать по тегу под курсором", CursorTag(false), [];
+    "toggle-cursor-tag", "Добавить или убрать тег под курсором в поиске", CursorTag(true), [];
     "follow-link", "Открыть ссылку под курсором", CursorLink(false), ["Alt+Enter"];
     "follow-link-beside", "Открыть ссылку под курсором в новой вкладке", CursorLink(true), ["Alt+Shift+Enter"];
+    "paste-image", "Вставить изображение из буфера обмена", PastePicture, [];
+    "paste-plain", "Вставить без преобразований", PasteText(false), ["Ctrl+Shift+V"];
+    "paste-link", "Вставить веб-адрес как ссылку", PasteText(true), [];
+    "image-size", "Изменить размер изображения", ResizeImage(ImageSelect), [];
+    "image-width-240", "Ширина изображения 240 пикселей", ResizeImage(SMALL_IMAGE), [];
+    "image-width-480", "Ширина изображения 480 пикселей", ResizeImage(MEDIUM_IMAGE), [];
+    "image-width-720", "Ширина изображения 720 пикселей", ResizeImage(LARGE_IMAGE), [];
+    "image-size-reset", "Сбросить размер изображения", ResizeImage(ImageReset), [];
+    "toggle-embed", "Переключить между ссылкой и вложением", ToggleEmbed, [];
+    "edit-link-caption", "Изменить подпись ссылки или вложения", EditCaption, [];
     "edit-link", "Вставить ссылку или изменить адрес", EditLink, ["Ctrl+K"];
     "remove-link", "Убрать ссылку и оставить подпись", RemoveLink, [];
     "copy-block-link", "Скопировать ссылку на блок · добавить ID при необходимости", CopyBlockLink(false), [];
@@ -103,6 +135,7 @@ catalog! {
     "toggle-note-header", "Показать или скрыть путь к заметке", ToggleHeader, [];
     "toggle-readable-width", "Включить или отключить читаемую ширину", ToggleWidth, [];
     "open-note-external", "Открыть заметку во внешней программе", OpenExternal, [];
+    "go-to-line", "Перейти к строке и столбцу", GoToLine, [];
     "find-in-note", "Найти в заметке", FindInNote(false), [];
     "replace-in-note", "Найти и заменить в заметке", FindInNote(true), [];
     "reveal", "Показать в проводнике", Reveal, [];
@@ -119,6 +152,14 @@ catalog! {
     "previous-day", "Предыдущая ежедневная заметка", Nearby(false), [];
     "next-day", "Следующая ежедневная заметка", Nearby(true), [];
     "templates", "Вставить шаблон", Templates, [];
+    "heading-next", "Перейти к следующему заголовку", Section(HeadingNext), [];
+    "heading-previous", "Перейти к предыдущему заголовку", Section(HeadingPrevious), [];
+    "heading-parent", "Перейти к родительскому заголовку", Section(HeadingParent), [];
+    "section-next", "Перейти к следующему разделу того же уровня", Section(NextSibling), [];
+    "section-previous", "Перейти к предыдущему разделу того же уровня", Section(PreviousSibling), [];
+    "section-select", "Выделить раздел с подразделами", Section(SelectSection), [];
+    "section-promote", "Повысить уровень раздела с подразделами", Section(Promote), [];
+    "section-demote", "Понизить уровень раздела с подразделами", Section(Demote), [];
     "heading-1", "Заголовок 1", Lines(H1), [];
     "heading-2", "Заголовок 2", Lines(H2), [];
     "heading-3", "Заголовок 3", Lines(H3), [];
@@ -129,10 +170,26 @@ catalog! {
     "move-up", "Переместить строку или пункт списка вверх", ReorderLines(Up), ["Alt+↑"];
     "move-down", "Переместить строку или пункт списка вниз", ReorderLines(Down), ["Alt+↓"];
     "duplicate-line", "Дублировать строку или пункт списка", ReorderLines(Duplicate), ["Ctrl+Shift+D"];
+    "select-line", "Выделить строки целиком", ReorderLines(SelectLines), [];
+    "delete-line", "Удалить выбранные строки", ReorderLines(DeleteLines), [];
+    "insert-line-above", "Вставить пустую строку выше", ReorderLines(InsertAbove), [];
+    "insert-line-below", "Вставить пустую строку ниже", ReorderLines(InsertBelow), [];
     "raw-line-up", "Переместить только строки вверх", ReorderLines(RawUp), [];
     "raw-line-down", "Переместить только строки вниз", ReorderLines(RawDown), [];
     "raw-line-duplicate", "Дублировать только строки", ReorderLines(RawDuplicate), [];
-    "renumber-list", "Перенумеровать пункты списка", RenumberList, [];
+    "surround-round", "Круглые скобки ( )", Surround('('), [];
+    "surround-square", "Квадратные скобки [ ]", Surround('['), [];
+    "surround-braces", "Фигурные скобки { }", Surround('{'), [];
+    "surround-double", "Двойные кавычки", Surround('"'), [];
+    "surround-single", "Одинарные кавычки", Surround('\''), [];
+    "surround-angle", "Кавычки «ёлочки»", Surround('«'), [];
+    "surround-backtick", "Обратные апострофы", Surround('`'), [];
+    "list-continue", "Перенести строку внутри пункта или цитаты", ListEdit(ListContinue), [];
+    "list-enter", "Продолжить список или цитату", ListEdit(ListEnter), [];
+    "list-backspace", "Убрать маркер перед курсором", ListEdit(ListBackspace), [];
+    "list-indent", "Увеличить отступ пункта с подпунктами", ListEdit(ListIndent), [];
+    "list-outdent", "Уменьшить отступ пункта с подпунктами", ListEdit(ListOutdent), [];
+    "renumber-list", "Перенумеровать пункты списка", ListEdit(Renumber), [];
     "numbered-list", "Нумерованный список", Lines(Numbered), [];
     "quote", "Цитата", Lines(Quote), [];
     "task", "Создать задачу или переключить отметку", Lines(Task), ["Ctrl+L"];
@@ -140,10 +197,23 @@ catalog! {
     "table-duplicate-column", "Таблица · Дублировать столбец", Table(DuplicateColumn), [];
     "table-sort-ascending", "Таблица · Сортировать по возрастанию", Table(SortAscending), [];
     "table-sort-descending", "Таблица · Сортировать по убыванию", Table(SortDescending), [];
+    "table-select-row", "Таблица · Выделить строки", Cells(SelectRow), [];
+    "table-select-column", "Таблица · Выделить столбцы", Cells(SelectColumn), [];
+    "table-select-all", "Таблица · Выделить всю таблицу", Cells(SelectTable), [];
+    "table-copy-row", "Таблица · Копировать строки как TSV", Cells(CopyRow), [];
+    "table-copy-column", "Таблица · Копировать столбцы как TSV", Cells(CopyColumn), [];
+    "table-copy-all", "Таблица · Копировать всю таблицу как TSV", Cells(CopyTable), [];
+    "table-clear-row", "Таблица · Очистить строку данных", Table(ClearRow), [];
+    "table-clear-column", "Таблица · Очистить столбец под заголовком", Table(ClearColumn), [];
+    "table-align-default", "Таблица · Сбросить выравнивание столбца", Table(AlignDefault), [];
     "table-copy-cells", "Таблица · Копировать диапазон ячеек", Cells(CopyRange), [];
     "table-clear-cells", "Таблица · Очистить диапазон ячеек", Cells(ClearContents), [];
+    "table-paste-new", "Таблица · Вставить из буфера как таблицу TSV", Cells(PasteTable), [];
+    "table-convert-tsv", "Таблица · Преобразовать выделенные строки TSV", Cells(ConvertTable), [];
     "table-paste-cells", "Таблица · Вставить диапазон ячеек", Cells(PasteBlock), [];
     "table-insert", "Вставить таблицу", Table(InsertTable), [];
+    "table-next-down", "Таблица · Перейти ниже или добавить строку", Table(NextCellDown), [];
+    "table-cell-break", "Таблица · Перенос внутри ячейки", Table(CellBreak), [];
     "table-row-above", "Таблица · Вставить строку выше", Table(RowAbove), [];
     "table-row-below", "Таблица · Вставить строку ниже", Table(RowBelow), [];
     "table-row-up", "Таблица · Переместить строку вверх", Table(RowUp), [];
@@ -268,7 +338,7 @@ impl Command {
         if keys.is_empty() {
             self.title.into()
         } else {
-            format!("{}   {}", self.title, keys.join(" · "))
+            format!("{}   {}", self.title, display_keys(&keys))
         }
     }
     pub fn bind(self, p: &mut Workspace, change: Change) -> vault::Result<()> {
@@ -295,7 +365,7 @@ impl Command {
 }
 pub enum Change {
     Add(String),
-    Remove(usize),
+    Remove(String),
     Reset,
 }
 
@@ -303,10 +373,11 @@ impl Change {
     fn apply(self, keys: &mut Vec<String>, defaults: &[&str]) -> vault::Result<()> {
         match self {
             Change::Reset => *keys = defaults.iter().map(|s| s.to_string()).collect(),
-            Change::Remove(i) => {
-                if i >= keys.len() {
-                    return Err("Список изменился".into());
-                }
+            Change::Remove(key) => {
+                let i = keys
+                    .iter()
+                    .position(|k| k == &key)
+                    .ok_or("Список изменился")?;
                 keys.remove(i);
             }
             Change::Add(k) => {
@@ -327,6 +398,16 @@ impl Change {
 pub(super) enum Binding {
     Command(Command),
     Layout(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Transfer {
+    pub source: Binding,
+    pub target: Binding,
+    pub chord: String,
+    pub owner: String,
+    source_keys: Vec<String>,
+    target_keys: Vec<String>,
 }
 
 pub(super) fn shortcut_rows<'a>(
@@ -404,8 +485,43 @@ impl HistoryPress {
     }
 }
 
+// Keep portable Ctrl aliases on disk and over MCP. Native Command shortcuts
+// share their binding, except OS window management and app switching.
 pub fn chord(k: &Keystroke) -> Option<String> {
+    if cfg!(target_os = "macos") && k.modifiers.platform {
+        if k.modifiers.control || k.key.eq_ignore_ascii_case("tab") {
+            return None;
+        }
+        let mut m = k.modifiers;
+        m.platform = false;
+        m.control = true;
+        let key = named_chord(&k.key, m)?;
+        if matches!(key.as_str(), "Ctrl+Q" | "Ctrl+H" | "Ctrl+M") {
+            return None;
+        }
+        return Some(key);
+    }
     named_chord(&k.key, k.modifiers)
+}
+
+pub(crate) fn display_chord(key: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return key.to_owned();
+    }
+    let physical_ctrl = matches!(
+        key,
+        "Ctrl+Q" | "Ctrl+H" | "Ctrl+M" | "Ctrl+Tab" | "Ctrl+Shift+Tab"
+    );
+    key.replace("Ctrl+", if physical_ctrl { "⌃" } else { "⌘" })
+        .replace("Alt+", "⌥")
+        .replace("Shift+", "⇧")
+}
+
+pub(crate) fn display_keys(keys: &[impl AsRef<str>]) -> String {
+    keys.iter()
+        .map(|key| display_chord(key.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 pub(super) fn named_chord(name: &str, m: gpui::Modifiers) -> Option<String> {
@@ -470,7 +586,6 @@ pub fn reserved(name: &str) -> bool {
             | "Ctrl+Y"
             | "Ctrl+Z"
             | "Ctrl+Shift+Z"
-            | "Ctrl+Shift+V"
             | "Alt+F4"
             | "Ctrl+F4"
             | "Alt+Shift+F4"
@@ -576,7 +691,12 @@ pub(super) fn palette_rows(
                 return None;
             }
             let mut label = c.label(p);
-            let score = match_score(&label, &query)?;
+            let score = match_score(&label, &query).or_else(|| {
+                if !cfg!(target_os = "macos") {
+                    return None;
+                }
+                match_score(&format!("{}   {}", c.title, c.keys(p).join(" · ")), &query)
+            })?;
             let rank = rank(c.id, &mut label, 2);
             Some(((score, rank), label, cmd))
         })
@@ -599,11 +719,19 @@ pub(super) fn palette_rows(
             let mut label = format!("Раскладка · Открыть «{name}»");
             if let Some(keys) = layouts.shortcuts.get(name) {
                 label.push_str("   ");
-                label.push_str(&keys.join(" · "));
+                label.push_str(&display_keys(keys));
             }
             let score = [
                 match_score(name, &query),
                 match_score(&label, &query),
+                if cfg!(target_os = "macos") {
+                    layouts
+                        .shortcuts
+                        .get(name)
+                        .and_then(|keys| match_score(&keys.join(" · "), &query))
+                } else {
+                    None
+                },
                 match_score(&format!("Рабочие пространства {name}"), &query),
                 match_score(&format!("Раскладка {name}"), &query),
             ]
@@ -705,6 +833,78 @@ impl Desk {
             .then(|| Cmd::LoadLayout(name.clone()));
         }
         resolve(&self.workspace, key)
+    }
+
+    // A transfer must fit into one revision-checked settings file.
+    pub(super) fn shortcut_transfer(&self, target: &Binding, chord: &str) -> Option<Transfer> {
+        if reserved(chord) {
+            return None;
+        }
+        let mut source = None;
+        let mut destination = None;
+        for (binding, title, keys, _) in shortcut_rows(&self.layouts, &self.workspace) {
+            if &binding == target {
+                if keys.contains(&chord) {
+                    return None;
+                }
+                destination = Some(keys);
+            } else if keys.contains(&chord) {
+                if source.is_some()
+                    || std::mem::discriminant(&binding) != std::mem::discriminant(target)
+                {
+                    return None;
+                }
+                source = Some((binding, title, keys));
+            }
+        }
+        let (source, owner, keys) = source?;
+        Some(Transfer {
+            source,
+            target: target.clone(),
+            chord: chord.into(),
+            owner,
+            source_keys: keys.into_iter().map(str::to_owned).collect(),
+            target_keys: destination?.into_iter().map(str::to_owned).collect(),
+        })
+    }
+
+    pub(super) fn transfer_shortcut(
+        &mut self,
+        plan: &Transfer,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self.shortcut_transfer(&plan.target, &plan.chord).as_ref() != Some(plan) {
+            return Err("Назначения изменились. Нажмите сочетание заново".into());
+        }
+        match (&plan.source, &plan.target) {
+            (Binding::Command(source), Binding::Command(target)) => {
+                if layout_owner(&self.layouts, &plan.chord).is_some() {
+                    return Err("Сочетание занято раскладкой".into());
+                }
+                let mut next = self.workspace.clone();
+                source.bind(&mut next, Change::Remove(plan.chord.clone()))?;
+                target.bind(&mut next, Change::Add(plan.chord.clone()))?;
+                self.v.save_workspace(&self.workspace, &next)?;
+                self.workspace = next;
+            }
+            (Binding::Layout(source), Binding::Layout(target)) => {
+                let mut next = self.layouts.clone();
+                let keys = next
+                    .shortcuts
+                    .get_mut(source)
+                    .ok_or("Раскладка недоступна")?;
+                Change::Remove(plan.chord.clone()).apply(keys, &[])?;
+                if keys.is_empty() {
+                    next.shortcuts.remove(source);
+                }
+                Change::Add(plan.chord.clone())
+                    .apply(next.shortcuts.entry(target.clone()).or_default(), &[])?;
+                self.commit_layouts(next)?;
+            }
+            _ => return Err("Снимите сочетание с предыдущей команды или раскладки вручную".into()),
+        }
+        cx.notify();
+        Ok(())
     }
 
     pub(super) fn bind_shortcut(

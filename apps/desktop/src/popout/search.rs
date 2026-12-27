@@ -8,6 +8,7 @@ use std::sync::{
 
 mod groups;
 mod history;
+mod mcp;
 mod options;
 const PAGE: usize = vault::WindowSearch::PAGE;
 
@@ -62,6 +63,7 @@ impl Scope {
 pub(super) struct Panel {
     pub(super) input: Entity<InputState>,
     visible: bool,
+    generation: u64,
     last_query: String,
     case: bool,
     scope: Option<Scope>,
@@ -119,6 +121,7 @@ impl Panel {
         }
         Self {
             input,
+            generation: 0,
             visible: saved.as_ref().is_some_and(|s| s.visible),
             last_query,
             case: saved.as_ref().is_some_and(|s| s.case_sensitive),
@@ -382,6 +385,7 @@ impl Popout {
     }
     fn load_result_page(&mut self, page: usize, reset: bool, follow: bool, cx: &mut Context<Self>) {
         self.search.stop();
+        self.search.generation += 1;
         self.search.page = page;
         if reset {
             self.search.position = None;

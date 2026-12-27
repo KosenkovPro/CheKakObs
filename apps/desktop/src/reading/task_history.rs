@@ -116,7 +116,7 @@ impl Desk {
         page: &vault::LiveNotes,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self
             .tabs
             .get(self.active)
@@ -125,7 +125,7 @@ impl Desk {
         {
             self.task_trail.refresh_live(page);
         }
-        self.run_task(task, None, &page.sources, w, cx);
+        self.run_task(task, None, &page.sources, w, cx)
     }
 
     pub(crate) fn change_task(
@@ -134,7 +134,7 @@ impl Desk {
         replay: Option<bool>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.preview() {
             if self.live_task_origin.is_none() {
                 self.task_trail.retain_visible(&self.page);
@@ -146,10 +146,10 @@ impl Desk {
             }) {
                 self.status = "Задача изменилась. Обновите просмотр".into();
                 cx.notify();
-                return;
+                return false;
             }
             let sources = self.embeds.sources.clone();
-            self.run_task(task, replay, &sources, w, cx);
+            return self.run_task(task, replay, &sources, w, cx);
         } else if let Some(redo) = replay
             && self.live_task_key(redo, w, cx)
         {
@@ -157,9 +157,10 @@ impl Desk {
                 self.task_trail.refresh_live(&page);
             }
             if let Some(sources) = self.task_trail.live_sources.clone() {
-                self.run_task(task, replay, &sources, w, cx);
+                return self.run_task(task, replay, &sources, w, cx);
             }
         }
+        false
     }
 
     fn run_task(
@@ -169,9 +170,9 @@ impl Desk {
         sources: &vault::ReadingSources,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(t) = self.tabs.get(self.active) else {
-            return;
+            return false;
         };
         let id = t.e.entity_id();
         let path = t.n.path.clone();
@@ -185,7 +186,7 @@ impl Desk {
         {
             self.status = "История задач изменилась. Действие отменено".into();
             cx.notify();
-            return;
+            return false;
         }
         let revision = if reading {
             self.embeds.root_revision.clone()
@@ -195,13 +196,13 @@ impl Desk {
                 Err(message) => {
                     self.status = message;
                     cx.notify();
-                    return;
+                    return false;
                 }
             }
         };
         let next = self.apply_reader_task(task, (&path, &revision, sources), w, None, cx);
         cx.notify();
-        let Some(next) = next else { return };
+        let Some(next) = next else { return false };
         let was_reading = self.live_task_origin.is_none();
         if replay.is_none() && reading != was_reading {
             self.task_trail = Default::default();
@@ -213,6 +214,7 @@ impl Desk {
             .map(|t| (id, t.e.read(cx).text().clone()));
         self.task_trail
             .record(id, replay, next, (!reading).then_some(sources));
+        true
     }
 
     pub(crate) fn apply_reader_task(

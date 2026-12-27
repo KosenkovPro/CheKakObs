@@ -29,6 +29,8 @@ impl Default for Appearance {
 pub struct Workspace {
     pub canvas_options: CanvasOptions,
     pub canvas_folder: String,
+    pub attachment_folder: String,
+    pub new_note_folder: String,
     pub retention: crate::Retention,
     pub search: SearchPreferences,
     pub links: LinkFormat,
@@ -78,9 +80,21 @@ pub struct Workspace {
     pub hotkeys: std::collections::BTreeMap<String, Vec<String>>,
     pub live: bool,
     pub numbers: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indent_guides: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_whitespace: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor_margin: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scroll_past_end: Option<bool>,
     pub wrap: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_line_breaks: bool,
     pub indent: u8,
     pub hard_tabs: bool,
+    pub auto_close: bool,
+    pub auto_surround: bool,
     pub readable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_width: Option<u16>,
@@ -88,6 +102,8 @@ pub struct Workspace {
     pub inline_title: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree_order: Option<crate::TreeOrder>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub follow_active_file: bool,
     pub header: bool,
     pub bases: bool,
     pub canvas: bool,
@@ -149,18 +165,28 @@ impl Default for Workspace {
             hotkeys: Default::default(),
             live: true,
             numbers: false,
+            indent_guides: None,
+            show_whitespace: false,
+            cursor_margin: None,
+            scroll_past_end: None,
             wrap: true,
+            strict_line_breaks: false,
             indent: 4,
             hard_tabs: false,
+            auto_close: true,
+            auto_surround: true,
             readable: true,
             line_width: None,
             inline_title: None,
             tree_order: None,
+            follow_active_file: false,
             header: true,
             bases: true,
             canvas: true,
             canvas_options: Default::default(),
             canvas_folder: String::new(),
+            attachment_folder: "/".into(),
+            new_note_folder: "/".into(),
             words: true,
             tags: true,
             outline: true,
@@ -223,7 +249,86 @@ impl CanvasOptions {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Destination {
+    Note,
+    Attachment,
+    Canvas,
+    Web,
+}
+
+impl Destination {
+    pub const ALL: [Self; 4] = [Self::Note, Self::Attachment, Self::Canvas, Self::Web];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Note => "newNoteFolder",
+            Self::Attachment => "attachmentFolder",
+            Self::Canvas => "canvasFolder",
+            Self::Web => "webFolder",
+        }
+    }
+
+    pub fn path(self, workspace: &Workspace) -> &str {
+        match self {
+            Self::Note => &workspace.new_note_folder,
+            Self::Attachment => &workspace.attachment_folder,
+            Self::Canvas => &workspace.canvas_folder,
+            Self::Web => &workspace.web_folder,
+        }
+    }
+
+    pub fn set(self, workspace: &mut Workspace, path: String) {
+        match self {
+            Self::Note => workspace.new_note_folder = path,
+            Self::Attachment => workspace.attachment_folder = path,
+            Self::Canvas => workspace.canvas_folder = path,
+            Self::Web => workspace.web_folder = path,
+        }
+    }
+
+    // Tree keys end in a slash. Match only folder roots and their descendants.
+    fn relocated(
+        self,
+        workspace: &Workspace,
+        map: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        let path = self.path(workspace);
+        if path.is_empty() || path == "/" || path.starts_with("./") {
+            return None;
+        }
+        let target = map(&format!("{path}/"))?;
+        let next = target.strip_suffix('/')?;
+        (next != path).then(|| next.to_owned())
+    }
+}
+
 impl Workspace {
+    pub fn destination_changes(&self, plan: &RenamePlan) -> Vec<(Destination, &str, String)> {
+        Destination::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let next = kind.relocated(self, |path| plan.remap(path))?;
+                Some((kind, kind.path(self), next))
+            })
+            .collect()
+    }
+
+    pub fn relocate_destinations(&mut self, moves: &[(String, String)]) -> bool {
+        let mut changed = false;
+        for kind in Destination::ALL {
+            if let Some(next) = kind.relocated(self, |path| {
+                moves
+                    .iter()
+                    .find_map(|(old, new)| relocated(path, old, new))
+            }) {
+                kind.set(self, next);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn property_type(&self, key: &str) -> Option<crate::properties::Format> {
         self.property_types
             .get(&key.to_lowercase())
@@ -240,6 +345,12 @@ impl Workspace {
             return Err("Недопустимое имя для типа свойства".into());
         }
         Ok(())
+    }
+    pub fn allow_scroll_past_end(&self) -> bool {
+        self.scroll_past_end.unwrap_or(true)
+    }
+    pub fn show_indent_guides(&self) -> bool {
+        self.indent_guides.unwrap_or(true)
     }
     pub fn readable_width(&self) -> u16 {
         self.line_width.unwrap_or(760).clamp(440, 1440)
@@ -347,6 +458,26 @@ impl Vault {
             .and_then(|p| p.recovery_enabled)
             .unwrap_or(true)
     }
+    pub fn new_canvas_path(&self, name: &str, folder: &str) -> Result<String> {
+        let name = name.trim().replace('\\', "/");
+        if name.is_empty() || name.ends_with('/') {
+            return Err("Введите название холста".into());
+        }
+        let mut path = if name.contains('/') {
+            name.strip_prefix("./").unwrap_or(&name).to_owned()
+        } else if folder.is_empty() {
+            name
+        } else {
+            self.check_canvas_folder(folder)?;
+            format!("{folder}/{name}")
+        };
+        if !path.to_ascii_lowercase().ends_with(".canvas") {
+            path.push_str(".canvas");
+        }
+        self.entry_destination(&path)?;
+        Ok(path)
+    }
+
     pub fn check_canvas_folder(&self, folder: &str) -> Result<()> {
         if folder.is_empty() {
             return Ok(());
@@ -397,6 +528,12 @@ impl Vault {
                     self.check_clip_rule(&next.journal, rule)?;
                 }
             }
+        }
+        if next.new_note_folder != old.new_note_folder {
+            self.check_new_note_folder(&next.new_note_folder)?;
+        }
+        if next.attachment_folder != old.attachment_folder {
+            self.check_attachment_folder(&next.attachment_folder)?;
         }
         if next.canvas_folder != old.canvas_folder {
             self.check_canvas_folder(&next.canvas_folder)?;

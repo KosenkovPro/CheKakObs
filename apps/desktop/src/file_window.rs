@@ -32,6 +32,29 @@ impl Host {
         })
     }
     pub fn route(&self, c: Cmd, cx: &mut Context<Desk>) {
+        let path = self.path.clone();
+        self.with_owner(
+            move |s, w, cx| {
+                if matches!(c, Cmd::FindTabs | Cmd::RecentTabs) {
+                    let origin = s.files_out[&path].window;
+                    s.show_window_tabs(c, origin, w, cx);
+                    return;
+                }
+                if matches!(c, Cmd::Quick) {
+                    s.quick_from_window(w, cx);
+                    return;
+                }
+                s.action(c, w, cx);
+                w.activate_window();
+            },
+            cx,
+        )
+    }
+    pub(super) fn with_owner(
+        &self,
+        action: impl FnOnce(&mut Desk, &mut Window, &mut Context<Desk>) + 'static,
+        cx: &mut Context<Desk>,
+    ) {
         let owner = self.owner;
         let desk = self.desk.clone();
         let epoch = self.epoch.clone();
@@ -45,17 +68,7 @@ impl Host {
                             .get(&path)
                             .is_some_and(|link| link.view.entity_id() == source)
                     {
-                        if matches!(c, Cmd::FindTabs | Cmd::RecentTabs) {
-                            let origin = s.files_out[&path].window;
-                            s.show_window_tabs(c, origin, w, cx);
-                            return;
-                        }
-                        if matches!(c, Cmd::Quick) {
-                            s.quick_from_window(w, cx);
-                            return;
-                        }
-                        s.action(c, w, cx);
-                        w.activate_window();
+                        action(s, w, cx);
                     }
                 })
             });
@@ -222,6 +235,12 @@ impl Desk {
         main.activate_window();
         if detached {
             self.detach_file(path.to_owned(), None, main, cx);
+            if !self.file_openings.contains_key(path) && !self.files_out.contains_key(path) {
+                return Err(format!(
+                    "Не удалось вынести «{path}» в окно. {}",
+                    self.status
+                ));
+            }
         }
         Ok(())
     }
@@ -566,6 +585,41 @@ impl Desk {
         file.put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
     }
 
+    pub(super) fn dock_file_view(
+        &mut self,
+        path: &str,
+        source: AnyWindowHandle,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.guard_file_edit(cx)
+            || !self.guard_file_windows(|_, p| p == path, cx)
+            || !self.file_items().iter().any(|(p, _)| *p == path)
+            || !self.sync(w, cx)
+        {
+            return false;
+        }
+        let Some(link) = self
+            .files_out
+            .get(path)
+            .filter(|link| link.window == source)
+        else {
+            return false;
+        };
+        let Some(file) = File::get(link.view.read(cx), path) else {
+            return false;
+        };
+        let selected = self.active_file_path().as_deref() == Some(path);
+        self.update_returned_preview(&file, cx);
+        self.finish_file_return(file, cx);
+        if selected {
+            self.action(Cmd::Open(path.to_owned()), w, cx)
+        }
+        w.activate_window();
+        cx.notify();
+        true
+    }
+
     pub(super) fn transfer_file(
         &mut self,
         drag: &ReturnDrag,
@@ -704,6 +758,7 @@ impl Desk {
                 } else if k.modifiers.shift
                     && matches!(k.key.as_str(), "1" | "!")
                     && let Some(v) = &mut s.board
+                    && v.nudge_preview().is_none()
                 {
                     v.fit();
                     cx.notify();

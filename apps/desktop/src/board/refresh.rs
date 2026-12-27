@@ -9,7 +9,7 @@ struct Probe {
 }
 
 impl Desk {
-    fn watched_boards(&mut self) -> impl Iterator<Item = &mut View> {
+    pub(super) fn watched_boards(&mut self) -> impl Iterator<Item = &mut View> {
         self.board.iter_mut().chain(
             self.split
                 .iter_mut()
@@ -121,6 +121,9 @@ impl Desk {
                 v.cards = ready.cards;
                 v.previews = ready.previews;
                 v.images = ready.images;
+                if v.find.is_some() {
+                    Self::scan_view(v, true, cx);
+                }
                 cx.notify();
                 None
             }
@@ -138,6 +141,7 @@ impl Desk {
             }
             Ok(Some(ready)) => {
                 let mut next = ready.into_view();
+                next.read_only = v.read_only;
                 next.zoom = v.zoom;
                 next.pan = v.pan;
                 next.retain_camera(v);
@@ -160,6 +164,10 @@ impl Desk {
                     .and_then(|i| v.data.edges.get(i))
                     .and_then(|e| next.data.edges.iter().position(|other| other.id == e.id));
                 let summary = next.summary();
+                next.find = v.find.take();
+                if next.find.is_some() {
+                    Self::scan_view(&mut next, true, cx);
+                }
                 *v = next;
                 if active {
                     self.status = format!("{summary} · обновлено извне")

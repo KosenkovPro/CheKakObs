@@ -6,12 +6,9 @@ pub(super) use manager::Manager;
 impl Desk {
     pub(super) fn tab(&self, n: Note, w: &mut Window, cx: &mut Context<Self>) -> Tab {
         let e = cx.new(|cx| {
-            EditorState::new(w, cx)
-                .language("markdown")
-                .line_number(self.workspace.numbers)
-                .tab_size(settings::tab_size(&self.workspace))
-                .soft_wrap(self.workspace.wrap)
-                .searchable(true)
+            settings::EditorDisplay::from(&self.workspace).build(w, cx)
+                .auto_close(self.workspace.auto_close)
+                .selection_pair(self.workspace.auto_surround.then_some(formatting::selection_pair))
                 .default_value(n.text.clone())
         });
         // New Live Preview views start at the body. restore_view subsequently
@@ -22,7 +19,7 @@ impl Desk {
             e.update(cx, |state, cx| state.set_selected_range(at..at, cx));
         }
         words::observe(&e, cx);
-        let live = live::attach(&e, cx);
+        let live = live::attach(&e, self.workspace.live, cx);
         Tab {
             footer: None,
             show_footer: self.workspace.document_backlinks,
@@ -42,6 +39,7 @@ impl Desk {
             n,
             e,
             draft: None,
+            picture_paste: Default::default(),
             local_saves: Default::default(),
             conflict: None,
         }
@@ -946,6 +944,20 @@ impl Desk {
             p.resizing = None;
         }
     }
+    pub(super) fn panel_widths(&self, w: &Window) -> [Pixels; 2] {
+        let available = (f32::from(w.viewport_size().width) - 380.).max(160.);
+        let requested = self.widths.map(f32::from);
+        if !self.left || !self.sidebar_visible() {
+            return requested.map(|width| px(width.min(available)));
+        }
+        // Keep a narrow sidebar at its requested width and let the other use the spare room.
+        let half = (available / 2.).max(160.);
+        std::array::from_fn(|i| {
+            let spare = (half - requested[1 - i]).max(0.);
+            px(requested[i].min(half + spare))
+        })
+    }
+
     pub(super) fn divider(&self, i: usize, cx: &Context<Self>) -> impl IntoElement {
         let accent = self.accent();
         div()
@@ -960,8 +972,14 @@ impl Desk {
             .hover(move |d| d.bg(accent))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.resize = Some((i, e.position.x, s.widths[i]));
+                cx.listener(move |s, e: &MouseDownEvent, w, cx| {
+                    if e.click_count == 2 {
+                        s.resize = None;
+                        s.widths[i] = vault::Layout::default().widths[i];
+                    } else {
+                        let width = f32::from(s.panel_widths(w)[i]).round() as u16;
+                        s.resize = Some((i, e.position.x, width));
+                    }
                     cx.stop_propagation();
                     cx.notify()
                 }),

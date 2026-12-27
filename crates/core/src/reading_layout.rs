@@ -7,6 +7,9 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReadingLayout {
     pub quotes: usize,
+    /// Last source row of a joined paragraph, inclusive.
+    pub last_source_row: Option<u32>,
+    pub soft_break: bool,
     pub list_depth: usize,
     pub marker: Option<ListMarker>,
     pub prefix_bytes: usize,
@@ -83,6 +86,7 @@ pub(crate) fn sections(rows: &mut [ReadingLine], first: usize, depth: usize) {
 }
 
 enum Kind {
+    Soft,
     Quote,
     Item(ListMarker),
     Rule,
@@ -94,11 +98,22 @@ struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Structure {
+    strict: bool,
     lists: Vec<Option<u64>>,
     entries: Vec<Entry>,
 }
 
 impl Structure {
+    pub(crate) fn strict_line_breaks(&self) -> bool {
+        self.strict
+    }
+
+    pub(crate) fn new(strict: bool) -> Self {
+        Self {
+            strict,
+            ..Self::default()
+        }
+    }
     pub(crate) fn observe(&mut self, event: &Event<'_>, span: Range<usize>) {
         let kind = match event {
             Event::Start(Tag::List(start)) => {
@@ -120,6 +135,7 @@ impl Structure {
                 Kind::Item(marker)
             }
             Event::Start(Tag::BlockQuote(_)) => Kind::Quote,
+            Event::SoftBreak if self.strict => Kind::Soft,
             Event::Rule => Kind::Rule,
             _ => return,
         };
@@ -168,6 +184,7 @@ impl Structure {
                 match entry.kind {
                     Kind::Quote => quotes.push(entry.span.end),
                     Kind::Rule => style.rule = here,
+                    Kind::Soft => style.soft_break = here,
                     Kind::Item(marker) => {
                         if here {
                             style.marker = Some(marker)
@@ -242,4 +259,96 @@ impl ReadingLayout {
         }
         text.len() - tail.len()
     }
+}
+
+impl ReadingLine {
+    pub fn covers_row(&self, row: u32) -> bool {
+        self.source_row <= row && row <= self.layout.last_source_row.unwrap_or(self.source_row)
+    }
+
+    fn paragraph_text(&self) -> bool {
+        !self.heading
+            && !self.layout.rule
+            && self.layout.footnote_start.is_none()
+            && self.table.is_none()
+            && self.code.is_none()
+            && self.base.is_none()
+            && self.callout.is_none()
+            && self.pdf.is_none()
+            && self.media.is_none()
+            && self.picture.is_none()
+            && !self.embed_warning
+            && !self.text.is_empty()
+    }
+
+    fn continues(&self, previous: &Self) -> bool {
+        previous.layout.soft_break
+            && self.paragraph_text()
+            && previous.paragraph_text()
+            && self.task.is_none()
+            && self.layout.marker.is_none()
+            && previous
+                .layout
+                .last_source_row
+                .unwrap_or(previous.source_row)
+                .checked_add(1)
+                == Some(self.source_row)
+            && previous.depth == self.depth
+            && matches!((&previous.origin,&self.origin), (Some(a),Some(b)) if std::sync::Arc::ptr_eq(a,b))
+            && previous.parent_callout == self.parent_callout
+            && previous.layout.list_depth == self.layout.list_depth
+            && previous.layout.quotes == self.layout.quotes
+            && self.layout.fold_end.is_none()
+    }
+}
+
+/// Join only after every embed has stamped its own origin and the source-based
+/// task, footnote and fold indexes have been built. Never rewrite a source note.
+pub(crate) fn paragraphs(lines: Vec<ReadingLine>) -> Vec<ReadingLine> {
+    let mut result: Vec<ReadingLine> = Vec::with_capacity(lines.len());
+    let mut indices = Vec::with_capacity(lines.len() + 1);
+    for line in lines {
+        if let Some(prev) = result.last_mut()
+            && line.continues(prev)
+        {
+            let prefix = line.layout.prefix_bytes;
+            let body = &line.text[prefix..];
+            let skip = line
+                .spans
+                .iter()
+                .map(|(r, _)| r.start)
+                .chain(line.formats.iter().map(|(r, _)| r.start))
+                .min()
+                .unwrap_or(line.text.len())
+                .min(line.text.len() - body.trim_start_matches([' ', '\t']).len());
+            if skip < line.text.len() {
+                if !prev.text.ends_with([' ', '\t']) {
+                    prev.text.push(' ');
+                }
+                let base = prev.text.len();
+                let shift = |r: Range<usize>| (r.start - skip + base)..(r.end - skip + base);
+                prev.text.push_str(&line.text[skip..]);
+                prev.spans
+                    .extend(line.spans.into_iter().map(|(r, a)| (shift(r), a)));
+                prev.formats
+                    .extend(line.formats.into_iter().map(|(r, f)| (shift(r), f)));
+                prev.layout.last_source_row = Some(line.source_row);
+                prev.layout.soft_break = line.layout.soft_break;
+                indices.push(result.len() - 1);
+                continue;
+            }
+        }
+        indices.push(result.len());
+        result.push(line);
+    }
+    indices.push(result.len());
+    for (i, line) in result.iter_mut().enumerate() {
+        line.parent_callout = line.parent_callout.map(|p| indices[p]);
+        line.layout.fold_end = line
+            .layout
+            .fold_end
+            .map(|end| indices[end])
+            .filter(|end| *end > i + 1);
+    }
+    result
 }

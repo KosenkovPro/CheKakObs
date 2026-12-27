@@ -18,7 +18,9 @@ mod links;
 mod outgoing;
 mod rename;
 pub use links::{ViewLinks, view_fragment};
-pub use rename::{Appearance, Columns, FilterPreview, Filters, Grouping, RenamePlan};
+pub use rename::{
+    Appearance, Columns, FilterPreview, Filters, FormulaCatalog, FormulaInfo, Grouping, RenamePlan,
+};
 mod embed;
 mod scalar;
 mod temporal;
@@ -442,7 +444,7 @@ impl Vault {
     ) -> Result<(usize, Document)> {
         self.base_in(path, index, name, path, cancelled)
     }
-    fn read_definition(&self, path: &str) -> Result<String> {
+    pub(crate) fn read_definition(&self, path: &str) -> Result<String> {
         if !self.is_base(path) {
             return Err("База не найдена".into());
         }
@@ -498,6 +500,24 @@ impl Vault {
         Ok((selected, doc))
     }
 
+    pub(crate) fn view_names(source: &str) -> Result<Vec<Option<String>>> {
+        let def: Definition =
+            serde_saphyr::from_str(source.trim_start_matches('\u{feff}')).map_err(err)?;
+        Ok(def
+            .views
+            .iter()
+            .map(|v| v["name"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    pub(crate) fn named_views(source: &str, name: &str) -> Result<Vec<usize>> {
+        Ok(Self::view_names(source)?
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, n)| (n.as_deref() == Some(name)).then_some(i))
+            .take(2)
+            .collect())
+    }
     fn base_in(
         &self,
         path: &str,
@@ -508,20 +528,11 @@ impl Vault {
     ) -> Result<(usize, Document)> {
         let source = self.read_definition(path)?;
         let index = if let Some(name) = name {
-            let def: Definition =
-                serde_saphyr::from_str(source.trim_start_matches('\u{feff}')).map_err(err)?;
-            let mut ids = def
-                .views
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| v["name"].as_str() == Some(name));
-            let (id, _) = ids
-                .next()
-                .ok_or_else(|| format!("Представление «{name}» не найдено"))?;
-            if ids.next().is_some() {
-                return Err(format!("Несколько представлений с именем «{name}»"));
+            match Self::named_views(&source, name)?.as_slice() {
+                [id] => *id,
+                [] => return Err(format!("Представление «{name}» не найдено")),
+                _ => return Err(format!("Несколько представлений с именем «{name}»")),
             }
-            id
         } else {
             index
         };

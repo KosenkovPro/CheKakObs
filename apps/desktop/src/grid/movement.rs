@@ -453,6 +453,108 @@ impl Desk {
             .collect()
     }
 
+    // The positions in desktop_views omit web pages and the drop spacer,
+    // just like nested strips. Resolve before changing the active group.
+    pub(crate) fn move_main_view(
+        &mut self,
+        (source, target): (usize, usize),
+        key: Pick,
+        before: Option<Pick>,
+        merge: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let source_row = self.visual_keys(source);
+        let from = source_row
+            .iter()
+            .position(|k| k == &key)
+            .ok_or("Source no longer open")?;
+        let dest = self.visual_keys(target);
+        let at = match before {
+            Some(anchor) => dest
+                .iter()
+                .position(|k| k == &anchor)
+                .ok_or("Anchor no longer open")?,
+            None => dest.len(),
+        };
+        let duplicate = source != target && !matches!(key, Pick::Blank(_)) && dest.contains(&key);
+        if duplicate != merge {
+            return Err(if duplicate {
+                "Destination already has this document. Confirm with merge=true"
+            } else {
+                "No duplicate view to merge"
+            });
+        }
+        if source == target && (at == from || at == from + 1) {
+            return Err("Tab already at that position");
+        }
+        match &key {
+            Pick::File(path) if self.files_out.contains_key(path) => {
+                return Err("File is in a separate window");
+            }
+            Pick::Note(path)
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.n.path == *path && (t.opening || t.conflict.is_some())) =>
+            {
+                return Err("Finish loading or resolve the note conflict first");
+            }
+            _ => {}
+        }
+        if source >= 2 || target >= 2 {
+            return self
+                .transfer_grid((source, target), key, at, None, w, cx)
+                .then_some(())
+                .ok_or("Nested tab transfer unavailable");
+        }
+        if !self.guard_file_edit(cx) {
+            return Err("Finish editing the file first");
+        }
+        let from_other = source != self.pane_role(false);
+        let other = target != self.pane_role(false);
+        let notes = self.strip_tabs(other).len();
+        let row = self.pane_row(notes, other);
+        let pos = row
+            .order
+            .iter()
+            .enumerate()
+            .filter(|&(_, &id)| row.document(id) || row.file(id).is_some())
+            .nth(at)
+            .map_or(row.order.len(), |(i, _)| i);
+        match key {
+            Pick::Note(path) => {
+                let index = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.n.path == path)
+                    .ok_or("Note no longer open")?;
+                if self.tabs.get(self.active).is_none() {
+                    return Err("No active editor");
+                }
+                self.move_note_to_boundary(index, from_other, other, pos, w, cx);
+            }
+            Pick::Blank(index) => self.move_blank_to_boundary(index, from_other, other, pos, w, cx),
+            Pick::File(path) => {
+                let k = row
+                    .files
+                    .iter()
+                    .position(|(p, _)| *p == path)
+                    .ok_or("File no longer open")?;
+                let site = tabs::DropSite {
+                    other,
+                    pos,
+                    notes,
+                    count: self.blank_order(other).0.len(),
+                };
+                if !self.move_file_to_site(&path, k, from_other, site, w, cx) {
+                    return Err("Could not synchronize file edits");
+                }
+            }
+            _ => return Err("Unsupported tab kind"),
+        }
+        Ok(())
+    }
     fn transfer_grid(
         &mut self,
         (source, target): (usize, usize),
@@ -461,9 +563,9 @@ impl Desk {
         returning: Option<FileView>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.guard_file_edit(cx) {
-            return;
+            return false;
         }
         if self.split.is_none()
             || self.grid.branches.is_empty()
@@ -473,24 +575,24 @@ impl Desk {
             || self.move_progress.is_some()
             || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
         {
-            return;
+            return false;
         }
         let source_row = self.visual_keys(source);
         let Some(from) = source_row.iter().position(|k| k == &key) else {
-            return;
+            return false;
         };
         let mut dest = self.visual_keys(target);
         if pos > dest.len()
             || (returning.is_none() && source == target && (pos == from || pos == from + 1))
         {
-            return;
+            return false;
         }
         if matches!(&key,Pick::File(path) if self.files_out.contains_key(path) != returning.is_some())
         {
-            return;
+            return false;
         }
         if matches!(key, Pick::File(_)) && !self.sync(w, cx) {
-            return;
+            return false;
         }
         self.sync_mirror(w, cx);
         // Keep physical slots fixed. Make the destination active first, then
@@ -498,20 +600,20 @@ impl Desk {
         let src_slot = self.grid.position(source);
         let dst_slot = self.grid.position(target);
         if target >= 2 && self.stage_secondary(target - 2, w, cx).is_none() {
-            return;
+            return false;
         }
         if self.grid.order[dst_slot] != self.pane_role(false) {
             self.switch_group(None, w, cx);
             if self.grid.order[dst_slot] != self.pane_role(false) {
-                return;
+                return false;
             }
         }
         let src_id = self.grid.order[src_slot];
         if src_id >= 2 && self.stage_secondary(src_id - 2, w, cx).is_none() {
-            return;
+            return false;
         }
         let Some(mut state) = self.capture_split(cx) else {
-            return;
+            return false;
         };
         let crossing = source != target;
         let moved = insert(&mut dest, pos, &key, crossing);
@@ -534,7 +636,8 @@ impl Desk {
                 && let Some(view) = state.other.iter().find(|t| t.path == *path)
                 && let Some(t) = self.tabs.iter_mut().find(|t| t.n.path == *path)
             {
-                t.restore_view(view, cx);
+                // Keep the source pin and avoid moving a detached writer's cursor.
+                t.restore_group_view(view.clone(), cx);
             }
             if let Pick::File(path) = &key
                 && let Some(i) = state.shared.iter().position(|v| v.path() == path)
@@ -570,6 +673,7 @@ impl Desk {
             self.action(Cmd::Open(path), w, cx);
         }
         cx.notify();
+        true
     }
 }
 

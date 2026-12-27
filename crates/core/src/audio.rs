@@ -237,36 +237,22 @@ impl Vault {
         })
     }
     pub fn commit_recording(&mut self, prepared: PreparedRecording) -> Result<String> {
-        let PreparedRecording {
-            root,
-            stamp,
-            mut tmp,
-        } = prepared;
+        self.commit_recording_in(prepared, "/", None)
+            .map(|(name, _)| name)
+    }
+    pub fn commit_recording_in(
+        &mut self,
+        prepared: PreparedRecording,
+        rule: &str,
+        source: Option<(&str, LinkFormat)>,
+    ) -> Result<(String, String)> {
+        let PreparedRecording { root, stamp, tmp } = prepared;
         if self.root != root || self.root.canonicalize().map_err(err)? != root {
             return Err("Хранилище изменилось".into());
         }
         // Reopening verifies the temporary path still refers to our file.
         tmp.reopen().map_err(err)?;
-        for i in 1..=999 {
-            let suffix = if i == 1 {
-                String::new()
-            } else {
-                format!(" {i}")
-            };
-            let name = format!("Запись {stamp}{suffix}.wav");
-            if self.attachment_target("", &name).is_some() {
-                continue;
-            }
-            match tmp.persist_noclobber(self.root.join(&name)) {
-                Ok(_) => {
-                    self.assets.insert(name.clone());
-                    return Ok(name);
-                }
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.file,
-                Err(e) => return Err(err(e)),
-            }
-        }
-        Err("Нет свободного имени для записи".into())
+        self.publish_attachment(tmp, &format!("Запись {stamp}"), "wav", rule, source)
     }
 }
 

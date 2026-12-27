@@ -95,6 +95,13 @@ fn valid_fragment(s: &str) -> bool {
         }))
 }
 
+impl crate::FormatEdit {
+    pub fn body_only(&self, source: &str) -> bool {
+        source.get(self.range.clone()).is_some()
+            && validate_body_edit(source, self.range.start, self.range.end, &self.text).is_ok()
+    }
+}
+
 fn validate_body_edit(body: &str, start: usize, end: usize, after: &str) -> super::Result<()> {
     let marker = |s: &str| s.trim_end() == "---";
     if marker(body.lines().next().unwrap_or_default()) {

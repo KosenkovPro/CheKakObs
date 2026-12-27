@@ -25,7 +25,7 @@ impl Popout {
     }
     pub(super) fn step_show(
         &mut self,
-        target: Option<usize>,
+        target: slides::Action,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -35,8 +35,8 @@ impl Popout {
                 return;
             };
             cx.notify();
-            if let Some(i) = target {
-                match show.seek(&d.v, i) {
+            if !matches!(target, slides::Action::Close) {
+                match show.apply(&d.v, target) {
                     Ok(()) => return,
                     Err(message) => d.status = message,
                 }

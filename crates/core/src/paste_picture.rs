@@ -69,12 +69,29 @@ impl Vault {
         text.get(range.clone())
             .ok_or("Недопустимый диапазон вставки")?;
         templates::check_body_position(text, range.start)?;
+        // Replacing an entire link is safe. A partial replacement can
+        // produce a nested embed or redirect the surrounding link.
+        if text.contains('[')
+            && crate::defined_links::occurrences(text).any(|(span, ..)| {
+                let start = span.start - usize::from(text[..span.start].ends_with('!'));
+                start < range.end
+                    && range.start < span.end
+                    && !(range.start <= start && span.end <= range.end)
+            })
+        {
+            return Err("Выберите ссылку целиком или место вне неё".into());
+        }
         let marker = "![[image.png]]";
         let at = range.start;
         let mut probe = text.to_owned();
         probe.replace_range(range, marker);
-        if references::mask_code(&probe).get(at..at + marker.len()) != Some(marker) {
-            return Err("Выберите место вне кода и формул".into());
+        // A visible marker must survive the same link parser as the reader.
+        // In particular do not leave a file for a hidden or escaped embed.
+        let expected = at + 1..at + marker.len();
+        if probe[..at].ends_with(['\\', '!'])
+            || !crate::defined_links::occurrences(&probe).any(|(span, ..)| span == expected)
+        {
+            return Err("Выберите место вне кода, формул, комментариев и других ссылок".into());
         }
         self.picture_destination(path, rev)?;
         let (bytes, ext) = raster(bytes)?;
@@ -99,6 +116,15 @@ impl Vault {
         prepared: PreparedPicture,
         format: LinkFormat,
     ) -> Result<(String, String)> {
+        self.commit_picture_in(prepared, format, "/")
+    }
+
+    pub fn commit_picture_in(
+        &mut self,
+        prepared: PreparedPicture,
+        format: LinkFormat,
+        rule: &str,
+    ) -> Result<(String, String)> {
         let PreparedPicture {
             root,
             path,
@@ -106,7 +132,7 @@ impl Vault {
             stem,
             ext,
             expected,
-            mut tmp,
+            tmp,
         } = prepared;
         if root != self.root {
             return Err("Хранилище изменилось".into());
@@ -123,33 +149,8 @@ impl Vault {
         if digest.finalize() != expected {
             return Err("Ошибка проверки копии изображения".into());
         }
-        for i in 0..1000 {
-            let suffix = if i == 0 {
-                String::new()
-            } else {
-                format!(" {i}")
-            };
-            let name = format!("{stem}{suffix}.{ext}");
-            if self.attachment_target("", &name).is_some() {
-                continue;
-            }
-            self.assets.insert(name.clone());
-            let Ok(link) = self.new_link(&path, &name, "", None, format) else {
-                self.assets.remove(&name);
-                continue;
-            };
-            match tmp.persist_noclobber(self.root.join(&name)) {
-                Ok(_) => return Ok((name, format!("!{link}"))),
-                Err(e) => {
-                    self.assets.remove(&name);
-                    if e.error.kind() != std::io::ErrorKind::AlreadyExists {
-                        return Err(err(e));
-                    }
-                    tmp = e.file;
-                }
-            }
-        }
-        Err("Нет свободного имени для изображения".into())
+        let (name, link) = self.publish_attachment(tmp, &stem, ext, rule, Some((&path, format)))?;
+        Ok((name, format!("!{link}")))
     }
 }
 

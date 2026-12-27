@@ -1,13 +1,17 @@
 use super::*;
 mod arrange;
 mod edit;
+mod find;
 mod geometry;
 mod history;
 mod markdown;
 mod mcp;
+mod nudge;
+mod open;
 mod options;
 mod search;
 mod selection;
+mod traversal;
 pub(super) use history::Cache;
 use vault::CanvasOptions as Options;
 #[cfg(test)]
@@ -25,6 +29,8 @@ pub(super) struct View {
     history: Option<history::History>,
     steps: history::Steps,
     arrange: Option<arrange::Menu>,
+    read_only: bool,
+    write_scope: Arc<()>,
     options_open: bool,
     edit: Option<edit::Edit>,
     pub(super) pending: Option<Task<()>>,
@@ -35,7 +41,8 @@ pub(super) struct View {
     pub previews: std::collections::HashMap<String, vault::board::CardPreview>,
     pub bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(super) marked: Option<vault::CanvasMatch>,
-    excerpt: Option<vault::SearchHit>,
+    excerpt: Option<search::Excerpt>,
+    find: Option<find::Find>,
     center: Point<Pixels>,
     extent: Size<Pixels>,
     pan: Point<Pixels>,
@@ -47,6 +54,7 @@ pub(super) struct View {
     multi: std::collections::BTreeSet<usize>,
     toolbar_scroll: ScrollHandle,
     pending_selection: Vec<String>,
+    pending_edge: Option<String>,
     marquee: Option<Bounds<Pixels>>,
     gesture: Option<geometry::Gesture>,
     camera: Option<(Point<Pixels>, f32)>,
@@ -271,7 +279,12 @@ impl View {
                         target.data = ready.data;
                         target.steps.check(&target.path, &target.data);
                         let ids = std::mem::take(&mut target.pending_selection);
-                        if !ids.is_empty() && target.steps.available(false) {
+                        if let Some(id) = target.pending_edge.take()
+                            && target.steps.available(false)
+                        {
+                            target.selected_edge =
+                                target.data.edges.iter().position(|edge| edge.id == id);
+                        } else if !ids.is_empty() && target.steps.available(false) {
                             target.set_nodes(
                                 ids.iter()
                                     .filter_map(|id| target.data.index.get(id).copied())
@@ -291,6 +304,14 @@ impl View {
             });
         }));
         view
+    }
+
+    fn set_read_only(&mut self, value: bool) {
+        if self.read_only != value {
+            self.read_only = value;
+            // Even after unlocking, plans prepared before the lock must stay invalid.
+            self.write_scope = Arc::default();
+        }
     }
 
     fn summary(&self) -> String {
@@ -381,12 +402,15 @@ impl Prepared {
             bounds: Default::default(),
             marked: None,
             excerpt: None,
+            find: None,
             generation: Arc::default(),
             checking: false,
             external: None,
             history: None,
             steps: Default::default(),
             arrange: None,
+            read_only: false,
+            write_scope: Arc::default(),
             options_open: false,
             edit: None,
             center: bounds.center(),
@@ -402,6 +426,7 @@ impl Prepared {
             multi: Default::default(),
             toolbar_scroll: ScrollHandle::default(),
             pending_selection: Vec::new(),
+            pending_edge: None,
             marquee: None,
             camera: None,
         }
@@ -597,11 +622,11 @@ impl Desk {
         else {
             return;
         };
-        let Some(target) = v.marked.as_ref() else {
+        let Some(target) = v.marked.clone() else {
             return;
         };
         let node = |id: &str| v.data.index.get(id).map(|&i| rect(&v.data.nodes[i]));
-        let area = match target {
+        let area = match &target {
             vault::CanvasMatch::Node(id) => node(id),
             vault::CanvasMatch::Edge(id) => v
                 .data
@@ -611,34 +636,11 @@ impl Desk {
                 .and_then(|e| Some(node(&e.from_node)?.union(&node(&e.to_node)?))),
         };
         if let Some(area) = area {
-            v.zoom = 1.;
-            let size = v.bounds.get().size;
-            let k = (f32::from(size.width - px(96.)) / f32::from(area.size.width))
-                .min(f32::from(size.height - px(144.)) / f32::from(area.size.height))
-                .clamp(0.01, 1.);
-            v.zoom = (k / v.scale()).clamp(0.1, 128.);
-            v.pan = (v.center - area.center()) * v.scale();
-            // The curve midpoint can be far from the union center for a loop
-            // or for a connection between cards of very different sizes.
-            if let vault::CanvasMatch::Edge(id) = target
-                && let Some(edge) = v.data.edges.iter().find(|e| &e.id == id)
+            v.frame_area(area);
+            if let vault::CanvasMatch::Edge(id) = &target
+                && let Some(index) = v.data.edges.iter().position(|e| &e.id == id)
             {
-                let from = v.screen(&v.data.nodes[v.data.index[&edge.from_node]]);
-                let to = v.screen(&v.data.nodes[v.data.index[&edge.to_node]]);
-                let label = cubic(edge_curve(from, to, edge), 0.5);
-                let half = v.label_width(id) * 0.5;
-                let x = half + px(8.);
-                let y = px(15.);
-                let center = middle(v);
-                let safe = point(
-                    label
-                        .x
-                        .clamp(x.min(center.x), (size.width - x).max(center.x)),
-                    label
-                        .y
-                        .clamp((px(48.) + y).min(center.y), (size.height - y).max(center.y)),
-                );
-                v.pan += safe - label;
+                v.reveal_edge_label(index);
             }
         } else {
             v.marked = None;
@@ -730,7 +732,7 @@ impl Desk {
             }
             let mut view = prepared.into_view();
             view.marked = hit.canvas.clone();
-            view.excerpt = Some(hit);
+            view.excerpt = Some(hit.into());
             s.reveal_canvas_match(view, w, cx);
         });
     }
@@ -823,65 +825,8 @@ impl Desk {
         else {
             return;
         };
-        if let Some(pic) = view
-            .previews
-            .get(&n.id)
-            .and_then(|line| line.picture.as_ref())
-        {
-            self.show_picture(Some(pic.path.clone()), w, cx);
-            return;
-        }
-        if let Kind::Link { url } = &n.kind {
-            let url = url.clone();
-            self.open_web(&url, w, cx);
-            return;
-        }
-        if let Some(preview) = view.previews.get(&n.id) {
-            if let Some(t) = &preview.pdf {
-                self.open_pdf(t.clone(), w, cx);
-                return;
-            }
-            if let Some(media) = &preview.media {
-                let path = media.path.clone();
-                let time = media.time;
-                match self.v.local_media(&path) {
-                    Some(vault::LocalMedia::Video) => self.open_video(path, time, w, cx),
-                    Some(vault::LocalMedia::Audio) => {
-                        if let Err(e) = self.play_audio(Ok(path), time, None, w, cx) {
-                            self.status = e
-                        }
-                    }
-                    _ => self.status = "Медиафайл больше не доступен".into(),
-                }
-                return;
-            }
-        }
-        if let Kind::File {
-            file,
-            subpath: None,
-        } = &n.kind
-            && (self.v.local_media(file) == Some(vault::LocalMedia::Picture)
-                || self.v.is_board(file))
-        {
-            self.action(Cmd::Open(file.clone()), w, cx);
-            return;
-        }
-        if let Kind::File { file, subpath } = &n.kind
-            && self.v.is_base(file)
-        {
-            let path = file.clone();
-            let part = subpath.clone().unwrap_or_default();
-            self.show_base_link(path, &part, w, cx);
-            return;
-        }
-        if let Kind::File { file, subpath } = &n.kind
-            && file.to_ascii_lowercase().ends_with(".md")
-        {
-            let cmd = Cmd::Follow(
-                file.clone(),
-                format!("{file}{}", subpath.as_deref().unwrap_or_default()),
-            );
-            self.action(cmd, w, cx)
+        if let Some(target) = view.card_destination(n, &self.v) {
+            target.activate(self, Default::default(), w, cx);
         }
     }
     fn card_text(
@@ -953,6 +898,9 @@ impl Desk {
                     else {
                         return;
                     };
+                    if e.modifiers.alt {
+                        return;
+                    }
                     let Some((start, _)) = v.drag else { return };
                     let delta = e.position - start;
                     if delta.x.abs() + delta.y.abs() >= px(5.) {
@@ -977,14 +925,8 @@ impl Desk {
                     v.gesture = None;
                     cx.stop_propagation();
                     if hit(start).is_some_and(|(i, _)| i == index) {
-                        match action {
-                            vault::Inline::Link { from, target } => {
-                                s.action(Cmd::clicked_link(from, target, e.modifiers, false), w, cx)
-                            }
-                            vault::Inline::Tag(name) => {
-                                s.select_tag(&name, e.modifiers.control, w, cx)
-                            }
-                            _ => {}
+                        if let Some(target) = open::Destination::inline(&action) {
+                            target.click(s, e.modifiers, w, cx);
                         }
                     }
                 }),
@@ -1027,14 +969,6 @@ impl Desk {
                 }
             }))
             .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|s, e: &MouseDownEvent, w, cx| {
-                    if s.edit_card_at(e.position, w, cx) {
-                        cx.stop_propagation()
-                    }
-                }),
-            )
-            .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
                     if !e.modifiers.alt
@@ -1064,7 +998,7 @@ impl Desk {
                             cx.notify();
                             return;
                         }
-                        if v.start_wire(e, s.workspace.canvas_options.ctrl_drag) {
+                        if !v.read_only && v.start_wire(e, s.workspace.canvas_options.ctrl_drag) {
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -1151,11 +1085,11 @@ impl Desk {
                             v.selected_edge = v.edge_at(p, empty, e.modifiers.alt);
                             v.marked = None;
                             v.selected_node = if v.selected_edge.is_none() {
-                                v.data.nodes.iter().rposition(|n| v.screen(n).contains(&p))
+                                v.layer_at(p, e.modifiers.alt)
                             } else {
                                 None
                             };
-                            if v.selected_edge.is_none() {
+                            if v.selected_edge.is_none() && !e.modifiers.alt {
                                 s.board_hit(e.position, w, cx)
                             }
                         }
@@ -1200,15 +1134,20 @@ impl Desk {
             if !curve_visible(&curve, viewport_size) {
                 continue;
             }
-            let marked = view.selected_edge == Some(edge_index)
-                || matches!(&view.marked,Some(vault::CanvasMatch::Edge(id)) if id==&edge.id);
+            let search_target =
+                matches!(&view.marked,Some(vault::CanvasMatch::Edge(id)) if id==&edge.id);
+            let marked = view.selected_edge == Some(edge_index) || search_target;
+            let on_top = search_target
+                || (marked && !matches!(&view.marked, Some(vault::CanvasMatch::Edge(_))));
             let tint = if marked {
                 0xa779ff
+            } else if view.find_hit(true, edge_index) {
+                if light { 0xba6a00 } else { 0xefba52 }
             } else {
                 color(edge.color.as_deref(), stroke)
             };
             let line = (curve, edge.from_end, edge.to_end, tint);
-            if marked {
+            if on_top {
                 marked_line = Some(line)
             } else {
                 lines.push(line)
@@ -1217,7 +1156,7 @@ impl Desk {
                 && show_label(k, delta, marked)
             {
                 let item = (cubic(curve, 0.5), edge_index, tint);
-                if marked {
+                if on_top {
                     marked_label = Some(item)
                 } else {
                     labels.push(item)
@@ -1317,6 +1256,8 @@ impl Desk {
                 || matches!(&view.marked,Some(vault::CanvasMatch::Node(id)) if id==&n.id)
             {
                 0xa779ff
+            } else if view.find_hit(false, idx) {
+                if light { 0xba6a00 } else { 0xefba52 }
             } else {
                 color(n.color.as_deref(), stroke)
             };
@@ -1485,7 +1426,7 @@ impl Desk {
                 }
                 node = node.child(content);
             }
-            if r.size.width >= px(32.) && r.size.height >= px(32.) {
+            if !view.read_only && r.size.width >= px(32.) && r.size.height >= px(32.) {
                 node = node.child(
                     div()
                         .absolute()
@@ -1659,8 +1600,14 @@ impl Desk {
             .child(div().flex_1().min_w_0().truncate().child(
                 if let Some(e) = view.selected_edge.and_then(|i| view.data.edges.get(i)) {
                     format!("Связь {} · Alt + щелчок для выбора следующей", e.id)
-                } else if !view.multi.is_empty() {
+                } else if view.read_only && !view.multi.is_empty() {
                     format!("Выбрано · {}", view.multi.len())
+                } else if !view.multi.is_empty() {
+                    format!("Выбрано · {}   Стрелки для перемещения", view.multi.len())
+                } else if let Some(i)=view.selected_node {
+                    view.layer_label(i)
+                } else if view.read_only {
+                    format!("{} · Стрелки к соседям · Tab по объектам", view.path)
                 } else if compact {
                     view.path.clone()
                 } else {
@@ -1671,6 +1618,64 @@ impl Desk {
                 },
             ));
         if view.pending.is_none() && view.error.is_none() {
+            let scope = Arc::downgrade(&view.generation);
+            bar = bar.child(
+                div()
+                    .id("canvas-search")
+                    .role(Role::Button)
+                    .aria_label("Найти на холсте")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgba(0x88888848)))
+                    .child("Найти")
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if s.board
+                            .as_ref()
+                            .is_some_and(|v| scope.ptr_eq(&Arc::downgrade(&v.generation)))
+                        {
+                            s.start_canvas_find(w, cx);
+                        }
+                    })),
+            );
+            let scope = Arc::downgrade(&view.generation);
+            let locked = view.read_only;
+            bar = bar.child(
+                div()
+                    .id("canvas-read-only")
+                    .role(Role::Button)
+                    .aria_label(if locked {
+                        "Разрешить правки холста"
+                    } else {
+                        "Открыть холст только для чтения"
+                    })
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(locked, |d| d.bg(rgba(0xa788ec44)))
+                    .hover(|d| d.bg(rgba(0x88888848)))
+                    .child(if locked {
+                        "✓ Только чтение"
+                    } else {
+                        "Только чтение"
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if let Some(v) = s.board.as_mut()
+                            && scope.ptr_eq(&Arc::downgrade(&v.generation))
+                            && v.viewport_ready()
+                            && v.read_only == locked
+                        {
+                            v.set_read_only(!locked);
+                            s.view_focus.focus(w, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        if !view.read_only && view.pending.is_none() && view.error.is_none() {
             bar = bar.child(self.object_button(view, edit::Tool::New, compact, cx));
             if width
                 >= px(
@@ -1694,27 +1699,31 @@ impl Desk {
                 bar = bar.child(self.object_button(view, edit::Tool::Background, compact, cx));
             }
             if view.selected_node.is_some() || view.selected_edge.is_some() {
-                if view.multi.is_empty() {
-                    bar = bar.child(self.object_button(view, edit::Tool::Style, compact, cx));
-                } else {
-                    bar = bar.child(self.object_button(view, edit::Tool::Arrange, compact, cx));
-                }
+                bar = bar.child(self.object_button(view, edit::Tool::Style, compact, cx));
                 if view.selected_node.is_some() {
                     bar = bar
+                        .child(self.object_button(view, edit::Tool::Arrange, compact, cx))
                         .child(self.object_button(view, edit::Tool::Group, compact, cx))
                         .child(self.object_button(view, edit::Tool::Duplicate, compact, cx));
+                }
+                if view.selected_edge.is_some() {
+                    bar = bar.child(self.object_button(view, edit::Tool::Reverse, compact, cx));
                 }
                 bar = bar.child(self.object_button(view, edit::Tool::Remove, compact, cx));
             }
         }
-        if width >= px(540.) && view.pending.is_none() && view.error.is_none() {
+        if !view.read_only && width >= px(540.) && view.pending.is_none() && view.error.is_none() {
             for redo in [false, true] {
                 if view.steps.available(redo) {
                     bar = bar.child(self.step_button(view, redo, cx));
                 }
             }
         }
-        if self.workspace.recovery_enabled && view.pending.is_none() && view.error.is_none() {
+        if !view.read_only
+            && self.workspace.recovery_enabled
+            && view.pending.is_none()
+            && view.error.is_none()
+        {
             bar = bar.child(self.history_open(view, compact, cx));
         }
         let viewport = view.bounds.clone();
@@ -1741,6 +1750,42 @@ impl Desk {
                     }
                 })),
         );
+        if view.viewport_ready()
+            && !view.options_open
+            && (view.selected_node.is_some() || view.selected_edge.is_some())
+        {
+            let viewport = view.bounds.clone();
+            bar = bar.child(
+                div()
+                    .id("canvas-fit-selection")
+                    .flex_none()
+                    .role(Role::Button)
+                    .aria_label("Вместить выделение")
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .hover(|d| d.bg(rgba(0xa788ec44)))
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new("Вместить выделение  Shift+2")
+                            .build(w, cx)
+                    })
+                    .child(if compact {
+                        "Выделение"
+                    } else {
+                        "Вместить выделение"
+                    })
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if let Some(v) = &mut s.board
+                            && std::rc::Rc::ptr_eq(&viewport, &v.bounds)
+                            && v.frame_selection()
+                        {
+                            s.view_focus.focus(w, cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         let full = ["−", "Вместить  Shift+1", "+", "Закрыть  ×  Esc"];
         let labels = if compact {
             ["−", "Вместить", "+", "×"]
@@ -1754,6 +1799,42 @@ impl Desk {
                 "Увеличить",
                 "Закрыть  Esc",
             ][i];
+            if i == 2 && !small {
+                let viewport = view.bounds.clone();
+                let percent = view.scale() * 100.;
+                let label = if percent < 1. {
+                    format!("{percent:.2}%")
+                } else {
+                    format!("{percent:.0}%")
+                };
+                bar = bar.child(
+                    div()
+                        .id("canvas-actual-size")
+                        .flex_none()
+                        .role(Role::Button)
+                        .aria_label(format!("Текущий масштаб {label} · Вернуть 100%"))
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new("Масштаб 100%").build(w, cx)
+                        })
+                        .text_xs()
+                        .px_1()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(0xa788ec44)))
+                        .child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if let Some(v) = &mut s.board
+                                && std::rc::Rc::ptr_eq(&viewport, &v.bounds)
+                                && v.viewport_ready()
+                            {
+                                v.magnify(1. / v.scale(), Default::default());
+                                s.view_focus.focus(w, cx);
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
             bar = bar.child(
                 div()
                     .id(("board-control", i))
@@ -1800,7 +1881,10 @@ impl Desk {
             .on_drop(
                 cx.listener(move |s, drag: &tree_selection::FileDrag, w, cx| {
                     let Some(v) = s.board.as_ref() else { return };
-                    if !std::rc::Rc::ptr_eq(&viewport, &v.bounds) {
+                    if v.read_only
+                        || !std::rc::Rc::ptr_eq(&viewport, &v.bounds)
+                        || v.nudge_preview().is_some()
+                    {
                         return;
                     }
                     let pos = w.mouse_position() - v.bounds.get().origin;
@@ -1817,16 +1901,30 @@ impl Desk {
             .inset_0()
             .occlude()
             .text_color(rgb(ink))
-            .child(stage)
-            .child(bar)
+            .child(self.canvas_menu(stage, view, cx))
+            .child(
+                if view.find.is_some()
+                    && self
+                        .board
+                        .as_ref()
+                        .is_some_and(|v| Arc::ptr_eq(&v.generation, &view.generation))
+                {
+                    self.canvas_find_bar(view, cx)
+                } else {
+                    bar.into_any_element()
+                },
+            )
             .when_some(
                 view.arrange.as_ref().filter(|_| {
-                    !view.multi.is_empty() && view.edit.is_none() && view.history.is_none()
+                    view.selected_node.is_some() && view.edit.is_none() && view.history.is_none()
                 }),
                 |d, menu| d.child(self.arrange_panel(view, menu, cx)),
             )
             .when(view.options_open, |d| {
                 d.child(self.canvas_options(view, cx))
+            })
+            .when_some(view.nudge_preview(), |d, (draft, next)| {
+                d.child(self.nudge_panel(view, draft.geometry(), next, cx))
             })
             .when_some(view.external.clone(), |d, message| {
                 d.child(

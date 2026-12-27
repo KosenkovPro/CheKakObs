@@ -29,7 +29,7 @@ impl Desk {
         cx.notify();
         Ok(())
     }
-    fn change_canvas_options(
+    pub(super) fn change_canvas_options(
         &mut self,
         next: Options,
         cx: &mut Context<Self>,

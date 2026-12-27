@@ -1,8 +1,8 @@
 //! Search open views without opening another copy of a document.
 use super::*;
 mod mcp;
-pub(super) use mcp::Views;
 use grid::Pick;
+pub(super) use mcp::Views;
 use popout::linked::SlotIdentity;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -19,12 +19,72 @@ pub(super) struct Hit {
     pub title: String,
     pub details: String,
     pub icon: Icon,
+    pub pinned: Option<bool>,
+    linked_path: Option<String>,
+    conflict: bool,
     place: Place,
     pick: Pick,
     group: Option<std::sync::Weak<()>>,
     slot: Option<SlotIdentity>,
     editor: Option<EntityId>,
     web: Option<std::rc::Weak<()>>,
+}
+
+const FILTERS: [(&str, &str); 5] = [
+    ("is:pinned", "Закреплённые"),
+    ("is:linked", "Связанные"),
+    ("is:conflict", "Конфликты"),
+    ("is:main", "Главное окно"),
+    ("is:window", "Другие окна"),
+];
+
+pub(super) struct TabQuery {
+    flags: [bool; 5],
+    text: String,
+}
+
+impl TabQuery {
+    pub(super) fn parse(mut input: &str) -> Self {
+        let mut flags = [false; 5];
+        input = input.trim_start();
+        while !input.is_empty() {
+            let (word, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+            let Some(i) = FILTERS
+                .iter()
+                .position(|(key, _)| word.eq_ignore_ascii_case(key))
+            else {
+                break;
+            };
+            flags[i] = true;
+            input = rest.trim_start();
+        }
+        Self {
+            flags,
+            text: input.to_owned(),
+        }
+    }
+    fn normalized(mut self) -> Self {
+        self.text = self.text.trim().to_lowercase().replace('ё', "е");
+        self
+    }
+    pub(super) fn controls(&self) -> impl Iterator<Item = (&'static str, bool, String)> + '_ {
+        FILTERS.iter().enumerate().map(|(i, &(_, title))| {
+            let mut next = self.flags;
+            next[i] = !next[i];
+            if next[i] && i >= 3 {
+                next[if i == 3 { 4 } else { 3 }] = false;
+            }
+            let mut query = String::new();
+            for ((key, _), enabled) in FILTERS.into_iter().zip(next) {
+                if enabled {
+                    query.push_str(key);
+                    query.push(' ');
+                }
+            }
+            query.push_str(&self.text);
+            (title, self.flags[i], query)
+        })
+    }
 }
 
 impl Hit {
@@ -45,6 +105,9 @@ impl Hit {
                 format!("{section} · {dir}")
             },
             icon,
+            pinned: None,
+            linked_path: None,
+            conflict: false,
             place,
             pick,
             group: None,
@@ -53,7 +116,34 @@ impl Hit {
             web: None,
         }
     }
-    fn same(&self, other: &Self) -> bool {
+    fn score(&self, filter: &TabQuery, label: &str) -> Option<(u8, usize, usize)> {
+        let states = [
+            self.pinned == Some(true),
+            self.linked_path.is_some(),
+            self.conflict,
+            self.in_main(),
+            !self.in_main(),
+        ];
+        if filter
+            .flags
+            .iter()
+            .zip(states)
+            .any(|(required, actual)| *required && !actual)
+        {
+            return None;
+        }
+        let query = &filter.text;
+        let path = match &self.pick {
+            Pick::Note(p) | Pick::File(p) => p.as_str(),
+            _ => self.linked_path.as_deref().unwrap_or(&self.title),
+        };
+        [self.title.as_str(), path, self.details.as_str(), label]
+            .into_iter()
+            .filter_map(|s| hotkeys::match_score(s, query))
+            .min()
+    }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
         self.place == other.place
             && self.pick == other.pick
             && self.slot == other.slot
@@ -95,6 +185,11 @@ impl Desk {
                         &format!("{section} · Связанный вид"),
                     );
                     h.editor = Some(link.source);
+                    h.linked_path = Some(link.path(self).to_owned());
+                    h.pinned = Some(link.pinned.get());
+                    h.conflict = self
+                        .link_source(link.source)
+                        .is_some_and(|t| t.conflict.is_some());
                     h
                 } else {
                     let mut h = Hit::new(place, pick.clone(), "Новая вкладка", section);
@@ -111,7 +206,25 @@ impl Desk {
                 let mut h = Hit::new(place, pick.clone(), path, section);
                 if let Some(t) = editors.get(path.as_str()) {
                     h.editor = Some(t.e.entity_id());
+                    h.pinned = match place {
+                        Place::Main(PaneTarget::Active) => Some(t.pinned),
+                        Place::Window(_) => Some(t.window_pinned()),
+                        Place::Main(PaneTarget::Secondary) => self
+                            .split
+                            .as_ref()
+                            .and_then(|p| p.state.other.iter().find(|v| v.path == *path))
+                            .map(|v| v.pinned),
+                        Place::Main(PaneTarget::Branch(id)) => self
+                            .grid
+                            .branches
+                            .iter()
+                            .find(|(_, p)| p.mirror.entity_id() == id)
+                            .and_then(|(_, p)| p.state.other.iter().find(|v| v.path == *path))
+                            .map(|v| v.pinned),
+                        _ => None,
+                    };
                     if t.conflict.is_some() {
+                        h.conflict = true;
                         h.details.push_str(" · Конфликт");
                     }
                 }
@@ -120,6 +233,12 @@ impl Desk {
             Pick::File(path) => Hit::new(place, pick.clone(), path, section),
             _ => unreachable!(),
         };
+        if hit.pinned == Some(true) {
+            hit.details.push_str(" · Закреплено");
+        }
+        if hit.conflict && hit.linked_path.is_some() {
+            hit.details.push_str(" · Конфликт");
+        }
         hit.group = row.map(|r| Arc::downgrade(&r.group));
         hit
     }
@@ -252,25 +371,13 @@ impl Desk {
     }
 
     pub(super) fn open_tab_rows(&self, query: &str, recent: bool) -> Vec<(String, Cmd)> {
-        let query = query.trim().to_lowercase().replace('ё', "е");
+        let query = TabQuery::parse(query).normalized();
         let mut hits = self
             .open_tab_hits()
             .into_iter()
             .filter_map(|hit| {
                 let label = format!("{} · {}", hit.title, hit.details);
-                let path = match &hit.pick {
-                    Pick::Note(p) | Pick::File(p) => p.as_str(),
-                    _ => hit.title.as_str(),
-                };
-                let score = [
-                    hit.title.as_str(),
-                    path,
-                    hit.details.as_str(),
-                    label.as_str(),
-                ]
-                .into_iter()
-                .filter_map(|s| hotkeys::match_score(s, &query))
-                .min()?;
+                let score = hit.score(&query, &label)?;
                 Some((score, label, hit))
             })
             .collect::<Vec<_>>();
@@ -295,6 +402,68 @@ impl Desk {
             .map(|(_, label, hit)| (label, Cmd::TabHit(Box::new(hit))))
             .collect()
     }
+    // A view in a secondary pane has its own saved pin, even when the editor
+    // is shared with the primary pane. Resolve identity before changing it.
+    pub(super) fn set_tab_hit_pin(
+        &mut self,
+        hit: &Hit,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.move_progress.is_some()
+            || hit.pinned.is_none()
+            || !self
+                .open_tab_hits()
+                .iter()
+                .any(|h| h.same(hit) && h.pinned == hit.pinned && h.linked_path == hit.linked_path)
+        {
+            return false;
+        }
+        match (&hit.pick, hit.place) {
+            (Pick::Blank(_), _) => {
+                let Some(link) = hit.slot.as_ref().and_then(SlotIdentity::linked_view) else {
+                    return false;
+                };
+                link.pinned.set(enabled);
+            }
+            (Pick::Note(path), Place::Main(target)) if target != PaneTarget::Active => {
+                let pane = match target {
+                    PaneTarget::Secondary => self.split.as_mut().map(|p| &mut p.state),
+                    PaneTarget::Branch(id) => self
+                        .grid
+                        .branches
+                        .iter_mut()
+                        .find(|(_, p)| p.mirror.entity_id() == id)
+                        .map(|(_, p)| &mut p.state),
+                    PaneTarget::Active => None,
+                };
+                let Some(view) =
+                    pane.and_then(|state| state.other.iter_mut().find(|v| v.path == *path))
+                else {
+                    return false;
+                };
+                view.pinned = enabled;
+            }
+            (Pick::Note(path), place) => {
+                let Some(tab) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| Some(t.e.entity_id()) == hit.editor && t.n.path == *path)
+                else {
+                    return false;
+                };
+                match place {
+                    Place::Main(PaneTarget::Active) => tab.pinned = enabled,
+                    Place::Window(w) if tab.in_window(w) => tab.popout_pin = Some(enabled),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn tab_still_open(&self, hit: &Hit) -> bool {
         self.open_tab_hits().iter().any(|current| current.same(hit))
     }

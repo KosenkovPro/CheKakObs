@@ -574,7 +574,23 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> String {
         let mut next = self.workspace.clone();
-        let mut changed = relocate_settings && next.journal.relocate_paths(moves);
+        let mut changed = false;
+        let mut skipped_rules = 0;
+        if relocate_settings {
+            changed |= next.journal.relocate_paths(moves);
+            changed |= next.relocate_destinations(moves);
+            for rule in next.clip_rules.values_mut() {
+                let Some(candidate) = rule.relocated(moves) else { continue };
+                if candidate.template.as_ref().is_some_and(|path| path.len() > 4096)
+                    || self.v.check_clip_rule(&next.journal, &candidate).is_err()
+                {
+                    skipped_rules += 1;
+                    continue;
+                }
+                *rule = candidate;
+                changed = true;
+            }
+        }
         self.selection = Default::default();
         self.relocate_window_history(moves, cx);
         self.relocate_media_windows(moves, cx);
@@ -655,6 +671,9 @@ impl Desk {
                 Ok(()) => self.workspace = next,
                 Err(e) => warning = format!(" · Настройки путей или закладки не обновлены · {e}"),
             }
+        }
+        if skipped_rules > 0 {
+            warning.push_str(&format!(" · Проверьте правила веб-вырезок в настройках · Не обновлено {skipped_rules}"));
         }
         self.reload_after_move(moves, w, cx);
         warning
@@ -753,6 +772,21 @@ impl Desk {
                     p.count(),
                     p.files().count()
                 ));
+            for (kind, from, to) in self.workspace.destination_changes(p) {
+                let label = match kind {
+                    vault::Destination::Note => "Новые заметки",
+                    vault::Destination::Attachment => "Вложения",
+                    vault::Destination::Canvas => "Холсты",
+                    vault::Destination::Web => "Веб-копии",
+                };
+                panel = panel.child(div().text_sm().child(format!("{label} · {from} → {to}")));
+            }
+            let rule_count = self.workspace.clip_rules.values().filter(|rule| rule.planned(p).is_some()).count();
+            if rule_count > 0 {
+                panel = panel.child(div().text_sm().child(format!(
+                    "Папки и шаблоны веб-вырезок · Затронуто правил {rule_count} · Обновятся только доступные"
+                )));
+            }
             const PAGE: usize = 48;
             let warnings = p.warnings();
             let total = warnings.len() + p.batch_moves().len() + p.details().len();

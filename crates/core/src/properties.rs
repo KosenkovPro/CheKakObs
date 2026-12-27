@@ -7,13 +7,13 @@ mod catalog;
 mod usage;
 pub use batch::PropertyRename;
 mod changes;
-mod reorder;
 mod located;
 mod read;
+mod reorder;
 pub use catalog::{Catalog, CatalogKey, preview_fields};
 pub use changes::{Action, Format, change};
 pub use changes::{fill_blank, removal};
-pub(crate) use located::located_fields;
+pub(crate) use located::{Node as LocatedNode, located_fields};
 pub use read::property_values;
 pub(crate) use read::{MAX_HEADER, alias_header, aliases, nested};
 

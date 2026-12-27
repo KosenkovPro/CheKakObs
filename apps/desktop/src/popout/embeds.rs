@@ -25,6 +25,16 @@ impl Popout {
             return;
         };
         self.clear_preview(w, cx);
+        self.install_picture(id, path, w, cx);
+    }
+
+    fn install_picture(
+        &mut self,
+        id: EntityId,
+        path: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let focus = cx.focus_handle();
         focus.focus(w, cx);
         self.picture = Some(Picture {
@@ -42,11 +52,83 @@ impl Popout {
     }
     pub(super) fn picture_view(&self, d: &Desk, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let picture = self.picture.as_ref()?;
+        let detach = d.picture_detach_button(&picture.path, cx, |p, w, cx| {
+            p.detach_note_picture(w, cx);
+        });
         Some(
-            d.picture_layer(&picture.path, &picture.viewport)
+            d.picture_layer(&picture.path, &picture.viewport, detach)
                 .track_focus(&picture.focus)
                 .on_click(cx.listener(|p, _, _, cx| p.close_picture(cx))),
         )
+    }
+
+    pub(super) fn detach_note_picture(&self, w: &Window, cx: &mut Context<Self>) -> bool {
+        let Some(picture) = self.picture.as_ref() else {
+            return false;
+        };
+        if self.id != Some(picture.id) || self.blank.active.is_some() {
+            return false;
+        }
+        let origin = media_window::NoteOrigin {
+            window: w.window_handle(),
+            editor: picture.id,
+            popout: cx.weak_entity(),
+        };
+        self.owner
+            .update(cx, |_, main, cx| {
+                self.desk
+                    .update(cx, |d, cx| {
+                        d.detach_from_note(&picture.path, &picture.viewport, origin, main, cx)
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn finish_picture_move(
+        &mut self,
+        id: EntityId,
+        path: &str,
+        view: &std::rc::Rc<media_window::Viewport>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.id != Some(id)
+            || self.blank.active.is_some()
+            || !self.picture.as_ref().is_some_and(|p| {
+                p.id == id && p.path == path && std::rc::Rc::ptr_eq(&p.viewport, view)
+            })
+        {
+            return false;
+        }
+        self.close_picture(cx);
+        true
+    }
+
+    // The owner is already updating Desk. Avoid reading it again from this window.
+    pub(crate) fn receive_picture(
+        &mut self,
+        id: EntityId,
+        path: String,
+        view: &media_window::Viewport,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.id != Some(id)
+            || self.blank.active.is_some()
+            || self.blank.quick.is_some()
+            || self.picture.is_some()
+            || self.field_sheet.is_some()
+            || self.palette.is_some()
+            || self.link_choice.is_some()
+            || self.search.input.read(cx).is_composing()
+            || self.blank.input.read(cx).is_composing()
+        {
+            return false;
+        }
+        self.install_picture(id, path, w, cx);
+        self.picture.as_ref().unwrap().viewport.copy_from(view);
+        w.activate_window();
+        true
     }
 
     pub(super) fn embed_down(
@@ -135,8 +217,81 @@ impl Popout {
                     cx,
                 );
             }
+            live::WindowHit::Card(page, live_cards::Action::Page { card, from, to }) => {
+                let _ = self.desk.update(cx, |d, cx| {
+                    d.turn_card_page(id, Some(w.window_handle()), &page, card, from, to, cx)
+                });
+                cx.notify();
+            }
+            live::WindowHit::Card(page, live_cards::Action::Marker(marker, toggle)) => {
+                self.card_marker(id, page, marker, toggle, w, cx);
+            }
             live::WindowHit::Card(page, live_cards::Action::Task(task)) => {
                 self.card_task(id, task, Some(page), None, w, cx);
+            }
+        }
+    }
+
+    pub(super) fn card_marker(
+        &mut self,
+        id: EntityId,
+        page: Arc<vault::LiveNotes>,
+        marker: vault::LiveMarker,
+        toggle: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let h = w.window_handle();
+        let origin = marker.origin.clone();
+        let current = move |d: &Desk, cx: &App| {
+            d.workspace.live
+                && d.window_tab(h).is_some_and(|t| {
+                    t.e.entity_id() == id
+                        && !t.opening
+                        && t.conflict.is_none()
+                        && t.has_live_card(&page, cx)
+                        && d.current_link_origin(&t.n.path, &marker.origin.path, &page.sources, cx)
+                })
+        };
+        match marker.kind {
+            vault::LiveMarkerKind::Tag(tag) => {
+                if self.desk.read_with(cx, current).unwrap_or(false) {
+                    self.search_tag(&tag, toggle, w, cx);
+                }
+            }
+            vault::LiveMarkerKind::Footnote { row, .. } => {
+                let owner = self.owner;
+                let desk = self.desk.clone();
+                let view = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |_, main, cx| {
+                        let _ = desk.update(cx, |d, cx| {
+                            if !current(d, cx)
+                                || !view
+                                    .read_with(cx, |p, _| {
+                                        p.id == Some(id)
+                                            && p.blank.active.is_none()
+                                            && !p.readers.contains_key(&id)
+                                    })
+                                    .unwrap_or(false)
+                            {
+                                return;
+                            }
+                            let result = d.jump_card_footnote(
+                                reading::source::Location::Window(h),
+                                &origin,
+                                row,
+                                main,
+                                cx,
+                            );
+                            let _ = view.update(cx, |p, cx| {
+                                p.format_error = result.err();
+                                cx.notify()
+                            });
+                            cx.notify();
+                        });
+                    });
+                });
             }
         }
     }
@@ -182,7 +337,7 @@ impl Popout {
         cx.notify();
     }
 
-    fn card_task(
+    pub(super) fn card_task(
         &mut self,
         id: EntityId,
         task: vault::Task,
@@ -190,14 +345,14 @@ impl Popout {
         replay: Option<bool>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let h = w.window_handle();
         let prior = self
             .card_history
             .as_ref()
             .and_then(|h| h.trail.live_sources.clone());
         let Some(sources) = page.as_ref().map(|p| &p.sources).or(prior.as_deref()) else {
-            return;
+            return false;
         };
         let result = self.owner.update(cx, |_, main, cx| {
             self.desk.update(cx, |d, cx| -> vault::Result<_> {
@@ -225,6 +380,7 @@ impl Popout {
                 Ok((editor, inverse))
             })
         });
+        let applied = matches!(&result, Ok(Ok(Ok(_))));
         match result {
             Ok(Ok(Ok((editor, inverse)))) => {
                 editor.update(cx, |e, cx| e.focus(w, cx));
@@ -246,6 +402,7 @@ impl Popout {
             _ => self.format_error = Some("Главное окно недоступно".into()),
         }
         cx.notify();
+        applied
     }
 
     pub(super) fn card_key(
@@ -343,7 +500,14 @@ impl Popout {
                     Some(_) => return Err("Wait for reader refresh"),
                     None => None,
                 };
-                let result = d.media_catalog(t, reader, name, a, cx)?;
+                let result = d.media_catalog(
+                    t,
+                    reader,
+                    self.readers.get(&id).map(|r| &r.pdf_pages),
+                    name,
+                    a,
+                    cx,
+                )?;
                 if let ResultPage::Open(target) = &result
                     && let Some(live) = &target.live
                     && !live.valid_window(d, h, cx)
@@ -355,6 +519,45 @@ impl Popout {
             .map_err(|_| "Owner closed")??;
         let target = match outcome {
             ResultPage::List(page) => return Ok(page),
+            ResultPage::Pdf(pdf) => {
+                if let Some(slot) = &pdf.slot {
+                    pdf.reveal_live(cx);
+                    if let Some(action) = pdf.action {
+                        let host = crate::pdf::InlineHost::Editor(std::rc::Rc::downgrade(slot));
+                        self.desk
+                            .update(cx, |d, cx| host.activate(d, &pdf.target, action, w, cx))
+                            .map_err(|_| "Owner closed")?;
+                    }
+                } else {
+                    let reader = self.readers.get_mut(&id).ok_or("Reader closed")?;
+                    Desk::reveal_reading_row(&mut reader.rows, pdf.row);
+                    reader.scroll.scroll_to_top_of_item(pdf.row);
+                    if let Some(action) = pdf.action {
+                        self.run_reader_pdf(id, pdf.row, pdf.target, action, w, cx)
+                    }
+                }
+                cx.notify();
+                return Ok(serde_json::json!({"dispatched":true,"kind":"pdf"}));
+            }
+            ResultPage::Picture { row, path, marker } => {
+                if let Some(marker) = marker {
+                    self.desk
+                        .read_with(cx, |d, _| d.window_tab(h).map(|t| t.e.clone()))
+                        .ok()
+                        .flatten()
+                        .map(|editor| live::video::reveal_embed(marker, &editor, cx))
+                        .ok_or("Window note changed")?;
+                } else {
+                    let reader = self.readers.get_mut(&id).ok_or("Reader closed")?;
+                    Desk::reveal_reading_row(&mut reader.rows, row);
+                    reader.scroll.scroll_to_top_of_item(row);
+                }
+                self.enlarge_picture(path, w, cx);
+                if self.picture.is_none() {
+                    return Err("Cannot open picture");
+                }
+                return Ok(serde_json::json!({"dispatched":true,"kind":"image"}));
+            }
             ResultPage::Open(target) => target,
         };
         self.media_request = std::rc::Rc::new(());

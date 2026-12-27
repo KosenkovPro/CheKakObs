@@ -173,10 +173,16 @@ def quick_start(root, bindir, version, host, windows, mac):
     shell = "powershell" if windows else "sh"
     folder = r"'D:\Lab\Notes'" if windows else "'/absolute/path/to/notes'"
     launch = "CheKakObs.app" if mac else str(gui)
+    preview = (
+        "Для встроенного предпросмотра и печати нужен WebView2 Runtime." if windows else
+        "Просмотр и печать используют системный WebKit. Для печати из окна просмотра нужна macOS 11 или новее." if mac else
+        "Для запуска графического клиента нужны GTK 3 и WebKitGTK 4.1. Для сохранения PDF выберите печать в файл в системном диалоге."
+    )
     guide = f"""# CheKakObs {version}
 
 Сборка {host}. Распакуйте весь архив в новую папку. Для запуска откройте {launch}.
 Автосохранение включено. Используйте отдельную папку с тестовыми копиями заметок.
+{preview}
 
 ## Командная строка
 

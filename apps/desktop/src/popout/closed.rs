@@ -1,4 +1,6 @@
+use super::palette::Target;
 use super::*;
+use crate::reopen::list::{Action, List, Row};
 pub(super) mod group;
 use std::rc::Rc;
 
@@ -152,6 +154,7 @@ struct Entry {
 #[derive(Clone, Default)]
 pub(super) struct Closed {
     stack: Vec<Rc<Entry>>,
+    epoch: u64,
 }
 
 impl Closed {
@@ -163,6 +166,7 @@ impl Closed {
         if self.stack.len() >= reopen::HISTORY_LIMIT {
             self.stack.remove(0);
         }
+        self.epoch += 1;
         self.stack.push(Rc::new(entry));
     }
 
@@ -248,7 +252,19 @@ impl Popout {
     }
 
     pub(super) fn reopen_local(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.closed.stack.last().cloned() else {
+        self.reopen_index(0, false, w, cx)
+    }
+    fn reopen_index(&mut self, index: usize, chosen: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = self.closed.stack.len().checked_sub(index + 1) else {
+            return;
+        };
+        let epoch = self.closed.epoch;
+        let target = self
+            .desk
+            .read_with(cx, |d, _| Target::current(d, w.window_handle()))
+            .ok()
+            .flatten();
+        let Some(entry) = self.closed.stack.get(slot).cloned() else {
             return;
         };
         let h = w.window_handle();
@@ -262,16 +278,22 @@ impl Popout {
                 let _ = desk.update(cx, |d, cx| {
                     let current = weak
                         .read_with(cx, |p, cx| {
-                            p.closed
-                                .stack
-                                .last()
-                                .is_some_and(|item| Rc::ptr_eq(item, &entry))
+                            p.closed.epoch == epoch
+                                && p.closed
+                                    .stack
+                                    .get(slot)
+                                    .is_some_and(|item| Rc::ptr_eq(item, &entry))
                                 && !p.blank.input.read(cx).is_composing()
                                 && p.blank.quick.is_none()
                                 && p.palette.is_none()
+                                && p.field_sheet.is_none()
+                                && p.picture.is_none()
+                                && p.link_choice.is_none()
                         })
                         .unwrap_or(false);
                     if !current
+                        || (chosen && Target::current(d, h) != target)
+                        || d.window_slides.contains_key(&h.window_id())
                         || !d.has_window(h)
                         || d.review.is_some()
                         || d.move_progress.is_some()
@@ -281,7 +303,9 @@ impl Popout {
                     }
                     let fail = |message: String, retry_later: bool, cx: &mut Context<Desk>| {
                         let _ = weak.update(cx, |p, cx| {
-                            if retry_later && let Some(failed) = p.closed.stack.pop() {
+                            if retry_later && !chosen {
+                                let failed = p.closed.stack.remove(slot);
+                                p.closed.epoch += 1;
                                 p.closed.stack.insert(0, failed);
                             }
                             p.format_error = Some(message);
@@ -318,7 +342,8 @@ impl Popout {
                         list.fill(false);
                         list.insert(i, true);
                         let _ = weak.update(cx, |p, cx| {
-                            p.closed.stack.pop();
+                            p.closed.stack.remove(slot);
+                            p.closed.epoch += 1;
                             p.blank.active = None;
                             cx.notify();
                         });
@@ -395,7 +420,8 @@ impl Popout {
                         t.popout_pin = Some(view.pinned);
                     }
                     let _ = weak.update(cx, |p, cx| {
-                        p.closed.stack.pop();
+                        p.closed.stack.remove(slot);
+                        p.closed.epoch += 1;
                         p.pending_reopen = Some((id, exact.then(|| view.clone())));
                         cx.notify();
                     });
@@ -423,6 +449,106 @@ impl Popout {
             }
         } else {
             self.readers.remove(&id);
+        }
+    }
+}
+
+impl Popout {
+    fn closed_list(&self, id: EntityId, d: &Desk) -> List {
+        let rows = self
+            .closed
+            .stack
+            .iter()
+            .rev()
+            .map(|e| {
+                if let Some((_, v)) = &e.note {
+                    Row::note(v, e.visual)
+                } else {
+                    Row::blank(d, e.link.as_deref(), e.quick.as_ref(), e.visual)
+                }
+            })
+            .collect();
+        List::new(id, self.closed.epoch, rows)
+    }
+
+    pub(super) fn closed_button(&self, d: &Desk, cx: &Context<Self>) -> impl IntoElement {
+        use gpui_component::{
+            button::{Button, ButtonVariants},
+            menu::DropdownMenu,
+        };
+        let weak = cx.weak_entity();
+        Button::new("window-closed-tabs")
+            .ghost()
+            .compact()
+            .w(px(28.))
+            .child(d.glyph(Icon::Reopen, 16.))
+            .tooltip("Недавно закрытые вкладки")
+            .accessibility_label("Недавно закрытые вкладки")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+                let Some(window) = weak.upgrade() else {
+                    return menu;
+                };
+                let p = window.read(cx);
+                let Some(owner) = p.desk.upgrade() else {
+                    return menu;
+                };
+                let list = p.closed_list(window.entity_id(), owner.read(cx));
+                let weak = weak.clone();
+                list.menu(menu, move |index, token, w, cx| {
+                    let _ = weak.update(cx, |p, cx| {
+                        let Some(owner) = p.desk.upgrade() else {
+                            return;
+                        };
+                        let d = owner.read(cx);
+                        if p.closed_list(cx.entity_id(), d).matches(token)
+                            && !d.jump_busy(cx)
+                            && !d.mcp_dialog_open()
+                        {
+                            p.reopen_index(index, true, w, cx);
+                        } else {
+                            p.format_error = Some(
+                                "Список изменился или открыто другое окно. Повторите выбор".into(),
+                            );
+                            cx.notify();
+                        }
+                    });
+                })
+            })
+    }
+
+    pub(super) fn mcp_closed(
+        &mut self,
+        target: Target,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        let h = w.window_handle();
+        let owner = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = owner.read(cx);
+        if Target::current(d, h) != Some(target) {
+            return Err("Focus the window tab first");
+        }
+        match self.closed_list(cx.entity_id(), d).action(name, a)? {
+            Action::Read(v) => Ok(v),
+            Action::Restore(index) => {
+                if d.jump_busy(cx)
+                    || d.mcp_dialog_open()
+                    || cx.has_active_drag()
+                    || d.window_slides.contains_key(&h.window_id())
+                    || self.blank.input.read(cx).is_composing()
+                    || self.palette.is_some()
+                    || self.blank.quick.is_some()
+                    || self.field_sheet.is_some()
+                    || self.picture.is_some()
+                    || self.link_choice.is_some()
+                {
+                    return Err("Finish current operation first");
+                }
+                self.reopen_index(index, true, w, cx);
+                Ok(serde_json::json!({"dispatched":true}))
+            }
         }
     }
 }

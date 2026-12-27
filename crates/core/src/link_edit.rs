@@ -2,9 +2,19 @@ use crate::{FormatEdit, Result, delimiters, formatting, properties, references, 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::ops::Range;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageSize {
+    Select,
+    Reset,
+    Set(u32, Option<u32>),
+}
+
 pub enum LinkEdit<'a> {
     Edit,
     Remove,
+    ToggleEmbed,
+    ImageSize(ImageSize),
+    Caption,
     Paste(&'a str),
 }
 
@@ -35,8 +45,130 @@ pub fn web_destination(value: &str) -> Option<String> {
     )
 }
 
+/// Prepare a single atomic replacement in the normalized editor buffer.
+/// Literal paste replicates the same payload at each selection. Markdown
+/// link paste refuses unsupported targets instead of falling back to text.
+pub fn paste_note_text(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    value: &str,
+    as_link: bool,
+) -> Result<FormatEdit> {
+    if value.is_empty() || value.contains('\0') || selections.is_empty() {
+        return Err("Для вставки нужен непустой текст и курсор".into());
+    }
+    if value.len().saturating_mul(selections.len()) > 16 * 1024 * 1024 {
+        return Err("Суммарный размер вставки превышает 16 МиБ".into());
+    }
+    let edit = if as_link {
+        let url = web_destination(value).ok_or("Для ссылки нужен один адрес HTTP или HTTPS")?;
+        edit_link(src, selections, LinkEdit::Paste(&url))?
+    } else {
+        let value = value.replace("\r\n", "\n").replace('\r', "\n");
+        let end = value.len();
+        let mut edits = Vec::with_capacity(selections.len());
+        for (index, (range, _)) in selections.iter().enumerate() {
+            src.get(range.clone()).ok_or("Недопустимое выделение")?;
+            edits.push((range.clone(), value.clone(), end..end, index));
+        }
+        formatting::combine(src, selections, edits)?
+    };
+    if (!edit.range.is_empty() || !edit.text.is_empty()) && !edit.body_only(src) {
+        return Err("Вставка затрагивает свойства заметки".into());
+    }
+    Ok(edit)
+}
+
 fn intersects(r: &Range<usize>, other: &Range<usize>) -> bool {
     r.start < other.end && other.start < r.end
+}
+
+// Work only on the caption suffix. Escaped table separators belong to
+// the size, while every byte of the address and optional title stays intact.
+fn size_edit(
+    mut source: String,
+    caption: Range<usize>,
+    wiki: bool,
+    in_cell: bool,
+    action: ImageSize,
+) -> Result<(String, Range<usize>)> {
+    let raw = &source[caption.clone()];
+    let (label, tail) = raw.rsplit_once('|').unwrap_or(("", raw));
+    let size = tail.trim();
+    let has_size = crate::pictures::dimensions(size).is_some();
+    let end = caption.end;
+    let separator = if in_cell { "\\|" } else { "|" };
+    if action == ImageSize::Reset {
+        if !has_size {
+            return Ok((source, end..end));
+        }
+        let start = if raw.contains('|') {
+            caption.start + label.strip_suffix('\\').unwrap_or(label).len()
+        } else if wiki {
+            let prefix = &source[..caption.start];
+            prefix
+                .strip_suffix("\\|")
+                .or_else(|| prefix.strip_suffix('|'))
+                .ok_or("Не найден разделитель размера")?
+                .len()
+        } else {
+            caption.start
+        };
+        source.replace_range(start..end, "");
+        return Ok((source, start..start));
+    }
+    let dimensions = match action {
+        ImageSize::Select if has_size => {
+            let start = end - tail.trim_start().len();
+            let finish = start + size.len();
+            return Ok((source, start..finish));
+        }
+        ImageSize::Select => "480".to_owned(),
+        ImageSize::Set(width, height) => {
+            if !(1..=16384).contains(&width) || height.is_some_and(|h| !(1..=16384).contains(&h)) {
+                return Err("Размер изображения должен быть от 1 до 16384 пикселей".into());
+            }
+            height.map_or_else(|| width.to_string(), |h| format!("{width}x{h}"))
+        }
+        ImageSize::Reset => unreachable!(),
+    };
+    let start = if has_size {
+        let start = end - tail.trim_start().len();
+        source.replace_range(start..start + size.len(), &dimensions);
+        start
+    } else {
+        // A separate suffix also keeps an intentionally empty caption intact.
+        if source[..end].ends_with('\\') {
+            return Err("Проверьте конец подписи изображения".into());
+        }
+        source.insert_str(end, &format!("{separator}{dimensions}"));
+        end + separator.len()
+    };
+    let finish = start + dimensions.len();
+    Ok((
+        source,
+        if action == ImageSize::Select {
+            start..finish
+        } else {
+            finish..finish
+        },
+    ))
+}
+
+fn caption_edit(
+    mut source: String,
+    caption: Range<usize>,
+    embed: bool,
+    in_cell: bool,
+) -> (String, Range<usize>) {
+    if embed && let Some(title) = crate::pictures::sized_caption(&source[caption.clone()]) {
+        let end = caption.start + title.len();
+        if title.is_empty() && !source[caption.clone()].contains('|') {
+            source.insert_str(caption.start, if in_cell { "\\|" } else { "|" });
+        }
+        return (source, caption.start..end);
+    }
+    (source, caption)
 }
 
 pub fn edit_link(
@@ -111,6 +243,121 @@ pub fn edit_link(
         if protected.iter().any(|r| intersects(&target, r)) {
             return Err("Выберите текст вне кода, комментария или формулы".into());
         }
+        if matches!(
+            action,
+            LinkEdit::ToggleEmbed | LinkEdit::Caption | LinkEdit::ImageSize(_)
+        ) {
+            // The link scanner reports the square brackets, excluding the
+            // optional embed marker. At a shared boundary prefer the next use.
+            let span =
+                |r: &Range<usize>| r.start - usize::from(src[..r.start].ends_with('!'))..r.end;
+            let (outer, pos, dest) = links
+                .iter()
+                .find(|(r, ..)| {
+                    let full = span(r);
+                    full.contains(&target.start) && target.end <= full.end
+                })
+                .or_else(|| {
+                    links
+                        .iter()
+                        .find(|(r, ..)| target.is_empty() && target.start == r.end)
+                })
+                .ok_or("Поместите курсор внутри одной ссылки")?;
+            let full = span(outer);
+            let embed = full.start != outer.start;
+            let source = &src[outer.clone()];
+            let wiki = source.starts_with("[[");
+            let in_cell = tables.get(at).is_some_and(|row| row.contains_span(&full));
+            if src[..full.start].ends_with(['\\', '!'])
+                || protected.iter().any(|r| intersects(&full, r))
+                || markup.iter().any(|r| intersects(&full, r) && *r != full)
+                || (!wiki && !markup.contains(&full))
+                || tables
+                    .get(at)
+                    .is_some_and(|row| row.source.start < full.end && !in_cell)
+            {
+                return Err("Выберите отдельную ссылку вне защищённой разметки".into());
+            }
+            if let LinkEdit::ImageSize(size) = action {
+                let name = references::path_part(dest).trim();
+                let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+                if !embed
+                    || name.contains(':')
+                    || name.starts_with('/')
+                    || !crate::pictures::is_image(&decoded)
+                {
+                    return Err("Поставьте курсор во вложение локального изображения".into());
+                }
+                if wiki {
+                    let close = source.len() - 2;
+                    let start = dest.find('|').map_or(close, |p| *pos - outer.start + p + 1);
+                    let (replacement, selection) =
+                        size_edit(source.to_owned(), start..close, true, in_cell, size)?;
+                    edits.push((outer.clone(), replacement, selection, i));
+                    continue;
+                }
+            }
+            if matches!(action, LinkEdit::ToggleEmbed) {
+                let replacement = if embed {
+                    source.to_owned()
+                } else {
+                    format!("!{source}")
+                };
+                let relative = |p: usize| p.saturating_sub(outer.start) + usize::from(!embed);
+                let selected = if target == full {
+                    0..replacement.len()
+                } else {
+                    relative(target.start)..relative(target.end)
+                };
+                edits.push((full, replacement, selected, i));
+            } else if wiki {
+                let close = source.len() - 2;
+                if let Some(pipe) = dest.find('|') {
+                    let start = *pos - outer.start + pipe + 1;
+                    let (replacement, caption) =
+                        caption_edit(source.to_owned(), start..close, embed, in_cell);
+                    edits.push((outer.clone(), replacement, caption, i));
+                } else {
+                    if dest.ends_with('\\') || dest.trim().is_empty() {
+                        return Err("Проверьте адрес внутренней ссылки".into());
+                    }
+                    let mut replacement = source.to_owned();
+                    let separator = if in_cell { "\\|" } else { "|" };
+                    replacement.insert_str(close, separator);
+                    let cursor = close + separator.len();
+                    edits.push((outer.clone(), replacement, cursor..cursor, i));
+                }
+            } else {
+                let mut replacement = source.to_owned();
+                let caption = if *pos < outer.start || *pos > outer.end {
+                    let caption = crate::defined_links::caption(source)
+                        .ok_or("Не удалось определить подпись")?;
+                    // A shortcut or collapsed reference derives its key from
+                    // its caption. Make the key explicit before editing it.
+                    if matches!(&source[caption.end + 1..], "" | "[]")
+                        && !matches!(action, LinkEdit::ImageSize(ImageSize::Reset) if crate::pictures::sized_caption(&source[caption.clone()]).is_none())
+                    {
+                        replacement.truncate(caption.end + 1);
+                        replacement.push_str(&source[..caption.end + 1]);
+                    }
+                    caption
+                } else {
+                    let prefix = &src[outer.start + 1..*pos];
+                    let label = prefix
+                        .strip_suffix("](<")
+                        .or_else(|| prefix.strip_suffix("]("))
+                        .ok_or("Не удалось определить подпись")?;
+                    1..1 + label.len()
+                };
+                let (replacement, caption) = if let LinkEdit::ImageSize(size) = action {
+                    size_edit(replacement, caption, false, in_cell, size)?
+                } else {
+                    caption_edit(replacement, caption, embed, in_cell)
+                };
+                edits.push((outer.clone(), replacement, caption, i));
+            }
+            continue;
+        }
         if let Some((outer, pos, dest)) = links
             .iter()
             .find(|(r, ..)| intersects(&target, r) || *r == target)
@@ -129,6 +376,9 @@ pub fn edit_link(
             let address = *pos..*pos + dest_end;
             let shared = address.start < outer.start || address.end > outer.end;
             match action {
+                LinkEdit::ToggleEmbed | LinkEdit::Caption | LinkEdit::ImageSize(_) => {
+                    unreachable!()
+                }
                 LinkEdit::Edit if shared => {
                     if selections.len() != 1 {
                         return Err("Выберите одну ссылку с общим определением".into());

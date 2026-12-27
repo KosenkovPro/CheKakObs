@@ -142,7 +142,7 @@ impl View {
         self.follow_wire(position);
         let wire = self.wire.take()?;
         let p = position - self.bounds.get().origin;
-        if distance(p, wire.start) < 5. {
+        if !self.bounds.get().contains(&position) || p.y < px(48.) || distance(p, wire.start) < 5. {
             return None;
         }
         let Some((target, side, _)) = self.destination(p) else {
@@ -259,6 +259,9 @@ impl View {
         ))
     }
     pub(super) fn paint_ports(&self, mut stage: Div) -> Div {
+        if self.read_only {
+            return stage;
+        }
         let dot = |p: Point<Pixels>, tint| {
             div()
                 .absolute()

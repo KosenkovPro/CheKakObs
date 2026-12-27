@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::picker::QuickTarget;
+mod agent;
 
 const PAGE: usize = vault::QuickTab::PAGE;
 
@@ -8,6 +9,7 @@ pub(super) struct Start {
     slot: Option<tabs::QuickTab>,
     window: Option<WindowId>,
     enter: Option<sidebar::Enter<QuickTarget>>,
+    intent: Arc<()>,
     pub(super) input: Entity<InputState>,
     pub(super) active: Option<usize>,
     pub(super) quick: Option<EntityId>,
@@ -24,9 +26,29 @@ pub(super) struct Start {
     error: Option<String>,
 }
 impl Start {
+    fn cancel_enter(&mut self) {
+        self.enter = None;
+        if Arc::weak_count(&self.intent) > 0 {
+            self.intent = Arc::new(());
+        }
+    }
+
+    fn reveal_selection(&self) {
+        let Some(hit) = self.hits.get(self.selected) else {
+            return;
+        };
+        if self.quick.is_none()
+            && let Some(slot) = &self.slot
+        {
+            slot.borrow_mut()
+                .remember(self.offset, self.selected, Some(&hit.path));
+        }
+        self.scroll.scroll_to_item(self.selected);
+    }
+
     pub(super) fn dismiss_quick(&mut self) {
         if self.quick.take().is_some() {
-            self.enter = None;
+            self.cancel_enter();
             self.token = Arc::new(());
             self.hits.clear();
             self.restoring = None;
@@ -55,6 +77,7 @@ impl Start {
             slot: None,
             window: None,
             enter: None,
+            intent: Arc::new(()),
             active: None,
             quick: None,
             scroll: ScrollHandle::new(),
@@ -334,7 +357,7 @@ impl Popout {
         {
             recent.retain(|p| *p != t.n.path);
         }
-        self.blank.enter = None;
+        self.blank.cancel_enter();
         self.blank.token = Arc::new(());
         #[cfg(test)]
         {
@@ -461,7 +484,7 @@ impl Popout {
                         .and_then(|old| hits.iter().position(|h| &h.path == old));
                     let lost = done && refreshing && previous.is_some() && found.is_none();
                     let selected = if lost {
-                        state.enter = None;
+                        state.cancel_enter();
                         state.error = Some(
                             "Выбранный файл исчез из результатов. Выберите другой файл.".into(),
                         );
@@ -492,8 +515,10 @@ impl Popout {
                         && let Some(target) = state.hits.get(selected).map(|h| h.path.clone())
                     {
                         let stamp = token.clone();
+                        let intent = Arc::downgrade(&state.intent);
                         enter.dispatch(cx, move |p, _, local, w, cx| {
-                            if stamp.ptr_eq(&Arc::downgrade(&p.blank.token))
+                            if intent.ptr_eq(&Arc::downgrade(&p.blank.intent))
+                                && stamp.ptr_eq(&Arc::downgrade(&p.blank.token))
                                 && p.blank
                                     .hits
                                     .get(p.blank.selected)
@@ -552,7 +577,7 @@ impl Popout {
             return;
         }
         self.blank.slot = slot;
-        self.blank.enter = None;
+        self.blank.cancel_enter();
         self.blank.token = Arc::new(());
         self.blank.hits.clear();
         self.blank.restoring = None;
@@ -700,7 +725,7 @@ impl Popout {
             // Outstanding search results belong to the old slot, even if a
             // neighbour now occupies exactly the same index.
             self.blank.token = Arc::new(());
-            self.blank.enter = None;
+            self.blank.cancel_enter();
             self.blank.context = None;
             self.blank.active = None;
             if !tabs.is_empty() {
@@ -745,7 +770,19 @@ impl Popout {
         let owner = self.owner;
         let weak = cx.weak_entity();
         let token = Arc::downgrade(&self.blank.token);
+        let intent = Arc::downgrade(&self.blank.intent);
         let source = self.blank.quick;
+        let folder = if path.is_none() {
+            let Ok(rule) = self
+                .desk
+                .read_with(cx, |d, _| d.workspace.new_note_folder.clone())
+            else {
+                return;
+            };
+            Some(rule)
+        } else {
+            None
+        };
         let active = self.blank.active;
         let draft = self.blank.slot.clone();
         let query = self.blank.input.read(cx).value().to_string();
@@ -760,6 +797,10 @@ impl Popout {
                         .get(&h.window_id())
                         .and_then(|tabs| tabs.iter().position(|&b| b));
                     if token.upgrade().is_none()
+                        || intent.upgrade().is_none()
+                        || folder
+                            .as_ref()
+                            .is_some_and(|rule| *rule != d.workspace.new_note_folder)
                         || (create && d.workspace.quick_existing_only)
                         || slot != active
                         || draft.as_ref().is_some_and(|q| {
@@ -862,24 +903,21 @@ impl Popout {
                         });
                         return;
                     }
+                    let origin = source
+                        .and_then(|id| d.link_source(id))
+                        .map(|t| t.n.path.clone());
                     let result = match path {
                         Some(path) => Ok(path),
-                        None if create => {
-                            let mut name = query.trim().replace('\\', "/");
-                            if name.is_empty() || name.ends_with('/') {
-                                Err("Введите название заметки".to_string())
-                            } else {
-                                if !name.to_ascii_lowercase().ends_with(".md") {
-                                    name.push_str(".md");
-                                }
-                                Arc::make_mut(&mut d.v).create(&name, "").map(|_| {
-                                    d.refresh(cx);
-                                    name
-                                })
-                            }
-                        }
+                        None if create => d
+                            .v
+                            .new_note_path(&query, &d.workspace.new_note_folder, origin.as_deref())
+                            .and_then(|name| {
+                                Arc::make_mut(&mut d.v).create(&name, "")?;
+                                d.refresh(cx);
+                                Ok(name)
+                            }),
                         None => Arc::make_mut(&mut d.v)
-                            .untitled()
+                            .untitled_in(&d.workspace.new_note_folder, origin.as_deref())
                             .inspect(|_| d.refresh(cx)),
                     };
                     let error = match result {
@@ -960,8 +998,8 @@ impl Popout {
         if self.blank.input.read(cx).is_composing() {
             return true;
         }
-        if !e.is_held {
-            self.blank.enter = None;
+        if !e.is_held || e.keystroke.key != "enter" {
+            self.blank.cancel_enter();
         }
         let n = self.blank.hits.len();
         match e.keystroke.key.as_str() {
@@ -1000,21 +1038,7 @@ impl Popout {
             "down" if n > 0 => self.blank.selected = (self.blank.selected + 1) % n,
             _ => return false,
         }
-        if !self.blank.hits.is_empty() {
-            if self.blank.quick.is_none()
-                && let Some(slot) = &self.blank.slot
-            {
-                slot.borrow_mut().remember(
-                    self.blank.offset,
-                    self.blank.selected,
-                    self.blank
-                        .hits
-                        .get(self.blank.selected)
-                        .map(|h| h.path.as_str()),
-                );
-            }
-            self.blank.scroll.scroll_to_item(self.blank.selected);
-        }
+        self.blank.reveal_selection();
         cx.stop_propagation();
         w.prevent_default();
         cx.notify();
@@ -1178,7 +1202,7 @@ impl Popout {
                         {
                             return;
                         }
-                        s.blank.enter = None;
+                        s.blank.cancel_enter();
                         let modifiers = event.modifiers();
                         s.submit_note(
                             Some(path.clone()),
@@ -1199,7 +1223,10 @@ impl Popout {
                     .child(div().text_xl().py_3().child(stack::EMPTY_TITLE))
                     .child(div().id("new-note").py_2().px_3().rounded_md()
                         .cursor_pointer().text_color(accent).hover(move |d|d.bg(hover))
+                        .flex().items_center().justify_between()
                         .child("+ Новая заметка")
+                        .when_some(hotkeys::Command::lookup(&Cmd::New), |row,command| row.child(
+                            div().text_xs().child(hotkeys::display_keys(&command.keys(&d.workspace)))))
                         .on_click(cx.listener(|s,_,w,cx|s.open_from_blank(None,w,cx)))))
                 .child(div().py_2().child(Input::new(&self.blank.input)))
                 .child(div().flex().items_center().gap_2().text_xs().py_2().text_color(accent)
@@ -1216,10 +1243,16 @@ impl Popout {
                         .when(self.blank.offset>0,|row|row.child(page_button(false)))
                         .child(format!("Страница {}", self.blank.offset/PAGE+1))
                         .when(self.blank.more,|row|row.child(page_button(true)))))
+                .when(!file && !d.workspace.quick_existing_only && d.workspace.new_note_folder != "/", |panel| {
+                    let origin = self.blank.quick.and_then(|id| d.link_source(id)).map(|t| t.n.path.as_str());
+                    panel.child(div().text_xs().child(d.new_note_hint(origin)))
+                })
                 .when(!file && !self.blank.hits.is_empty(), |row| row.child(
-                    div().text_xs().child("Ctrl+Alt+Enter  Справа в главном окне")
+                    div().text_xs().child(hotkeys::display_chord("Ctrl+Alt+Enter  Справа в главном окне"))
                 ))
-                .child(div().text_xs().py_2().child(if file {
+                .child(div().text_xs().py_2().child(hotkeys::display_chord(if self.blank.hits.is_empty() {
+                    if d.workspace.quick_existing_only { "Esc  Закрыть" } else { "Shift+Enter  Создать заметку    Esc  Закрыть" }
+                } else if file {
                     "Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть"
                 } else if d.workspace.quick_existing_only && overlay {
                     "Enter  Открыть    Ctrl+Enter  Новая вкладка    Esc  Закрыть"
@@ -1227,7 +1260,7 @@ impl Popout {
                     "Enter  Открыть    Esc  Закрыть"
                 } else if overlay {
                     "Enter  Открыть    Ctrl+Enter  Новая вкладка    Shift+Enter  Создать    Esc  Закрыть"
-                } else {"Enter  Открыть    Shift+Enter  Создать заметку    Esc  Закрыть"}))
+                } else {"Enter  Открыть    Shift+Enter  Создать заметку    Esc  Закрыть"})))
         )
     }
 }

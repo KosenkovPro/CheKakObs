@@ -1,7 +1,22 @@
 use super::*;
+pub(crate) mod mcp;
+const PAGE: usize = 6;
+static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Action {
+    Go(usize),
+    Number(usize),
+    Overview(usize),
+    Scroll(f32),
+    Close,
+}
 
 pub(super) struct Show {
     deck: vault::Slides,
+    overview: Option<usize>,
+    number: usize,
+    generation: u64,
     pub source: EntityId,
     pub index: usize,
     pub rows: Vec<vault::ReadingLine>,
@@ -18,6 +33,9 @@ impl Show {
         let (rows, images) = Self::load(&deck, v, 0)?;
         Ok(Self {
             deck,
+            overview: None,
+            number: 0,
+            generation: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             source: t.e.entity_id(),
             index: 0,
             rows,
@@ -36,20 +54,81 @@ impl Show {
         self.scroll = ScrollHandle::new();
         Ok(())
     }
-    pub fn key(&self, e: &KeyDownEvent) -> Option<Option<usize>> {
+    fn last_page(&self) -> usize {
+        (self.deck.count() - 1) / PAGE * PAGE
+    }
+
+    pub(crate) fn apply(&mut self, v: &Vault, action: Action) -> vault::Result<()> {
+        self.number = 0;
+        match action {
+            Action::Number(n) => self.number = n,
+            Action::Go(index) => {
+                self.seek(v, index)?;
+                self.overview = None;
+            }
+            Action::Overview(start) => self.overview = Some(start.min(self.last_page())),
+            Action::Scroll(y) => {
+                let max = f32::from(self.scroll.max_offset().y).max(0.);
+                self.scroll.set_offset(point(px(0.), px(-y.clamp(0., max))));
+            }
+            Action::Close => return Ok(()),
+        }
+        self.generation = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn key(&self, e: &KeyDownEvent) -> Option<Action> {
         let m = e.keystroke.modifiers;
         if m.control || m.alt || m.platform {
             return None;
         }
-        let prev = Some(self.index.saturating_sub(1));
-        let next = Some(self.index + 1);
-        Some(match e.keystroke.key.as_str() {
-            "escape" => None,
+        let key = e.keystroke.key.as_str();
+        if let Some(start) = self.overview {
+            return Some(match key {
+                "escape" | "o" => Action::Go(self.index),
+                "home" => Action::Overview(0),
+                "end" => Action::Overview(self.last_page()),
+                "pageup" | "left" | "up" => Action::Overview(start.saturating_sub(PAGE)),
+                "pagedown" | "right" | "down" => Action::Overview(start + PAGE),
+                _ => {
+                    let local = key.parse::<usize>().ok()?.checked_sub(1)?;
+                    if local >= PAGE || start + local >= self.deck.count() {
+                        return None;
+                    }
+                    Action::Go(start + local)
+                }
+            });
+        }
+        if key.len() == 1
+            && !m.shift
+            && let Ok(digit) = key.parse::<usize>()
+        {
+            let n = self.number.checked_mul(10)?.checked_add(digit)?;
+            return (n <= 99_999_999).then_some(Action::Number(n));
+        }
+        if self.number > 0 {
+            match key {
+                "escape" => return Some(Action::Number(0)),
+                "backspace" => return Some(Action::Number(self.number / 10)),
+                "enter" => {
+                    return (self.number <= self.deck.count())
+                        .then_some(Action::Go(self.number - 1));
+                }
+                _ => {}
+            }
+        }
+        let y = -f32::from(self.scroll.offset().y);
+        let prev = Action::Go(self.index.saturating_sub(1));
+        Some(match key {
+            "escape" => Action::Close,
+            "o" => Action::Overview(self.index / PAGE * PAGE),
+            "up" => Action::Scroll(y - 80.),
+            "down" => Action::Scroll(y + 80.),
             "space" if m.shift => prev,
             "pageup" | "left" => prev,
-            "pagedown" | "right" | "space" | "enter" => next,
-            "home" => Some(0),
-            "end" => Some(self.deck.count() - 1),
+            "pagedown" | "right" | "space" | "enter" => Action::Go(self.index + 1),
+            "home" => Action::Go(0),
+            "end" => Action::Go(self.deck.count() - 1),
             _ => return None,
         })
     }
@@ -94,17 +173,12 @@ impl Desk {
         }
         cx.notify();
     }
-    pub(super) fn slide_to(
-        &mut self,
-        index: Option<usize>,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn slide_to(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         let Some(show) = self.slides.as_mut() else {
             return;
         };
-        if let Some(i) = index {
-            match show.seek(&self.v, i) {
+        if !matches!(action, Action::Close) {
+            match show.apply(&self.v, action) {
                 Ok(()) => {
                     cx.notify();
                     return;
@@ -327,32 +401,144 @@ impl Desk {
         show: &Show,
         w: &Window,
         cx: &Context<T>,
-        advance: fn(&mut T, Option<usize>, &mut Window, &mut Context<T>),
+        advance: fn(&mut T, Action, &mut Window, &mut Context<T>),
     ) -> impl IntoElement {
         let width = f32::from(w.viewport_size().width);
         let height = f32::from(w.viewport_size().height);
         let size = (width / 44.).min(height / 25.).clamp(16., 40.);
         let count = show.deck.count();
-        let button =
-            |id: &'static str, label: &'static str, target: Option<usize>, enabled: bool| {
-                div()
-                    .id(id)
-                    .w(px(44.))
-                    .h(px(42.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(26.))
-                    .rounded_md()
-                    .when(enabled, |d| {
-                        d.cursor_pointer()
-                            .hover(|d| d.bg(self.selected()))
-                            .text_color(self.accent())
-                            .on_click(cx.listener(move |s, _, w, cx| advance(s, target, w, cx)))
-                    })
-                    .when(!enabled, |d| d.opacity(0.28))
-                    .child(label)
-            };
+        let button = |id: &'static str, label: &'static str, target: Action, enabled: bool| {
+            div()
+                .id(id)
+                .w(px(44.))
+                .h(px(42.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(26.))
+                .rounded_md()
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(self.selected()))
+                        .text_color(self.accent())
+                        .on_click(cx.listener(move |s, _, w, cx| advance(s, target, w, cx)))
+                })
+                .when(!enabled, |d| d.opacity(0.28))
+                .child(label)
+        };
+        if let Some(start) = show.overview {
+            let current = show.index;
+            let end = (start + PAGE).min(count);
+            let mut list = div()
+                .id("slide-overview-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll();
+            for index in start..end {
+                let text = show.deck.label(index).unwrap_or_default();
+                list = list.child(
+                    div()
+                        .id(("slide-thumbnail", index))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_2()
+                        .mb_1()
+                        .rounded_md()
+                        .when(index == current, |d| d.bg(self.selected()))
+                        .hover(|d| d.bg(self.selected()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(self.accent())
+                                .w(px(60.))
+                                .child(format!("№ {}", index + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(if text.is_empty() {
+                                    "Пустой слайд".to_string()
+                                } else {
+                                    text
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .opacity(0.65)
+                                .child(format!("{}", index - start + 1)),
+                        )
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| advance(s, Action::Go(index), w, cx)),
+                        ),
+                );
+            }
+            return div()
+                .id("slide-overview")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(self.panel())
+                .child(
+                    div()
+                        .w(relative(0.9))
+                        .max_w(px(900.))
+                        .h(relative(0.9))
+                        .max_h(px(540.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .child(format!(
+                                    "Обзор слайдов · {}–{} из {}",
+                                    start + 1,
+                                    end,
+                                    count
+                                ))
+                                .child(button("return-to-slide", "×", Action::Go(current), true)),
+                        )
+                        .child(list)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_sm()
+                                        .opacity(0.7)
+                                        .child("1–6  Выбрать    ← →  Страницы    Esc  Назад"),
+                                )
+                                .child(button(
+                                    "slide-list-prev",
+                                    "←",
+                                    Action::Overview(start.saturating_sub(PAGE)),
+                                    start > 0,
+                                ))
+                                .child(button(
+                                    "slide-list-next",
+                                    "→",
+                                    Action::Overview(start + PAGE),
+                                    end < count,
+                                )),
+                        ),
+                )
+                .into_any_element();
+        }
+        let start = show.index / PAGE * PAGE;
         div()
             .id("slide-show")
             .absolute()
@@ -365,12 +551,25 @@ impl Desk {
             } else {
                 0x17151e
             }))
-            .child(div().flex().justify_end().px_4().pt_2().child(button(
-                "close-slides",
-                "×",
-                None,
-                true,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .pt_2()
+                    .when(show.number > 0, |row| {
+                        row.child(div().rounded_md().bg(self.selected()).px_3().py_1().child(
+                            if show.number <= count {
+                                format!("Слайд {}  ·  Enter для перехода", show.number)
+                            } else {
+                                format!("Слайд {} вне диапазона 1–{}  ·  Esc", show.number, count)
+                            },
+                        ))
+                    })
+                    .child(button("close-slides", "×", Action::Close, true)),
+            )
             .child(
                 div()
                     .id("slide-scroll")
@@ -408,19 +607,27 @@ impl Desk {
                     .pb_2()
                     .child(
                         div()
-                            .opacity(0.7)
-                            .child(format!("{} / {}", show.index + 1, count)),
+                            .id("slide-counter")
+                            .rounded_md()
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(self.selected()))
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                advance(s, Action::Overview(start), w, cx)
+                            }))
+                            .child(format!("Обзор  ·  {} / {}", show.index + 1, count)),
                     )
                     .child(button(
                         "slide-back",
                         "←",
-                        Some(show.index.saturating_sub(1)),
+                        Action::Go(show.index.saturating_sub(1)),
                         show.index > 0,
                     ))
                     .child(button(
                         "slide-forward",
                         "→",
-                        Some(show.index + 1),
+                        Action::Go(show.index + 1),
                         show.index + 1 < count,
                     )),
             )
@@ -430,5 +637,6 @@ impl Desk {
                     .w(relative((show.index + 1) as f32 / count as f32))
                     .bg(self.accent()),
             )
+            .into_any_element()
     }
 }

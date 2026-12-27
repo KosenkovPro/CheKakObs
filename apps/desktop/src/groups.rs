@@ -44,7 +44,7 @@ pub(super) struct Pane {
     pub resizing: Option<(Point<Pixels>, u16)>,
 }
 
-fn ratio_at(position: f32, span: f32, down: bool) -> u16 {
+pub(super) fn ratio_at(position: f32, span: f32, down: bool) -> u16 {
     let min_size = if down { 155. } else { 235. };
     let limit = (min_size / span.max(1.)).clamp(0.15, 0.5);
     ((position / span.max(1.)).clamp(limit, 1. - limit) * 1000.).round() as u16
@@ -334,16 +334,11 @@ impl Desk {
         // Only the canonical tab owns undo history, drafts and writes. The inactive
         // editor is read-only and carries its own selection and scroll position.
         let mirror = cx.new(|cx| {
-            EditorState::new(w, cx)
-                .language("markdown")
-                .line_number(self.workspace.numbers)
-                .tab_size(settings::tab_size(&self.workspace))
-                .soft_wrap(self.workspace.wrap)
-                .searchable(true)
+            settings::EditorDisplay::from(&self.workspace).build(w, cx)
                 .replaceable(false)
                 .default_value(text)
         });
-        let live = live::attach(&mirror, cx);
+        let live = live::attach(&mirror, self.workspace.live, cx);
         let scroll = reading::Viewport::default();
         if let Some((view, tab)) = source
             && view.revision == tab.n.rev
@@ -889,29 +884,7 @@ impl Desk {
             });
         let other = div().flex().flex_1().min_w_0().min_h_0().child(other);
         let (active, other) = self.branch_views(active, other, cx);
-        let accent = self.accent();
-        let divider = div()
-            .id("group-divider")
-            .flex_none()
-            .bg(self.chrome_line())
-            .hover(move |d| d.bg(accent))
-            .when(p.state.down, |d| d.h(px(5.)).cursor(CursorStyle::ResizeRow))
-            .when(!p.state.down, |d| {
-                d.w(px(5.)).cursor(CursorStyle::ResizeColumn)
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                    if let Some(p) = &mut s.split {
-                        if e.click_count == 2 {
-                            p.state.ratio = 500;
-                        }
-                        p.resizing = (e.click_count == 1).then_some((e.position, p.state.ratio));
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }),
-            );
+        let divider = self.group_divider(0, p, cx);
         let bounds = p.bounds.clone();
         let group = div()
             .relative()

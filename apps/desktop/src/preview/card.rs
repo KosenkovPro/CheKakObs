@@ -109,14 +109,8 @@ impl Navigation {
         }
     }
 
-    pub(super) fn inline(
-        &self,
-        i: usize,
-        line: &vault::ReadingLine,
-        text: StyledText,
-    ) -> AnyElement {
-        let targets = line
-            .spans
+    pub(super) fn targets(line: &vault::ReadingLine) -> Vec<(std::ops::Range<usize>, Destination)> {
+        line.spans
             .iter()
             .filter_map(|(range, span)| {
                 let dest = match span {
@@ -131,7 +125,16 @@ impl Navigation {
                 };
                 Some((range.clone(), dest))
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    pub(super) fn inline(
+        &self,
+        i: usize,
+        line: &vault::ReadingLine,
+        text: StyledText,
+    ) -> AnyElement {
+        let targets = Self::targets(line);
         if targets.is_empty() {
             return text.into_any_element();
         }

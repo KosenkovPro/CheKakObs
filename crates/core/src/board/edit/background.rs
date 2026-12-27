@@ -99,23 +99,7 @@ impl Vault {
         }
         let mut edits = Vec::new();
         if input.is_empty() {
-            let mut retained = false;
-            for (i, (remove, span)) in cursor.members.iter().enumerate() {
-                // Keep one separator before every retained member except the first.
-                if i > 0 && (*remove || !retained) {
-                    let start = cursor.members[i - 1].1.end;
-                    let comma = start
-                        + raw[start..span.start]
-                            .find(',')
-                            .ok_or("Нет разделителя полей")?;
-                    edits.push((comma..comma + 1, String::new()))
-                }
-                if *remove {
-                    edits.push((span.clone(), String::new()))
-                } else {
-                    retained = true
-                }
-            }
+            cursor.remove_members(&mut edits)?;
             item.remove("background");
             item.remove("backgroundStyle");
             return Ok((

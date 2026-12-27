@@ -9,6 +9,151 @@ pub struct LiveCard {
     pub line: usize,
     pub range: Range<usize>,
     pub rows: Vec<LiveRow>,
+    starts: Vec<usize>,
+}
+impl LiveCard {
+    pub const PAGE_SIZE: usize = 16;
+    const PAGE_TEXT: usize = 4096;
+
+    pub fn page_count(&self) -> usize {
+        self.starts.len()
+    }
+
+    pub fn page_start(&self, page: usize) -> usize {
+        self.starts.get(page).copied().unwrap_or(self.rows.len())
+    }
+
+    pub fn row_page(&self, row: usize) -> Option<usize> {
+        (row < self.rows.len()).then(|| self.starts.partition_point(|start| *start <= row) - 1)
+    }
+
+    pub fn page_rows(&self, page: usize) -> &[LiveRow] {
+        &self.rows[self.page_start(page)..self.page_start(page.saturating_add(1))]
+    }
+
+    fn paginate(&mut self) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut used = 0;
+        for (index, row) in self.rows.iter().enumerate() {
+            let size = row.text.graphemes(true).count();
+            if row.continuation
+                || used + size > Self::PAGE_TEXT
+                || self
+                    .starts
+                    .last()
+                    .is_none_or(|&start| index - start >= Self::PAGE_SIZE)
+            {
+                self.starts.push(index);
+                used = 0;
+            }
+            used += size;
+        }
+    }
+
+    fn append(&mut self, mut row: LiveRow) {
+        let starts = row.parts();
+        if starts.len() == 1 {
+            self.rows.push(row);
+            return;
+        }
+        let first = self.rows.len();
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied().unwrap_or(row.text.len());
+            self.rows.push(LiveRow {
+                text: row.text[start..end].to_owned(),
+                continuation: i != 0,
+                task: row.task.take(),
+                heading: row.heading,
+                depth: row.depth,
+                assets: vec![],
+                formats: vec![],
+                links: vec![],
+                markers: vec![],
+            });
+        }
+        let parts = &mut self.rows[first..];
+        let index = |byte: usize| starts.partition_point(|s| *s <= byte) - 1;
+        let text_len = row.text.len();
+        let rebase = |range: &mut Range<usize>| {
+            let i = index(range.start);
+            range.start -= starts[i];
+            range.end -= starts[i];
+            debug_assert!(range.end <= starts.get(i + 1).copied().unwrap_or(text_len) - starts[i]);
+            i
+        };
+        for mut link in row.links {
+            let i = rebase(&mut link.range);
+            parts[i].links.push(link);
+        }
+        for mut marker in row.markers {
+            let i = rebase(&mut marker.range);
+            parts[i].markers.push(marker);
+        }
+        for (mut range, asset) in row.assets {
+            let i = rebase(&mut range);
+            parts[i].assets.push((range, asset));
+        }
+        // Formatting may span pages. Never duplicate a task or an interactive span.
+        for (range, style) in row.formats {
+            for i in index(range.start)..starts.len() {
+                let start = starts[i];
+                if start >= range.end {
+                    break;
+                }
+                let local =
+                    range.start.saturating_sub(start)..(range.end - start).min(parts[i].text.len());
+                parts[i].formats.push((local, style));
+            }
+        }
+    }
+}
+
+impl LiveRow {
+    // All offsets remain UTF-8 bytes. Page size is a soft limit for atomic captions
+    // and figures, including graphemes crossing the end of a formatted span.
+    fn parts(&self) -> Vec<usize> {
+        use unicode_segmentation::UnicodeSegmentation;
+        let mut starts = vec![0];
+        let limit = LiveCard::PAGE_TEXT;
+        if self.text.len() <= limit {
+            return starts;
+        }
+        let mut atomic = self
+            .links
+            .iter()
+            .map(|l| &l.range)
+            .chain(self.markers.iter().map(|m| &m.range))
+            .chain(self.assets.iter().map(|(r, _)| r))
+            .collect::<Vec<_>>();
+        atomic.sort_unstable_by_key(|r| r.start);
+        let mut intervals = atomic.into_iter().peekable();
+        let mut protected_until = 0;
+        let mut base = 0;
+        let mut space = None;
+        for (n, (byte, g)) in self.text.grapheme_indices(true).enumerate() {
+            while let Some(range) = intervals.next_if(|r| r.start < byte) {
+                protected_until = protected_until.max(range.end);
+            }
+            if byte >= protected_until && n - base >= limit {
+                let (count, at) = space
+                    .take()
+                    .filter(|(count, _)| n - count <= limit / 4)
+                    .unwrap_or((n, byte));
+                starts.push(at);
+                base = count;
+            }
+            if g.chars().next().is_some_and(char::is_whitespace) {
+                let end = byte + g.len();
+                while let Some(range) = intervals.next_if(|r| r.start < end) {
+                    protected_until = protected_until.max(range.end);
+                }
+                if end >= protected_until {
+                    space = Some((n + 1, end))
+                }
+            }
+        }
+        starts
+    }
 }
 pub struct LiveLink {
     pub range: Range<usize>,
@@ -20,7 +165,20 @@ pub enum LiveAsset {
     Formula(Figure),
     Picture(Picture),
 }
+#[derive(Clone)]
+pub struct LiveMarker {
+    pub range: Range<usize>,
+    pub origin: std::sync::Arc<ReadingOrigin>,
+    pub kind: LiveMarkerKind,
+}
+#[derive(Clone)]
+pub enum LiveMarkerKind {
+    Tag(String),
+    Footnote { number: usize, row: u32, back: bool },
+}
 pub struct LiveRow {
+    pub continuation: bool,
+    pub markers: Vec<LiveMarker>,
     pub assets: Vec<(Range<usize>, LiveAsset)>,
     pub formats: Vec<(Range<usize>, Format)>,
     pub links: Vec<LiveLink>,
@@ -111,6 +269,18 @@ impl Vault {
         for (p, n) in documents.notes {
             sources.revisions.insert(p, n.map(|n| n.rev.clone()));
         }
+        // Resolve definitions before trimming cards. Repeated embeds have distinct
+        // origins even when the path, revision and footnote number are identical.
+        let definitions = rows
+            .iter()
+            .filter_map(|line| {
+                let origin = line.origin.as_ref()?;
+                Some((
+                    (std::sync::Arc::as_ptr(origin), line.layout.footnote_start?),
+                    line.source_row,
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut diagram_body = false;
         for row in rows {
             if diagram_body
@@ -133,6 +303,7 @@ impl Vault {
                     line: *line,
                     range: range.clone(),
                     rows: vec![],
+                    starts: vec![],
                 });
                 if !row.embed_warning {
                     continue;
@@ -141,10 +312,7 @@ impl Vault {
             let Some(card) = cards.last_mut() else {
                 continue;
             };
-            if card.rows.len() > 16 {
-                continue;
-            }
-            let mut value = if let Some(f) = &diagram {
+            let value = if let Some(f) = &diagram {
                 f.source.to_string()
             } else if let Some(pic) = &row.picture {
                 format!("▧ {}", pic.path)
@@ -154,107 +322,98 @@ impl Vault {
             if value.trim().is_empty() {
                 continue;
             }
-            if card.rows.len() == 16 {
-                value = "…".into();
-            }
             // The replacement for U+FFFC above has the same UTF-8 length.
-            // Never make a truncated caption or the ellipsis interactive.
-            let visible = if card.rows.len() == 16 {
-                0
-            } else {
-                value
-                    .char_indices()
-                    .nth(512)
-                    .map_or(value.len(), |(end, _)| end)
-            };
-            let shown = if visible < value.len() {
-                visible + '…'.len_utf8()
-            } else {
-                visible
-            };
             let mut assets = vec![];
-            if visible > 0
-                && let Some(pic) = row.picture
-            {
-                assets.push((0..shown, LiveAsset::Picture(pic)));
+            if let Some(pic) = row.picture {
+                assets.push((0..value.len(), LiveAsset::Picture(pic)));
             }
-            if visible > 0
-                && let Some(f) = diagram
-            {
-                assets.push((0..shown, LiveAsset::Formula(f)));
+            if let Some(f) = diagram {
+                assets.push((0..value.len(), LiveAsset::Formula(f)));
             }
             let mut links = vec![];
+            let mut markers = vec![];
             let mut last = 0;
             for (range, span) in row.spans {
-                if let Inline::Picture(pic) = span {
-                    if range.end <= visible
-                        && !range.is_empty()
-                        && value.get(range.clone()).is_some()
-                    {
+                if range.is_empty() || value.get(range.clone()).is_none() {
+                    continue;
+                }
+                match span {
+                    Inline::Picture(pic) => {
                         assets.push((range, LiveAsset::Picture(pic)));
+                        continue;
                     }
-                    continue;
-                }
-                if let Inline::Formula(f) = span {
-                    if visible > 0 && f.kind == FigureKind::Display && range == (0..value.len()) {
-                        assets.push((0..shown, LiveAsset::Formula(f)));
-                    } else if range.end <= visible
-                        && !range.is_empty()
-                        && value.get(range.clone()).is_some()
-                    {
+                    Inline::Formula(f) => {
                         assets.push((range, LiveAsset::Formula(f)));
+                        continue;
                     }
+                    _ => {}
+                }
+                if range.start < last {
                     continue;
                 }
-                if let Inline::Link { from, target } = span
-                    && range.start >= last
-                    && range.end <= visible
-                    && !range.is_empty()
-                    && value.get(range.clone()).is_some()
-                {
-                    last = range.end;
+                last = range.end;
+                if let Inline::Link { from, target } = span {
                     links.push(LiveLink {
                         range,
                         from,
                         target,
                     });
+                    continue;
                 }
-            }
-            if visible > 0 && visible < value.len() {
-                let end = visible;
-                value.truncate(end);
-                value.push('…');
+                let Some(origin) = &row.origin else { continue };
+                let kind = match span {
+                    Inline::Tag(name) => LiveMarkerKind::Tag(name),
+                    Inline::Footnote(number) => {
+                        let Some(&row) = definitions.get(&(std::sync::Arc::as_ptr(origin), number))
+                        else {
+                            continue;
+                        };
+                        LiveMarkerKind::Footnote {
+                            number,
+                            row,
+                            back: false,
+                        }
+                    }
+                    Inline::Return(number, row) => LiveMarkerKind::Footnote {
+                        number,
+                        row,
+                        back: true,
+                    },
+                    _ => continue,
+                };
+                markers.push(LiveMarker {
+                    range,
+                    origin: origin.clone(),
+                    kind,
+                });
             }
             let formats = row
                 .formats
                 .into_iter()
-                .filter_map(|(range, style)| {
-                    let range = range.start..range.end.min(visible);
-                    (!range.is_empty() && value.get(range.clone()).is_some())
-                        .then_some((range, style))
-                })
+                .filter(|(r, _)| !r.is_empty() && value.get(r.clone()).is_some())
                 .collect();
-            card.rows.push(LiveRow {
+            card.append(LiveRow {
+                continuation: false,
+                markers,
                 assets,
                 formats,
                 links,
-                task: if card.rows.len() == 16 {
-                    None
-                } else {
-                    row.task
-                },
+                task: row.task,
                 text: value,
                 heading: row.heading,
                 depth: row.depth.saturating_sub(1),
             });
         }
         cards.retain(|c| !c.rows.is_empty());
+        for card in &mut cards {
+            card.paginate()
+        }
         LiveNotes { sources, cards }
     }
 }
 
 #[test]
-fn nested_card_figures_links_and_truncation() {
+fn nested_card_figures_links_and_long_rows() {
     let dir = tempfile::tempdir().unwrap();
     let root = "![[B]]";
     let child = format!(
@@ -280,7 +439,12 @@ fn nested_card_figures_links_and_truncation() {
         .collect::<Vec<_>>();
     assert_eq!(
         figures,
-        [FigureKind::Inline, FigureKind::Display, FigureKind::Mermaid]
+        [
+            FigureKind::Inline,
+            FigureKind::Display,
+            FigureKind::Mermaid,
+            FigureKind::Inline
+        ]
     );
     let r = rows.iter().find(|r| r.text.starts_with("Ж ")).unwrap();
     assert_eq!(&r.text[r.assets[0].0.clone()], "$x$");
@@ -360,8 +524,8 @@ fn nested_links_retain_origin_visible_bytes_and_fragments() {
     ] {
         std::fs::write(dir.path().join(p), t).unwrap();
     }
-    let clipped = format!("{}[[./Цель|никогда]]", "Я".repeat(510));
-    std::fs::write(dir.path().join("D/B.md"), format!("![[./C]]\n{clipped}")).unwrap();
+    let long = format!("{}[[./Цель|переход]]", "Я".repeat(4094));
+    std::fs::write(dir.path().join("D/B.md"), format!("![[./C]]\n{long}")).unwrap();
     let v = Vault::open(dir.path()).unwrap();
     let notes = v.live_notes("A.md", root.into(), &[(0, 0..root.len(), root.into())]);
     let rows = &notes.cards[0].rows;
@@ -382,12 +546,14 @@ fn nested_links_retain_origin_visible_bytes_and_fragments() {
             .iter()
             .any(|l| l.target == "#Часть" && l.from == "D/C.md")
     }));
-    assert!(rows.last().unwrap().text.ends_with('…'));
-    assert!(rows.last().unwrap().links.is_empty());
+    let last = rows.last().unwrap();
+    let link = last.links.last().unwrap();
+    assert_eq!(&last.text[link.range.clone()], "переход");
+    assert_eq!(link.from, "D/B.md");
 }
 
 #[test]
-fn live_formats_cover_visible_utf8_and_leave_ellipsis_plain() {
+fn live_formats_cover_full_utf8_across_card_pages() {
     let dir = tempfile::tempdir().unwrap();
     let root = "![[B]]";
     let source = format!(
@@ -418,11 +584,21 @@ fn live_formats_cover_visible_utf8_and_leave_ellipsis_plain() {
         );
     }
     assert_eq!(&r.text[r.links[0].range.clone()], "цель");
-    let clipped = &rows[1];
-    assert_eq!(clipped.formats, vec![(0..512 * 4, Format::Highlight)]);
-    assert_eq!(&clipped.text[512 * 4..], "…");
-    assert_eq!(rows[16].text, "…");
-    assert!(rows[16].formats.is_empty());
+    let long = &rows[1];
+    assert_eq!(long.formats, vec![(0..513 * 4, Format::Highlight)]);
+    assert_eq!(long.text, "🦀".repeat(513));
+    let card = &notes.cards[0];
+    assert_eq!(card.page_count(), 2);
+    assert_eq!(card.page_rows(0).len(), 16);
+    assert_eq!(card.page_rows(1).len(), 2);
+    assert_eq!(card.page_rows(1)[0].text, "ряд");
+    assert!(
+        card.page_rows(1)[0]
+            .formats
+            .iter()
+            .any(|(_, f)| *f == Format::Strong)
+    );
+    assert!(card.page_rows(2).is_empty());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("B.md")).unwrap(),
         source

@@ -3,6 +3,13 @@ use super::*;
 use sidebar::Origin;
 
 impl Picker {
+    pub(super) fn select_row(&mut self, index: usize) {
+        self.cancel_enter();
+        self.index = index;
+        self.remember_blank_choice();
+        self.scroll.scroll_to_item(index);
+    }
+
     pub(super) fn remember_blank_choice(&self) {
         let Some(slot) = &self.blank_slot else { return };
         let mut saved = slot.borrow_mut();
@@ -103,13 +110,11 @@ impl Desk {
                 self.filter_picker(query, offset, cx);
             }
         } else {
-            p.index = if next {
+            p.select_row(if next {
                 (p.index + 8).min(p.rows.len() - 1)
             } else {
                 p.index.saturating_sub(8)
-            };
-            p.remember_blank_choice();
-            p.scroll.scroll_to_item(p.index);
+            });
             cx.notify();
         }
     }

@@ -3,7 +3,7 @@ mod edit;
 pub use edit::{
     Arrangement, ArrangementDraft, BackgroundDraft, BackgroundMode, CanvasHistory, CanvasRestore,
     CanvasSnapshot, CanvasStep, CardDraft, CardPlan, Connection, EdgeDraft, Geometry, NewCard,
-    ObjectDraft, StyleDraft,
+    ObjectDraft, StyleDraft, TargetDraft,
 };
 mod card;
 use super::{Result, Vault, err};

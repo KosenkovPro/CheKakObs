@@ -26,6 +26,9 @@ impl Default for Groups {
     }
 }
 impl Groups {
+    pub(super) fn version(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.stamp)
+    }
     pub(super) fn clear(&mut self) {
         self.rows.clear();
         self.choices.clear();

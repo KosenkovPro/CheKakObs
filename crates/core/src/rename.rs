@@ -60,7 +60,7 @@ impl RenamePlan {
         })?;
         Some((pair.0.as_str(), pair.1.as_str()))
     }
-    fn remap(&self, path: &str) -> Option<String> {
+    pub(super) fn remap(&self, path: &str) -> Option<String> {
         if self.batch.is_empty() {
             relocated(path, &self.from, &self.to)
         } else {

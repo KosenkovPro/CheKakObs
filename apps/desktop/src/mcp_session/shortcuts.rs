@@ -7,12 +7,21 @@ fn describe(binding: &Binding, title: String, keys: &[&str], custom: bool) -> Va
         Binding::Layout(name) => ("layout", name.as_str(), &[][..]),
     };
     let token = digest_hex(&json!([kind, id, keys, custom, defaults]).to_string());
-    json!({"kind":kind,"id":id,"title":title,"keys":keys,"custom":custom,"defaults":defaults,"token":token})
+    json!({"kind":kind,"id":id,"title":title,"keys":keys,"displayKeys":keys.iter().map(|key|hotkeys::display_chord(key)).collect::<Vec<_>>(),"custom":custom,"defaults":defaults,"token":token})
 }
 
 pub(super) fn page(d: &Desk, args: &Value, offset: usize, limit: usize) -> Reply {
     let query = args["filter"].as_str().unwrap_or("").to_lowercase();
     let matches = hotkeys::shortcut_rows(&d.layouts, &d.workspace)
+        .filter(|(_, _, keys, custom)| {
+            let category = match args["category"].as_str() {
+                Some("assigned") => !keys.is_empty(),
+                Some("unassigned") => keys.is_empty(),
+                Some("custom") => *custom,
+                _ => true,
+            };
+            category && args["chord"].as_str().is_none_or(|key| keys.contains(&key))
+        })
         .filter(|(binding, title, keys, _)| {
             query.is_empty()
                 || title.to_lowercase().contains(&query)
@@ -67,6 +76,10 @@ pub(super) fn apply(d: &mut Desk, args: &Value, cx: &mut Context<Desk>) -> Reply
     {
         return Err("Resolve the current dialog or pending operation first");
     }
+    let transfer = args["operation"] == "transfer";
+    if transfer != args.get("sourceToken").is_some() {
+        return Err("Supply sourceToken only for transfer");
+    }
     let (binding, change) = {
         let (binding, _, keys, _) = hotkeys::shortcut_rows(&d.layouts, &d.workspace)
             .find(|(binding, title, keys, custom)| {
@@ -74,21 +87,37 @@ pub(super) fn apply(d: &mut Desk, args: &Value, cx: &mut Context<Desk>) -> Reply
             })
             .ok_or("Unknown or changed binding. Read desktop_shortcuts again.")?;
         let change = match (args["operation"].as_str(), args["chord"].as_str()) {
-            (Some("add"), Some(text)) => Change::Add(parse_chord(text).ok_or(
+            (Some("add" | "transfer"), Some(text)) => Change::Add(parse_chord(text).ok_or(
                 "Invalid chord. Use canonical Ctrl+Alt+Shift order and uppercase letters.",
             )?),
-            (Some("remove"), Some(text)) => Change::Remove(
-                keys.iter()
-                    .position(|key| *key == text)
-                    .ok_or("Chord not assigned")?,
-            ),
+            (Some("remove"), Some(text)) if keys.contains(&text) => Change::Remove(text.into()),
+            (Some("remove"), Some(_)) => return Err("Chord not assigned"),
             (Some("reset"), None) => Change::Reset,
-            _ => return Err("Specify chord only for add or remove"),
+            _ => return Err("Specify chord only for add, transfer or remove"),
         };
         (binding, change)
     };
-    d.bind_shortcut(binding.clone(), change, cx)
-        .map_err(|_| "Shortcut rejected. Check reserved keys, conflicts and concurrent changes.")?;
+    if transfer {
+        let Change::Add(chord) = change else {
+            return Err("Specify chord");
+        };
+        let plan = d.shortcut_transfer(&binding, &chord).ok_or(
+            "Transfer requires a single different owner of the same kind and an assignable chord",
+        )?;
+        let source = hotkeys::shortcut_rows(&d.layouts, &d.workspace)
+            .find(|(b, _, _, _)| b == &plan.source)
+            .map(|(b, t, k, c)| describe(&b, t, &k, c))
+            .ok_or("Shortcut owner unavailable")?;
+        if source["token"] != args["sourceToken"] {
+            return Err("Shortcut owner changed. Refresh desktop_shortcuts.");
+        }
+        d.transfer_shortcut(&plan, cx)
+            .map_err(|_| "Transfer rejected. Refresh desktop_shortcuts.")?;
+    } else {
+        d.bind_shortcut(binding.clone(), change, cx).map_err(
+            |_| "Shortcut rejected. Check reserved keys, conflicts and concurrent changes.",
+        )?;
+    }
     let (_, title, keys, custom) = hotkeys::shortcut_rows(&d.layouts, &d.workspace)
         .find(|(b, _, _, _)| b == &binding)
         .ok_or("Binding no longer visible. Refresh desktop_shortcuts.")?;

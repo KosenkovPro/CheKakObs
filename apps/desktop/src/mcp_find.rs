@@ -140,12 +140,20 @@ impl Desk {
             "search" => {
                 let text = query(a)?;
                 editor.update(cx, |field, cx| {
-                    field.set_search_query(
+                    field.set_search_options(
                         text.to_owned(),
                         !a["caseSensitive"].as_bool().unwrap_or(sensitive),
+                        a["wholeWord"].as_bool().unwrap_or(whole),
                         cx,
                     );
-                    field.set_search_whole_word(a["wholeWord"].as_bool().unwrap_or(whole), cx);
+                });
+            }
+            "reveal" => {
+                if total == 0 {
+                    return Err("No matches");
+                }
+                editor.update(cx, |field, cx| {
+                    field.reveal_current_search_match(cx);
                 });
             }
             "next" | "previous" => {

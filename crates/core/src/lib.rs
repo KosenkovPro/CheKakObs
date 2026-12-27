@@ -1,6 +1,7 @@
 mod access;
 mod note_lock;
 use note_lock::{Claims, NoteLock, take_claim};
+mod attachments;
 mod audio;
 pub mod comparison;
 mod media_tracks;
@@ -26,7 +27,7 @@ pub mod graph;
 mod layout;
 mod pdf;
 mod pdf_outline;
-pub use pdf_outline::{PdfSection, pdf_outline};
+pub use pdf_outline::{PdfSection, pdf_outline, pdf_page_count};
 mod pdf_text;
 pub use pdf::{PdfAnnotation, PdfGeometry, PdfTarget};
 pub use pdf_text::{PdfHit, PdfSearch, PdfText, pdf_matches, pdf_text};
@@ -48,13 +49,13 @@ pub use layout::{
     Placement, QuickTab, RightTab, Split, View, Visit, WindowBacklinks, WindowOutline, WindowPanel,
     WindowSearch, WindowTags,
 };
-pub use templates::{DateLocale, Journal, TemplateInsertion, check_insertion};
+pub use templates::{DateLocale, Journal, TemplateInsertion, check_body_position, check_insertion};
 mod defined_links;
 mod formatting;
 mod link_edit;
 mod web_links;
 pub use defined_links::{definition_use_count, reference_embeds};
-pub use link_edit::{LinkEdit, cursor_link, edit_link, web_destination};
+pub use link_edit::{ImageSize, LinkEdit, cursor_link, edit_link, paste_note_text, web_destination};
 mod delimiters;
 pub use delimiters::{code_language, toggle_code_blocks, toggle_comments};
 mod lines;
@@ -76,15 +77,17 @@ pub use formatting::{FormatEdit, toggle_format};
 pub use markup::Format;
 mod live;
 pub use live::{
-    LiveFold, LiveStyle, live_embeds, live_model, live_projection, live_properties, live_spans,
+    LiveFold, LiveStyle, cursor_tag, live_embeds, live_model, live_projection, live_properties,
+    live_spans, source_navigation,
 };
 mod figures;
 pub use figures::{Figure, FigureKind, FigureSpan, figures};
 mod markdown_rows;
 mod table_edit;
 pub use table_edit::{
-    CellSelection, TableAction, copy_cells, edit_table, in_cell, paste_cell_text, replace_cells,
-    selected_cells,
+    CellSelection, TableAction, TableCopy, copy_cells, copy_table_part, edit_table, in_cell,
+    is_cell_rectangle, paste_cell_text, rectangle_origin, replace_cells, selected_cells,
+    table_from_tsv, table_selection,
 };
 mod preview;
 pub use markdown_rows::{
@@ -107,7 +110,7 @@ pub use link_format::{LinkFormat, LinkPath};
 pub mod block_links;
 mod sections;
 pub mod suggest;
-pub use sections::{SectionMove, SectionOrder};
+pub use sections::{SectionAction, SectionMove, SectionOrder, edit_section};
 mod composer;
 mod rename;
 pub use composer::{ComposeRequest, Composition, PlacementMode, Replacement};
@@ -119,10 +122,10 @@ mod reader;
 mod search;
 pub use exclusions::Exclusions;
 pub use index::{QueryWatch, SearchIndex, SearchStats};
-pub use preferences::{Appearance, CanvasOptions, Workspace};
+pub use preferences::{Appearance, CanvasOptions, Destination, Workspace};
 pub use reader::{BodyEditor, VaultReader};
 pub use reading::{
-    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveLink, LiveNotes, LiveRow, MediaEmbed,
+    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow, MediaEmbed,
     ReadingBuffers, ReadingLine, ReadingOrigin, ReadingPage, ReadingSeed, ReadingSources, Task,
     visit_tasks,
 };
@@ -904,15 +907,61 @@ impl Vault {
         out.extend(tail.into_iter().skip(skip).take(limit - out.len()).cloned());
         out
     }
+    fn check_new_note_folder(&self, folder: &str) -> Result<()> {
+        if matches!(folder, "/" | "./") {
+            return Ok(());
+        }
+        if folder.len() > 4096 || !self.folders.contains(&format!("{folder}/")) {
+            return Err("Выберите существующую папку новых заметок".into());
+        }
+        self.entry_destination(&format!("{folder}/check.md"))?;
+        Ok(())
+    }
+
+    fn new_note_prefix(&self, rule: &str, current: Option<&str>) -> Result<String> {
+        let folder = match rule {
+            "/" => return Ok(String::new()),
+            "./" => match current.and_then(|p| p.rsplit_once('/')) {
+                Some((parent, _)) => parent,
+                None => return Ok(String::new()),
+            },
+            other => other,
+        };
+        self.check_new_note_folder(folder)?;
+        Ok(format!("{folder}/"))
+    }
+
+    pub fn new_note_path(&self, name: &str, rule: &str, current: Option<&str>) -> Result<String> {
+        let name = name.trim().replace('\\', "/");
+        if name.is_empty() || name.ends_with('/') {
+            return Err("Введите название заметки".into());
+        }
+        let mut path = if name.contains('/') {
+            name.strip_prefix("./").unwrap_or(&name).to_owned()
+        } else {
+            format!("{}{name}", self.new_note_prefix(rule, current)?)
+        };
+        if !path.to_ascii_lowercase().ends_with(".md") {
+            path.push_str(".md");
+        }
+        self.destination(&path)?;
+        Ok(path)
+    }
+
     pub fn untitled(&mut self) -> Result<String> {
+        self.untitled_in("/", None)
+    }
+
+    pub fn untitled_in(&mut self, rule: &str, current: Option<&str>) -> Result<String> {
         if self.root.as_os_str().is_empty() {
             return Err("Сначала откройте папку".into());
         }
+        let prefix = self.new_note_prefix(rule, current)?;
         for n in 0..10000 {
             let path = if n == 0 {
-                "Без названия.md".into()
+                format!("{prefix}Без названия.md")
             } else {
-                format!("Без названия {n}.md")
+                format!("{prefix}Без названия {n}.md")
             };
             if !self.root.join(&path).try_exists().map_err(err)? {
                 self.create(&path, "")?;

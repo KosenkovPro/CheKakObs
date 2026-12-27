@@ -51,51 +51,51 @@ pub(crate) struct Scalar {
     pub direct: bool,
 }
 
-enum Node {
+pub(crate) enum Node<K = String> {
     Scalar(Value),
-    List(Vec<Spanned<Node>>),
-    Object(Vec<(String, Spanned<Node>)>),
+    List(Vec<Spanned<Node<K>>>),
+    Object(Vec<(K, Spanned<Node<K>>)>),
 }
-impl<'de> Deserialize<'de> for Node {
+impl<'de, K: Deserialize<'de>> Deserialize<'de> for Node<K> {
     fn deserialize<D: de::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Reader;
-        impl<'de> de::Visitor<'de> for Reader {
-            type Value = Node;
+        struct Reader<K>(std::marker::PhantomData<K>);
+        impl<'de, K: Deserialize<'de>> de::Visitor<'de> for Reader<K> {
+            type Value = Node<K>;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("a YAML property")
             }
-            fn visit_unit<E: de::Error>(self) -> Result<Node, E> {
+            fn visit_unit<E: de::Error>(self) -> Result<Node<K>, E> {
                 Ok(Node::Scalar(Value::Null))
             }
-            fn visit_none<E: de::Error>(self) -> Result<Node, E> {
+            fn visit_none<E: de::Error>(self) -> Result<Node<K>, E> {
                 self.visit_unit()
             }
-            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Node, E> {
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Node<K>, E> {
                 Ok(Node::Scalar(v.into()))
             }
-            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Node, E> {
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Node<K>, E> {
                 Ok(Node::Scalar(v.into()))
             }
-            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Node, E> {
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Node<K>, E> {
                 Ok(Node::Scalar(v.into()))
             }
-            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Node, E> {
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Node<K>, E> {
                 if !v.is_finite() {
                     return Err(E::custom("Не поддерживается число YAML"));
                 }
                 Ok(Node::Scalar(v.into()))
             }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Node, E> {
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Node<K>, E> {
                 Ok(Node::Scalar(v.into()))
             }
-            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Node, A::Error> {
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Node<K>, A::Error> {
                 let mut values = Vec::new();
                 while let Some(item) = seq.next_element()? {
                     values.push(item);
                 }
                 Ok(Node::List(values))
             }
-            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Node<K>, A::Error> {
                 let mut values = Vec::new();
                 while let Some(pair) = map.next_entry()? {
                     values.push(pair);
@@ -103,7 +103,7 @@ impl<'de> Deserialize<'de> for Node {
                 Ok(Node::Object(values))
             }
         }
-        d.deserialize_any(Reader)
+        d.deserialize_any(Reader::<K>(std::marker::PhantomData))
     }
 }
 

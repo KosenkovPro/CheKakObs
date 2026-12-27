@@ -1,7 +1,7 @@
 //! Expose only explicit settings. Never serialize the workspace, which contains paths and history.
 use super::*;
 use crate::settings::Setting;
-use vault::Replacement;
+use vault::{Destination, Replacement};
 
 struct Entry {
     key: &'static str,
@@ -14,6 +14,8 @@ enum Kind {
     Options(Vec<(&'static str, Setting)>),
     Font(u8),
     Width,
+    CursorMargin,
+    Folder(Destination),
 }
 
 impl Entry {
@@ -27,6 +29,19 @@ impl Entry {
             Kind::Font(_) => {
                 data["minimum"] = json!(10);
                 data["maximum"] = json!(32);
+            }
+            Kind::Folder(kind) => {
+                data["examples"] = match kind {
+                    Destination::Note => json!(["/", "./", "Notes"]),
+                    Destination::Attachment => json!(["/", "./", "./Attachments", "Media"]),
+                    Destination::Canvas | Destination::Web => json!(["/", "Projects/Archive"]),
+                };
+                data["maxBytes"] = json!(4096);
+            }
+            Kind::CursorMargin => {
+                data["minimum"] = json!(0);
+                data["maximum"] = json!(255);
+                data["reset"] = json!("auto");
             }
             Kind::Width => {
                 data["minimum"] = json!(440);
@@ -47,6 +62,19 @@ impl Entry {
             Kind::Font(current) => number()
                 .filter(|n| (10..=32).contains(n))
                 .map(|n| Setting::Font(n as i8 - current as i8)),
+            Kind::Folder(kind) => {
+                let path = if matches!(kind, Destination::Canvas | Destination::Web) && value == "/"
+                {
+                    String::new()
+                } else {
+                    value.to_owned()
+                };
+                Some(Setting::SetDestination(kind, path))
+            }
+            Kind::CursorMargin if value == "auto" => Some(Setting::CursorMargin(None)),
+            Kind::CursorMargin => number()
+                .and_then(|n| u8::try_from(n).ok())
+                .map(|n| Setting::CursorMargin(Some(n))),
             Kind::Width => number()
                 .filter(|n| (440..=1440).contains(n))
                 .map(Setting::SetWidth),
@@ -66,9 +94,15 @@ fn entries(d: &Desk) -> Vec<Entry> {
         ("statusBar", a.status, Status),
         ("livePreview", p.live, Live),
         ("lineNumbers", p.numbers, Numbers),
+        ("indentGuides", p.show_indent_guides(), IndentGuides),
+        ("showWhitespace", p.show_whitespace, Whitespace),
+        ("scrollPastEnd", p.allow_scroll_past_end(), ScrollPastEnd),
         ("wrap", p.wrap, Wrap),
+        ("strictLineBreaks", p.strict_line_breaks, StrictLineBreaks),
         ("syncScroll", p.sync_scroll, ScrollTogether),
         ("hardTabs", p.hard_tabs, Hard),
+        ("autoClose", p.auto_close, AutoClose),
+        ("autoSurround", p.auto_surround, AutoSurround),
         ("readable", p.readable, Readable),
         ("inlineTitle", p.show_title(), InlineTitle),
         ("header", p.header, Header),
@@ -139,14 +173,38 @@ fn entries(d: &Desk) -> Vec<Entry> {
         kind: Kind::Width,
     });
     list.push(Entry {
+        key: "cursorMargin",
+        value: p
+            .cursor_margin
+            .map_or_else(|| "auto".into(), |n| n.to_string()),
+        kind: Kind::CursorMargin,
+    });
+    list.push(Entry {
         key: "indent",
         value: p.indent.to_string(),
         kind: Kind::Options(vec![
+            ("1", SetIndent(1)),
             ("2", SetIndent(2)),
+            ("3", SetIndent(3)),
             ("4", SetIndent(4)),
+            ("5", SetIndent(5)),
+            ("6", SetIndent(6)),
+            ("7", SetIndent(7)),
             ("8", SetIndent(8)),
         ]),
     });
+    for kind in Destination::ALL {
+        let path = kind.path(p);
+        list.push(Entry {
+            key: kind.key(),
+            value: if path.is_empty() {
+                "/".into()
+            } else {
+                path.to_owned()
+            },
+            kind: Kind::Folder(kind),
+        });
+    }
     list.push(Entry {
         key: "linkPath",
         value: format!("{:?}", p.links.path),
@@ -203,7 +261,10 @@ pub(super) fn apply(d: &mut Desk, args: &Value, w: &mut Window, cx: &mut Context
         || d.review.is_some()
         || d.move_progress.is_some()
         || d.recovery_in_progress()
-        || d.tabs.iter().any(|t| t.e.read(cx).is_composing())
+        || d.tabs
+            .iter()
+            .chain(d.linked_sources.values())
+            .any(|t| t.e.read(cx).is_composing())
     {
         return Err("Finish current input, dialog or pending operation first");
     }

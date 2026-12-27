@@ -5,6 +5,7 @@ use gpui_component::menu::PopupMenu;
 pub(super) enum Edit {
     Show(&'static str, bool),
     Step(&'static str, bool),
+    VisibleStep(&'static str, bool),
     Before(&'static str, Option<&'static str>),
     Reset,
 }
@@ -77,6 +78,62 @@ impl Render for Drag {
 }
 
 impl Desk {
+    fn ribbon_active(&self, action: &Cmd) -> bool {
+        match action {
+            Cmd::Bookmarks => self.left && self.bookmarks,
+            Cmd::Tags => self.right && self.graph.is_none() && self.main_tags().is_some(),
+            Cmd::Graph(false) => self
+                .graph
+                .as_ref()
+                .is_some_and(|g| g.options.local.is_none()),
+            Cmd::Layouts => self.manager.is_some(),
+            _ => false,
+        }
+    }
+
+    fn ribbon_available(&self, item: &Item) -> bool {
+        !self.workspace.ribbon_hidden.contains(item.command.id)
+            && self.enabled(&item.command.action())
+    }
+
+    // Only the two rendered slots exchange places. Keep hidden tools and
+    // disabled modules at their original positions when they return.
+    fn ribbon_neighbor(&self, id: &str, down: bool) -> Option<&'static str> {
+        let visible = items(&self.workspace)
+            .into_iter()
+            .filter(|item| self.ribbon_available(item))
+            .map(|item| item.command.id)
+            .collect::<Vec<_>>();
+        let i = visible.iter().position(|k| *k == id)?;
+        visible
+            .get(i.checked_add_signed(if down { 1 } else { -1 })?)
+            .copied()
+    }
+
+    fn ribbon_token(&self) -> String {
+        let states = items(&self.workspace)
+            .into_iter()
+            .map(|item| {
+                let c = item.command;
+                (
+                    c.id,
+                    self.enabled(&c.action()),
+                    self.workspace.ribbon_hidden.contains(c.id),
+                )
+            })
+            .collect::<Vec<_>>();
+        mcp_session::digest_hex(
+            &serde_json::json!([
+                format!("{:p}", Arc::as_ptr(&self.v)),
+                self.appearance.ribbon,
+                states,
+                self.workspace.ribbon_order,
+                self.workspace.ribbon_hidden
+            ])
+            .to_string(),
+        )
+    }
+
     pub(super) fn edit_ribbon(&mut self, edit: Edit, cx: &mut Context<Self>) -> vault::Result<()> {
         if self.v.name().is_none() {
             return Err("Сначала откройте хранилище".into());
@@ -95,7 +152,7 @@ impl Desk {
                     next.ribbon_hidden.insert(id.into());
                 }
             }
-            Edit::Step(id, _) | Edit::Before(id, _) => {
+            Edit::Step(id, _) | Edit::Before(id, _) | Edit::VisibleStep(id, _) => {
                 let Some(i) = order.iter().position(|&s| s == id) else {
                     return Ok(());
                 };
@@ -106,6 +163,15 @@ impl Desk {
                     else {
                         return Ok(());
                     };
+                    order.swap(i, j);
+                } else if let Edit::VisibleStep(_, down) = edit {
+                    let neighbor = self
+                        .ribbon_neighbor(id, down)
+                        .ok_or("Нет соседней видимой кнопки")?;
+                    let j = order
+                        .iter()
+                        .position(|&s| s == neighbor)
+                        .ok_or("Порядок ленты изменился")?;
                     order.swap(i, j);
                 } else if let Edit::Before(_, before) = edit {
                     if before == Some(id) {
@@ -175,14 +241,23 @@ impl Desk {
                 if s.v.name().is_none() || !source.ptr_eq(&Arc::downgrade(&s.v)) {
                     return menu;
                 }
+                let token = s.ribbon_token();
+                menu = menu.min_w(px(238.)).max_h(px(420.)).scrollable(true);
                 let entry = |title: String, edit: Edit| {
+                    let token = token.clone();
                     let desk = desk.clone();
                     let source = source.clone();
                     PopupMenuItem::new(title).on_click(move |_, _, cx| {
                         let _ = desk.update(cx, |s, cx| {
-                            if source.ptr_eq(&Arc::downgrade(&s.v))
-                                && let Err(e) = s.edit_ribbon(edit, cx)
-                            {
+                            if !source.ptr_eq(&Arc::downgrade(&s.v)) {
+                                return;
+                            }
+                            if token != s.ribbon_token() {
+                                s.status = "Лента изменилась. Откройте меню заново".into();
+                                cx.notify();
+                                return;
+                            }
+                            if let Err(e) = s.edit_ribbon(edit, cx) {
                                 s.status = e;
                                 cx.notify();
                             }
@@ -190,24 +265,36 @@ impl Desk {
                     })
                 };
                 if let Some(id) = id {
-                    menu = menu.item(entry("Скрыть с ленты".into(), Edit::Show(id, false)));
+                    for (down, label) in [(false, "Переместить выше"), (true, "Переместить ниже")]
+                    {
+                        menu = menu.item(
+                            entry(label.into(), Edit::VisibleStep(id, down))
+                                .disabled(s.ribbon_neighbor(id, down).is_none()),
+                        );
+                    }
+                    menu = menu
+                        .item(entry("Скрыть с ленты".into(), Edit::Show(id, false)))
+                        .separator();
                 }
+                menu = menu.label("Кнопки ленты");
                 for item in items(&s.workspace) {
                     let c = item.command;
-                    if s.workspace.ribbon_hidden.contains(c.id) {
-                        menu = menu.item(entry(
-                            format!("Вернуть · {}", c.title),
-                            Edit::Show(c.id, true),
-                        ));
-                    }
+                    let visible = !s.workspace.ribbon_hidden.contains(c.id);
+                    let title = if s.enabled(&c.action()) {
+                        c.title.to_owned()
+                    } else {
+                        format!("{} · недоступно", c.title)
+                    };
+                    menu = menu.item(entry(title, Edit::Show(c.id, !visible)).checked(visible));
                 }
-                menu.item(entry("Восстановить ленту".into(), Edit::Reset))
+                menu.separator()
+                    .item(entry("Восстановить ленту".into(), Edit::Reset))
             }
         };
         for item in items(&self.workspace) {
             let id = item.command.id;
             let action = item.command.action();
-            if !self.enabled(&action) || self.workspace.ribbon_hidden.contains(id) {
+            if !self.ribbon_available(&item) {
                 continue;
             }
             let drag = Drag {
@@ -218,6 +305,8 @@ impl Desk {
                 .id(("ribbon-slot", item.slot))
                 .flex_none()
                 .py(px(1.))
+                .rounded_md()
+                .when(self.ribbon_active(&action), |d| d.bg(self.selected()))
                 .child(self.tool(81000 + item.slot, item.icon, action, cx))
                 .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
                 .drag_over::<Drag>(move |d, _, _, _| d.border_t_2().border_color(accent))
@@ -240,5 +329,95 @@ impl Desk {
         bar.child(tools).when(!self.left, |d| {
             d.child(self.tool(81020, Icon::Settings, Cmd::Settings, cx))
         })
+    }
+}
+impl Desk {
+    fn ribbon_snapshot(&self) -> serde_json::Value {
+        use serde_json::json;
+        let mut shown = 0usize;
+        let entries = items(&self.workspace)
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let command = item.command;
+                let action = command.action();
+                let enabled = self.enabled(&action);
+                let hidden = self.workspace.ribbon_hidden.contains(command.id);
+                let visible = self.appearance.ribbon && enabled && !hidden;
+                let visible_index = visible.then(|| {
+                    let i = shown;
+                    shown += 1;
+                    i
+                });
+                json!({"id":command.id,"title":command.title,"keys":command.keys(&self.workspace),
+                "index":index,"enabled":enabled,"hidden":hidden,"visible":visible,
+                "visibleIndex":visible_index,"active":self.ribbon_active(&action)})
+            })
+            .collect::<Vec<_>>();
+        json!({"token":self.ribbon_token(),"shown":self.appearance.ribbon,
+            "customizable":self.v.name().is_some(),"items":entries})
+    }
+
+    pub(super) fn mcp_ribbon(
+        &mut self,
+        name: &str,
+        a: &serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        if name == "desktop_ribbon" {
+            return Ok(self.ribbon_snapshot());
+        }
+        if self.v.name().is_none()
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+            || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
+        {
+            return Err("Open a vault and finish the active dialog, drag or input first");
+        }
+        let token = self.ribbon_token();
+        if a["token"] != token {
+            return Err("Ribbon changed. Refresh desktop_ribbon.");
+        }
+        let op = a["operation"].as_str().ok_or("Missing operation")?;
+        let fields: &[&str] = match op {
+            "reset" => &[],
+            "show" | "hide" | "up" | "down" | "last" => &["id"],
+            "before" => &["id", "before"],
+            _ => return Err("Unknown ribbon operation"),
+        };
+        if !a.as_object().is_some_and(|obj| {
+            obj.keys().all(|k| {
+                matches!(k.as_str(), "token" | "operation") || fields.contains(&k.as_str())
+            })
+        }) {
+            return Err("Unexpected ribbon parameter");
+        }
+        let find = |field: &str| {
+            items(&self.workspace)
+                .into_iter()
+                .map(|it| it.command.id)
+                .find(|id| a[field].as_str() == Some(*id))
+                .ok_or("Missing or unknown ribbon command")
+        };
+        let edit = match op {
+            "reset" => Edit::Reset,
+            "show" | "hide" => Edit::Show(find("id")?, op == "show"),
+            "before" => Edit::Before(find("id")?, Some(find("before")?)),
+            "last" => Edit::Before(find("id")?, None),
+            "up" | "down" => {
+                let id = find("id")?;
+                let down = op == "down";
+                if !self.appearance.ribbon || self.ribbon_neighbor(id, down).is_none() {
+                    return Err("No adjacent visible ribbon button");
+                }
+                Edit::VisibleStep(id, down)
+            }
+            _ => return Err("Unknown ribbon operation"),
+        };
+        self.edit_ribbon(edit, cx)
+            .map_err(|_| "Could not save ribbon. Check workspace preferences.")?;
+        let mut out = self.ribbon_snapshot();
+        out["changed"] = serde_json::json!(out["token"] != token);
+        Ok(out)
     }
 }

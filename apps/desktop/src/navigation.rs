@@ -1,6 +1,8 @@
 use super::*;
+pub(crate) mod trail;
 use gpui_component::menu::PopupMenu;
 use std::rc::Rc;
+use trail::Outcome;
 
 struct VisitMenu {
     pane: PaneTarget,
@@ -29,23 +31,32 @@ impl VisitMenu {
         ))
     }
 
-    fn choose(&self, s: &mut Desk, distance: usize, w: &mut Window, cx: &mut Context<Desk>) {
+    fn choose(
+        &self,
+        s: &mut Desk,
+        distance: usize,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) -> Outcome {
         if s.review.is_some()
             || s.move_progress.is_some()
             || s.file_host.is_some()
             || s.tabs.iter().any(|t| t.e.read(cx).is_composing())
         {
-            return;
+            return Outcome::Unchanged;
         }
-        if Self::source(s, self.pane, self.back) != Some((self.owner, self.entries.as_slice()))
+        let moved = if Self::source(s, self.pane, self.back)
+            != Some((self.owner, self.entries.as_slice()))
             || !self.pane.focus(s, w, cx)
             || (if self.back { &s.back } else { &s.ahead }) != &self.entries
         {
             s.status = "История изменилась · откройте меню снова".into();
+            Outcome::Unchanged
         } else {
-            s.travel_to(self.back, distance, w, cx);
-        }
+            s.travel_to(self.back, distance, w, cx)
+        };
         cx.notify();
+        moved
     }
 }
 
@@ -77,93 +88,106 @@ pub(super) fn visit_menu(
         .max_w(px(460.))
         .max_h(px(420.))
         .scrollable(true);
-    let tabs: std::collections::HashMap<_, _> = s
-        .tabs
-        .iter()
-        .chain(s.linked_sources.values())
-        .map(|t| (t.n.path.as_str(), t))
-        .collect();
-    let mut verified = std::collections::HashMap::new();
+    let mut previews = trail::Previews::new(s);
     for (distance, entry) in entries.iter().rev().enumerate() {
-        let path = entry.path().strip_suffix(".md").unwrap_or(entry.path());
-        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let name = name.to_owned();
-        let parent = parent.to_owned();
-        let mut label = String::new();
-        if matches!(entry, vault::Visit::Linked { .. }) {
-            label.push_str(" · ↗");
-        }
-        if let vault::Visit::At(v) | vault::Visit::Linked { view: v, .. } = entry {
-            let at = if v.reading == Some(true) {
-                v.reading_anchor.map(|(at, _)| at).or(Some(0))
-            } else {
-                v.selections
-                    .first()
-                    .map(|&(a, b, reversed)| if reversed { a } else { b })
-            };
-            if let Some(at) = at
-                && let Some(t) = tabs.get(v.path.as_str())
-                && let Some(rev) = verified
-                    .entry(t.e.entity_id())
-                    .or_insert_with(|| s.v.buffer_revision(&t.n, &t.e.read(cx).value()).ok())
-                    .as_ref()
-                && *rev == v.revision
-                && let text = t.e.read(cx).text()
-                && at <= text.len()
-                && text.is_char_boundary(at)
-            {
-                let row = text.byte_to_line_idx(at, ropey::LineType::LF) + 1;
-                label.push_str(&format!(" · стр. {row}"));
-            }
-            if v.reading == Some(true) {
-                label.push_str(" · чтение")
-            }
-        }
         let desk = desk.clone();
         let choice = snapshot.clone();
-        let full = format!("{path}{label}");
-        let hint = full.clone();
-        let accent = s.accent();
         menu = menu.item(
-            PopupMenuItem::element(move |_, _| {
-                let hint = hint.clone();
-                let row = div()
-                    .id(("history-row", distance))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .w(px(340.))
-                    .child(div().truncate().min_w_0().flex_1().child(name.clone()))
-                    .when(!parent.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .max_w(px(95.))
-                                .truncate()
-                                .text_xs()
-                                .child(parent.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(accent)
-                            .child(label.trim_start_matches(" · ").to_owned()),
-                    )
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
-                    });
-                #[cfg(all(test, windows))]
-                let row = smoke::visit_menu::probe(row, distance);
-                row
-            })
-            .accessibility_label(full)
+            visit_item(
+                distance,
+                &trail::Point::from_visit(entry),
+                &mut previews,
+                s.accent(),
+                cx,
+            )
             .on_click(move |_, w, cx| {
                 let _ = desk.update(cx, |s, cx| choice.choose(s, distance, w, cx));
             }),
         );
     }
     menu
+}
+
+pub(crate) fn visit_item(
+    distance: usize,
+    point: &trail::Point<'_>,
+    previews: &mut trail::Previews<'_>,
+    accent: Rgba,
+    cx: &App,
+) -> PopupMenuItem {
+    let path = point.path.strip_suffix(".md").unwrap_or(point.path);
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let name = name.to_owned();
+    let parent = parent.to_owned();
+    let mut label = String::new();
+    if point.linked.is_some() {
+        label.push_str(" · ↗");
+    }
+
+    let mut snippet = String::new();
+    if let Some((line, text)) = previews.line(point, cx) {
+        label.push_str(&format!(" · стр. {line}"));
+        snippet = text;
+    }
+    if point.view.is_some_and(|v| v.reading == Some(true)) {
+        label.push_str(" · чтение")
+    }
+
+    let full = format!("{path}{label}");
+    let hint = if snippet.is_empty() {
+        full.clone()
+    } else {
+        format!("{full}\n{snippet}")
+    };
+
+    let accessible = hint.clone();
+    PopupMenuItem::element(move |_, _| {
+        let hint = hint.clone();
+        let row = div()
+            .id(("history-row", distance))
+            .flex()
+            .items_center()
+            .gap_2()
+            .w(px(340.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(name.clone()))
+                    .when(!snippet.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .opacity(0.7)
+                                .child(snippet.clone()),
+                        )
+                    }),
+            )
+            .when(!parent.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(px(95.))
+                        .truncate()
+                        .text_xs()
+                        .child(parent.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(accent)
+                    .child(label.trim_start_matches(" · ").to_owned()),
+            )
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx));
+        #[cfg(all(test, windows))]
+        let row = smoke::visit_menu::probe(row, distance);
+        row
+    })
+    .accessibility_label(accessible)
 }
 
 impl Cmd {
@@ -433,7 +457,7 @@ impl Desk {
                 && self
                     .page
                     .get(top)
-                    .is_some_and(|l| l.depth == 0 && l.source_row == row)
+                    .is_some_and(|l| l.depth == 0 && l.covers_row(row))
             {
                 return;
             }
@@ -614,42 +638,54 @@ impl Desk {
     }
 
     pub(super) fn travel(&mut self, back: bool, w: &mut Window, cx: &mut Context<Self>) {
-        self.travel_to(back, 0, w, cx)
+        self.travel_to(back, 0, w, cx);
     }
-    fn travel_to(&mut self, back: bool, distance: usize, w: &mut Window, cx: &mut Context<Self>) {
+    fn travel_to(
+        &mut self,
+        back: bool,
+        distance: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Outcome {
         if !self.guard_file_edit(cx) {
-            return;
+            return Outcome::Unchanged;
         }
         let stack = if back { &self.back } else { &self.ahead };
         let Some(target) = stack.iter().rev().nth(distance) else {
-            return;
+            return Outcome::Unchanged;
         };
         let path = target.path().to_owned();
         if self.tabs.iter().any(|t| t.e.read(cx).is_composing()) {
-            return;
+            return Outcome::Unchanged;
         }
         if let Some(t) = self
             .tabs
             .iter()
             .chain(self.linked_sources.values())
             .find(|t| t.n.path == path)
-            && self.v.changed(&path, &t.n.rev)
+            && (t.opening
+                || t.conflict.is_some()
+                || t.e.read(cx).is_composing()
+                || self.v.changed(&path, &t.n.rev))
         {
             self.status = format!("Файл изменён или недоступен · {path}");
-            return;
+            return Outcome::Unchanged;
         }
         let origin = self.visit(cx);
+        let mut outcome = Outcome::PathOnly;
         if let vault::Visit::Linked { linked, view } = target {
-            let (serial, view) = (*linked, view.clone());
-            if let Err(message) = self.return_to_link(serial, *view, w, cx) {
-                self.status = message;
-                cx.notify();
-                return;
+            match self.return_to_link(*linked, *view.clone(), w, cx) {
+                Ok(exact) => outcome = Outcome::Position(exact),
+                Err(message) => {
+                    self.status = message;
+                    cx.notify();
+                    return Outcome::Unchanged;
+                }
             }
         } else {
             self.open(path.clone(), w, cx);
             if !self.at_note(&path) {
-                return;
+                return Outcome::Unchanged;
             }
         }
         let (from, to) = if back {
@@ -663,22 +699,26 @@ impl Desk {
             to.push(origin)
         }
         to.extend(from.drain(from.len() - distance..).rev());
-        let Some(target) = from.pop() else { return };
+        let Some(target) = from.pop() else {
+            return Outcome::Unchanged;
+        };
         if let vault::Visit::At(view) = target {
             let t = &mut self.tabs[self.active];
             if t.popout.is_some() {
-                return;
+                return Outcome::Position(false);
             }
             let previous_mode = t.reading;
             if !t.restore_visit(&view, &self.v, cx) {
                 self.status = format!("Заметка изменилась · прежняя позиция пропущена · {path}");
-                return;
+                return Outcome::Position(false);
             }
             if previous_mode != t.reading {
                 self.reload_page(cx);
             }
             self.focus_document(w, cx);
+            outcome = Outcome::Position(true);
         }
+        outcome
     }
     pub(super) fn edit_note(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         self.navigate(path.clone(), w, cx);
@@ -691,9 +731,28 @@ impl Desk {
             self.focus_document(w, cx);
         }
     }
+    pub(crate) fn new_note_hint(&self, origin: Option<&str>) -> String {
+        let folder = match self.workspace.new_note_folder.as_str() {
+            "./" => origin.and_then(|path| path.rsplit_once('/')).map_or("/", |(folder, _)| folder),
+            folder => folder,
+        };
+        format!("Новая заметка · {folder}   ·   ./Имя для корня")
+    }
+    pub(super) fn note_origin(&self) -> Option<String> {
+        self.active_file_path().or_else(|| {
+            if self.empty_index().is_some() && self.selected_link(false).is_none() {
+                return None;
+            }
+            self.visible_note().map(|t| t.n.path.clone())
+        })
+    }
     pub(super) fn new_note(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        match Arc::make_mut(&mut self.v).untitled() {
+        let origin = self.note_origin();
+        match Arc::make_mut(&mut self.v).untitled_in(&self.workspace.new_note_folder, origin.as_deref()) {
             Ok(p) => {
+                for (i, _) in p.match_indices('/') {
+                    self.collapsed.remove(&p[..=i]);
+                }
                 self.refresh(cx);
                 self.edit_note(p, w, cx)
             }
@@ -1095,6 +1154,7 @@ impl Desk {
             && let Some(
                 cmd @ (Cmd::Read
                 | Cmd::CursorLink(_)
+                | Cmd::CursorTag(_)
                 | Cmd::Close
                 | Cmd::Rename
                 | Cmd::MoveCurrent
@@ -1153,6 +1213,7 @@ impl Desk {
         let focused = self.q.read(cx).focus_handle(cx).is_focused(w);
         if !focused
             && let Some(view) = &mut self.board
+            && view.nudge_preview().is_none()
             && k.modifiers.shift
             && matches!(k.key.as_str(), "1" | "!")
         {
@@ -1214,10 +1275,18 @@ impl Desk {
                     | Cmd::ToggleFence
                     | Cmd::CopyBlockLink(_)
                     | Cmd::CursorLink(_)
+                    | Cmd::CursorTag(_)
+                    | Cmd::PastePicture
+                    | Cmd::PasteText(_)
+                    | Cmd::ResizeImage(_)
+                    | Cmd::ToggleEmbed
+                    | Cmd::EditCaption
                     | Cmd::EditLink
                     | Cmd::RemoveLink
                     | Cmd::ReorderLines(_)
-                    | Cmd::RenumberList
+                    | Cmd::ListEdit(_)
+                    | Cmd::Section(_)
+                    | Cmd::Surround(_)
                     | Cmd::CodeLanguage
                     | Cmd::InsertFootnote(_)
                     | Cmd::Format(_)

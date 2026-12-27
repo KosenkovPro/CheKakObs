@@ -174,6 +174,29 @@ impl Desk {
         }
     }
 
+    pub(crate) fn open_start_recent(
+        &mut self,
+        path: &str,
+        target: picker::QuickTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.recent_documents.iter().any(|entry| entry == path) || !self.v.contains_note(path) {
+            self.status = "Список недавних заметок изменился".into();
+            cx.notify();
+            return;
+        }
+        let result = match target {
+            picker::QuickTarget::Current => return self.action(Cmd::Open(path.to_owned()), w, cx),
+            picker::QuickTarget::Tab => self.new_note_tab(path.to_owned(), w, cx),
+            picker::QuickTarget::Right => self.note_to_right(path, w, cx),
+        };
+        if let Err(message) = result {
+            self.status = message;
+        }
+        cx.notify();
+    }
+
     fn empty_action(
         &mut self,
         target: PaneTarget,
@@ -229,18 +252,35 @@ impl Desk {
         {
             return;
         }
-        let Some(mut pos) = tabs::boundary(&row.scroll, w.mouse_position(), notes + tabs.len())
-        else {
+        let Some(pos) = tabs::boundary(&row.scroll, w.mouse_position(), notes + tabs.len()) else {
             return;
         };
-        let old = row.slots.visual(notes + drag.index, notes, 0);
+        self.position_window_blank(h, drag.index, pos, cx);
+    }
+
+    pub(super) fn position_window_blank(
+        &mut self,
+        h: AnyWindowHandle,
+        index: usize,
+        mut pos: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let notes = self.window_tabs(h).len();
+        let Some(tabs) = self.window_blanks.get_mut(&h.window_id()) else {
+            return;
+        };
+        if index >= tabs.len() || pos > notes + tabs.len() {
+            return;
+        }
+        let row = self.window_rows.entry(h.window_id()).or_default();
+        let old = row.slots.visual(notes + index, notes, 0);
         if pos > old {
             pos -= 1;
         }
-        tabs.remove(drag.index);
-        let quick = row.quick_tabs.remove(&drag.index);
-        let link = row.remove_link(drag.index);
-        row.slots.remove(drag.index);
+        tabs.remove(index);
+        let quick = row.quick_tabs.remove(&index);
+        let link = row.remove_link(index);
+        row.slots.remove(index);
         let i = row.slots.insert_visual(pos, notes, 0, tabs.len());
         row.insert_link(i, link);
         if let Some(q) = quick {
@@ -307,8 +347,7 @@ impl Desk {
         if drag.identity != identity {
             return;
         }
-        let mut link = None;
-        let mut quick = None;
+        let (link, quick);
         let local = if to_main {
             screen - w.bounds().origin
         } else {
@@ -363,22 +402,7 @@ impl Desk {
                 self.empty_slots.remove(drag.index);
             }
         } else {
-            if let Some(row) = self.window_rows.get_mut(&source.window_id()) {
-                quick = row.quick_tabs.remove(&drag.index);
-                link = row.remove_link(drag.index);
-                if let Some(l) = &link {
-                    l.park(&self.v, &self.tabs, &self.linked_sources, cx);
-                }
-                row.slots.remove(drag.index);
-            }
-            let tabs = self.window_blanks.get_mut(&source.window_id()).unwrap();
-            let active = tabs.remove(drag.index);
-            if tabs.is_empty() {
-                self.window_blanks.remove(&source.window_id());
-            } else if active {
-                let next = drag.index.min(tabs.len() - 1);
-                tabs[next] = true;
-            }
+            (link, quick) = self.take_window_slot(source, drag.index, cx);
         }
         if let Some(pos) = main_pos {
             self.insert_main_blank(pos, link, quick, w, cx);
@@ -389,6 +413,36 @@ impl Desk {
         cx.notify();
     }
 
+    pub(super) fn take_window_slot(
+        &mut self,
+        source: AnyWindowHandle,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> (
+        Option<std::rc::Rc<popout::linked::Linked>>,
+        Option<tabs::QuickTab>,
+    ) {
+        let mut quick = None;
+        let mut link = None;
+        if let Some(row) = self.window_rows.get_mut(&source.window_id()) {
+            quick = row.quick_tabs.remove(&index);
+            link = row.remove_link(index);
+            if let Some(l) = &link {
+                l.park(&self.v, &self.tabs, &self.linked_sources, cx);
+            }
+            row.slots.remove(index);
+        }
+        let tabs = self.window_blanks.get_mut(&source.window_id()).unwrap();
+        let active = tabs.remove(index);
+        if tabs.is_empty() {
+            self.window_blanks.remove(&source.window_id());
+        } else if active {
+            let next = index.min(tabs.len() - 1);
+            tabs[next] = true;
+        }
+        (link, quick)
+    }
+
     pub(crate) fn receive_window_blank(
         &mut self,
         target: AnyWindowHandle,
@@ -397,16 +451,29 @@ impl Desk {
         quick: Option<tabs::QuickTab>,
     ) {
         let notes = self.window_tabs(target).len();
-        let tabs = self.window_blanks.entry(target.window_id()).or_default();
-        let i = self
+        let count = notes
+            + self
+                .window_blanks
+                .get(&target.window_id())
+                .map_or(0, Vec::len);
+        let pos = self
             .window_rows
-            .get_mut(&target.window_id())
-            .and_then(|row| {
-                let pos = tabs::boundary(&row.scroll, local, notes + tabs.len())?;
-                Some(row.slots.insert_visual(pos, notes, 0, tabs.len()))
-            })
-            .unwrap_or(tabs.len());
+            .get(&target.window_id())
+            .and_then(|row| tabs::boundary(&row.scroll, local, count))
+            .unwrap_or(count);
+        self.insert_window_slot(target, pos, link, quick);
+    }
+    pub(super) fn insert_window_slot(
+        &mut self,
+        target: AnyWindowHandle,
+        pos: usize,
+        link: Option<std::rc::Rc<popout::linked::Linked>>,
+        quick: Option<tabs::QuickTab>,
+    ) {
+        let notes = self.window_tabs(target).len();
+        let tabs = self.window_blanks.entry(target.window_id()).or_default();
         let row = self.window_rows.entry(target.window_id()).or_default();
+        let i = row.slots.insert_visual(pos, notes, 0, tabs.len());
         row.insert_link(i, link);
         if let Some(q) = quick {
             row.quick_tabs.insert(i, q);
@@ -452,7 +519,7 @@ impl Desk {
         rank
     }
 
-    fn insert_main_blank(
+    pub(super) fn insert_main_blank(
         &mut self,
         pos: usize,
         link: Option<std::rc::Rc<popout::linked::Linked>>,
@@ -505,8 +572,6 @@ impl Desk {
         if drag.identity != SlotIdentity::at(row, drag.index) {
             return;
         }
-        let quick = row.quick_tabs.remove(&drag.index);
-        let link = row.remove_link(drag.index);
         let notes = self.strip_tabs(other).len();
         let row = self.pane_row(notes, other);
         let boundary = before
@@ -517,31 +582,47 @@ impl Desk {
                     .map(|site| site.pos)
             })
             .unwrap_or(row.order.len());
+        self.move_blank_to_boundary(drag.index, drag.other, other, boundary, w, cx);
+    }
+
+    pub(super) fn move_blank_to_boundary(
+        &mut self,
+        index: usize,
+        from_other: bool,
+        other: bool,
+        boundary: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let notes = self.strip_tabs(other).len();
+        let row = &mut self.main_links[from_other as usize];
+        let quick = row.quick_tabs.remove(&index);
+        let link = row.remove_link(index);
         let rank = self.blank_boundary(
             other,
             notes,
             boundary,
-            (other == drag.other).then_some(drag.index),
+            (other == from_other).then_some(index),
         );
-        if drag.other != other {
-            if drag.other {
-                self.forget_secondary_blank(drag.index);
+        if from_other != other {
+            if from_other {
+                self.forget_secondary_blank(index);
             } else {
-                self.forget_blank_rank(drag.index);
+                self.forget_blank_rank(index);
             }
         }
-        let (source, slots) = if drag.other {
+        let (source, slots) = if from_other {
             let p = &mut self.split.as_mut().unwrap().state;
             (&mut p.empty_tabs, &mut p.empty_slots)
         } else {
             (&mut self.empty_tabs, &mut self.empty_slots)
         };
-        let active = source.remove(drag.index);
-        if active && drag.other && !other && !source.is_empty() {
-            let next = drag.index.min(source.len() - 1);
+        let active = source.remove(index);
+        if active && from_other && !other && !source.is_empty() {
+            let next = index.min(source.len() - 1);
             source[next] = true;
         }
-        slots.remove(drag.index);
+        slots.remove(index);
         let (target, slots) = if other {
             let p = &mut self.split.as_mut().unwrap().state;
             (&mut p.empty_tabs, &mut p.empty_slots)
@@ -561,7 +642,7 @@ impl Desk {
         }
         if !other {
             self.show_empty(Some(i), w, cx);
-        } else if !drag.other && active {
+        } else if !from_other && active {
             self.status = self
                 .tabs
                 .get(self.active)
@@ -768,7 +849,7 @@ impl Desk {
                 &cmd
             })
             .unwrap();
-            let keys = command.keys(&self.workspace).join(" · ");
+            let keys = crate::hotkeys::display_keys(&command.keys(&self.workspace));
             list = list.child(
                 div()
                     .id(("empty-command", i))
@@ -801,10 +882,26 @@ impl Desk {
                         .text_color(accent)
                         .mt_4()
                         .mb_1()
-                        .child("Недавние заметки"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("Недавние заметки")
+                        .child(
+                            div()
+                                .id("start-clear-recent")
+                                .text_xs()
+                                .cursor_pointer()
+                                .rounded_md()
+                                .px_2()
+                                .py_1()
+                                .hover(move |d| d.bg(hover))
+                                .child("Очистить все недавние")
+                                .on_click(cx.listener(|s, _, _, cx| s.forget_documents(None, cx))),
+                        ),
                 );
             }
             let path = path.clone();
+            let remove = path.clone();
             let item = div()
                 .id(("empty-recent", i))
                 .flex()
@@ -823,8 +920,40 @@ impl Desk {
                         .truncate()
                         .child(path.trim_end_matches(".md").replace('/', "  /  ")),
                 )
-                .on_click(cx.listener(move |s, _, w, cx| {
-                    s.empty_action(target, Cmd::Open(path.clone()), w, cx)
+                .child(
+                    div()
+                        .id(("start-forget", i))
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgba(0x98989a44)))
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new("Убрать из недавних").build(w, cx)
+                        })
+                        .child(self.glyph(Icon::Close, 13.))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            if s.recent_documents.contains(&remove) {
+                                s.forget_documents(Some(&remove), cx);
+                            }
+                        })),
+                )
+                .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                    if target != PaneTarget::Active
+                        && (!target.focus(s, w, cx) || s.empty_index().is_none())
+                    {
+                        return;
+                    }
+                    let m = e.modifiers();
+                    s.open_start_recent(
+                        &path,
+                        picker::QuickTarget::from_keys(m.control || m.platform, m.alt),
+                        w,
+                        cx,
+                    )
                 }));
             #[cfg(all(test, windows))]
             let item = if i == 0 && matches!(target, PaneTarget::Branch(_)) {

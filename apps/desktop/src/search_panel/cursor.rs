@@ -62,7 +62,7 @@ pub(super) struct Cursor {
     scroll: ScrollHandle,
     enter: Option<sidebar::Enter<(sidebar::Origin, bool)>>,
     stamp: Arc<()>,
-    turning: Option<usize>,
+    pub(super) turning: Option<usize>,
 }
 impl Cursor {
     fn cancel(&mut self) {
@@ -352,7 +352,7 @@ impl Desk {
             && self.rename.is_none()
             && self.deleting.is_none()
     }
-    fn select_search_row(&mut self, index: usize, scroll: bool) -> Option<Anchor> {
+    pub(super) fn select_search_row(&mut self, index: usize, scroll: bool) -> Option<Anchor> {
         let rows = self.results.as_ref().or(self.partial_results.as_ref())?;
         let (key, child) = item(rows, |path| self.search_closed(path), index)?;
         let c = &mut self.search_panel.cursor;

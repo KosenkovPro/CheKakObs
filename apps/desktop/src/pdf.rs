@@ -14,16 +14,71 @@ pub(crate) enum InlineHost {
     Editor(std::rc::Weak<live::pdfs::Slot>),
     Reader(PaneTarget, usize, std::sync::Weak<vault::ReadingSources>),
 }
+#[derive(Clone, Copy)]
+pub(crate) enum CardAction {
+    Step(i32),
+    Original,
+    Link,
+    Embed,
+}
+impl CardAction {
+    pub(crate) fn menu(page: u32, count: Option<u32>, reset: bool) -> Vec<(&'static str, Self)> {
+        let mut items = vec![
+            ("Копировать ссылку на страницу", Self::Link),
+            ("Копировать встраивание страницы", Self::Embed),
+        ];
+        if page > 1
+            && let Ok(step) = i32::try_from(page - 1)
+        {
+            items.push(("Первая страница", Self::Step(-step)));
+        }
+        if let Some(last) = count.filter(|&n| n > page)
+            && let Ok(step) = i32::try_from(last - page)
+        {
+            items.push(("Последняя страница", Self::Step(step)));
+        }
+        if reset {
+            items.push(("Вернуться к исходной странице", Self::Original));
+        }
+        items
+    }
+}
 impl InlineHost {
-    fn activate(
+    fn original(&self, s: &Desk) -> Option<u32> {
+        match self {
+            Self::Editor(weak) => weak.upgrade()?.original_page(),
+            Self::Reader(pane, index, _) => {
+                let rows = if *pane == PaneTarget::Active {
+                    &s.page
+                } else {
+                    &pane.pane(s)?.page
+                };
+                rows.get(*index)?.pdf_initial
+            }
+        }
+    }
+
+    pub(crate) fn activate(
         &self,
         s: &mut Desk,
         target: &PdfTarget,
-        step: i32,
+        action: CardAction,
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) {
+        if s.v.local_media(&target.path) != Some(vault::LocalMedia::Pdf) {
+            return;
+        }
+        let step = match action {
+            CardAction::Step(n) => n,
+            _ => 0,
+        };
         let page = target.page.saturating_add_signed(step).max(1);
+        let change = match action {
+            CardAction::Original => self.original(s),
+            CardAction::Step(n) if n != 0 => Some(page),
+            _ => None,
+        };
         if step > 0 && !s.pdf.page_count(target).is_some_and(|count| page <= count) {
             return;
         }
@@ -35,9 +90,10 @@ impl InlineHost {
                 else {
                     return;
                 };
-                if step != 0 {
+                if let Some(page) = change {
                     slot.page.set(page);
-                } else if slot.parent != w.window_handle() {
+                } else if matches!(action, CardAction::Step(0)) && slot.parent != w.window_handle()
+                {
                     let parent = slot.parent;
                     let desk = cx.entity().downgrade();
                     let target = target.clone();
@@ -78,12 +134,39 @@ impl InlineHost {
                 else {
                     return;
                 };
-                if step != 0 {
+                if let Some(page) = change {
                     current.page = page;
                 }
             }
         }
-        if step == 0 {
+        if matches!(action, CardAction::Link | CardAction::Embed) {
+            let from = match self {
+                Self::Editor(slot) => slot.upgrade().and_then(|v| v.note(s)),
+                Self::Reader(PaneTarget::Active, ..) => {
+                    s.tabs.get(s.active).map(|t| t.n.path.clone())
+                }
+                Self::Reader(pane, ..) => pane.pane(s).map(|p| p.state.selected.clone()),
+            };
+            let Some(from) = from else { return };
+            match s.v.new_link(
+                &from,
+                &target.path,
+                &format!("#page={page}"),
+                None,
+                s.workspace.links,
+            ) {
+                Ok(link) => {
+                    let value = if matches!(action, CardAction::Embed) {
+                        format!("!{link}")
+                    } else {
+                        link
+                    };
+                    cx.write_to_clipboard(ClipboardItem::new_string(value));
+                    s.status = format!("Ссылка на страницу {page} скопирована");
+                }
+                Err(e) => s.status = e,
+            }
+        } else if matches!(action, CardAction::Step(0)) {
             s.open_pdf(target.clone(), w, cx);
         }
         cx.notify();
@@ -346,6 +429,12 @@ pub(super) fn worker(mode: &str) -> std::io::Result<()> {
     let mut metadata = None;
     let (body, count) = if bytes.len() > 64 << 20 || !bytes.starts_with(b"%PDF-") {
         (b"Invalid PDF".to_vec(), 0)
+    } else if mode == "--pdf-outline-stdio"
+        && std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--count-only"))
+    {
+        vault::pdf_page_count(std::mem::take(&mut bytes))
+            .map(|count| (Vec::new(), count))
+            .unwrap_or_else(|e| (e.into_bytes(), 0))
     } else if mode == "--pdf-outline-stdio" {
         vault::pdf_outline(std::mem::take(&mut bytes))
             .and_then(|(sections, count)| {
@@ -400,6 +489,10 @@ pub(super) fn worker(mode: &str) -> std::io::Result<()> {
     }
     output.write_all(&body)?;
     output.flush()
+}
+pub(crate) fn count_pages(bytes: &[u8], cancel: impl Fn() -> bool) -> vault::Result<u32> {
+    isolated_until(bytes, 0, &["--pdf-outline-stdio", "--count-only"], cancel)
+        .map(|(_, count)| count)
 }
 fn isolated_until(
     bytes: &[u8],
@@ -1192,9 +1285,26 @@ impl Desk {
         i: usize,
         host: InlineHost,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement {
+        let reset = host.original(self).is_some_and(|p| p != t.page);
+        let items = CardAction::menu(t.page, self.pdf.page_count(t), reset);
+        let buttons = host.clone();
+        let target = t.clone();
+        let owner = cx.weak_entity();
         self.pdf_card_for(t, i, cx, move |s, target, step, w, cx| {
-            host.activate(s, target, step, w, cx)
+            buttons.activate(s, target, CardAction::Step(step), w, cx)
+        })
+        .id(("pdf-card-menu", i))
+        .context_menu(move |mut menu, _, _| {
+            for &(title, action) in &items {
+                let host = host.clone();
+                let target = target.clone();
+                let owner = owner.clone();
+                menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                    let _ = owner.update(cx, |s, cx| host.activate(s, &target, action, w, cx));
+                }));
+            }
+            menu
         })
     }
 
@@ -1226,11 +1336,19 @@ impl Desk {
                 1 => count.is_some_and(|n| t.page < n),
                 _ => true,
             };
+            let hint = match step {
+                -1 => "Предыдущая страница",
+                1 => "Следующая страница",
+                _ => "Открыть PDF на этой странице",
+            };
             let target = t.clone();
             let origin = activate.clone();
             title = title.child(
                 div()
                     .id(id)
+                    .role(Role::Button)
+                    .aria_label(hint)
+                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
                     .rounded_md()
                     .px_2()
                     .py_1()

@@ -31,6 +31,33 @@ impl Slides {
             ranges,
         }
     }
+    pub fn path(&self) -> &str {
+        &self.note.path
+    }
+
+    /// Keep the overview local to the immutable presentation snapshot.
+    pub fn label(&self, index: usize) -> Option<String> {
+        let span = self.ranges.get(index)?;
+        let first = self.draft[span.clone()]
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let body = first.trim_start_matches('#');
+        let text = if (1..=6).contains(&(first.len() - body.len())) && body.starts_with([' ', '\t'])
+        {
+            body.trim_start()
+        } else {
+            first
+        };
+        let mut chars = text.chars();
+        let mut label: String = chars.by_ref().take(100).collect();
+        if chars.next().is_some() {
+            label.push('…');
+        }
+        Some(label)
+    }
+
     pub fn count(&self) -> usize {
         self.ranges.len()
     }

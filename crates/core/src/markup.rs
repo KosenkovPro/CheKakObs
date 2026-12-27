@@ -12,6 +12,7 @@ pub enum Format {
 }
 
 enum Edit {
+    Separator(&'static str),
     Escape,
     Begin(Format),
     End(Format),
@@ -32,6 +33,44 @@ pub(crate) struct Output {
     pub formats: Vec<(Range<usize>, Format)>,
 }
 
+// Decode only table separators, never arbitrary HTML, escaped text or code.
+pub(crate) fn cell_separators(source: &str) -> Vec<(Range<usize>, &'static str)> {
+    if !source.contains('<') && !source.contains("&#9;") {
+        return vec![];
+    }
+    let mut result = Vec::new();
+    for (event, span) in Parser::new_ext(source, Options::ENABLE_MATH).into_offset_iter() {
+        let raw = &source[span.clone()];
+        match event {
+            Event::InlineHtml(_) | Event::Html(_)
+                if ["<br>", "<br/>", "<br />"]
+                    .iter()
+                    .any(|tag| raw.eq_ignore_ascii_case(tag)) =>
+            {
+                result.push((span, "\n"));
+            }
+            Event::Text(_) if raw == "&#9;" => result.push((span, "\t")),
+            _ => {}
+        }
+    }
+    result
+}
+
+pub(crate) fn spreadsheet_text(source: &str) -> std::borrow::Cow<'_, str> {
+    let separators = cell_separators(source);
+    if separators.is_empty() {
+        return source.into();
+    }
+    let mut text = String::new();
+    let mut at = 0;
+    for (span, s) in separators {
+        text.push_str(&source[at..span.start]);
+        text.push_str(s);
+        at = span.end;
+    }
+    text.push_str(&source[at..]);
+    text.into()
+}
 impl Markup {
     pub fn parse(body: &str, offset: usize) -> Self {
         Self::parse_with_structure(body, offset, None)
@@ -41,8 +80,10 @@ impl Markup {
         offset: usize,
         mut structure: Option<&mut crate::reading_layout::Structure>,
     ) -> Self {
+        let strict = structure.as_ref().is_some_and(|s| s.strict_line_breaks());
         if !body.contains(['*', '_', '~', '`', '='])
             && (structure.is_none() || !body.contains(['>', '-', '+', '.', ')']))
+            && !(strict && body.contains('\n'))
         {
             return Self::default();
         }
@@ -57,6 +98,13 @@ impl Markup {
                 structure.observe(&event, start..end)
             }
             let (kind, n) = match event {
+                Event::HardBreak if strict => {
+                    let marker = body[r.clone()].trim_end_matches(['\r', '\n']);
+                    if !marker.is_empty() && (marker == "\\" || marker.bytes().all(|b| b == b' ')) {
+                        edits.push((start..start + marker.len(), Edit::Escape));
+                    }
+                    continue;
+                }
                 Event::Start(Tag::Strong) => (Format::Strong, 2),
                 Event::Start(Tag::Emphasis) => (Format::Emphasis, 1),
                 Event::Start(Tag::Strikethrough) if body[r.clone()].starts_with("~~") => {
@@ -127,6 +175,12 @@ impl Markup {
         for (i, _) in source.match_indices("\\|") {
             self.edits.push_back((base + i..base + i + 1, Edit::Escape));
         }
+        for (span, separator) in cell_separators(source) {
+            self.edits.push_back((
+                base + span.start..base + span.end,
+                Edit::Separator(separator),
+            ));
+        }
         self.render(source, base, String::new(), tokens)
     }
 
@@ -166,6 +220,7 @@ impl Markup {
             let j = span.end - base;
             out.append(&source[cursor..i], &self.active);
             match edit {
+                Edit::Separator(separator) => out.append(separator, &self.active),
                 Edit::Code(code) => {
                     let from = out.text.len();
                     out.append(&code, &self.active);

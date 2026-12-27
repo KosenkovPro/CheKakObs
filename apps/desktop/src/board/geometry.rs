@@ -20,6 +20,57 @@ pub(super) struct Gesture {
     current: Geometry,
 }
 impl View {
+    // A keyboard preview uses the same geometry and group membership as drag.
+    // No pointer is down, so only an explicit review can consume it.
+    pub(crate) fn nudge_preview(&self) -> Option<(&vault::board::CardDraft, Geometry)> {
+        if self.drag.is_some() {
+            return None;
+        }
+        self.gesture.as_ref().map(|g| (&g.draft, g.current))
+    }
+
+    pub(super) fn nudge(&mut self, dx: i32, dy: i32, options: Options) -> bool {
+        if self.read_only
+            || self.external.is_some()
+            || self.options_open
+            || self.selected_edge.is_some()
+            || self.drag.is_some()
+        {
+            return false;
+        }
+        if self.gesture.is_none() {
+            if !self.viewport_ready() {
+                return false;
+            }
+            let Some(n) = self.selected_node.and_then(|i| self.data.nodes.get(i)) else {
+                return false;
+            };
+            let Some(draft) = self.data.selection_draft(&self.path, &n.id, &self.multi) else {
+                return false;
+            };
+            let original = draft.geometry();
+            self.gesture = Some(Gesture {
+                targets: Default::default(),
+                guides: [None; 2],
+                draft,
+                duplicate: false,
+                scale: self.scale(),
+                resize: false,
+                options,
+                original,
+                current: original,
+            });
+            self.hot_node = None;
+        }
+        let Some(g) = self.gesture.as_mut() else {
+            return false;
+        };
+        let x = g.current.x - g.original.x + dx;
+        let y = g.current.y - g.original.y + dy;
+        g.current = g.draft.moved(x, y);
+        true
+    }
+
     pub(super) fn begin_drag(&mut self, e: &MouseDownEvent, options: Options) {
         self.drag = Some((e.position, self.pan));
         self.gesture = None;
@@ -35,7 +86,7 @@ impl View {
             self.draw_marquee(e.position, e.position);
             return;
         }
-        if e.modifiers.shift {
+        if self.read_only || e.modifiers.shift {
             return;
         }
         let Some(n) = self

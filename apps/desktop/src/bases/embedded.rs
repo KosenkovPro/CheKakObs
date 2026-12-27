@@ -183,6 +183,7 @@ pub(crate) struct WindowBlocks {
     modules: (bool, bool),
 }
 
+mod agent;
 mod window;
 impl Desk {
     pub(crate) fn reader_bases_mut(&mut self, pane: PaneTarget) -> Option<&mut InlineBases> {

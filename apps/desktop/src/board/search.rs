@@ -2,7 +2,21 @@ use super::*;
 
 // Use the actual search excerpt: looking up the first equal substring in a
 // label would lose the selected occurrence, especially for a repeated word.
-pub(super) fn excerpt(hit: &vault::SearchHit, width: Pixels, light: bool) -> StyledText {
+pub(super) struct Excerpt {
+    pub(super) before: String,
+    pub(super) matched: String,
+    pub(super) after: String,
+}
+impl From<vault::SearchHit> for Excerpt {
+    fn from(hit: vault::SearchHit) -> Self {
+        Self {
+            before: hit.before,
+            matched: hit.matched,
+            after: hit.after,
+        }
+    }
+}
+pub(super) fn excerpt(hit: &Excerpt, width: Pixels, light: bool) -> StyledText {
     let count = ((f32::from(width) / 9.) as usize).clamp(4, 86);
     let prefix = hit.before.rsplit('\n').next().unwrap_or("");
     let suffix = hit.after.split('\n').next().unwrap_or("");

@@ -2,8 +2,11 @@ use super::{Document, Result, Value, Vault, err};
 use serde::Deserialize;
 mod appearance;
 pub use appearance::Appearance;
+mod catalog;
+pub use catalog::{FormulaCatalog, FormulaInfo};
 mod columns;
 mod filters;
+mod formula_name;
 mod formulas;
 mod grouping;
 mod titles;
@@ -27,6 +30,8 @@ struct Named {
 
 enum PositionChange {
     Columns(usize, Vec<Option<usize>>),
+    FormulaViews(Vec<usize>),
+    FormulaColumns(std::collections::BTreeMap<usize, Vec<Option<usize>>>),
     Sort(usize),
     FirstPage(usize),
     Views {
@@ -95,9 +100,14 @@ impl RenamePlan {
                 pos.page = 0;
                 pos.scroll = [0; 2];
             }
-            if let Some(PositionChange::Columns(index, mapping)) = &self.remap
-                && *index == state.view
-            {
+            let mapping = match &self.remap {
+                Some(PositionChange::Columns(index, mapping)) if *index == state.view => {
+                    Some(mapping)
+                }
+                Some(PositionChange::FormulaColumns(mappings)) => mappings.get(&state.view),
+                _ => None,
+            };
+            if let Some(mapping) = mapping {
                 pos.scroll[0] = 0;
                 if let Some((column, descending)) = pos.sort {
                     pos.sort = mapping

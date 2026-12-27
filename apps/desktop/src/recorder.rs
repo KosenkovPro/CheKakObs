@@ -11,6 +11,15 @@ enum ProbeDestination {
     Main(web::Anchor),
     Window(web::WindowAnchor),
 }
+struct RecordingTarget {
+    editor: EntityId,
+    path: String,
+    revision: String,
+    host: Option<AnyWindowHandle>,
+    folder: String,
+    links: vault::LinkFormat,
+}
+
 struct Loading {
     destination: ProbeDestination,
     token: Arc<()>,
@@ -131,6 +140,12 @@ impl Audio {
         self.player
             .as_ref()
             .map(|p| (p.path.clone(), p.paused(), p.position()))
+    }
+    pub(super) fn current_path(&self) -> Option<&str> {
+        self.player
+            .as_ref()
+            .map(|p| p.path.as_str())
+            .or_else(|| self.loading.as_ref().map(|l| l.path.as_str()))
     }
     pub(super) fn current(&self, path: &str, time: vault::MediaTime) -> bool {
         if self.segment != time {
@@ -517,7 +532,14 @@ impl Desk {
                     .filter(|t| t.e.entity_id() == id)
                     .ok_or("Заметка изменилась")?;
                 self.v.check_recording_target(&t.n.path, &t.n.rev)?;
-                let expected = (id, t.n.path.clone(), t.n.rev.clone(), host);
+                let expected = RecordingTarget {
+                    editor: id,
+                    path: t.n.path.clone(),
+                    revision: t.n.rev.clone(),
+                    host,
+                    folder: self.workspace.attachment_folder.clone(),
+                    links: self.workspace.links,
+                };
                 let mut audio = self.audio.pending.take().ok_or("Нет записи")?;
                 let v = self.v.clone();
                 let window = w.window_handle();
@@ -594,21 +616,23 @@ impl Desk {
     }
     fn insert_recording(
         &mut self,
-        expected: (EntityId, String, String, Option<AnyWindowHandle>),
+        expected: RecordingTarget,
         prepared: vault::PreparedRecording,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
         let changed = "Цель изменилась. Выберите заметку и повторите сохранение";
-        let t = self.recording_tab(expected.3).ok_or(changed)?;
+        let t = self.recording_tab(expected.host).ok_or(changed)?;
         if self.move_progress.is_some()
             || self.review.is_some()
             || !t.e.read(cx).is_editable()
-            || t.e.entity_id() != expected.0
-            || t.n.path != expected.1
-            || t.n.rev != expected.2
+            || t.e.entity_id() != expected.editor
+            || t.n.path != expected.path
+            || t.n.rev != expected.revision
             || t.conflict.is_some()
-            || t.popout != expected.3
+            || t.popout != expected.host
+            || self.workspace.attachment_folder != expected.folder
+            || self.workspace.links != expected.links
             || t.e.read(cx).is_composing()
             || t.e.read(cx).value().as_ref() != t.n.text
         {
@@ -617,18 +641,18 @@ impl Desk {
         self.v.check_recording_target(&t.n.path, &t.n.rev)?;
         let editor = t.e.clone();
         let end = t.n.text.len();
-        let file = Arc::make_mut(&mut self.v).commit_recording(prepared)?;
+        let (file, link) = Arc::make_mut(&mut self.v).commit_recording_in(
+            prepared,
+            &expected.folder,
+            Some((&expected.path, expected.links)),
+        )?;
         self.audio.pending = None;
         self.audio.origin = None;
         let t = self
             .tabs
             .iter()
-            .find(|t| t.e.entity_id() == expected.0)
+            .find(|t| t.e.entity_id() == expected.editor)
             .ok_or(changed)?;
-        let link = self
-            .v
-            .new_link(&t.n.path, &file, "", None, self.workspace.links)
-            .map_err(|e| format!("{file} сохранён · {e}"))?;
         let addition = vault::recording_embed(&t.n.text, &link);
         self.in_note_window(t, w, cx, |window, cx| {
             editor.update(cx, |e, cx| {
@@ -638,10 +662,10 @@ impl Desk {
             Ok(())
         })
         .map_err(|e| format!("{file} сохранён · {e}"))?;
-        if expected.3.is_none() {
+        if expected.host.is_none() {
             self.focus_document(w, cx);
         }
-        let saved = self.sync_recording_note(expected.0, w, cx);
+        let saved = self.sync_recording_note(expected.editor, w, cx);
         self.refresh(cx);
         self.status = if saved {
             format!("{file} · Ctrl+Z отменяет вставку ссылки")
@@ -660,6 +684,37 @@ impl Desk {
             .bg(self.panel());
         if self.audio.playing() {
             let mode = if compact { Bar::Compact } else { Bar::Full };
+            let bar = bar.when(
+                !compact
+                    && self
+                        .audio
+                        .current_path()
+                        .is_some_and(|p| self.v.local_media(p) == Some(vault::LocalMedia::Audio)),
+                |d| {
+                    d.child(
+                        div()
+                            .id("audio-window")
+                            .role(Role::Button)
+                            .aria_label("Открыть проигрыватель в отдельном окне")
+                            .cursor_pointer()
+                            .rounded_md()
+                            .px_2()
+                            .hover(|b| b.bg(rgba(0x88888832)))
+                            .child("↗")
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new(
+                                    "Открыть проигрыватель в отдельном окне",
+                                )
+                                .build(w, cx)
+                            })
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                if let Some(path) = s.audio.current_path().map(str::to_owned) {
+                                    s.open_media_window(path, vault::LocalMedia::Audio, None, w, cx)
+                                }
+                            })),
+                    )
+                },
+            );
             return bar.child(self.playback_controls(mode, cx, |s, control, w, cx| {
                 if let Err(message) = s.control_playback(control, w, cx) {
                     s.status = message;

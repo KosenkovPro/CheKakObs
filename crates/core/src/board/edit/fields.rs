@@ -50,13 +50,9 @@ impl Cursor<'_> {
     ) -> Result<(Vec<String>, usize)> {
         let mut copied = Vec::new();
         let mut expected = std::collections::HashMap::new();
-        for (&(group, destination), &source) in &self.copies {
-            for field in self
-                .extra
-                .iter()
-                .filter(|f| f.owner == Some((group, source)))
-            {
-                expected.insert((group, destination, field.key.as_str()), field.member);
+        for (&(group, destination), fields) in &self.copies {
+            for (key, member) in fields {
+                expected.insert((group, destination, key.as_str()), member.as_str());
             }
         }
         let mut originals = Vec::new();

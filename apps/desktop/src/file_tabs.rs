@@ -422,19 +422,31 @@ impl Desk {
             self.local_drop(w.mouse_position())
         };
         let Some(site) = site else { return };
-        let crossing = other != drag.other;
+        self.move_file_to_site(&drag.path, k, drag.other, site, w, cx);
+    }
+    pub(super) fn move_file_to_site(
+        &mut self,
+        path: &str,
+        k: usize,
+        from_other: bool,
+        site: tabs::DropSite,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let crossing = site.other != from_other;
         if crossing && !self.sync(w, cx) {
-            return;
+            return false;
         }
         if crossing && let Some(p) = &mut self.split {
-            p.state.shared.retain(|v| v.path() != drag.path);
+            p.state.shared.retain(|v| v.path() != path);
         }
-        self.place_file(&drag.path, k, site);
+        self.place_file(path, k, site);
         if crossing {
-            self.action(Cmd::Open(drag.path.clone()), w, cx);
+            self.action(Cmd::Open(path.to_owned()), w, cx);
             self.settle_groups(w, cx);
         }
         cx.notify();
+        true
     }
     pub(super) fn place_file(&mut self, path: &str, k: usize, site: tabs::DropSite) {
         let other = site.other;

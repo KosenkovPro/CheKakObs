@@ -6,8 +6,13 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 type Paths = BTreeSet<String>;
+
+pub const EDITION_LIMIT: usize = 32 << 20;
+pub const EDITION_PREFIX: &str = r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">"#;
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
 struct Manifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strict_line_breaks: Option<bool>,
     #[serde(default)]
     site: Site,
     revisions: BTreeMap<String, String>,
@@ -125,6 +130,9 @@ pub struct Edition {
     pub hidden: usize,
 }
 impl Edition {
+    pub fn strict_line_breaks(&self) -> bool {
+        self.manifest.strict_line_breaks.unwrap_or(true)
+    }
     pub fn html(&self) -> &str {
         &self.html
     }
@@ -357,6 +365,28 @@ impl Vault {
     }
 }
 impl Plan {
+    /// Covers all mutable choices, including hidden images and approvals.
+    pub fn selection_revision(&self) -> Result<String> {
+        let mut digest = blake3::Hasher::new();
+        serde_json::to_writer(
+            &mut digest,
+            &(
+                &self.site,
+                &self.rules,
+                &self.selected,
+                &self.omitted,
+                &self.approved,
+            ),
+        )
+        .map_err(err)?;
+        Ok(digest.finalize().to_hex().to_string())
+    }
+    pub fn exception_approved(&self, path: &str) -> bool {
+        self.approved.contains(path)
+    }
+    pub fn folder_rule_value(&self, path: &str) -> Option<bool> {
+        self.rules.get(path).copied()
+    }
     pub fn site(&self) -> &Site {
         &self.site
     }
@@ -581,7 +611,8 @@ impl Plan {
 
     pub fn review(&self, v: &Vault) -> Result<Edition> {
         const CHANGED: &str = "Файлы изменились. Откройте публикацию заново";
-        const LIMIT: usize = 32 << 20;
+        const LIMIT: usize = EDITION_LIMIT;
+        let strict = v.workspace()?.strict_line_breaks;
         self.site.validate(&self.selected)?;
         if self
             .exceptions()
@@ -592,8 +623,9 @@ impl Plan {
         if !self.standalone && v.rescan(&[])?.is_some() {
             return Err(CHANGED.into());
         }
-        let mut html = String::from(
-            r#"<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>Заметки</title><style>
+        let mut html = String::from(EDITION_PREFIX);
+        html.push_str(
+            r#"<title>Заметки</title><style>
 *{box-sizing:border-box}
 :root{color-scheme:light dark;--accent:#6746be;--panel:#f6f5f9;--line:#dedce6;--ink:#272531;--paper:#fff}
 @media(prefers-color-scheme:dark){:root{--accent:#b9a6ff;--panel:#25242c;--line:#42414d;--ink:#e7e5f0;--paper:#1c1b21}}
@@ -756,6 +788,8 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
                                 Event::Start(_) => depth += 1,
                                 Event::End(_) => depth -= 1,
                                 Event::Text(t) | Event::Code(t) => label.push_str(&t),
+                                Event::SoftBreak if strict => label.push(' '),
+                                Event::SoftBreak | Event::HardBreak => label.push('\n'),
                                 _ => {}
                             }
                             if depth == 0 {
@@ -775,7 +809,10 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
                                 .fragment(&dest_url)
                                 .map(|r| format!("-r{r}"))
                                 .unwrap_or_default();
-                            format!("<a href=\"#p{i}{suffix}\">{}</a>", esc(&label))
+                            format!(
+                                "<a href=\"#p{i}{suffix}\">{}</a>",
+                                esc(&label).replace('\n', "<br>")
+                            )
                         } else if let Some(ref q) = dest
                             && self.rule(q) != Some(false)
                             && !self.omitted.contains(q)
@@ -797,7 +834,7 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
                             hidden += 1;
                             if self.standalone && !label.is_empty() {
                                 preview.push_str(&label);
-                                esc(&label)
+                                esc(&label).replace('\n', "<br>")
                             } else {
                                 outline.text("[Ссылка скрыта]");
                                 preview.push_str("[Ссылка скрыта]");
@@ -813,15 +850,21 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
                     Event::Html(_) | Event::InlineHtml(_) => {
                         hidden += 1;
                     }
+                    Event::SoftBreak | Event::HardBreak => {
+                        outline.text(" ");
+                        if strict && matches!(e, Event::SoftBreak) {
+                            preview.push(' ');
+                            events.push(Event::Text(" ".into()));
+                        } else {
+                            preview.push('\n');
+                            events.push(Event::HardBreak);
+                        }
+                    }
                     other => {
                         match &other {
                             Event::Text(s) | Event::Code(s) => {
                                 outline.text(s);
                                 preview.push_str(s);
-                            }
-                            Event::SoftBreak | Event::HardBreak => {
-                                outline.text(" ");
-                                preview.push('\n');
                             }
                             Event::End(pulldown_cmark::TagEnd::Heading(_)) => {
                                 outline.finish(id);
@@ -890,6 +933,15 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
         let mut added = 0;
         let mut changed = 0;
         if !self.standalone {
+            if !self.old.revisions.is_empty()
+                && strict != self.old.strict_line_breaks.unwrap_or(true)
+            {
+                changes.push_str(if strict {
+                    "Включены строгие переносы строк\n"
+                } else {
+                    "Одиночные переносы строк сохранены\n"
+                });
+            }
             if self.site != self.old.site {
                 changes.push_str("Изменены настройки сайта\n");
             }
@@ -918,6 +970,7 @@ tr,figure,img,blockquote{break-inside:avoid}img{max-height:85vh;object-fit:conta
             changed,
             changes,
             manifest: Manifest {
+                strict_line_breaks: Some(strict),
                 site: self.site.clone(),
                 revisions,
                 rules: self.rules.clone(),

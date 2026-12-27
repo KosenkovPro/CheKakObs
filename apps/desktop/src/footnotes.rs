@@ -87,7 +87,7 @@ impl Desk {
         rows.iter().position(|line| {
             line.origin.as_ref().is_some_and(|o| Arc::ptr_eq(o, origin)) && match action {
                 vault::Inline::Footnote(i) => line.layout.footnote_start == Some(*i),
-                vault::Inline::Return(i, row) => line.source_row == *row
+                vault::Inline::Return(i, row) => line.covers_row(*row)
                     && line.spans.iter().any(
                         |(_, candidate)| matches!(candidate, vault::Inline::Footnote(j) if j==i),
                     ),

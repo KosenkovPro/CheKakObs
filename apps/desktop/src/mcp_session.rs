@@ -72,6 +72,10 @@ impl Session {
                         | "desktop_pdf_text"
                         | "desktop_canvas"
                         | "desktop_canvas_navigate"
+                        | "desktop_canvas_find"
+                        | "desktop_canvas_open"
+                        | "desktop_canvas_options"
+                        | "desktop_canvas_nudge"
                         | "desktop_base"
                         | "desktop_base_navigate"
                         | "desktop_canvas_plan"
@@ -116,10 +120,21 @@ impl Session {
                 // the target before dispatch, then release the owner borrow.
                 if matches!(
                     req.name.as_str(),
-                    "desktop_find"
+                    "desktop_quick" | "desktop_quick_control"
+                        | "desktop_slides"
+                        | "desktop_slide_control"
+                        | "desktop_find"
                         | "desktop_find_control"
                         | "desktop_tags"
                         | "desktop_tags_control"
+                        | "desktop_search"
+                        | "desktop_search_control"
+                        | "desktop_hover"
+                        | "desktop_hover_control"
+                        | "desktop_navigation"
+                        | "desktop_travel"
+                        | "desktop_closed_tabs"
+                        | "desktop_reopen"
                         | "desktop_bookmark_control"
                         | "desktop_backlinks"
                         | "desktop_backlink_control"
@@ -130,6 +145,17 @@ impl Session {
                         | "desktop_outline"
                         | "desktop_outline_control"
                         | "desktop_move_section"
+                        | "desktop_note_cards"
+                        | "desktop_card_control"
+                        | "desktop_note_markers"
+                        | "desktop_marker_control"
+                        | "desktop_note_links"
+                        | "desktop_preview_link"
+                        | "desktop_follow_link"
+                        | "desktop_query_blocks"
+                        | "desktop_query_control"
+                        | "desktop_base_embeds"
+                        | "desktop_base_embed_control"
                         | "desktop_media_embeds"
                         | "desktop_open_embed"
                         | "desktop_picture"
@@ -138,6 +164,7 @@ impl Session {
                         | "desktop_execute"
                         | "desktop_picker"
                         | "desktop_filter"
+                        | "desktop_picker_select"
                         | "desktop_choose"
                         | "desktop_dismiss"
                         | "desktop_confirm_template"
@@ -152,25 +179,52 @@ impl Session {
                             if let Some((handle, i, id)) = hit.selected_link(desk) {
                                 if !matches!(
                                     req.name.as_str(),
-                                    "desktop_find"
+                                    "desktop_quick" | "desktop_quick_control"
+                                        | "desktop_find"
                                         | "desktop_find_control"
                                         | "desktop_tags"
                                         | "desktop_tags_control"
+                                        | "desktop_search"
+                                        | "desktop_search_control"
+                                        | "desktop_hover"
+                                        | "desktop_hover_control"
+                                        | "desktop_navigation"
+                                        | "desktop_travel"
+                                        | "desktop_closed_tabs"
+                                        | "desktop_reopen"
                                         | "desktop_bookmark_control"
                                         | "desktop_commands"
                                         | "desktop_execute"
                                         | "desktop_picker"
                                         | "desktop_filter"
+                                        | "desktop_picker_select"
                                         | "desktop_choose"
                                         | "desktop_dismiss"
                                         | "desktop_confirm_template"
                                 ) {
                                     return Err("This operation needs the source note");
                                 }
-                                return Ok(handle.map(|h| (h, id, Some(i))));
+                                return Ok(handle.map(|h| (h, Some(id), Some(i))));
                             }
                             if let Some((h, id)) = hit.popout_editor() {
-                                return Ok(Some((h, id, None)));
+                                return Ok(Some((h, Some(id), None)));
+                            }
+                            if matches!(
+                                req.name.as_str(),
+                                "desktop_quick" | "desktop_quick_control"
+                                    | "desktop_closed_tabs"
+                                    | "desktop_reopen"
+                                    | "desktop_search"
+                                    | "desktop_search_control"
+                                    | "desktop_hover"
+                                    | "desktop_hover_control"
+                            ) && let Some((h, i)) = hit.selected_window_blank(desk)
+                            {
+                                return Ok(Some((h, None, Some(i))));
+                            }
+                            if matches!(req.name.as_str(),"desktop_quick"|"desktop_quick_control") {
+                                if hit.selected_main_blank(desk) {return Ok(None);}
+                                if desk.empty_index().is_some(){return Err("Focus the requested view first");}
                             }
                             if !desk.special_view()
                                 && desk.graph.is_none()
@@ -203,6 +257,12 @@ impl Session {
                                         .clone()
                                         .downcast::<popout::Popout>()
                                         .map_err(|_| "Unexpected window")?;
+                                    let Some(id) = id else {
+                                        let i = slot.ok_or("Window tab unavailable")?;
+                                        return entity.update(cx, |pop, cx| {
+                                            pop.mcp_blank_panel(i, &req.name, &req.args, other, cx)
+                                        });
+                                    };
                                     if matches!(
                                         req.name.as_str(),
                                         "desktop_backlinks" | "desktop_backlink_control"
@@ -424,6 +484,10 @@ impl Desk {
             "desktop_bookmarks" | "desktop_bookmark_control" => {
                 self.mcp_bookmarks(name, args, w, cx)
             }
+            "desktop_closed_tabs" | "desktop_reopen" => self.mcp_closed(name, args, w, cx),
+            "desktop_navigation" | "desktop_travel" => self.mcp_navigation(name, args, w, cx),
+            "desktop_hover" | "desktop_hover_control" => self.mcp_hover(None,name,args,w,cx),
+            "desktop_search" | "desktop_search_control" => self.mcp_search(name, args, w, cx),
             "desktop_tags" | "desktop_tags_control" => self.mcp_tags(name, args, w, cx),
             "desktop_graph" | "desktop_graph_control" => {
                 session.graph.handle(self, name, args, w, cx)
@@ -434,6 +498,10 @@ impl Desk {
             "desktop_recovery" | "desktop_recovery_control" => {
                 session.recovery.handle(self, name, args, w, cx)
             }
+            "desktop_quick" | "desktop_quick_control" => self.mcp_quick(name, args, w, cx),
+            "desktop_slides" | "desktop_slide_control" => self.mcp_slides(name, args, w, cx),
+            "desktop_clip" | "desktop_clip_control" => self.mcp_clip(name, args, w, cx),
+            "desktop_clip_rules" | "desktop_clip_forget" => self.mcp_clip_rules(name, args, cx),
             "desktop_rename" | "desktop_rename_control" => self.mcp_rename(name, args, w, cx),
             "desktop_tree" | "desktop_tree_control" => session.tree.handle(self, name, args, w, cx),
             "desktop_property_catalog" | "desktop_catalog_control" => {
@@ -449,7 +517,59 @@ impl Desk {
             | "desktop_document_discard" => {
                 session.documents.handle(self, views, name, args, w, cx)
             }
+            "desktop_reading_folds" | "desktop_reading_fold_control" => {
+                let hit=args.get("view").map(|_|views.resolve(self,args)).transpose()?;
+                self.reading_folds(name,args,hit.as_ref(),w,cx)
+            }
             "desktop_find" | "desktop_find_control" => self.mcp_find(name, args, w, cx),
+            "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link"
+            | "desktop_note_cards" | "desktop_card_control"
+            | "desktop_note_markers" | "desktop_marker_control" => {
+                let (reply,action) = self.mcp_note_links(None,name,args,w,cx)?;
+                if let Some(action) = action {
+                    use crate::preview::NoteAction;
+                    match action {
+                        NoteAction::CardMarker(page,marker,toggle) => {
+                            self.activate_card_marker(&page,&marker,toggle,w,cx)
+                                .map_err(|_|"Marker unavailable. Refresh desktop_note_cards")?;
+                        }
+                        NoteAction::CardTask(page,task) => {
+                            self.focus_document(w,cx);
+                            if !self.change_task_from_card(task,&page,w,cx) {
+                                return Err("Card task not applied. Refresh desktop_note_cards");
+                            }
+                        }
+                        NoteAction::CardLink(_,cmd) => {
+                            self.focus_document(w,cx);
+                            self.action(cmd,w,cx);
+                        }
+                        NoteAction::Command(Cmd::ToggleTask(task)) => {
+                            self.dismiss_hover(cx);
+                            if !self.change_task(task,None,w,cx) {
+                                return Err("Task not applied. Check the source and refresh markers");
+                            }
+                        }
+                        NoteAction::Command(cmd) => self.action(cmd,w,cx),
+                        NoteAction::ReaderJump(row) => {
+                            Self::reveal_reading_row(&mut self.page,row);
+                            self.tabs[self.active].reading_scroll.scroll_to_top_of_item(row);
+                            self.view_focus.focus(w,cx);
+                            cx.notify();
+                        }
+                        action => self.apply_editor_marker(action,self.tabs[self.active].e.entity_id(),w,cx)?,
+                    }
+                }
+                Ok(reply)
+            }
+            "desktop_query_blocks" | "desktop_query_control"
+            | "desktop_base_embeds" | "desktop_base_embed_control" => self.mcp_note_blocks(
+                bases::Host::Pane(PaneTarget::Active),
+                None,
+                name,
+                args,
+                w,
+                cx,
+            ),
             "desktop_media_embeds" | "desktop_open_embed" => self.mcp_embeds(name, args, w, cx),
             "desktop_video_window" | "desktop_video_link" => {
                 self.mcp_video_action(name, args, w, cx)
@@ -465,8 +585,15 @@ impl Desk {
             "desktop_pdf" | "desktop_pdf_navigate" | "desktop_pdf_text" => {
                 self.mcp_pdf(name, args, w, cx)
             }
+            "desktop_palette" | "desktop_palette_control" => self.mcp_palette_settings(name,args,w,cx),
             "desktop_shortcuts" => shortcuts::page(self, args, offset, limit),
             "desktop_set_shortcut" => shortcuts::apply(self, args, cx),
+            "desktop_groups" | "desktop_group_control" => self.mcp_groups(name,args,w,cx),
+            "desktop_panels" | "desktop_panel_control" => self.mcp_panels(name,args,w,cx),
+            "desktop_ribbon" | "desktop_ribbon_control" => self.mcp_ribbon(name, args, cx),
+            "desktop_status" | "desktop_set_mode" => self.mcp_status(name, args, w, cx),
+            "desktop_pair" | "desktop_pair_control" => self.mcp_pair(name,args,w,cx),
+            "desktop_publish" | "desktop_publish_control" => self.mcp_publish(name,args,w,cx),
             "desktop_settings" => Ok(preferences::snapshot(self)),
             "desktop_set_setting" => preferences::apply(self, args, w, cx),
             "desktop_documents" => {
@@ -501,7 +628,10 @@ impl Desk {
                 Ok(json!({"documents":documents,"total":total,"nextOffset":next(total)}))
             }
             "desktop_base" | "desktop_base_navigate" => self.mcp_base(name, args, w, cx),
-            "desktop_canvas" | "desktop_canvas_navigate" => self.mcp_canvas(name, args, cx),
+            "desktop_canvas_find"=>self.mcp_canvas_find(args,w,cx),
+            "desktop_canvas_open"=>self.mcp_canvas_open(args,w,cx),
+            "desktop_canvas" if args.get("fragmentsFor").is_some() => session.documents.handle(self,views,name,args,w,cx),
+            "desktop_canvas" | "desktop_canvas_navigate" | "desktop_canvas_options" | "desktop_canvas_nudge" => self.mcp_canvas(name, args, cx),
             "desktop_open_document" => {
                 let path = args["path"].as_str().ok_or("Missing path")?;
                 if !((self.workspace.canvas && self.v.is_board(path))
@@ -530,7 +660,24 @@ impl Desk {
                 }
                 Ok(json!({"dispatched":true}))
             }
+            "desktop_web" | "desktop_web_control" => {
+                let i=views.resolve(self,args)?.page_index(self).ok_or("Select an open web page from desktop_views")?;
+                self.mcp_page(i,name,args,w,cx)
+            }
             "desktop_views" => views.page(self, args, offset, limit),
+            "desktop_window_move" => views.window_move(self,args,w,cx),
+            "desktop_move_view" => views.move_view(self, args, w, cx),
+            "desktop_pin_view" => {
+                if self.jump_busy(cx) || self.mcp_dialog_open() || cx.has_active_drag() {
+                    return Err("Finish current operation before pinning views");
+                }
+                let hit = views.resolve(self, args)?;
+                let pinned = args["pinned"].as_bool().ok_or("Specify pinned")?;
+                if !self.set_tab_hit_pin(&hit, pinned, cx) {
+                    return Err("View changed or cannot be pinned");
+                }
+                Ok(json!({"pinned":pinned}))
+            }
             "desktop_focus_view" => {
                 let hit = views.resolve(self, args)?;
                 if self.jump_busy(cx) || self.mcp_dialog_open() {
@@ -562,7 +709,17 @@ impl Desk {
                 cx.notify();
                 Ok(json!({"dispatched":true}))
             }
-            "desktop_editor" | "desktop_select" | "desktop_edit" | "desktop_undo"
+            "desktop_table"
+            | "desktop_table_control"
+            | "desktop_insert_table"
+            | "desktop_editor_command"
+            | "desktop_editor"
+            | "desktop_select"
+            | "desktop_go_to_line"
+            | "desktop_folds"
+            | "desktop_fold_control"
+            | "desktop_edit"
+            | "desktop_undo"
             | "desktop_redo" => {
                 let hit = args
                     .get("view")
@@ -580,6 +737,7 @@ impl Desk {
                 )
             }
             "desktop_picker"
+            | "desktop_picker_select"
             | "desktop_choose"
             | "desktop_filter"
             | "desktop_create"
@@ -599,21 +757,48 @@ impl Desk {
                     Mode::Quick => Some("quick"),
                     _ => None,
                 };
-                let token = digest_hex(&json!([token, create_kind, p.parent_folder]).to_string());
+
                 let create = matches!(
                     p.mode,
                     Mode::NewNote | Mode::NewFolder | Mode::NewCanvas | Mode::Base { .. }
                 ) || (matches!(p.mode, Mode::Quick)
                     && self.workspace.quick_switcher
                     && !self.workspace.quick_existing_only);
+                let (mut destination, mut canvas_destination) = (None, None);
+                if create && matches!(p.mode, Mode::NewNote | Mode::Quick | Mode::NewCanvas) {
+                    let name = query.trim();
+                    let contextual = p.parent_folder.is_some();
+                    if !contextual || (!name.is_empty() && !name.contains(['/', '\\']) && !matches!(name, "." | "..")) {
+                        let path = format!("{}{name}", p.parent_folder.as_deref().unwrap_or_default());
+                        if matches!(p.mode, Mode::NewCanvas) {
+                            let folder = if contextual { "" } else { &self.workspace.canvas_folder };
+                            canvas_destination = self.v.new_canvas_path(&path, folder).ok();
+                        } else {
+                            let rule = if contextual { "/" } else { &self.workspace.new_note_folder };
+                            destination = self.v.new_note_path(&path, rule, self.note_origin().as_deref()).ok();
+                        }
+                    }
+                }
+                let token = digest_hex(&json!([token, create_kind, p.parent_folder, destination, canvas_destination, create]).to_string());
                 let busy = p.pending || input.is_composing();
                 let blocked = |cmd: &Cmd| matches!(cmd, Cmd::Folder | Cmd::Extension(..));
                 if name == "desktop_picker" {
-                    let rows = p.rows.iter().enumerate().skip(offset).take(limit).map(|(index,(label,cmd))|
-                        json!({"index":index,"label":label.chars().take(512).collect::<String>(),"available":!blocked(cmd) && !busy})
-                    ).collect::<Vec<_>>();
+                    let links = matches!(p.mode, Mode::Links { .. });
+                    let mut bytes = 0;
+                    let mut rows = Vec::new();
+                    for (index, (label, cmd)) in p.rows.iter().enumerate().skip(offset).take(limit) {
+                        // Long vault paths can differ only at the end.
+                        let label = if links { label.clone() } else { label.chars().take(512).collect() };
+                        let row = json!({"index":index,"label":label,"available":!blocked(cmd) && !busy});
+                        bytes += row.to_string().len();
+                        if bytes > 65536 && !rows.is_empty() {
+                            break;
+                        }
+                        rows.push(row);
+                    }
+                    let end = offset + rows.len();
                     return Ok(
-                        json!({"template":template,"createKind":create_kind,"parentFolder":p.parent_folder,"query":query,"token":token,"pending":busy,"error":p.error,"canCreate":create && !busy,"rows":rows,"total":p.rows.len(),"nextOffset":next(p.rows.len())}),
+                        json!({"selected":(p.index<p.rows.len()).then_some(p.index),"linkChoice":links,"template":template,"createKind":create_kind,"noteDestination":destination,"canvasDestination":canvas_destination,"parentFolder":p.parent_folder,"query":query,"token":token,"pending":busy,"error":p.error,"canCreate":create && !busy,"rows":rows,"total":p.rows.len(),"nextOffset":(end<p.rows.len()).then_some(end)}),
                     );
                 }
                 if args["token"] != token || busy {
@@ -622,6 +807,13 @@ impl Desk {
                 match name {
                     "desktop_confirm_template" if p.template.is_some() => {
                         self.confirm_template(w, cx)
+                    }
+                    "desktop_picker_select" if p.review.is_none() && p.template.is_none() => {
+                        let index = args["index"].as_u64().ok_or("Missing index")? as usize;
+                        if index >= p.rows.len() {
+                            return Err("Unknown picker row");
+                        }
+                        self.picker.as_mut().ok_or("Picker closed")?.highlight(index);
                     }
                     "desktop_choose" if p.review.is_none() && p.template.is_none() => {
                         let index = args["index"].as_u64().ok_or("Missing index")? as usize;

@@ -25,7 +25,11 @@ impl Popout {
                     s.message = Some("Дождитесь полной выдачи или обновите поиск".into());
                 }
             }
-            Action::Order(_) | Action::Collapse | Action::More | Action::Explain => {
+            Action::Order(_)
+            | Action::Collapse
+            | Action::FoldAll(_)
+            | Action::More
+            | Action::Explain => {
                 let saved = self
                     .desk
                     .update(cx, |d, cx| {

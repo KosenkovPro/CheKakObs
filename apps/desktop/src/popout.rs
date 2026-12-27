@@ -123,7 +123,22 @@ pub(super) fn selected_link_editor(d: &Desk, w: &Window, cx: &App, index: usize)
         && !p.search.input.read(cx).is_composing()
 }
 
+pub(super) fn picture_paste_error(id: EntityId, message: String, w: &Window, cx: &mut App) {
+    if let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() {
+        view.update(cx, |p, cx| {
+            if p.id == Some(id) {
+                p.format_error = Some(message);
+                cx.notify();
+            }
+        });
+    }
+}
+
 pub(super) fn selected_editor(d: &Desk, w: &Window, cx: &App, id: EntityId) -> bool {
+    selected_note(d, w, cx, id, false)
+}
+
+fn selected_note(d: &Desk, w: &Window, cx: &App, id: EntityId, reading: bool) -> bool {
     let Ok(view) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
         return false;
     };
@@ -131,13 +146,43 @@ pub(super) fn selected_editor(d: &Desk, w: &Window, cx: &App, id: EntityId) -> b
     let h = w.window_handle();
     p.id == Some(id)
         && palette::Target::current(d, h) == Some(palette::Target::Editor(id))
-        && !p.readers.contains_key(&id)
+        && p.readers.contains_key(&id) == reading
         && !d.window_slides.contains_key(&h.window_id())
         && p.field_sheet.is_none()
         && p.palette.is_none()
         && p.link_choice.is_none()
         && p.picture.is_none()
         && !p.search.input.read(cx).is_composing()
+}
+
+pub(super) fn reading_folds(
+    d: &Desk,
+    w: &Window,
+    cx: &mut App,
+    id: EntityId,
+    name: &str,
+    a: &serde_json::Value,
+) -> chekakobs_mcp::Reply {
+    if !selected_note(d, w, cx, id, true) {
+        return Err("Focus the reading view and close dialogs first");
+    }
+    let view = Root::read(w, cx)
+        .view()
+        .clone()
+        .downcast::<Popout>()
+        .map_err(|_| "Window closed")?;
+    view.update(cx, |p, cx| {
+        let r = p
+            .readers
+            .get_mut(&id)
+            .filter(|r| !r.loading && r.error.is_none())
+            .ok_or("Wait for the reading view")?;
+        let result = reading::fold_control::request(id, &r.sources, &mut r.rows, name, a)?;
+        if name == "desktop_reading_fold_control" {
+            cx.notify();
+        }
+        Ok(result)
+    })
 }
 
 pub(super) fn window_input(w: &Window, cx: &App) -> Option<Entity<InputState>> {
@@ -1564,7 +1609,7 @@ impl Render for Popout {
             }
             d.sync_rail_index(w, cx);
             d.sync_tag_views(cx);
-            d.sync_tag_filter(Some(h.window_id()),w,cx);
+            d.sync_tag_filter(Some(h.window_id()), w, cx);
             let query = self.search.input.read(cx).value();
             (
                 d.window_links(h, self.owner, cx),
@@ -1633,6 +1678,8 @@ impl Render for Popout {
                 .unwrap_or_else(|| stack::EMPTY_TITLE.into())
         } else if let Some(error) = t.and_then(|t| t.conflict.as_ref()) {
             error.clone()
+        } else if t.is_some_and(|tab| tab.picture_paste.pending()) {
+            "Подготовка изображения…".into()
         } else if let Some(err) = &self.format_error {
             err.clone()
         } else if let Some(error) = reader.and_then(|r| r.error.as_ref()) {
@@ -1729,12 +1776,43 @@ impl Render for Popout {
                 }),
             |d| {
                 use gpui_component::input::{Enter, IndentInline, OutdentInline};
-                d.capture_action(cx.listener(|s, _: &gpui_component::input::Paste, w, cx| {
+                d.capture_action(cx.listener(|s, _: &gpui_component::input::Copy, w, cx| {
+                    s.editor_action(w, cx, |d, w, cx| {
+                        d.range_key(crate::formatting::RangeKey::Copy, true, w, cx)
+                    });
+                }))
+                .capture_action(cx.listener(|s, _: &gpui_component::input::Cut, w, cx| {
+                    s.editor_action(w, cx, |d, w, cx| {
+                        d.range_key(crate::formatting::RangeKey::Cut, true, w, cx)
+                    });
+                }))
+                .capture_action(cx.listener(|s, _: &gpui_component::input::Delete, w, cx| {
+                    s.editor_action(w, cx, |d, w, cx| {
+                        d.range_key(crate::formatting::RangeKey::Clear, true, w, cx)
+                    });
+                }))
+                .capture_action(
+                    cx.listener(|s, _: &gpui_component::input::Backspace, w, cx| {
+                        s.editor_action(w, cx, |d, w, cx| {
+                            if d.list_key(vault::ListKey::Backspace, true, w, cx) {
+                                return Ok(true);
+                            }
+                            d.range_key(crate::formatting::RangeKey::Clear, true, w, cx)
+                        });
+                    }),
+                )
+                .capture_action(cx.listener(|s, _: &gpui_component::input::Paste, w, cx| {
                     s.editor_action(w, cx, |d, w, cx| d.try_note_paste(true, w, cx));
                 }))
                 .capture_action(cx.listener(|s, e: &Enter, w, cx| {
-                    if !e.shift && !e.secondary {
-                        s.list_action(vault::ListKey::Enter, w, cx);
+                    if !e.secondary {
+                        s.editor_action(w, cx, |d, w, cx| {
+                            if d.table_enter(e.shift, true, w, cx)? {
+                                return Ok(true);
+                            }
+                            let key = if e.shift { vault::ListKey::Continue } else { vault::ListKey::Enter };
+                            Ok(d.list_key(key, true, w, cx))
+                        });
                     }
                 }))
                 .capture_action(cx.listener(|s, _: &IndentInline, w, cx| {
@@ -2400,6 +2478,7 @@ impl Render for Popout {
                         })
                         .on_click(cx.listener(|s, _, w, cx| s.pick_blank(None, w, cx))),
                 )
+                .child(self.closed_button(s, cx))
                 .children([false, true].map(|recent| {
                     s.window_tab_button(recent)
                         .on_click(cx.listener(move |p, _, w, cx| {
@@ -2585,6 +2664,17 @@ impl Render for Popout {
                                                 .font_family(font)
                                                 .text_size(size)
                                                 .id(("live-window", id))
+                                                .on_action(cx.listener(move |p, action: &editor_menu::Run, w, cx| {
+                                                    if p.id != Some(id) || p.readers.contains_key(&id) || p.field_sheet.is_some() || p.palette.is_some() || p.picture.is_some() || p.link_choice.is_some() {
+                                                        return;
+                                                    }
+                                                    let _ = p.desk.update(cx, |d, cx| {
+                                                        if d.window_tab(w.window_handle()).is_some_and(|t| t.e.entity_id() == id) {
+                                                            p.format_error = d.run_editor_menu(id, action, w, cx).err();
+                                                        }
+                                                    });
+                                                    cx.notify();
+                                                }))
                                                 .capture_any_mouse_down(cx.listener(
                                                     move |p, ev: &MouseDownEvent, w, cx| {
                                                         p.embed_down(id, ev, w, cx)
@@ -2670,6 +2760,7 @@ impl Render for Popout {
                                                 ))
                                                 .child(
                                                     Editor::new(&t.e)
+                                                        .context_menu(editor_menu::builder(self.desk.clone(), id))
                                                         .size_full()
                                                         .appearance(false)
                                                         .bordered(false)

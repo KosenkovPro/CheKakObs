@@ -1,6 +1,62 @@
 use super::*;
 use vault::ListMarker;
 
+// Compare the complete source sequence before carrying folds across a change
+// of line-break mode. Matching by path alone would alias repeated embeds.
+pub(super) fn retain_reflow(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine]) -> bool {
+    if !old
+        .iter()
+        .chain(new.iter())
+        .any(|l| l.layout.last_source_row.is_some())
+    {
+        return false;
+    }
+    fn expanded(
+        rows: &[vault::ReadingLine],
+    ) -> impl Iterator<Item = (usize, u32, &vault::ReadingLine)> {
+        rows.iter().enumerate().flat_map(|(i, l)| {
+            (l.source_row..=l.layout.last_source_row.unwrap_or(l.source_row))
+                .map(move |row| (i, row, l))
+        })
+    }
+    let mut before = expanded(old);
+    let mut matched = Vec::with_capacity(new.len());
+    for (_, row, b) in expanded(new) {
+        let Some((index, original, a)) = before.next() else {
+            return false;
+        };
+        if row != original
+            || a.depth != b.depth
+            || !matches!((&a.origin,&b.origin),(Some(x),Some(y)) if x.path==y.path && x.revision==y.revision)
+        {
+            return false;
+        }
+        if row == b.source_row {
+            matched.push(index);
+        }
+    }
+    if before.next().is_some() {
+        return false;
+    }
+    for (b, index) in new.iter_mut().zip(matched) {
+        let a = &old[index];
+        if b.source_row != a.source_row {
+            continue;
+        }
+        if a.layout.folded && b.layout.fold_end.is_some() {
+            b.layout.folded = true;
+        }
+        if let (Some(first), Some(second)) = (&a.callout, &mut b.callout)
+            && first.kind == second.kind
+            && first.fold.is_some()
+            && second.fold.is_some()
+        {
+            second.fold = first.fold;
+        }
+    }
+    true
+}
+
 pub(super) fn retain(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine]) {
     // A row number alone is not unique when several notes are transcluded.
     for (a, b) in old.iter().zip(new) {
@@ -21,19 +77,40 @@ pub(super) fn retain(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine])
     }
 }
 
+pub(crate) fn set_all(rows: &mut [vault::ReadingLine], closed: bool) {
+    for r in rows {
+        if r.layout.fold_end.is_some() {
+            r.layout.folded = closed;
+        }
+        if let Some(fold) = r.callout.as_mut().and_then(|c| c.fold.as_mut()) {
+            *fold = closed;
+        }
+    }
+}
+
+pub(crate) fn toggle_block(rows: &mut [vault::ReadingLine], index: usize, nested: bool) {
+    if let Some(line) = rows.get(index) {
+        set_block(rows, index, nested, !line.layout.folded);
+    }
+}
+
+pub(crate) fn set_block(rows: &mut [vault::ReadingLine], index: usize, nested: bool, closed: bool) {
+    if let Some(end) = rows.get(index).and_then(|line| line.layout.fold_end) {
+        let end = if nested { end } else { index + 1 };
+        for child in &mut rows[index..end] {
+            if child.layout.fold_end.is_some() {
+                child.layout.folded = closed;
+            }
+        }
+    }
+}
+
 impl Desk {
     pub(crate) fn fold_reading(&mut self, closed: bool, cx: &mut Context<Self>) {
         if !self.enabled(&Cmd::FoldAll(closed)) {
             return;
         }
-        for r in &mut self.page {
-            if r.layout.fold_end.is_some() {
-                r.layout.folded = closed;
-            }
-            if let Some(fold) = r.callout.as_mut().and_then(|c| c.fold.as_mut()) {
-                *fold = closed;
-            }
-        }
+        set_all(&mut self.page, closed);
         cx.notify();
     }
 
@@ -77,18 +154,8 @@ impl Desk {
                         } else {
                             return;
                         };
-                        if let Some(line) = rows.get(index)
-                            && let Some(end) = line.layout.fold_end
-                        {
-                            let closed = !line.layout.folded;
-                            let end = if e.modifiers().shift { end } else { index + 1 };
-                            for child in &mut rows[index..end] {
-                                if child.layout.fold_end.is_some() {
-                                    child.layout.folded = closed;
-                                }
-                            }
-                            cx.notify()
-                        }
+                        toggle_block(rows, index, e.modifiers().shift);
+                        cx.notify();
                     })),
             );
         } else {

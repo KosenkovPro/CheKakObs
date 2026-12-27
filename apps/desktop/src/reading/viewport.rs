@@ -9,7 +9,7 @@ type Position = (usize, u32);
 // row is addressable in the owner's editor and survives reloading the layout.
 pub(crate) struct Page {
     source: Rope,
-    roots: Vec<(usize, usize)>,
+    roots: Vec<(usize, usize, usize)>,
 }
 
 impl Page {
@@ -27,7 +27,11 @@ impl Page {
             .enumerate()
             .filter_map(|(i, l)| {
                 let row = l.source_row as usize;
-                (l.depth == 0 && row <= last).then_some((i, row))
+                (l.depth == 0 && row <= last).then_some((
+                    i,
+                    row,
+                    l.layout.last_source_row.unwrap_or(l.source_row) as usize,
+                ))
             })
             .collect();
         Self {
@@ -41,7 +45,10 @@ impl Page {
             return None;
         }
         let row = self.source.byte_to_line_idx(byte, LineType::LF);
-        self.roots.iter().find(|(_, r)| *r == row).map(|(i, _)| *i)
+        self.roots
+            .iter()
+            .find(|(_, first, last)| (*first..=*last).contains(&row))
+            .map(|(i, _, _)| *i)
     }
 }
 
@@ -111,8 +118,8 @@ impl Viewport {
         while self.bounds_for_item(i)?.bottom() <= top {
             i += 1;
         }
-        let n = page.roots.partition_point(|(index, _)| *index <= i);
-        let (index, row) = page.roots[n.checked_sub(1)?];
+        let n = page.roots.partition_point(|(index, _, _)| *index <= i);
+        let (index, row, _) = page.roots[n.checked_sub(1)?];
         let offset = page.source.line_to_byte_idx(row, LineType::LF);
         let clipped = f32::from(top - self.bounds_for_item(index)?.top()).round() as u32;
         remap(Some((offset, clipped)), &page.source, text)
@@ -155,13 +162,16 @@ impl Viewport {
         } else {
             // Omitted source lines (frontmatter, folded blocks) follow the nearest
             // preceding visible root. Nested notes never use the parent's row numbers.
-            let end = page.roots.partition_point(|(_, source)| *source <= row);
-            let visible = page.roots[..end].iter().rev().find_map(|&(item, source)| {
-                let b = self.bounds_for_item(item)?;
-                (b.size.height > px(0.)).then_some((source, b))
-            });
+            let end = page.roots.partition_point(|(_, source, _)| *source <= row);
+            let visible = page.roots[..end]
+                .iter()
+                .rev()
+                .find_map(|&(item, source, last)| {
+                    let b = self.bounds_for_item(item)?;
+                    (b.size.height > px(0.)).then_some((source..=last, b))
+                });
             visible.map_or(px(0.), |(source, bounds)| {
-                let part = if source == row {
+                let part = if source.contains(&row) {
                     fraction as f32 / 10000.
                 } else {
                     0.

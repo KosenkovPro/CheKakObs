@@ -1,14 +1,10 @@
 use super::*;
+mod palette;
 mod recovery;
 mod updates;
-use gpui_component::input::TabSize;
+mod editor;
+pub(crate) use editor::EditorDisplay;
 
-pub(super) fn tab_size(p: &vault::Workspace) -> TabSize {
-    TabSize {
-        tab_size: p.indent as usize,
-        hard_tabs: p.hard_tabs,
-    }
-}
 pub(super) fn theme(light: bool, cx: &mut App) {
     Theme::change(
         if light {
@@ -32,6 +28,13 @@ pub(super) enum Setting {
     Status,
     Live,
     Numbers,
+    IndentGuides,
+    Whitespace,
+    CursorMargin(Option<u8>),
+    ScrollPastEnd,
+    StrictLineBreaks,
+    AutoClose,
+    AutoSurround,
     Wrap,
     ScrollTogether,
     Retention,
@@ -39,8 +42,8 @@ pub(super) enum Setting {
     SetWidth(u16),
     SetRetention(vault::Retention),
     SetLinkPath(vault::LinkPath),
+    SetDestination(vault::Destination, String),
     SetReplacement(vault::Replacement),
-    Indent,
     Hard,
     Readable,
     TextWidth(i16),
@@ -76,6 +79,8 @@ pub(super) enum Setting {
     RaiseCommand(hotkeys::Command),
     LayoutPin(String, bool),
     ClearRecent,
+    ForgetCommand(String),
+    PaletteAction(Arc<str>, String, Box<Setting>),
     PagePreview,
     PreviewCtrl,
     Footnotes,
@@ -120,6 +125,8 @@ impl Desk {
         let journal = self.workspace.journal.clone();
         let excluded = self.workspace.search.excluded.clone();
         let canvas_folder = self.workspace.canvas_folder.clone();
+        let new_note_folder = self.workspace.new_note_folder.clone();
+        let attachment_folder = self.workspace.attachment_folder.clone();
         let web_folder = self.workspace.web_folder.clone();
         let web_domains = self.workspace.web_domains.clone();
         let pair_folders = self.workspace.pair_selection.excluded.clone();
@@ -176,6 +183,8 @@ impl Desk {
                     String::new(),
                     pair_folders,
                     canvas_folder,
+                    attachment_folder,
+                    new_note_folder,
                 ]
                 .map(|value| {
                     let input = cx.new(|cx| InputState::new(win, cx).default_value(value));
@@ -215,6 +224,8 @@ impl Desk {
                     last_query: String::new(),
                     filter: 0,
                     capture: None,
+                    transfer: None,
+                    chord_filter: None,
                     capture_focus: cx.focus_handle(),
                     error: String::new(),
                 }
@@ -276,6 +287,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
         use Setting::*;
+        let palette_only = matches!(&change, PinCommand(_) | RaiseCommand(_) | LayoutPin(..) | ClearRecent | ForgetCommand(_));
         let mut a = self.appearance.clone();
         let mut p = self.workspace.clone();
         match change {
@@ -288,21 +300,22 @@ impl Desk {
             Status => a.status = !a.status,
             Live => p.live = !p.live,
             Numbers => p.numbers = !p.numbers,
+            IndentGuides => p.indent_guides = p.show_indent_guides().then_some(false),
+            Whitespace => p.show_whitespace = !p.show_whitespace,
+            CursorMargin(lines) => p.cursor_margin = lines,
+            ScrollPastEnd => p.scroll_past_end = p.allow_scroll_past_end().then_some(false),
+            AutoClose => p.auto_close = !p.auto_close,
+            AutoSurround => p.auto_surround = !p.auto_surround,
             Wrap => p.wrap = !p.wrap,
+            StrictLineBreaks => p.strict_line_breaks = !p.strict_line_breaks,
             ScrollTogether => return self.change_sync_scroll(cx),
             Retention => p.retention = p.retention.next_period(),
             SetIndent(size) => p.indent = size,
             SetWidth(width) => p.line_width = (width != 760).then_some(width),
             SetRetention(period) => p.retention = period,
             SetLinkPath(path) => p.links.path = path,
+            SetDestination(kind, path) => kind.set(&mut p, path),
             SetReplacement(value) => p.extract_replacement = value,
-            Indent => {
-                p.indent = match p.indent {
-                    2 => 4,
-                    4 => 8,
-                    _ => 2,
-                }
-            }
             Hard => p.hard_tabs = !p.hard_tabs,
             Readable => p.readable = !p.readable,
             InlineTitle => p.inline_title = p.show_title().then_some(false),
@@ -368,6 +381,13 @@ impl Desk {
                 self.edit_pin(&mut p, &id, raise);
             }
             ClearRecent => p.recent_commands.clear(),
+            ForgetCommand(key) => p.recent_commands.retain(|v| v != &key),
+            PaletteAction(stamp, _, action) => {
+                if stamp.as_ref() != self.palette_token(&self.palette_settings()) {
+                    return Err("Палитра изменилась. Выберите команду ещё раз".into());
+                }
+                return self.change_setting(*action, w, cx);
+            }
             PagePreview => p.page_preview = !p.page_preview,
             PreviewCtrl => p.preview_ctrl = !p.preview_ctrl,
             Footnotes => p.footnotes = !p.footnotes,
@@ -414,6 +434,15 @@ impl Desk {
                 cx.refresh_windows()
             }
         }
+        if palette_only {
+            if p != self.workspace {
+                self.v.save_workspace(&self.workspace, &p)?;
+                self.workspace = p;
+                self.refresh_palette_pins(cx);
+                cx.notify();
+            }
+            return Ok(());
+        }
         if p != self.workspace {
             let disable_canvas = self.workspace.canvas && !p.canvas;
             let disable_bases = self.workspace.bases && !p.bases;
@@ -441,18 +470,22 @@ impl Desk {
                     self.dismiss_file_window(&path, cx);
                 }
             }
-            for t in &self.tabs {
+            let old = EditorDisplay::from(&self.workspace);
+            let display = EditorDisplay::from(&p);
+            if old != display {
+                for pane in self.split.iter().chain(self.grid.branches.iter().map(|(_, pane)| pane)) {
+                    pane.mirror.update(cx, |e, cx| display.update(old, e, w, cx));
+                }
+            }
+            for t in self.tabs.iter().chain(self.linked_sources.values()) {
                 t.e.update(cx, |e, cx| {
-                    if p.numbers != self.workspace.numbers {
-                        e.set_line_number(p.numbers, w, cx)
+                    if p.auto_close != self.workspace.auto_close {
+                        e.set_auto_close(p.auto_close, w, cx);
                     }
-                    if p.wrap != self.workspace.wrap {
-                        e.set_soft_wrap(p.wrap, w, cx)
+                    if p.auto_surround != self.workspace.auto_surround {
+                        e.set_selection_pair(p.auto_surround.then_some(formatting::selection_pair));
                     }
-                    if p.indent != self.workspace.indent || p.hard_tabs != self.workspace.hard_tabs
-                    {
-                        e.set_tab_size(tab_size(&p), cx)
-                    }
+                    display.update(old, e, w, cx);
                 })
             }
             if !p.bases {
@@ -562,7 +595,11 @@ impl Desk {
             if !p.live && self.live_task_origin.take().is_some() {
                 self.task_trail = Default::default();
             }
+            let reflow = p.strict_line_breaks != self.workspace.strict_line_breaks;
             self.workspace = p;
+            if reflow {
+                self.reflow_readers(cx);
+            }
             if !self.workspace.files_enabled && !self.workspace.search_enabled {
                 self.bookmarks = self.workspace.bookmarks_enabled;
             }
@@ -604,7 +641,7 @@ impl Desk {
 }
 struct Preferences {
     suggestions: Option<usize>,
-    fields: [Entity<InputState>; 17],
+    fields: [Entity<InputState>; 19],
     recovery: recovery::Browser,
     updates: updates::Panel,
     journal_base: [String; 11],
@@ -622,6 +659,8 @@ struct Preferences {
     last_query: String,
     filter: usize,
     capture: Option<hotkeys::Binding>,
+    transfer: Option<hotkeys::Transfer>,
+    chord_filter: Option<String>,
     capture_focus: FocusHandle,
     error: String,
 }
@@ -653,6 +692,15 @@ impl Preferences {
         cx: &mut Context<Self>,
     ) {
         if let Some(desk) = self.desk.upgrade() {
+            self.transfer = None;
+            if let hotkeys::Change::Add(key) = &change
+                && let Some(plan) = desk.read(cx).shortcut_transfer(&cmd, key)
+            {
+                self.transfer = Some(plan);
+                self.error.clear();
+                cx.notify();
+                return;
+            }
             match desk.update(cx, |d, cx| d.bind_shortcut(cmd, change, cx)) {
                 Ok(()) => {
                     self.error.clear();
@@ -694,12 +742,30 @@ impl Preferences {
                         .child(title)
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.filter = i;
+                            s.chord_filter = None;
                             s.capture = None;
                             s.error.clear();
                             cx.notify()
                         })),
                 );
             }
+            let label = match self.chord_filter.as_deref() {
+                None => "По сочетанию…".to_owned(),
+                Some("") => "Нажмите клавиши · Esc для отмены".to_owned(),
+                Some(chord) => format!("{}  ×", display_chord(chord)),
+            };
+            filters = filters.child(div().id("key-search-chord").cursor_pointer().px_2().py_1()
+                .rounded_md().when(self.chord_filter.is_some(), |d|d.bg(selected))
+                .hover(move |d|d.bg(selected)).child(label)
+                .on_click(cx.listener(|s,_,w,cx| {
+                    s.capture = None;
+                    s.transfer = None;
+                    s.filter = 0;
+                    s.error.clear();
+                    s.chord_filter = if s.chord_filter.is_none() {Some(String::new())} else {None};
+                    s.capture_focus.focus(w,cx);
+                    cx.notify();
+                })));
             list = list.child(filters).child(
                 div()
                     .text_xs()
@@ -709,6 +775,10 @@ impl Preferences {
         }
         for (i, (cmd, title, keys, custom)) in shortcut_rows(layouts, p).enumerate() {
             if q.is_empty() {
+                if let Some(chord) = self.chord_filter.as_deref()
+                    && !chord.is_empty() && !keys.contains(&chord) {
+                    continue;
+                }
                 if match self.filter {
                     1 => keys.is_empty(),
                     2 => !custom,
@@ -717,7 +787,7 @@ impl Preferences {
                 } {
                     continue;
                 }
-            } else if !format!("{} {} {}", PAGES[5], title, keys.join(" "))
+            } else if !matches!(&cmd, Binding::Command(c) if c.id.to_lowercase().contains(q)) && !format!("{} {} {} {}", PAGES[5], title, keys.join(" "), display_keys(&keys))
                 .to_lowercase()
                 .contains(q)
             {
@@ -757,6 +827,8 @@ impl Preferences {
                     .cursor_pointer()
                     .child(if capturing { "Отмена" } else { "＋" })
                     .on_click(cx.listener(move |s, _, w, cx| {
+                        s.transfer = None;
+                        if s.chord_filter.as_deref() == Some("") { s.chord_filter = None; }
                         s.capture = if s.capture.as_ref() == Some(&add) {
                             None
                         } else {
@@ -768,12 +840,33 @@ impl Preferences {
                     })),
             );
             row = row.child(line);
+            if custom && let Binding::Command(c) = &cmd {
+                let defaults = if c.defaults.is_empty() { "нет".into() } else { display_keys(c.defaults) };
+                row = row.child(div().text_xs().text_color(muted).child(format!("По умолчанию · {defaults}")));
+            }
             if capturing {
                 row = row.child(
                     div()
                         .text_color(muted)
                         .child("Нажмите сочетание клавиш или Esc для отмены"),
                 );
+                if let Some(plan) = self.transfer.as_ref().filter(|plan| plan.target == cmd) {
+                    let expected = plan.clone();
+                    row = row.child(div().flex().flex_wrap().items_center().gap_2().py_1()
+                        .child(format!("{} уже назначено «{}»",display_chord(&plan.chord),plan.owner))
+                        .child(div().id(("key-transfer", i)).cursor_pointer().rounded_md().bg(selected)
+                            .px_2().py_1().child("Переназначить")
+                            .on_click(cx.listener(move |s,_,_,cx| {
+                                if s.transfer.as_ref()!=Some(&expected) || s.capture.as_ref()!=Some(&expected.target) {return;}
+                                let Some(desk)=s.desk.upgrade() else {return;};
+                                s.transfer=None;
+                                match desk.update(cx,|d,cx| d.transfer_shortcut(&expected,cx)) {
+                                    Ok(()) => {s.capture=None; s.error.clear();}
+                                    Err(e) => s.error=e,
+                                }
+                                cx.notify();
+                            }))));
+                }
                 if !self.error.is_empty() {
                     row = row.child(div().text_color(rgb(0xdf647b)).child(self.error.clone()))
                 }
@@ -782,6 +875,7 @@ impl Preferences {
                 let mut chips = div().flex().flex_wrap().gap_1().mt_1();
                 for (j, key) in keys.into_iter().enumerate() {
                     let remove = cmd.clone();
+                    let key = key.to_owned();
                     chips = chips.child(
                         div()
                             .id(SharedString::from(format!("binding-{i}-{j}")))
@@ -790,10 +884,10 @@ impl Preferences {
                             .rounded_md()
                             .bg(selected)
                             .cursor_pointer()
-                            .child(format!("{key}   ×"))
+                            .child(format!("{}   ×", display_chord(&key)))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 s.capture = None;
-                                s.update_keys(remove.clone(), Change::Remove(j), cx)
+                                s.update_keys(remove.clone(), Change::Remove(key.clone()), cx)
                             })),
                     );
                 }
@@ -811,6 +905,8 @@ impl Preferences {
         self.suggestions = None;
         self.capture = None;
         self.filter = 0;
+        self.chord_filter = None;
+        self.transfer = None;
         self.query.update(cx, |q, cx| q.set_value("", w, cx));
         self.error.clear();
         self.nav_scroll.scroll_to_item(2 + page);
@@ -840,6 +936,16 @@ impl Preferences {
             return;
         }
         if let Some(desk) = self.desk.upgrade() {
+            if let Setting::SetDestination(kind, _) = &change {
+                let index = match kind {
+                    vault::Destination::Attachment => 17,
+                    vault::Destination::Note => 18,
+                    vault::Destination::Canvas => 16,
+                    vault::Destination::Web => 12,
+                };
+                if self.fields[index].read(cx).is_composing() { return; }
+                self.suggestions = None;
+            }
             if let Setting::SaveCanvasFolder = change {
                 if self.fields[16].read(cx).is_composing() {
                     return;
@@ -1032,6 +1138,10 @@ impl Preferences {
                         .map_or(id, |c| c.title);
                     format!("{label} · {title}")
                 }
+                Setting::PaletteAction(_,ref title,_) => title.clone(),
+                Setting::SetIndent(n) => format!("Ширина табуляции · {label} · установить {n}"),
+                Setting::CursorMargin(Some(n)) => format!("Строки вокруг курсора · {label} · установить {n}"),
+                Setting::CursorMargin(None) => format!("Строки вокруг курсора · {label} · сбросить"),
                 Setting::TextWidth(delta) => match delta.cmp(&0) {
                     std::cmp::Ordering::Less => "Уменьшить ширину текста".to_owned(),
                     std::cmp::Ordering::Greater => "Увеличить ширину текста".to_owned(),
@@ -1111,6 +1221,9 @@ impl Render for Preferences {
             );
         let q = self.query.read(cx).value().trim().to_lowercase();
         if q != self.last_query {
+            self.chord_filter = None;
+            self.capture = None;
+            self.transfer = None;
             self.body_scroll.set_offset(Point::default());
             self.last_query.clone_from(&q);
         }
@@ -1268,6 +1381,13 @@ impl Render for Preferences {
                 ),
                 (
                     3,
+                    "Строгие переносы строк",
+                    "В режиме чтения объединять строки одного абзаца. Для явного переноса оставьте два пробела или обратную косую черту в конце строки.".into(),
+                    on(p.strict_line_breaks).into(),
+                    Some(StrictLineBreaks),
+                ),
+                (
+                    3,
                     "Синхронная прокрутка",
                     "Прокручивать вместе видимые представления одной заметки в группах, связанных вкладках и отдельных окнах.".into(),
                     on(p.sync_scroll).into(),
@@ -1282,10 +1402,52 @@ impl Render for Preferences {
                 ),
                 (
                     3,
+                    "Показывать направляющие отступов",
+                    "Вертикальные линии помогают различать уровни вложенности.".into(),
+                    on(p.show_indent_guides()).into(),
+                    Some(IndentGuides),
+                ),
+                (
+                    3,
+                    "Показывать пробелы и табуляцию",
+                    "Отмечать пробелы точками, а табуляцию стрелками.".into(),
+                    on(p.show_whitespace).into(),
+                    Some(Whitespace),
+                ),
+                (
+                    3,
+                    "Строки вокруг курсора",
+                    "Запас строк при прокрутке за курсором. Нажмите на значение для возврата к автоматическому отступу.".into(),
+                    p.cursor_margin.map_or_else(||"Авто".into(), |n|n.to_string()),
+                    Some(CursorMargin(None)),
+                ),
+                (
+                    3,
+                    "Прокрутка за последнюю строку",
+                    "Оставлять свободное место под концом заметки в редакторе.".into(),
+                    on(p.allow_scroll_past_end()).into(),
+                    Some(ScrollPastEnd),
+                ),
+                (
+                    3,
+                    "Автозакрытие скобок и кавычек",
+                    "При вводе открывающего символа добавлять закрывающий рядом с курсором.".into(),
+                    on(p.auto_close).into(),
+                    Some(AutoClose),
+                ),
+                (
+                    3,
+                    "Обрамлять выделенный текст",
+                    "При вводе скобки, кавычки или обратного апострофа сохранять выделение внутри пары символов.".into(),
+                    on(p.auto_surround).into(),
+                    Some(AutoSurround),
+                ),
+                (
+                    3,
                     "Ширина табуляции",
-                    "Количество пробелов".into(),
+                    "От 1 до 8 пробелов. Нажмите на значение, чтобы вернуть 4.".into(),
                     p.indent.to_string(),
-                    Some(Indent),
+                    Some(SetIndent(4)),
                 ),
                 (
                     3,
@@ -1823,9 +1985,10 @@ impl Render for Preferences {
                     .items_center()
                     .gap_2()
                     .justify_end();
-                let controls = if page == 6 && !matches!(action, ExtractReplacement) {
+                let editor_switch = matches!(action, Readable | Wrap | StrictLineBreaks | ScrollTogether | Numbers | IndentGuides | Whitespace | ScrollPastEnd | AutoClose | AutoSurround | Hard | InlineTitle | Header);
+                let controls = if editor_switch || (page == 6 && !matches!(action, ExtractReplacement)) {
                     let checked = value == on(true);
-                    let toggle = gpui_component::switch::Switch::new(("module", i))
+                    let toggle = gpui_component::switch::Switch::new((if editor_switch {"editor-setting"} else {"module"}, i))
                         .accessibility_label(title)
                         .checked(checked)
                         .color(rgb(colors.button))
@@ -1834,6 +1997,7 @@ impl Render for Preferences {
                     let focus = self.row_focus[i].0.clone();
                     #[cfg(all(test, windows))]
                     let controls = controls.on_children_prepainted(move |children, w, _| {
+                        if editor_switch { return; }
                         super::smoke::module_clicks::row(
                             title,
                             children[0],
@@ -1879,6 +2043,18 @@ impl Render for Preferences {
                         .child(self.button(3000 + i * 2, "↑".into(), edit(false), cx))
                         .child(self.button(3001 + i * 2, "↓".into(), edit(true), cx))
                         .child(self.button(100 + i, value, action, cx))
+                } else if matches!(action, SetIndent(_)) {
+                    controls
+                        .child(self.button(4110, "−".into(), SetIndent(p.indent.saturating_sub(1).max(1)), cx))
+                        .child(self.button(4111, value, SetIndent(4), cx))
+                        .child(self.button(4112, "+".into(), SetIndent((p.indent+1).min(8)), cx))
+                } else if matches!(action, CursorMargin(_)) {
+                    let before = p.cursor_margin.map_or(0, |n| n.saturating_sub(1));
+                    let after = p.cursor_margin.map_or(1, |n| n.saturating_add(1));
+                    controls
+                        .child(self.button(4120, "−".into(), CursorMargin(Some(before)), cx))
+                        .child(self.button(4121, value, CursorMargin(None), cx))
+                        .child(self.button(4122, "+".into(), CursorMargin(Some(after)), cx))
                 } else if matches!(action, TextWidth(_)) {
                     controls
                         .child(self.button(4100, "−".into(), TextWidth(-40), cx))
@@ -1919,10 +2095,21 @@ impl Render for Preferences {
             }
             body = body.child(row)
         }
-        if vault.is_some()
-            && (self.page == 11 && q.is_empty()
-                || !q.is_empty() && "палитра команд закреплённые недавние".contains(&q))
-        {
+        let all_commands = if q.is_empty() {
+            self.page == 11
+        } else {
+            "палитра команд закреплённые недавние".contains(&q)
+        };
+        let mut catalog = if vault.is_some() && (all_commands || !q.is_empty()) {
+            desk.palette_settings()
+        } else {
+            Vec::new()
+        };
+        let stamp: Arc<str> = if catalog.is_empty() { "".into() } else { desk.palette_token(&catalog).into() };
+        if !all_commands {
+            catalog.retain(|row| row.matches(&q));
+        }
+        if !catalog.is_empty() {
             total += 1;
             body = body.child(
                 div()
@@ -1936,43 +2123,17 @@ impl Render for Preferences {
                             .min_w_0()
                             .child(format!("Недавние команды · {}", p.recent_commands.len())),
                     )
-                    .child(self.button(4000, "Очистить".into(), ClearRecent, cx)),
+                    .child(self.button(4000, "Очистить".into(), PaletteAction(stamp.clone(), "Очистить все недавние команды".into(), Box::new(ClearRecent)), cx)),
             );
-            let rank = |key: &str| p.pinned_commands.iter().position(|id| id == key);
-            let mut catalog = hotkeys::COMMANDS
-                .iter()
-                .map(|&c| {
-                    (
-                        rank(c.id),
-                        c.title.to_owned(),
-                        PinCommand(c),
-                        RaiseCommand(c),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if p.workspaces {
-                catalog.extend(desk.layouts.named.keys().map(|name| {
-                    let pin = desk.layouts.command_ids.get(name).and_then(|id| rank(id));
-                    (
-                        pin,
-                        format!("Раскладка · Открыть «{name}»"),
-                        LayoutPin(name.clone(), false),
-                        LayoutPin(name.clone(), true),
-                    )
-                }));
-            }
-            catalog.sort_by(|a, b| {
-                a.0.unwrap_or(usize::MAX)
-                    .cmp(&b.0.unwrap_or(usize::MAX))
-                    .then_with(|| a.1.cmp(&b.1))
-            });
             body = body.child(
                 div()
                     .py_3()
                     .text_color(muted)
                     .child("Закреплённые команды идут первыми в палитре. Раскладки доступны только в палитре, остальные команды также доступны при вводе /."),
             );
-            for (i, (pin, title, toggle, raise)) in catalog.into_iter().enumerate() {
+            for (i, row) in catalog.into_iter().enumerate() {
+                let palette::Row {pin, title, toggle, raise, lower, forget, recent, ..} = row;
+                let guarded = |label:&str, action: Setting| PaletteAction(stamp.clone(), format!("{label} · {title}"), Box::new(action));
                 body = body.child(
                     div()
                         .flex()
@@ -1981,20 +2142,26 @@ impl Render for Preferences {
                         .py_2()
                         .border_b_1()
                         .border_color(selected)
-                        .child(div().min_w_0().flex_1().child(title))
-                        .when(pin.is_some() && i > 0, |d| {
-                            d.child(self.button(100_000 + i * 2, "↑".into(), raise, cx))
+                        .child(div().min_w_0().flex_1().child(title.clone()))
+                        .when_some(forget, |d, action| {
+                            d.child(self.button(100_002 + i * 4, format!("Недавняя №{} ×", recent.unwrap_or_default()+1), guarded("Убрать из недавних команд",action), cx))
+                        })
+                        .when_some(raise, |d, action| {
+                            d.child(self.button(100_000 + i * 4, "↑".into(), guarded("Переместить выше",action), cx))
+                        })
+                        .when_some(lower, |d, action| {
+                            d.child(self.button(100_003 + i * 4, "↓".into(), guarded("Переместить ниже",action), cx))
                         })
                         .child(
                             self.button(
-                                100_001 + i * 2,
+                                100_001 + i * 4,
                                 if pin.is_some() {
                                     "Открепить"
                                 } else {
                                     "Закрепить"
                                 }
                                 .into(),
-                                toggle,
+                                guarded(if pin.is_some() {"Открепить"} else {"Закрепить"}, toggle),
                                 cx,
                             ),
                         ),
@@ -2053,6 +2220,42 @@ impl Render for Preferences {
                 .child(div().text_sm().text_color(muted).child("Укажите пути от корня через |, например Личное | Проекты/Архив. Исключения действуют в обе стороны вместе с правилами второй папки. Для сравнения разрешённых типов включите «Вложения» в окне синхронизации."))
                 .child(Input::new(&self.fields[15]))
                 .child(self.button(987,if changed{"Сохранить исключения"}else{"Сохранено"}.into(),Setting::SavePairFolders,cx)));
+        }
+        for (index, title, keywords, help, current) in [
+            (18, "Папка новых заметок", "папка новых заметок создание new note folder",
+             "Укажите / для корня, ./ для папки активного документа или выберите существующую папку. Без активного документа ./ означает корень. Явный путь имеет приоритет.", p.new_note_folder.as_str()),
+            (17, "Папка новых вложений", "папка новых вложений изображений картинки диктофон записи attachment folder",
+             "Для картинок из буфера и записей диктофона. Укажите / для корня, ./ для папки заметки или ./Вложения для создания подпапки рядом с заметкой. Можно выбрать существующую папку.", p.attachment_folder.as_str()),
+        ] {
+            if vault.is_none() || !(if q.is_empty() { self.page == 4 } else { keywords.contains(&q) }) {
+                continue;
+            }
+            total += 1;
+            let value = self.fields[index].read(cx).value().trim().replace('\\', "/");
+            let path = match value.trim_end_matches('/') {
+                "" => "/".to_owned(),
+                "." => "./".to_owned(),
+                value => value.to_owned(),
+            };
+            let changed = path != current;
+            let form = div().flex().flex_col().gap_2().pb_4()
+                .child(title)
+                .when(changed, |d| d.child(div().text_sm().text_color(muted)
+                    .child(format!("Сейчас используется · {}", current))))
+                .child(div().text_sm().text_color(muted)
+                    .child(help))
+                .child(div().flex().gap_2().items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.fields[index]).aria_label(title)))
+                    .child(div().id(("destination-folder", index)).px_2().py_1().rounded_md().cursor_pointer().bg(desk.selected())
+                        .child(if self.suggestions == Some(index) {"Скрыть"} else {"Выбрать"})
+                        .on_click(cx.listener(move |s,_,_,cx| {
+                            s.suggestions=if s.suggestions==Some(index){None}else{Some(index)};
+                            cx.notify();
+                        }))));
+            body = body.child(self.path_choices(form, index, desk, cx).child(
+                self.button(972 + index, if changed { "Сохранить папку" } else { "Сохранено" }.into(),
+                    Setting::SetDestination(if index == 17 { vault::Destination::Attachment } else { vault::Destination::Note }, path), cx),
+            ));
         }
         if vault.is_some()
             && (if q.is_empty() {
@@ -2141,6 +2344,22 @@ impl Render for Preferences {
             .child(body)
             .track_focus(&self.capture_focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.chord_filter.as_deref() == Some("") && s.capture_focus.is_focused(w) {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    if !e.is_held {
+                        s.error.clear();
+                        if e.keystroke.key=="escape" {
+                            s.chord_filter=None;
+                        } else if let Some(key)=hotkeys::chord(&e.keystroke) {
+                            s.chord_filter=Some(key);
+                        } else {
+                            s.error="Нажмите сочетание с Ctrl или Alt либо F1–F12".into();
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some(cmd) = s.capture.clone()
                     && s.capture_focus.is_focused(w)
                 {
@@ -2149,6 +2368,7 @@ impl Render for Preferences {
                     if e.is_held {
                         return;
                     }
+                    s.transfer = None;
                     if e.keystroke.key == "escape" {
                         s.capture = None;
                         s.error.clear();
@@ -2272,7 +2492,18 @@ impl Preferences {
     fn path_choices(&self, mut form: Div, i: usize, desk: &Desk, cx: &Context<Self>) -> Div {
         if self.suggestions == Some(i) {
             let query = self.fields[i].read(cx).value();
-            let paths = if i == 9 {
+            let paths = if matches!(i, 17 | 18) {
+                let needle = if matches!(query.as_ref(), "/" | "./") { "" } else { query.as_ref() };
+                let mut options = vec![
+                    ("Корень хранилища".to_owned(), "/".to_owned()),
+                    ("Рядом с заметкой".to_owned(), "./".to_owned()),
+                ];
+                if i == 17 {
+                    options.push(("Подпапка «Вложения» рядом с заметкой".to_owned(), "./Вложения".to_owned()));
+                }
+                options.extend(desk.v.path_suggestions(needle, true).into_iter().map(|p| (p.clone(),p)));
+                options
+            } else if i == 9 {
                 desk.v.random_exclusion_choices(query.as_ref())
             } else {
                 desk.v

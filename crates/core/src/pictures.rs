@@ -16,6 +16,14 @@ pub(super) fn dimensions(raw: &str) -> Option<(u32, Option<u32>)> {
     }
 }
 
+/// Return the caption before an embed size, excluding the table escape.
+/// A size without a caption returns an empty prefix.
+pub(super) fn sized_caption(raw: &str) -> Option<&str> {
+    let (label, size) = raw.rsplit_once('|').unwrap_or(("", raw));
+    dimensions(size.trim())?;
+    Some(label.strip_suffix('\\').unwrap_or(label))
+}
+
 pub(super) fn is_image(name: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
@@ -198,7 +206,7 @@ impl Vault {
                     return None;
                 }
                 let (path, caption) = inner.split_once('|').unwrap_or((inner, ""));
-                (path, dimensions(caption))
+                (path, dimensions(caption.rsplit('|').next()?.trim()))
             } else {
                 let source = line.strip_prefix('!')?;
                 let (range, _, path) = graph::visible_links(source, source).next()?;
@@ -206,7 +214,7 @@ impl Vault {
                     return None;
                 }
                 let caption = graph::inline_label(source, path);
-                (path, dimensions(caption.rsplit('|').next()?))
+                (path, dimensions(caption.rsplit('|').next()?.trim()))
             };
         let name = target.split('#').next()?.trim();
         if name.is_empty() || name.contains(':') || name.starts_with('/') {

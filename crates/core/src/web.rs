@@ -514,6 +514,32 @@ pub struct ClipRule {
     pub template: Option<String>,
 }
 
+impl ClipRule {
+    fn mapped(&self, map: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let folder = if self.folder.is_empty() {
+            None
+        } else {
+            map(&format!("{}/", self.folder)).map(|path| path.trim_end_matches('/').to_owned())
+        };
+        let template = self.template.as_deref().and_then(map);
+        if folder.is_none() && template.is_none() {
+            return None;
+        }
+        Some(Self {
+            folder: folder.unwrap_or_else(|| self.folder.clone()),
+            template: template.or_else(|| self.template.clone()),
+        })
+    }
+
+    pub fn relocated(&self, moves: &[(String, String)]) -> Option<Self> {
+        self.mapped(|path| moves.iter().find_map(|(old, new)| super::relocated(path, old, new)))
+    }
+
+    pub fn planned(&self, plan: &super::RenamePlan) -> Option<Self> {
+        self.mapped(|path| plan.remap(path))
+    }
+}
+
 fn clip_origin(raw: &str) -> Result<String> {
     let url = url::Url::parse(&address(raw)?).map_err(|_| "Проверьте адрес сайта")?;
     Ok(url.origin().ascii_serialization())

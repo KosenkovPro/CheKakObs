@@ -210,21 +210,49 @@ impl Tab {
             .collect())
     }
 }
+impl Tab {
+    pub(crate) fn picture_rows(
+        &self,
+        cx: &App,
+    ) -> Result<Vec<(usize, usize, String)>, &'static str> {
+        let surface = self.surface();
+        let data = surface.live.0.borrow();
+        let snapshot = data
+            .as_ref()
+            .filter(|s| ropes_are_instances(surface.e.read(cx).text(), &s.source))
+            .ok_or("Wait for Live Preview")?;
+        Ok(snapshot
+            .media
+            .pictures
+            .iter()
+            .filter(|(_, r, _)| {
+                !snapshot
+                    .active
+                    .iter()
+                    .any(|a| a.start < r.end && r.start < a.end)
+            })
+            .map(|(row, r, p)| (*row, r.start, p.path.clone()))
+            .collect())
+    }
+}
 impl Attachment {
     pub(crate) fn reveal(&self, editor: &Entity<EditorState>, cx: &mut App) {
-        editor.update(cx, |e, cx| {
-            let row = e.text().byte_to_line_idx(self.marker, LineType::LF);
-            let ancestors = e
-                .display_map()
-                .folded_ranges()
-                .iter()
-                .filter(|r| r.start_line < row && row < r.end_line)
-                .map(|r| r.start_line)
-                .collect::<Vec<_>>();
-            for line in ancestors {
-                e.set_folded(line, false, cx);
-            }
-            e.restore_viewport(e.scroll_offset(), Some((self.marker, 0)), cx);
-        });
+        reveal_embed(self.marker, editor, cx);
     }
+}
+pub(crate) fn reveal_embed(marker: usize, editor: &Entity<EditorState>, cx: &mut App) {
+    editor.update(cx, |e, cx| {
+        let row = e.text().byte_to_line_idx(marker, LineType::LF);
+        let ancestors = e
+            .display_map()
+            .folded_ranges()
+            .iter()
+            .filter(|r| r.start_line < row && row < r.end_line)
+            .map(|r| r.start_line)
+            .collect::<Vec<_>>();
+        for line in ancestors {
+            e.set_folded(line, false, cx);
+        }
+        e.restore_viewport(e.scroll_offset(), Some((marker, 0)), cx);
+    });
 }

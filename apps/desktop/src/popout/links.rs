@@ -93,7 +93,7 @@ impl Popout {
     pub(super) fn follow_mirror(
         &mut self,
         beside: bool,
-        click: Option<(usize, Modifiers)>,
+        click: Option<(usize, Modifiers, Point<Pixels>)>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -165,6 +165,10 @@ impl Popout {
     }
 
     pub(super) fn route_link(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
+        if let Cmd::SearchTag(name, toggle) = cmd {
+            self.search_tag(&name, toggle, w, cx);
+            return;
+        }
         self.route_embedded_link(cmd, None, w, cx)
     }
     pub(super) fn route_embedded_link(
@@ -269,6 +273,79 @@ impl Popout {
             let _ = self.desk.update(cx, |d, cx| d.action(cmd, parent, cx));
             parent.activate_window();
         });
+    }
+
+    pub(super) fn mcp_link_choice(
+        &mut self,
+        target: palette::Target,
+        name: &str,
+        args: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use serde_json::json;
+        let h = w.window_handle();
+        let p = self.link_choice.as_ref().ok_or("Link picker closed")?;
+        let current = self
+            .desk
+            .read_with(cx, |d, cx| {
+                if palette::Target::current(d, h) != Some(target) {
+                    return Err("Focus the requested tab first");
+                }
+                Ok(!d.mcp_dialog_open()
+                    && p.valid(d, h, cx)
+                    && p.origin
+                        .as_ref()
+                        .is_none_or(|o| o.current(self, d, h, &p.from, cx))
+                    && d.v.link_targets(&p.from, &p.link) == p.paths)
+            })
+            .map_err(|_| "Workspace closed")??;
+        let token = crate::mcp_session::digest_hex(&format!(
+            "{:p}/{:?}/{}",
+            Arc::as_ptr(&p.token),
+            p.source,
+            json!([p.from, p.link, p.paths, p.separate, p.selected, current])
+        ));
+        if name == "desktop_picker" {
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = args["limit"].as_u64().unwrap_or(25) as usize;
+            let mut rows = Vec::new();
+            let mut bytes = 0;
+            for (index, path) in p.paths.iter().enumerate().skip(offset).take(limit) {
+                let row = json!({"index":index,"label":path,"available":current});
+                bytes += row.to_string().len();
+                if bytes > 65536 && !rows.is_empty() {
+                    break;
+                }
+                rows.push(row);
+            }
+            let end = offset + rows.len();
+            return Ok(
+                json!({"token":token,"linkChoice":true,"selected":p.selected,
+                "pending":false,"canCreate":false,"stale":!current,"query":"","rows":rows,
+                "total":p.paths.len(),"nextOffset":(end<p.paths.len()).then_some(end)}),
+            );
+        }
+        if args["token"] != token {
+            return Err("Link choices changed. Inspect desktop_picker again");
+        }
+        match name {
+            "desktop_dismiss" => self.choose_link(None, w, cx),
+            "desktop_picker_select" | "desktop_choose" if current => {
+                let index = args["index"].as_u64().ok_or("Missing index")? as usize;
+                if index >= p.paths.len() {
+                    return Err("Unknown link choice");
+                }
+                if name == "desktop_choose" {
+                    self.choose_link(Some(index), w, cx);
+                } else {
+                    self.link_choice.as_mut().ok_or("Picker closed")?.selected = index;
+                    cx.notify();
+                }
+            }
+            _ => return Err("Unavailable link choice. Dismiss and reopen if stale"),
+        }
+        Ok(json!({"dispatched":true}))
     }
 
     fn choose_link(&mut self, index: Option<usize>, w: &mut Window, cx: &mut Context<Self>) {

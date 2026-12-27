@@ -17,6 +17,7 @@ pub(super) enum Icon {
     Tag,
     Dice,
     Clock,
+    Reopen,
     Mic,
     Upload,
     Sync,
@@ -177,6 +178,12 @@ impl Desk {
                         (3, 4),
                         (4, 3),
                     ]],
+                    Reopen => &[
+                        &[(3, 12), (3, 4), (21, 4), (21, 20), (15, 20)],
+                        &[(3, 8), (21, 8)],
+                        &[(7, 12), (3, 16), (7, 20)],
+                        &[(3, 16), (10, 16), (12, 18), (12, 22)],
+                    ],
                     Clock => &[&[(12, 6), (12, 12), (16, 15)]],
                     Mic => &[
                         &[
@@ -440,9 +447,11 @@ impl Desk {
             .hover(move |d| d.bg(hover))
             .child(self.glyph(icon, 18.))
             .when_some(label, |d, text| {
-                d.tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
-                })
+                d.role(Role::Button)
+                    .aria_label(text.clone())
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+                    })
             })
             .on_click(cx.listener(move |s, _, w, cx| {
                 cx.stop_propagation();

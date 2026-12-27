@@ -12,6 +12,23 @@ pub(super) enum Target {
 }
 
 impl Target {
+    fn navigation_editor(
+        self,
+        d: &Desk,
+        h: AnyWindowHandle,
+        cx: &App,
+    ) -> Option<Entity<EditorState>> {
+        match self {
+            Self::Editor(id) => d
+                .window_tab(h)
+                .filter(|t| t.e.entity_id() == id && !t.opening)
+                .map(|t| t.e.clone()),
+            Self::Blank(i) => d
+                .linked_input(d.linked_tab(h, i)?.as_ref(), cx)
+                .ok()
+                .map(|(_, e)| e),
+        }
+    }
     pub(super) fn current(d: &Desk, h: AnyWindowHandle) -> Option<Self> {
         if let Some(i) = d
             .window_blanks
@@ -135,7 +152,15 @@ impl Target {
                         .is_none_or(|(t, _)| !t.opening && !t.e.read(cx).is_composing())
             }
             Cmd::Quick => d.workspace.quick_switcher,
-            Cmd::FindInNote(false) | Cmd::CursorLink(_) | Cmd::GoBack | Cmd::GoForward
+            Cmd::CursorTag(_)
+            | Cmd::GoToLine
+            | Cmd::FoldAll(_)
+            | Cmd::ToggleFold
+            | Cmd::FoldLevel(_)
+            | Cmd::FindInNote(false)
+            | Cmd::CursorLink(_)
+            | Cmd::GoBack
+            | Cmd::GoForward
                 if matches!(self, Self::Blank(_)) =>
             {
                 matches!(self,Self::Blank(i) if d.linked_tab(h,i).is_some_and(|l| d.linked_input(&l,cx).is_ok()))
@@ -162,6 +187,11 @@ impl Target {
                     return false;
                 }
                 match cmd {
+                    Cmd::CursorTag(_)
+                    | Cmd::GoToLine
+                    | Cmd::FoldAll(_)
+                    | Cmd::ToggleFold
+                    | Cmd::FoldLevel(_) => d.review.is_none(),
                     Cmd::FindInNote(replace) => {
                         d.review.is_none()
                             && t.conflict.is_none()
@@ -258,6 +288,7 @@ fn reader_command(cmd: &Cmd) -> bool {
         || matches!(
             cmd,
             Cmd::Menu
+                | Cmd::FoldAll(_)
                 | Cmd::FindInNote(false)
                 | Cmd::Layouts
                 | Cmd::FindTabs
@@ -314,10 +345,17 @@ fn formatting(cmd: &Cmd) -> bool {
             | Cmd::ToggleComment
             | Cmd::ToggleFence
             | Cmd::CopyBlockLink(_)
+            | Cmd::PastePicture
+            | Cmd::PasteText(_)
+            | Cmd::ResizeImage(_)
+            | Cmd::ToggleEmbed
+            | Cmd::EditCaption
             | Cmd::EditLink
             | Cmd::RemoveLink
             | Cmd::ReorderLines(_)
-            | Cmd::RenumberList
+            | Cmd::ListEdit(_)
+            | Cmd::Section(_)
+            | Cmd::Surround(_)
             | Cmd::CodeLanguage
             | Cmd::InsertFootnote(_)
             | Cmd::Format(_)
@@ -333,6 +371,7 @@ pub(super) struct Palette {
     linked: Option<u64>,
     reading: bool,
     tab_menu: bool,
+    jump: Option<crate::go_to::Target>,
     templates: Option<Arc<crate::journal::TemplateList>>,
     review: Option<Arc<crate::journal::TemplateReview>>,
     history: (bool, bool),
@@ -350,6 +389,9 @@ fn tab_count(d: &Desk, h: AnyWindowHandle) -> usize {
 
 impl Palette {
     fn rows(&self, d: &Desk, h: AnyWindowHandle, cx: &App) -> Vec<(String, Cmd)> {
+        if let Some(jump) = &self.jump {
+            return jump.rows(&self.input.read(cx).value());
+        }
         if let Some(list) = &self.templates {
             if self.review.is_some() {
                 return vec![];
@@ -384,6 +426,9 @@ impl Palette {
                             | Cmd::GoForward
                             | Cmd::Properties
                             | Cmd::AddProperty
+                            | Cmd::GoToLine
+                            | Cmd::FoldAll(_)
+                            | Cmd::ToggleFold
                             | Cmd::FindInNote(_)
                             | Cmd::Compose(_)
                             | Cmd::Save
@@ -409,7 +454,9 @@ impl Palette {
         )
     }
     pub(super) fn valid(&self, d: &Desk, h: AnyWindowHandle) -> bool {
-        let enabled = if self.templates.is_some() {
+        let enabled = if self.jump.is_some() {
+            true
+        } else if self.templates.is_some() {
             d.workspace.journal.templates
         } else if self.slash.is_some() {
             d.workspace.slash
@@ -471,8 +518,23 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_commands(target, slash, tab_menu, templates, None, w, cx)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn open_commands(
+        &mut self,
+        target: Target,
+        slash: Option<slash::Target>,
+        tab_menu: bool,
+        templates: Option<Arc<crate::journal::TemplateList>>,
+        jump: Option<crate::go_to::Target>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.clear_preview(w, cx);
-        let hint = if templates.is_some() {
+        let hint = if jump.is_some() {
+            "Строка или строка:столбец · 42, 42:5, +10, -3"
+        } else if templates.is_some() {
             "Найти шаблон по названию или пути"
         } else if tab_menu {
             "Найти действие с вкладкой"
@@ -497,6 +559,7 @@ impl Popout {
         input.update(cx, |q, cx| q.focus(w, cx));
         self.palette = Some(Palette {
             templates,
+            jump,
             review: None,
             tab_menu,
             linked: match target {
@@ -638,7 +701,11 @@ impl Popout {
             return;
         }
         p.index = p.index.min(n - 1);
-        if !p.tab_menu && p.templates.is_none() && hotkeys::pin_key(&e.keystroke) {
+        if !p.tab_menu
+            && p.templates.is_none()
+            && p.jump.is_none()
+            && hotkeys::pin_key(&e.keystroke)
+        {
             if e.is_held {
                 return;
             }
@@ -699,7 +766,11 @@ impl Popout {
             .max_h(px(320.))
             .overflow_y_scroll()
             .track_scroll(&p.scroll);
-        if rows.is_empty() {
+        if rows.is_empty()
+            && let Some(jump) = &p.jump
+        {
+            list = list.child(div().p_3().child(jump.hint(&p.input.read(cx).value())));
+        } else if rows.is_empty() {
             list = list.child(div().p_3().child(if p.templates.is_some() {
                 "Нет подходящих шаблонов"
             } else {
@@ -787,7 +858,9 @@ impl Popout {
                                 .text_color(d.accent())
                                 .child(format!(
                                     "{}   ·   {title}",
-                                    if p.review.is_some() {
+                                    if p.jump.is_some() {
+                                        "ПЕРЕЙТИ К СТРОКЕ"
+                                    } else if p.review.is_some() {
                                         "ПРОВЕРКА СВОЙСТВ ШАБЛОНА"
                                     } else if p.templates.is_some() {
                                         "ВСТАВИТЬ ШАБЛОН"
@@ -853,7 +926,9 @@ impl Popout {
                                     ),
                             )
                         })
-                        .child(div().text_xs().child(if p.review.is_some() {
+                        .child(div().text_xs().child(if p.jump.is_some() {
+                            "Enter  Перейти      Esc  Отмена      Столбец в UTF-16"
+                        } else if p.review.is_some() {
                             "Enter  Подтвердить      Esc  Отмена"
                         } else if p.templates.is_some() {
                             "↑ ↓  Выбор      Enter  Вставить      Esc  Отмена"
@@ -905,7 +980,7 @@ impl Popout {
                 return None;
             }
             if !from_palette
-                && (formatting(&cmd) || matches!(cmd, Cmd::CursorLink(_)))
+                && (formatting(&cmd) || matches!(cmd, Cmd::CursorLink(_) | Cmd::CursorTag(_)))
                 && !match target {
                     Target::Editor(_) => d
                         .window_tab(h)
@@ -926,6 +1001,96 @@ impl Popout {
         };
         if matches!(source, Source::Key(true)) && !matches!(cmd, Cmd::Cycle(_) | Cmd::TabNumber(_))
         {
+            return true;
+        }
+        if let Cmd::FoldAll(closed) = cmd
+            && let Target::Editor(id) = target
+            && self.readers.contains_key(&id)
+        {
+            if from_palette {
+                self.close_palette(w, cx);
+                let _ = self.desk.update(cx, |d, _| d.remember_command(&cmd));
+            }
+            if let Some(reader) = self.readers.get_mut(&id) {
+                crate::reading::lists::set_all(&mut reader.rows, closed);
+                cx.notify();
+            }
+            return true;
+        }
+        if matches!(cmd, Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldLevel(_)) {
+            let Ok(Some(editor)) = self
+                .desk
+                .read_with(cx, |d, cx| target.navigation_editor(d, h, cx))
+            else {
+                return false;
+            };
+            if from_palette {
+                self.close_palette(w, cx);
+                let _ = self.desk.update(cx, |d, _| d.remember_command(&cmd));
+            }
+            self.format_error = (!crate::folding::apply(&editor, cmd, w, cx))
+                .then(|| "Нет блока для сворачивания".into());
+            cx.notify();
+            return true;
+        }
+        if let Cmd::CursorTag(toggle) = cmd {
+            let Ok(Some(editor)) = self
+                .desk
+                .read_with(cx, |d, cx| target.navigation_editor(d, h, cx))
+            else {
+                return false;
+            };
+            let e = editor.read(cx);
+            let result = vault::cursor_tag(&e.value(), &e.selections());
+            if from_palette {
+                self.close_palette(w, cx);
+                let _ = self.desk.update(cx, |d, _| d.remember_command(&cmd));
+            }
+            match result {
+                Ok((_, name)) => self.search_tag(&name, toggle, w, cx),
+                Err(message) => self.format_error = Some(message),
+            }
+            cx.notify();
+            return true;
+        }
+        if matches!(cmd, Cmd::GoToLine) {
+            let Ok(Some(editor)) = self
+                .desk
+                .read_with(cx, |d, cx| target.navigation_editor(d, h, cx))
+            else {
+                return false;
+            };
+            if from_palette
+                && let Some(p) = self.palette.as_ref()
+                && let Some(jump) = &p.jump
+            {
+                match jump.prepare(&editor, &p.input.read(cx).value(), cx) {
+                    Ok(at) => {
+                        self.close_palette(w, cx);
+                        at.apply(&editor, w, cx);
+                    }
+                    Err(message) => {
+                        if let Some(p) = &mut self.palette {
+                            p.error = message;
+                        }
+                        cx.notify();
+                    }
+                }
+            } else {
+                if from_palette {
+                    self.close_palette(w, cx);
+                    let _ = self.desk.update(cx, |d, _| d.remember_command(&cmd));
+                }
+                self.open_commands(
+                    target,
+                    None,
+                    false,
+                    None,
+                    Some(crate::go_to::Target::new(&editor, cx)),
+                    w,
+                    cx,
+                );
+            }
             return true;
         }
         if from_palette {
@@ -1337,6 +1502,51 @@ impl Popout {
 }
 
 impl Popout {
+    fn window_hover(
+        &mut self,
+        name: &str,
+        args: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        if self.palette.is_some() || self.picture.is_some() || self.field_sheet.is_some()
+            || self.link_choice.is_some() || self.blank.quick.is_some() {
+            return Err("Finish window input first");
+        }
+        let owner = self.owner;
+        let reply = self.desk.update(cx, |d,cx| {
+            d.mcp_hover(Some(owner),name,args,w,cx)
+        }).map_err(|_|"Workspace closed")??;
+        if name == "desktop_hover_control" {
+            cx.notify();
+        }
+        Ok(reply)
+    }
+
+    pub(crate) fn mcp_blank_panel(
+        &mut self,
+        slot: usize,
+        name: &str,
+        args: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        if self.blank.active != Some(slot) {
+            return Err("Select the window tab first");
+        }
+        match name {
+            "desktop_quick" | "desktop_quick_control" => self.mcp_quick_window(Some(slot),None,name,args,w,cx),
+            "desktop_closed_tabs" | "desktop_reopen" => {
+                self.mcp_closed(Target::Blank(slot), name, args, w, cx)
+            }
+            "desktop_hover" | "desktop_hover_control" => self.window_hover(name,args,w,cx),
+            "desktop_search" | "desktop_search_control" => {
+                self.mcp_window_search(Target::Blank(slot), name, args, w, cx)
+            }
+            _ => Err("This operation needs an editor"),
+        }
+    }
+
     pub(crate) fn mcp_command(
         &mut self,
         id: EntityId,
@@ -1348,8 +1558,41 @@ impl Popout {
     ) -> chekakobs_mcp::Reply {
         let handle = w.window_handle();
         let target = slot.map(Target::Blank).unwrap_or(Target::Editor(id));
+        if matches!(name,"desktop_quick"|"desktop_quick_control") {
+            return self.mcp_quick_window(slot,Some(id),name,args,w,cx);
+        }
+        if matches!(name, "desktop_slides" | "desktop_slide_control") {
+            if self.id != Some(id) || self.blank.active.is_some() || slot.is_some() {
+                return Err("Focus the presentation source first");
+            }
+            let (reply,action) = self.desk.read_with(cx, |d,_| {
+                let show=d.window_slides.get(&handle.window_id());
+                if show.is_some_and(|s|s.source!=id || !d.workspace.slides)
+                    || d.window_tab(handle).is_none_or(|t|t.e.entity_id()!=id) {
+                    return Err("Presentation source changed");
+                }
+                slides::mcp::request(show,name,args)
+            }).map_err(|_|"Workspace closed")??;
+            if let Some(action)=action { self.step_show(action,w,cx); }
+            return Ok(reply);
+        }
         if name == "desktop_bookmark_control" {
             return self.mcp_visit_bookmark(target, args, w, cx);
+        }
+        if matches!(name, "desktop_closed_tabs" | "desktop_reopen") {
+            return self.mcp_closed(target, name, args, w, cx);
+        }
+        if matches!(name, "desktop_navigation" | "desktop_travel") {
+            return self.mcp_navigation(target, name, args, w, cx);
+        }
+        if matches!(name, "desktop_hover" | "desktop_hover_control") {
+            if self.blank.active != slot || (slot.is_none() && self.id!=Some(id)) {
+                return Err("Focus the window tab first")
+            }
+            return self.window_hover(name,args,w,cx)
+        }
+        if matches!(name, "desktop_search" | "desktop_search_control") {
+            return self.mcp_window_search(target, name, args, w, cx);
         }
         if matches!(name, "desktop_tags" | "desktop_tags_control") {
             return self.mcp_window_tags(target, id, name, args, w, cx);
@@ -1390,6 +1633,85 @@ impl Popout {
         if matches!(name, "desktop_find" | "desktop_find_control") {
             return self.mcp_window_find(id, name, args, w, cx);
         }
+        if matches!(
+            name,
+            "desktop_note_cards" | "desktop_card_control"
+                | "desktop_note_markers" | "desktop_marker_control"
+                | "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link"
+                | "desktop_query_blocks" | "desktop_query_control"
+                | "desktop_base_embeds" | "desktop_base_embed_control"
+        ) {
+            if self.id != Some(id)
+                || self.blank.active.is_some()
+                || self.field_sheet.is_some()
+                || self.palette.is_some()
+                || self.picture.is_some()
+                || self.link_choice.is_some()
+                || self.search.input.read(cx).is_composing()
+            {
+                return Err("Focus the note and finish editing first");
+            }
+            let (reply, route) = self
+                .desk
+                .update(cx, |d, cx| {
+                    let t = d
+                        .window_tab(handle)
+                        .filter(|t| t.e.entity_id() == id)
+                        .ok_or("Note changed")?;
+                    let reader = match self.readers.get(&id) {
+                        Some(r) if r.current_for(t, cx) => Some((r.rows.as_slice(), &r.sources)),
+                        Some(_) => return Err("Wait for reader refresh"),
+                        None => None,
+                    };
+                    if matches!(name, "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link"
+                        | "desktop_note_cards" | "desktop_card_control"
+                        | "desktop_note_markers" | "desktop_marker_control") {
+                        use crate::preview::NoteAction;
+                        let (reply, action) = d.mcp_note_links(Some((id,reader)),name,args,w,cx)?;
+                        if let Some(action @ (NoteAction::EditorJump(..) | NoteAction::EditorTask(_))) = action {
+                            d.apply_editor_marker(action,id,w,cx)?;
+                            return Ok((reply,None))
+                        }
+                        let origin = reader.map(|(_,sources)|links::Origin::Reading(id,Arc::downgrade(sources)));
+                        return Ok((reply,action.map(|act|(act,origin))))
+                    }
+                    d.mcp_note_blocks(bases::Host::Window(id), reader, name, args, w, cx)
+                        .map(|reply|(reply,None))
+                })
+                .map_err(|_| "Owner closed")??;
+            if let Some((action, origin)) = route {
+                use crate::preview::NoteAction;
+                match action {
+                    NoteAction::CardMarker(page,marker,toggle) => self.card_marker(id,page,marker,toggle,w,cx),
+                    NoteAction::CardTask(page,task) => {
+                        if !self.card_task(id,task,Some(page),None,w,cx) {
+                            return Err("Card task not applied. Refresh desktop_note_cards");
+                        }
+                    }
+                    NoteAction::CardLink(page,cmd) => self.route_embedded_link(cmd,Some(page),w,cx),
+                    NoteAction::Command(Cmd::SearchTag(tag,toggle)) => self.search_tag(&tag,toggle,w,cx),
+                    NoteAction::Command(Cmd::ToggleTask(task)) => {
+                        if !self.reader_task(id,task,None,w,cx) {
+                            return Err("Task not applied. Check the source and refresh markers");
+                        }
+                    }
+                    NoteAction::Command(cmd) => self.route_from(cmd,origin,None,w,cx),
+                    NoteAction::ReaderJump(row) => self.follow_reader_marker(id,row,w,cx),
+                    _ => return Err("Editor marker unavailable"),
+                }
+            }
+            if matches!(name, "desktop_base_embed_control" | "desktop_query_control") {
+                if args["operation"] == "reveal"
+                    && let Some(reader) = self.readers.get_mut(&id)
+                {
+                    let row = args["row"].as_u64().ok_or("Missing row")? as usize;
+                    Desk::reveal_reading_row(&mut reader.rows, row);
+                    reader.scroll.scroll_to_top_of_item(row);
+                }
+                cx.notify();
+            }
+            return Ok(reply);
+        }
         if matches!(name, "desktop_media_embeds" | "desktop_open_embed") {
             return self.mcp_embeds(id, name, args, w, cx);
         }
@@ -1401,6 +1723,12 @@ impl Popout {
                 .ok_or("Picture not open in requested note")?;
             if args["detached"] == true {
                 return Err("Use either view or detached");
+            }
+            if args["operation"]=="detach" {
+                if args.get("x").is_some() || args.get("y").is_some() || !self.detach_note_picture(w,cx) {
+                    return Err("Cannot detach this image. Check the source tab and existing windows")
+                }
+                return Ok(serde_json::json!({"pending":true}));
             }
             if args["operation"] == "close" {
                 self.close_picture(cx);
@@ -1469,14 +1797,25 @@ impl Popout {
                     .find(|c| args["id"] == c.id && available(c))
                     .ok_or("Unknown or unavailable window command")?
                     .action();
-                Ok((None, Some((cmd, tab.e.clone()))))
+                let focus = if !reading
+                    && (formatting(&cmd) || matches!(cmd, Cmd::CursorLink(_) | Cmd::CursorTag(_)))
+                {
+                    Some(
+                        target
+                            .navigation_editor(desk, handle, cx)
+                            .ok_or("Wait for the requested editor")?,
+                    )
+                } else {
+                    None
+                };
+                Ok((None, Some((cmd, focus))))
             })
             .map_err(|_| "Workspace closed")??;
         if let Some(page) = page {
             return Ok(page);
         }
         let (cmd, editor) = action.ok_or("Missing action")?;
-        if slot.is_none() && !reading && (formatting(&cmd) || matches!(cmd, Cmd::CursorLink(_))) {
+        if let Some(editor) = editor {
             editor.update(cx, |e, cx| e.focus(w, cx));
         }
         if !self.window_command(cmd, Source::Key(false), w, cx) {
@@ -1498,6 +1837,9 @@ impl Popout {
     ) -> chekakobs_mcp::Reply {
         use serde_json::json;
         let h = w.window_handle();
+        if self.link_choice.is_some() {
+            return self.mcp_link_choice(target,name,args,w,cx);
+        }
         let p = self.palette.as_ref().ok_or("No popout picker open")?;
         if p.target != target
             || p.slash.is_some()
@@ -1534,7 +1876,7 @@ impl Popout {
                 json!({"index":index,"label":label.chars().take(512).collect::<String>(),"available":!blocked(cmd)&&!busy})
             ).collect::<Vec<_>>();
             return Ok(
-                json!({"query":query,"token":token,"template":template,"pending":busy,"error":p.error,"canCreate":false,
+                json!({"selected":(p.index<rows.len()).then_some(p.index),"query":query,"token":token,"template":template,"pending":busy,"error":p.error,"canCreate":false,
                 "rows":entries,"total":rows.len(),"nextOffset":(offset+limit<rows.len()).then_some(offset+limit)}),
             );
         }
@@ -1556,6 +1898,15 @@ impl Popout {
                     p.index = 0;
                     p.scroll.scroll_to_item(0);
                 }
+            }
+            "desktop_picker_select" if p.review.is_none() => {
+                let index = args["index"].as_u64().ok_or("Missing index")? as usize;
+                if index >= rows.len() {
+                    return Err("Unknown picker row");
+                }
+                let p = self.palette.as_mut().ok_or("Picker closed")?;
+                p.index = index;
+                p.scroll.scroll_to_item(index);
             }
             "desktop_choose" if p.review.is_none() => {
                 let index = args["index"].as_u64().ok_or("Missing index")? as usize;

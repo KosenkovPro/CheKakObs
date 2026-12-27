@@ -3,11 +3,16 @@ use crate::bases::{Host, WindowAction};
 use std::sync::Weak;
 use vault::{QueryWatch, ReadingLine, Results, SearchRequest};
 
+mod agent;
+pub(crate) use agent::QueryAction;
+
 const LIMIT: usize = 8;
 const SIZE: usize = SearchRequest::BLOCK_SIZE;
 #[derive(Default)]
 pub(super) struct Blocks {
     slots: Vec<Slot>,
+    // Repeated fences share search results, but each viewport scrolls independently.
+    scrolls: std::collections::BTreeMap<usize, ScrollHandle>,
     live: Option<(Weak<Vec<vault::bases::LiveQuery>>, u16)>,
     owner: String,
     excluded: String,
@@ -120,9 +125,15 @@ impl Blocks {
                 .map(|s| &s.query)
                 .eq(next.slots.iter().map(|s| &s.query))
         {
+            self.scrolls.retain(|row, _| {
+                next.rows.contains_key(row) && self.rows.get(row) == next.rows.get(row)
+            });
             self.rows = next.rows;
         } else {
             *self = next;
+        }
+        for row in self.rows.keys() {
+            self.scrolls.entry(*row).or_default();
         }
         self.live = Some((stamp, mask));
     }
@@ -143,6 +154,11 @@ impl Blocks {
     }
     pub(super) fn page(&mut self, id: usize, offset: usize) {
         self.stop();
+        for (row, scroll) in &self.scrolls {
+            if self.rows.get(row) == Some(&Ok(id)) {
+                scroll.set_offset(point(px(0.), px(0.)));
+            }
+        }
         self.slots[id].offset = offset;
         self.slots[id].result = None;
     }
@@ -371,6 +387,7 @@ impl Desk {
             div().child(
                 div()
                     .id(("live-query-scroll", row))
+                    .track_scroll(blocks.scrolls.get(&row)?)
                     .w_full()
                     .h(px(340.))
                     .overflow_y_scroll()

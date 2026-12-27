@@ -1,0 +1,285 @@
+use super::super::Expr;
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FormulaInfo {
+    pub expression: String,
+    pub dependencies: BTreeSet<String>,
+    pub dependents: BTreeSet<String>,
+    pub missing: BTreeSet<String>,
+    pub cycle: bool,
+    pub common_filter: bool,
+    pub display_settings: bool,
+    pub views: BTreeMap<usize, BTreeSet<&'static str>>,
+    pub error: Option<String>,
+}
+
+impl FormulaInfo {
+    pub fn has_issue(&self) -> bool {
+        self.cycle || self.error.is_some() || !self.missing.is_empty()
+    }
+}
+
+pub struct FormulaCatalog {
+    pub entries: BTreeMap<String, FormulaInfo>,
+    pub incomplete: bool,
+    view_count: usize,
+}
+
+fn names(value: &Value) -> Result<BTreeSet<String>> {
+    fn visit(expr: &Expr, result: &mut BTreeSet<String>) {
+        match expr {
+            Expr::Key(key) => {
+                if let Some(name) = key.strip_prefix("formula.") {
+                    result.insert(name.to_owned());
+                }
+            }
+            Expr::Call(_, args) => {
+                for a in args {
+                    visit(a, result)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut result = BTreeSet::new();
+    visit(&Expr::filter(value, 0)?, &mut result);
+    Ok(result)
+}
+
+impl Document {
+    pub fn formula_catalog(&self) -> Result<FormulaCatalog> {
+        FormulaCatalog::read(&parse(self.source.trim_start_matches('\u{feff}'))?)
+    }
+}
+
+impl FormulaCatalog {
+    // Two iterative passes over the dependency graph. A formula that merely
+    // consumes a cycle is not itself a member of that cycle.
+    fn cycles(&self) -> Vec<String> {
+        let mut order = Vec::new();
+        let mut seen = BTreeSet::new();
+        for root in self.entries.keys() {
+            if seen.contains(root) {
+                continue;
+            }
+            let mut work = vec![(root, false)];
+            while let Some((name, done)) = work.pop() {
+                if done {
+                    order.push(name);
+                    continue;
+                }
+                let Some(info) = self.entries.get(name) else {
+                    continue;
+                };
+                if !seen.insert(name) {
+                    continue;
+                }
+                work.push((name, true));
+                work.extend(info.dependencies.iter().map(|n| (n, false)));
+            }
+        }
+        seen.clear();
+        let mut result = Vec::new();
+        for root in order.into_iter().rev() {
+            if !seen.insert(root) {
+                continue;
+            }
+            let mut component = vec![root];
+            let mut at = 0;
+            while at < component.len() {
+                for name in &self.entries[component[at]].dependents {
+                    if seen.insert(name) {
+                        component.push(name);
+                    }
+                }
+                at += 1;
+            }
+            if component.len() > 1 || self.entries[root].dependencies.contains(root) {
+                result.extend(component.into_iter().cloned());
+            }
+        }
+        result
+    }
+    pub(super) fn read(root: &Value) -> Result<Self> {
+        let views = root["views"].as_array().ok_or("Нет представлений")?;
+        let mut catalog = Self {
+            entries: BTreeMap::new(),
+            incomplete: false,
+            view_count: views.len(),
+        };
+        if let Some(definitions) = root.get("formulas") {
+            let defs = definitions.as_object().ok_or("Неизвестный формат формул")?;
+            for (name, value) in defs {
+                let mut info = FormulaInfo {
+                    expression: value.as_str().ok_or("Ожидалось выражение формулы")?.into(),
+                    ..Default::default()
+                };
+                match names(value) {
+                    Ok(found) => {
+                        info.missing = found
+                            .iter()
+                            .filter(|n| !defs.contains_key(n.as_str()))
+                            .cloned()
+                            .collect();
+                        info.dependencies = found;
+                    }
+                    Err(error) => {
+                        info.error = Some(error);
+                        catalog.incomplete = true;
+                    }
+                }
+                catalog.entries.insert(name.clone(), info);
+            }
+            for name in defs.keys() {
+                for dep in catalog.entries[name].dependencies.clone() {
+                    if let Some(target) = catalog.entries.get_mut(&dep) {
+                        target.dependents.insert(name.clone());
+                    }
+                }
+            }
+        }
+        if let Some(properties) = root["properties"].as_object() {
+            for k in properties.keys() {
+                if let Some(info) = k
+                    .strip_prefix("formula.")
+                    .and_then(|n| catalog.entries.get_mut(n))
+                {
+                    info.display_settings = true;
+                }
+            }
+        }
+        catalog.filter(&root["filters"], None);
+        for (i, v) in views.iter().enumerate() {
+            catalog.filter(&v["filters"], Some(i));
+            let mut add = |key: &str, field: &'static str| {
+                if let Some(info) = key
+                    .strip_prefix("formula.")
+                    .and_then(|n| catalog.entries.get_mut(n))
+                {
+                    info.views.entry(i).or_default().insert(field);
+                }
+            };
+            for k in v["order"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                add(k, "order");
+            }
+            for item in v["sort"].as_array().into_iter().flatten() {
+                if let Some(k) = item["property"].as_str() {
+                    add(k, "sort");
+                }
+            }
+            if let Some(k) = v["groupBy"]["property"].as_str() {
+                add(k, "groupBy");
+            }
+            if let Some(k) = v["image"].as_str() {
+                add(k, "image");
+            }
+            for field in ["columnSize", "column_size", "summaries"] {
+                if let Some(map) = v[field].as_object() {
+                    for k in map.keys() {
+                        add(k, field);
+                    }
+                }
+            }
+        }
+        for key in catalog.cycles() {
+            if let Some(info) = catalog.entries.get_mut(&key) {
+                info.cycle = true;
+            }
+        }
+        Ok(catalog)
+    }
+    fn filter(&mut self, filter: &Value, view: Option<usize>) {
+        let Ok(found) = names(filter) else {
+            self.incomplete = true;
+            return;
+        };
+        for name in found {
+            if let Some(info) = self.entries.get_mut(&name) {
+                if let Some(i) = view {
+                    info.views.entry(i).or_default().insert("filters");
+                } else {
+                    info.common_filter = true;
+                }
+            }
+        }
+    }
+    /// Traverse reverse edges once, including cycles. A shared filter affects
+    /// every view. Unknown syntax must not hide a potentially affected view.
+    pub fn affected(&self, name: &str) -> Vec<usize> {
+        if self.incomplete {
+            return (0..self.view_count).collect();
+        }
+        let mut pending = vec![name];
+        let mut seen = BTreeSet::new();
+        let mut views = BTreeSet::new();
+        while let Some(k) = pending.pop() {
+            if !seen.insert(k) {
+                continue;
+            }
+            if let Some(info) = self.entries.get(k) {
+                if info.common_filter {
+                    return (0..self.view_count).collect();
+                }
+                views.extend(info.views.keys().copied());
+                pending.extend(info.dependents.iter().map(String::as_str));
+            }
+        }
+        views.into_iter().collect()
+    }
+    pub fn matching<'a>(
+        &'a self,
+        query: &str,
+    ) -> impl Iterator<Item = (&'a String, &'a FormulaInfo)> {
+        let q = query.trim().to_lowercase();
+        self.entries.iter().filter(move |(name, info)| {
+            q.is_empty()
+                || format!("formula.{name}").to_lowercase().contains(&q)
+                || info.expression.to_lowercase().contains(&q)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn references_propagate_to_filtered_views_without_matching_literals() {
+        let catalog=FormulaCatalog::read(&json!({
+            "formulas":{"Цена":"1","cost":"formula[\"Цена\"] * 2","total":"formula.cost + 1","literal":"\"formula.cost\""},
+            "properties":{"formula.cost":{"displayName":"Сумма"}},
+            "views":[{"order":["formula.total"]},{"filters":{"and":["formula.cost > 0"]}},{"order":["formula.literal"]},{"summaries":{"formula.cost":"Sum"}}]
+        })).unwrap();
+        assert!(!catalog.incomplete);
+        assert!(catalog.entries["cost"].display_settings);
+        assert_eq!(catalog.affected("Цена"), [0, 1, 3]);
+        assert_eq!(catalog.affected("literal"), [2]);
+        assert_eq!(catalog.matching("цЕНА").count(), 2);
+        assert!(catalog.entries["literal"].dependencies.is_empty());
+    }
+    #[test]
+    fn cycle_members_exclude_consumers_and_unknown_references() {
+        let mut data = json!({"formulas":{"a":"formula.b","b":"formula.a","self_ref":"formula.self_ref","consumer":"formula.a + formula.unknown","first":"1","other":"formula.first"},
+            "filters":"formula.other > 0","views":[{},{"order":["formula.consumer"]}]});
+        let catalog = FormulaCatalog::read(&data).unwrap();
+        for name in ["a", "b", "self_ref"] {
+            assert!(catalog.entries[name].cycle);
+        }
+        assert!(!catalog.entries["consumer"].cycle);
+        assert!(catalog.entries["consumer"].missing.contains("unknown"));
+        assert_eq!(catalog.affected("a"), [1]);
+        assert_eq!(catalog.affected("first"), [0, 1]);
+        data["formulas"]["other"] = json!("unsupported(1)");
+        let catalog = FormulaCatalog::read(&data).unwrap();
+        assert!(catalog.incomplete && catalog.entries["other"].error.is_some());
+        assert_eq!(catalog.affected("a"), [0, 1]);
+    }
+}

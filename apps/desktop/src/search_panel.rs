@@ -1,5 +1,6 @@
 use super::*;
 mod cursor;
+pub(crate) mod mcp;
 pub(crate) use cursor::Anchor;
 use std::time::{Duration, Instant};
 use vault::{SearchOrder, SearchPreferences};
@@ -22,6 +23,7 @@ pub(super) enum Action {
     Order(SearchOrder),
     Explain,
     Collapse,
+    FoldAll(bool),
     More,
     History,
     Forget,
@@ -81,7 +83,7 @@ impl Desk {
                 self.search_panel.menu = (menu != Some(m)).then_some(m);
                 return;
             }
-            Order(_) | Explain | Collapse | More => {
+            Order(_) | Explain | Collapse | FoldAll(_) | More => {
                 self.search_display(action, cx);
                 return;
             }
@@ -139,6 +141,7 @@ impl Desk {
         match action {
             Order(order) => p.order = order,
             Explain => p.explain = !p.explain,
+            FoldAll(value) => p.collapsed = value,
             Collapse => p.collapsed = !p.collapsed,
             More => p.extended = !p.extended,
             _ => return false,
@@ -148,7 +151,7 @@ impl Desk {
         if self.save_search(p) {
             if reload {
                 self.refresh(cx)
-            } else if matches!(action, Collapse) {
+            } else if matches!(action, Collapse | FoldAll(_)) {
                 self.fold_all_results(cx);
             }
             true

@@ -582,7 +582,7 @@ impl Desk {
                 )
                 .child(div().text_xs().opacity(0.75).child(
                     match self.layouts.shortcuts.get(name) {
-                        Some(keys) => format!("{} · {}", summary(data), keys.join(" · ")),
+                        Some(keys) => format!("{} · {}", summary(data), crate::hotkeys::display_keys(keys)),
                         None => summary(data),
                     },
                 ))

@@ -215,6 +215,7 @@ impl Desk {
                 ("Добавить свойство…", Cmd::AddProperty),
                 ("Найти в заметке", Cmd::FindInNote(false)),
                 ("Найти и заменить в заметке", Cmd::FindInNote(true)),
+                ("Перейти к строке…", Cmd::GoToLine),
                 ("Скопировать ссылку на заметку", Cmd::CopyNoteLink),
                 ("Скопировать URI CheKakObs", Cmd::CopyUri),
                 ("Скопировать путь от корня", Cmd::CopyVaultPath),
@@ -245,6 +246,7 @@ impl Desk {
                     Cmd::History
                         | Cmd::AddProperty
                         | Cmd::FindInNote(_)
+                        | Cmd::GoToLine
                         | Cmd::SyncScroll
                         | Cmd::LinkedTab
                         | Cmd::LinkedPopout

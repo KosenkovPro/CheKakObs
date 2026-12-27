@@ -2,6 +2,10 @@
 
 Microsoft Edge WebView2 Runtime is an external Windows prerequisite. Check [distribution terms](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) for the runtime and SDK loader before packaging. The MIT notices below cover Rust crates.
 
+## Offline edition window on Linux and macOS
+
+Tao 0.38.0 uses Apache-2.0. Wry 0.58.2 offers Apache-2.0 or MIT. The release packaging script collects the license texts from the resolved crate directories for each target. Check the target notice bundle for both crates and their transitive dependencies before distribution. The Linux client dynamically links to the system GTK 3 and WebKitGTK 4.1 libraries. The macOS client uses the system WebKit framework. The release script does not copy those frameworks or system libraries into the application bundle.
+
 ## webview2-com 0.39.1, webview2-com-sys 0.39.1 and webview2-com-macros 0.8.1
 
 MIT License

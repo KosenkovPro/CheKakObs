@@ -266,6 +266,7 @@ impl Desk {
         if path.ends_with('/') {
             self.selection.revealed_folder = Some(path.clone());
         }
+        self.keep_manual_tree_position();
         self.park_main_search(w, cx);
         self.focus_document(w, cx);
         self.tree_cursor = Some(path.clone());

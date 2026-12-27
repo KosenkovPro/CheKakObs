@@ -100,6 +100,7 @@ pub struct FilterPreview {
     source: String,
     index: usize,
     sort: Option<(usize, bool)>,
+    affected: Vec<usize>,
 }
 impl RenamePlan {
     pub fn filter_preview(
@@ -116,6 +117,15 @@ impl RenamePlan {
             revision: revision.clone(),
             source: self.replacement.clone(),
             index: *index,
+            affected: match &self.remap {
+                Some(PositionChange::FormulaViews(views)) => {
+                    views.iter().copied().filter(|i| i != index).collect()
+                }
+                Some(PositionChange::FormulaColumns(views)) => {
+                    views.keys().copied().filter(|i| i != index).collect()
+                }
+                _ => Vec::new(),
+            },
             sort,
         })
     }
@@ -176,6 +186,19 @@ impl FilterPreview {
         }
         if v.base_changed(&self.path, &self.revision) {
             return Err("База изменилась. Обновите представление".into());
+        }
+        // Shared formula changes can affect other views. Do not approve a
+        // preview when a dependent background view cannot be evaluated.
+        for i in self.affected {
+            if cancelled() {
+                return Err("Отменено".into());
+            }
+            if v.base_changed(&self.path, &self.revision) {
+                return Err("База изменилась. Обновите представление".into());
+            }
+            v.source_with_column(self.source.clone(), i, Some(&self.path), None, &cancelled)
+                .and_then(|d| d.table)
+                .map_err(|e| format!("Представление {} · {e}", i + 1))?;
         }
         let mut table = v
             .source_with_column(self.source, self.index, Some(&self.path), key, &cancelled)?

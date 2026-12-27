@@ -1,3 +1,4 @@
+use super::tsv::parse;
 use super::{FormatEdit, Line, Range, Result, checked, markdown_rows};
 use crate::MarkdownRow;
 
@@ -78,10 +79,71 @@ pub struct CellSelection {
     pub ranges: Vec<Range<usize>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TableCopy {
+    Range,
+    Row,
+    Column,
+    Table,
+}
+
 pub fn copy_cells(src: &str, sel: Range<usize>) -> Result<String> {
+    copy_table_part(src, sel, TableCopy::Range)
+}
+
+fn expanded(rows: &[MarkdownRow], sel: Range<usize>, scope: TableCopy) -> Result<Area<'_>> {
+    let mut block = area(rows, &sel)?;
+    if matches!(scope, TableCopy::Row | TableCopy::Table) {
+        block.x = 0..block.rows[0].cells.len();
+    }
+    if matches!(scope, TableCopy::Column | TableCopy::Table) {
+        block.y = 0..block.rows.len() - 1;
+    }
+    Ok(block)
+}
+
+/// Text endpoints encode the logical rectangle used by range commands.
+pub fn table_selection(src: &str, sel: Range<usize>, scope: TableCopy) -> Result<Range<usize>> {
     src.get(sel.clone()).ok_or("Положение курсора изменилось")?;
     let rows = markdown_rows(src);
-    let block = area(&rows, &sel)?;
+    let block = expanded(&rows, sel, scope)?;
+    endpoints(src, &block)
+}
+
+pub fn is_cell_rectangle(src: &str, sel: Range<usize>) -> bool {
+    rectangle_origin(src, sel).is_some()
+}
+
+/// Resolve a whole rectangle to its first editable cell. Partial text selections
+/// and single cells retain their ordinary editor semantics.
+pub fn rectangle_origin(src: &str, sel: Range<usize>) -> Option<Range<usize>> {
+    let rows = markdown_rows(src);
+    let block = area(&rows, &sel).ok()?;
+    if (block.x.len() == 1 && block.y.len() == 1) || endpoints(src, &block).ok()? != sel {
+        return None;
+    }
+    crate::cell_content(
+        src,
+        block.rows[physical(block.y.start)].cells[block.x.start].clone(),
+    )
+}
+
+fn endpoints(src: &str, block: &Area<'_>) -> Result<Range<usize>> {
+    let content = |y, x: usize| {
+        crate::cell_content(src, block.rows[physical(y)].cells[x].clone())
+            .ok_or("Положение ячейки изменилось")
+    };
+    Ok(
+        content(block.y.start, block.x.start)?.start
+            ..content(block.y.end - 1, block.x.end - 1)?.end,
+    )
+}
+
+/// Expand the logical rectangle without selecting Markdown delimiters in the editor.
+pub fn copy_table_part(src: &str, sel: Range<usize>, scope: TableCopy) -> Result<String> {
+    src.get(sel.clone()).ok_or("Положение курсора изменилось")?;
+    let rows = markdown_rows(src);
+    let block = expanded(&rows, sel, scope)?;
     let mut out = String::new();
     for y in block.y.clone() {
         if y != block.y.start {
@@ -92,15 +154,16 @@ pub fn copy_cells(src: &str, sel: Range<usize>) -> Result<String> {
                 out.push('\t')
             }
             let cell = src[block.rows[physical(y)].cells[x].clone()].trim();
-            if cell.contains(['\t', '\r', '\0']) {
+            let cell = crate::markup::spreadsheet_text(cell);
+            if cell.contains(['\r', '\0']) {
                 return Err("В ячейке есть управляющие символы".into());
             }
-            if cell.starts_with('"') {
+            if cell.contains(['"', '\t', '\n']) {
                 out.push('"');
                 out.push_str(&cell.replace('"', "\"\""));
                 out.push('"');
             } else {
-                out.push_str(cell);
+                out.push_str(&cell);
             }
         }
     }
@@ -109,26 +172,6 @@ pub fn copy_cells(src: &str, sel: Range<usize>) -> Result<String> {
         out.push('\n')
     }
     Ok(out)
-}
-
-fn field(text: &str) -> Result<String> {
-    if text.contains(['\0', '\r']) {
-        return Err("Недопустимый символ в ячейке".into());
-    }
-    let unquoted;
-    let text = if let Some(rest) = text.strip_prefix('"') {
-        let quoted = rest
-            .strip_suffix('"')
-            .ok_or("Незакрытые кавычки или перенос внутри ячейки")?;
-        unquoted = quoted.replace("\"\"", "\"");
-        if unquoted.replace('"', "\"\"") != quoted {
-            return Err("Проверьте кавычки в ячейке".into());
-        }
-        &unquoted
-    } else {
-        text
-    };
-    Ok(format!(" {} ", escape_pipes(text)))
 }
 
 pub(crate) fn escape_pipes(text: &str) -> String {
@@ -142,34 +185,6 @@ pub(crate) fn escape_pipes(text: &str) -> String {
         out.push(c);
     }
     out
-}
-
-fn parse(text: &str) -> Result<Vec<Vec<String>>> {
-    if text.len() > 4 * 1024 * 1024 {
-        return Err("Диапазон больше 4 МиБ".into());
-    }
-    let mut data: Vec<Vec<String>> = Vec::new();
-    for line in text.split_terminator('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.len() > 8192 || data.len() >= 10000 {
-            return Err("Слишком длинная строка или больше 10 000 строк".into());
-        }
-        let mut row = Vec::new();
-        for cell in line.split('\t') {
-            if row.len() == 64 {
-                return Err("В таблице может быть до 64 столбцов".into());
-            }
-            row.push(field(cell)?);
-        }
-        if data.first().is_some_and(|first| first.len() != row.len()) {
-            return Err("Строки буфера содержат разное число ячеек".into());
-        }
-        data.push(row);
-    }
-    if data.is_empty() {
-        return Err("В буфере нет текста".into());
-    }
-    Ok(data)
 }
 
 /// None clears the selected rectangle. A single cell anchors the top left
@@ -286,7 +301,7 @@ mod tests {
         let a = SRC.find("Ёж").unwrap();
         for clip in [
             "a\tb\nc",
-            "a\t\"b\nc\"",
+            "a\t\"b\nc",
             "\0\tb",
             "\"x\"y\tz",
             &"a\t".repeat(64),
@@ -308,6 +323,33 @@ mod tests {
         assert_eq!(clip, "\n");
         let at = src.find('я').unwrap();
         assert_eq!(apply(src, at..at, Some(&clip)).0, src.replace('я', ""));
+    }
+    #[test]
+    fn column_selection_is_a_rectangle_only_at_whole_cell_boundaries() {
+        let at = SRC.find("сад").unwrap();
+        let col = table_selection(SRC, at..at, TableCopy::Column).unwrap();
+        assert_eq!(col, SRC.find("Где").unwrap()..at + "сад".len());
+        assert!(is_cell_rectangle(SRC, col.clone()));
+        assert!(!is_cell_rectangle(SRC, col.start..at));
+        assert!(!is_cell_rectangle(SRC, at..col.end));
+        assert_eq!(
+            copy_cells(SRC, col.clone()).unwrap(),
+            "Где\n[[А\\|сюда]]\nсад"
+        );
+        let (after, _) = apply(SRC, col, None);
+        assert!(
+            after.contains(
+                "| Имя |  | № |\n| :--- | :---: | ---: |\n| Ёж |  | 42 |\n| Жук |  | 1 |"
+            )
+        );
+    }
+    #[test]
+    fn quoted_separators_roundtrip_as_one_cell() {
+        let at = SRC.find("42").unwrap();
+        let clip = "\"тест \"\"Я\"\"\r\n🌱\tсад\"";
+        let (after, sel) = apply(SRC, at..at, Some(clip));
+        assert_eq!(&after[sel.clone()], "тест \"Я\"<br>🌱&#9;сад");
+        assert_eq!(copy_cells(&after, sel).unwrap(), clip.replace("\r\n", "\n"));
     }
     #[test]
     fn one_column_roundtrip_crlf_and_quoted_text() {

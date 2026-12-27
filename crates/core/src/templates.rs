@@ -20,7 +20,7 @@ pub fn check_insertion(target: &str, start: usize, text: &str) -> Result<()> {
     }
     check_body_position(target, start)
 }
-pub(super) fn check_body_position(target: &str, start: usize) -> Result<()> {
+pub fn check_body_position(target: &str, start: usize) -> Result<()> {
     if target.lines().next().is_some_and(|s| s.trim_end() == "---") {
         let mut lines = target.split_inclusive('\n');
         let mut end = lines.next().unwrap().len();

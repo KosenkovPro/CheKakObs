@@ -405,86 +405,115 @@ impl Desk {
             return;
         }
         if target.window_id() == main {
-            if !self.sync(w, cx) {
-                cx.notify();
-                return;
-            }
-            // Switching panes can restore the read-only mirror over the detached
-            // editor. The dragged view owns its selection and editing mode.
-            let mut view = self.tabs[index].capture(&self.tabs[index].e, cx);
-            view.reading = Some(false);
             let site = self.main_drop(screen - w.bounds().origin);
-            if site.as_ref().is_some_and(|s| s.other) {
-                let side = self.split.as_ref().map(|p| p.state.second_active);
-                self.switch_group(None, w, cx);
-                if self.split.as_ref().map(|p| p.state.second_active) == side {
-                    return;
-                }
-            }
-            let Some(index) = self
-                .tabs
-                .iter()
-                .position(|t| t.e.entity_id() == drag.editor)
-            else {
-                return;
-            };
-            self.leaving_window(source, drag.editor);
-            let t = &mut self.tabs[index];
-            if t.popout_selected {
-                let _ = source.update(cx, |_, child, cx| child.blur(cx));
-            }
-            t.clear_popout();
-            t.reading = false;
-            if let Some(site) = site {
-                self.place_returned_note(site, index, drag.path.clone(), w, cx);
-            } else {
-                self.navigate(drag.path.clone(), w, cx);
-            }
-            if let Some(t) = self.tabs.get_mut(self.active)
-                && t.e.entity_id() == drag.editor
-            {
-                let was_reading = t.reading;
-                t.restore_view(&view, cx);
-                if was_reading {
-                    self.reload_page(cx);
-                }
-                self.focus_document(w, cx);
-            }
-            w.activate_window();
-            cx.notify();
+            self.dock_window_note(index, source, site, w, cx);
         } else if self.has_window(target) {
             let Ok(local) = target.update(cx, |_, other, _| screen - other.bounds().origin) else {
                 return;
             };
-            let ids = self
-                .window_tabs(target)
-                .iter()
-                .map(|t| t.e.entity_id())
-                .collect::<Vec<_>>();
-            let from = ids.iter().position(|&id| id == drag.editor);
-            let count = self
-                .window_blanks
-                .get(&target.window_id())
-                .map_or(0, Vec::len);
+            let count = self.window_tabs(target).len()
+                + self
+                    .window_blanks
+                    .get(&target.window_id())
+                    .map_or(0, Vec::len);
             let pos = self
                 .window_rows
                 .get(&target.window_id())
-                .and_then(|row| boundary(&row.scroll, local, ids.len() + count));
-            if from.is_some() {
-                self.detach_editor(drag.editor, None, w, cx);
-            } else {
-                self.send_editor(index, target, w, cx);
+                .and_then(|row| boundary(&row.scroll, local, count));
+            self.place_window_note(index, target, pos, w, cx);
+        }
+    }
+
+    pub(super) fn dock_window_note(
+        &mut self,
+        index: usize,
+        source: AnyWindowHandle,
+        site: Option<DropSite>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drag = DragTab::detached(&self.tabs[index]);
+        if !self.sync(w, cx) {
+            cx.notify();
+            return;
+        }
+        // Switching panes can restore the read-only mirror over the detached
+        // editor. The dragged view owns its selection and editing mode.
+        let mut view = self.tabs[index].capture(&self.tabs[index].e, cx);
+        view.reading = Some(false);
+        if site.as_ref().is_some_and(|s| s.other) {
+            let side = self.split.as_ref().map(|p| p.state.second_active);
+            self.switch_group(None, w, cx);
+            if self.split.as_ref().map(|p| p.state.second_active) == side {
+                return;
             }
-            if let Some(pos) = pos
-                && self.tabs[index]
-                    .popout
-                    .is_some_and(|h| h.window_id() == target.window_id())
-                && let Some(row) = self.window_rows.get_mut(&target.window_id())
-            {
-                let at = row.slots.place_note(from, pos, ids.len(), 0, count);
-                let before = ids.into_iter().filter(|&id| id != drag.editor).nth(at);
-                self.reorder_window(target, drag.editor, before, cx);
+        }
+        let Some(index) = self
+            .tabs
+            .iter()
+            .position(|t| t.e.entity_id() == drag.editor)
+        else {
+            return;
+        };
+        self.leaving_window(source, drag.editor);
+        let t = &mut self.tabs[index];
+        if t.popout_selected {
+            let _ = source.update(cx, |_, child, cx| child.blur(cx));
+        }
+        t.clear_popout();
+        t.reading = false;
+        if let Some(site) = site {
+            self.place_returned_note(site, index, drag.path.clone(), w, cx);
+        } else {
+            self.navigate(drag.path.clone(), w, cx);
+        }
+        if let Some(t) = self.tabs.get_mut(self.active)
+            && t.e.entity_id() == drag.editor
+        {
+            let was_reading = t.reading;
+            t.restore_view(&view, cx);
+            if was_reading {
+                self.reload_page(cx);
             }
+            self.focus_document(w, cx);
+        }
+        w.activate_window();
+        cx.notify();
+    }
+
+    pub(super) fn place_window_note(
+        &mut self,
+        index: usize,
+        target: AnyWindowHandle,
+        pos: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let drag = DragTab::detached(&self.tabs[index]);
+        let ids = self
+            .window_tabs(target)
+            .iter()
+            .map(|t| t.e.entity_id())
+            .collect::<Vec<_>>();
+        let from = ids.iter().position(|&id| id == drag.editor);
+        let count = self
+            .window_blanks
+            .get(&target.window_id())
+            .map_or(0, Vec::len);
+        if from.is_some() {
+            self.detach_editor(drag.editor, None, w, cx);
+        } else {
+            self.send_editor(index, target, w, cx);
+        }
+        if let Some(pos) = pos
+            && self.tabs[index]
+                .popout
+                .is_some_and(|h| h.window_id() == target.window_id())
+            && let Some(row) = self.window_rows.get_mut(&target.window_id())
+        {
+            let at = row.slots.place_note(from, pos, ids.len(), 0, count);
+            let before = ids.into_iter().filter(|&id| id != drag.editor).nth(at);
+            self.reorder_window(target, drag.editor, before, cx);
         }
     }
 }
@@ -1179,7 +1208,7 @@ impl Desk {
         self.move_note_to_boundary(index, from_other, to_other, boundary, w, cx);
     }
 
-    fn move_note_to_boundary(
+    pub(super) fn move_note_to_boundary(
         &mut self,
         index: usize,
         from_other: bool,

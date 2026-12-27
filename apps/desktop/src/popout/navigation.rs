@@ -1,4 +1,6 @@
+use super::palette::Target;
 use super::*;
+use crate::navigation::trail;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -12,6 +14,60 @@ struct Stop {
 pub(super) struct Trail {
     back: Vec<Rc<Stop>>,
     forward: Vec<Rc<Stop>>,
+}
+
+impl Desk {
+    pub(crate) fn remember_heading_jump(
+        &mut self,
+        id: EntityId,
+        at: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let handle = w.window_handle();
+        if let Some(t) = self.window_tab(handle).filter(|t| t.e.entity_id() == id) {
+            let state = t.e.read(cx);
+            if state.selections() == [(at..at, false)] {
+                return;
+            }
+            let mut view = t.capture(&t.e, cx);
+            view.pinned = t.window_pinned();
+            view.reading = Some(false);
+            view.reading_anchor = None;
+            view.reading_y = 0;
+            let Ok(revision) = self.v.buffer_revision(&t.n, &state.value()) else {
+                return;
+            };
+            view.revision = revision;
+            // A palette command may still hold this Popout. Only enqueue the
+            // captured position once the original dispatch has released it.
+            w.defer(cx, move |w, cx| {
+                let Ok(pop) = Root::read(w, cx).view().clone().downcast::<Popout>() else {
+                    return;
+                };
+                pop.update(cx, |p, cx| {
+                    if p.id == Some(id) && p.blank.active.is_none() {
+                        p.trail.push(Stop {
+                            editor: id,
+                            linked: None,
+                            view,
+                        });
+                        cx.notify();
+                    }
+                });
+            });
+        } else if let Some(t) = self
+            .tabs
+            .get(self.active)
+            .filter(|t| t.e.entity_id() == id && t.popout.is_none())
+        {
+            let row =
+                t.e.read(cx)
+                    .text()
+                    .byte_to_line_idx(at, ropey::LineType::LF);
+            self.remember_jump(row as u32, false, cx);
+        }
+    }
 }
 
 impl Trail {
@@ -161,8 +217,17 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.travel_result(back, distance, w, cx);
+    }
+    fn travel_result(
+        &mut self,
+        back: bool,
+        distance: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> trail::Outcome {
         let Some(target) = self.trail.stack(back).iter().rev().nth(distance).cloned() else {
-            return;
+            return trail::Outcome::Unchanged;
         };
         if self.blank.quick.is_some()
             || self.field_sheet.is_some()
@@ -170,7 +235,7 @@ impl Popout {
             || self.picture.is_some()
             || self.link_choice.is_some()
         {
-            return;
+            return trail::Outcome::Unchanged;
         }
         let h = w.window_handle();
         let result = self.desk.update(cx, |d, cx| -> vault::Result<_> {
@@ -264,9 +329,9 @@ impl Popout {
             Ok(Err(message)) => {
                 self.format_error = Some(message);
                 cx.notify();
-                return;
+                return trail::Outcome::Unchanged;
             }
-            Err(_) => return,
+            Err(_) => return trail::Outcome::Unchanged,
         };
         self.trail.commit(back, distance, origin);
         self.blank_focus(slot, slot.is_some(), w, cx);
@@ -292,6 +357,7 @@ impl Popout {
             self.readers.remove(&target.editor);
         }
         cx.notify();
+        trail::Outcome::Position(exact)
     }
 
     pub(super) fn travel_button(&self, back: bool, d: &Desk, cx: &Context<Self>) -> AnyElement {
@@ -333,29 +399,28 @@ impl Popout {
                 let Some(view) = weak.upgrade() else {
                     return menu;
                 };
-                for (i, stop) in view
-                    .read(cx)
-                    .trail
-                    .stack(back)
-                    .iter()
-                    .rev()
-                    .take(20)
-                    .enumerate()
-                {
+                let p = view.read(cx);
+                let Some(owner) = p.desk.upgrade() else {
+                    return menu;
+                };
+                let d = owner.read(cx);
+                let mut previews = trail::Previews::new(d);
+                menu = menu
+                    .min_w(px(220.))
+                    .max_w(px(460.))
+                    .max_h(px(420.))
+                    .scrollable(true);
+                for (i, stop) in p.trail.stack(back).iter().rev().enumerate() {
                     let weak = weak.clone();
                     let expected = Rc::downgrade(stop);
-                    let label = format!(
-                        "{} · {}",
-                        stop.view.path,
-                        if stop.linked.is_some() {
-                            "Связанный вид"
-                        } else if stop.view.reading == Some(true) {
-                            "Чтение"
-                        } else {
-                            "Правка"
-                        }
+                    let item = crate::navigation::visit_item(
+                        i,
+                        &stop.point(),
+                        &mut previews,
+                        d.accent(),
+                        cx,
                     );
-                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
+                    menu = menu.item(item.on_click(move |_, w, cx| {
                         let _ = weak.update(cx, |p, cx| {
                             if p.trail
                                 .stack(back)
@@ -372,5 +437,59 @@ impl Popout {
                 menu
             })
             .into_any_element()
+    }
+}
+
+impl Stop {
+    fn point(&self) -> trail::Point<'_> {
+        trail::Point {
+            path: &self.view.path,
+            linked: self.linked,
+            view: Some(&self.view),
+            editor: Some(self.editor),
+        }
+    }
+}
+
+impl Popout {
+    pub(super) fn mcp_navigation(
+        &mut self,
+        target: Target,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        if a.get("group").is_some() {
+            return Err("Specify group or view, not both");
+        }
+        let back = trail::direction(a)?;
+        let h = w.window_handle();
+        let stack = self.trail.stack(back);
+
+        let action = self
+            .desk
+            .read_with(cx, |d, cx| {
+                if Target::current(d, h) != Some(target)
+                    || d.window_slides.contains_key(&h.window_id())
+                {
+                    return Err("Focus the target window tab first");
+                }
+                let (_, serial) = target.note(d, h).ok_or("Select a note or linked tab")?;
+                let owner = format!("{:?}/{serial:?}", h.window_id());
+                trail::inspect(
+                    d,
+                    name,
+                    a,
+                    owner,
+                    stack.iter().rev().map(|s| s.point()).collect(),
+                    cx,
+                )
+            })
+            .map_err(|_| "Workspace closed")??;
+        match action {
+            trail::Action::Read(v) => Ok(v),
+            trail::Action::Go(distance) => Ok(self.travel_result(back, distance, w, cx).reply()),
+        }
     }
 }

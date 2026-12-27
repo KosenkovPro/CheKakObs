@@ -344,6 +344,21 @@ impl PlaybackSession {
         {
             return Err("Only seek takes frame and only volume takes percent");
         }
+        if operation == "detach" {
+            let path = a["path"].as_str().ok_or("Missing path")?;
+            if d.v.local_media(path) != Some(vault::LocalMedia::Audio)
+                || d.window_move_pending()
+                || d.mcp_dialog_open()
+                || d.jump_busy(cx)
+            {
+                return Err("Audio window unavailable");
+            }
+            d.open_media_window(path.to_owned(), vault::LocalMedia::Audio, None, w, cx);
+            if !d.media_out.contains_key(path) {
+                return Err("Could not open audio window");
+            }
+            return Ok(serde_json::json!({"dispatched":true,"pending":d.window_move_pending()}));
+        }
         let op = match operation {
             "pause" | "resume" => {
                 if state["paused"] == (operation == "pause") {

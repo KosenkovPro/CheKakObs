@@ -235,7 +235,44 @@ pub(super) struct LinkedStatus {
     counter: Option<Counter>,
 }
 
+impl Counter {
+    pub(super) fn snapshot(
+        &self,
+        editor: &EditorState,
+        revision: &str,
+        reading: bool,
+    ) -> Option<serde_json::Value> {
+        let result = self.result?;
+        if self.revision != revision
+            || !ropey::extra::esoterica::ropes_are_instances(editor.text(), &self.source)
+            || (if reading {
+                !self.selection.is_empty()
+            } else {
+                ranges(editor) != self.selection
+            })
+        {
+            return None;
+        }
+        Some(
+            serde_json::json!({"words":result.words,"utf16":result.utf16,"graphemes":result.graphemes,"selectedFragments":self.selection.len()}),
+        )
+    }
+}
 impl LinkedStatus {
+    pub(super) fn snapshot(
+        &self,
+        editor: &Entity<EditorState>,
+        revision: &str,
+        cx: &App,
+    ) -> Option<serde_json::Value> {
+        if self.watcher.as_ref()?.0 != editor.entity_id() {
+            return None;
+        }
+        self.counter
+            .as_ref()?
+            .snapshot(editor.read(cx), revision, false)
+    }
+
     pub(super) fn label(&self) -> impl IntoElement + use<> {
         count_label(self.counter.as_ref())
     }

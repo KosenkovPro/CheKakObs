@@ -100,20 +100,26 @@ impl Desk {
             row = row.child("Черновик");
         }
         if width >= px(900.) && (mirror.is_some() || (linked.is_none() && !self.preview())) {
-            let text = editor.text();
-            let at = editor.cursor();
-            let line = text.byte_to_line_idx(at, LineType::LF);
-            let start = text.line_to_byte_idx(line, LineType::LF);
-            let column = text.byte_to_utf16_idx(at) - text.byte_to_utf16_idx(start);
+            let (line, column) = cursor_position(editor);
             row = row.child(
                 div()
                     .id("status-cursor")
+                    .role(Role::Button)
+                    .aria_label(format!("Перейти к строке · {line}, столбец {column}"))
+                    .cursor_pointer()
+                    .rounded_sm()
+                    .hover(move |d| d.bg(hover))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if s.visible_note().is_some_and(|t| t.e.entity_id() == id) {
+                            s.start_line_jump(w, cx);
+                        }
+                    }))
                     .px_2()
                     .tooltip(|w, cx| {
-                        gpui_component::tooltip::Tooltip::new("Строка и столбец в UTF-16")
+                        gpui_component::tooltip::Tooltip::new("Перейти к строке · Столбец в UTF-16")
                             .build(w, cx)
                     })
-                    .child(format!("Стр. {} · Стлб. {}", line + 1, column + 1)),
+                    .child(format!("Стр. {line} · Стлб. {column}")),
             );
         }
         if width >= px(760.) {
@@ -245,5 +251,142 @@ impl Desk {
                     menu
                 }),
         )
+    }
+}
+pub(super) fn cursor_position(editor: &EditorState) -> (usize, usize) {
+    let text = editor.text();
+    let at = editor.cursor();
+    let line = text.byte_to_line_idx(at, LineType::LF);
+    let start = text.line_to_byte_idx(line, LineType::LF);
+    (
+        line + 1,
+        text.byte_to_utf16_idx(at) - text.byte_to_utf16_idx(start) + 1,
+    )
+}
+impl Mode {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Reading => "reading",
+            Self::Live => "live",
+            Self::Source => "source",
+        }
+    }
+}
+
+impl Desk {
+    fn status_snapshot(&self, w: &Window, cx: &App) -> serde_json::Value {
+        use serde_json::json;
+        let mut out = json!({"shown":self.appearance.status,"message":self.status.chars().take(512).collect::<String>(),"note":null});
+        let Some(t) = self.visible_note().filter(|_| self.graph.is_none()) else {
+            return out;
+        };
+        let linked = self.selected_link(false);
+        let mirror = linked.and_then(|l| l.editor());
+        let detached = t.popout.is_some() && linked.is_none();
+        let editor = mirror.as_ref().unwrap_or(&t.e).read(cx);
+        let id = t.e.entity_id();
+        let composing = editor.is_composing();
+        let mode = if detached {
+            "detached"
+        } else if linked.is_some() {
+            "linked"
+        } else {
+            self.status_mode().id()
+        };
+        let editing = mirror.is_some() || (!detached && linked.is_none() && !self.preview());
+        let cursor = if editing && !composing {
+            let (line, column) = cursor_position(editor);
+            Some(json!({"line":line,"columnUtf16":column,"selections":editor.selections().len()}))
+        } else {
+            None
+        };
+        let cells = if mode == "live" && !composing {
+            t.live
+                .dimensions(editor)
+                .map(|(height, width)| json!({"rows":height,"columns":width}))
+        } else {
+            None
+        };
+        let width = w.viewport_size().width;
+        let details = self.appearance.status && !detached && cells.is_none();
+        let counts = if !self.appearance.status || !self.workspace.words || detached || composing {
+            None
+        } else if let Some(editor) = &mirror {
+            self.sidebar.linked_status.snapshot(editor, &t.n.rev, cx)
+        } else if linked.is_none() {
+            t.counts
+                .as_ref()
+                .and_then(|c| c.snapshot(editor, &t.n.rev, self.preview()))
+        } else {
+            None
+        };
+        let saving = self.pending_save.as_ref().is_some_and(|p| p.contains(id));
+        let can_change = linked.is_none()
+            && !detached
+            && !composing
+            && !t.opening
+            && !saving
+            && t.conflict.is_none()
+            && !self.mcp_dialog_open()
+            && !cx.has_active_drag();
+        let token = can_change.then(|| {
+            mcp_session::digest_hex(
+                &json!([
+                    format!("{:p}/{:?}", Arc::as_ptr(&self.v), id),
+                    t.n.path,
+                    t.n.rev,
+                    mode,
+                    self.workspace.live,
+                    mcp_session::digest_hex(&editor.value())
+                ])
+                .to_string(),
+            )
+        });
+        out["note"] = json!({"path":t.n.path,"mode":mode,"editorDefault":if self.workspace.live{"live"}else{"source"},
+            "composing":composing,"conflict":t.conflict.is_some(),"saving":saving,"draft":t.draft.is_some(),
+            "cursor":cursor,"tableSelection":cells,"counts":counts,"outgoingSaved":t.n.links.len(),
+            "cursorVisible":details && width>=px(900.) && editing,"countsVisible":details && self.workspace.words && width>=px(610.) && counts.is_some(),
+            "linksVisible":details && width>=px(760.) && (self.enabled(&Cmd::Backlinks)||self.enabled(&Cmd::Outgoing)),
+            "modeToken":token});
+        out
+    }
+
+    pub(super) fn mcp_status(
+        &mut self,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        let current = self.status_snapshot(w, cx);
+        if name == "desktop_status" {
+            return Ok(current);
+        }
+        if !a["token"].is_string() || a["token"] != current["note"]["modeToken"] {
+            return Err("Active note, mode or buffer changed or busy. Refresh desktop_status.");
+        }
+        let mode = match a["mode"].as_str() {
+            Some("reading") => Mode::Reading,
+            Some("live") => Mode::Live,
+            Some("source") => Mode::Source,
+            _ => return Err("Expected reading, live or source"),
+        };
+        let t = self
+            .tabs
+            .get(self.active)
+            .ok_or("Focus a main note first")?;
+        let id = t.e.entity_id();
+        if self.status_mode() != mode {
+            if self.v.changed(&t.n.path, &t.n.rev) {
+                return Err("Note changed on disk. Resolve the change first.");
+            }
+            self.set_status_mode(id, mode, w, cx);
+        }
+        let mut after = self.status_snapshot(w, cx);
+        after["applied"] = serde_json::json!(
+            after["note"]["mode"] == mode.id()
+                && self.visible_note().is_some_and(|t| t.e.entity_id() == id)
+        );
+        Ok(after)
     }
 }

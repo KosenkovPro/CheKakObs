@@ -15,6 +15,15 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    pub(crate) fn original_page(&self) -> Option<u32> {
+        self.link.as_ref().ok().map(|v| v.page)
+    }
+
+    pub(crate) fn note(&self, s: &Desk) -> Option<String> {
+        s.pdf_editors()
+            .find(|e| e.e.entity_id() == self.editor)
+            .map(|e| e.path.to_owned())
+    }
     pub(crate) fn target(&self) -> Option<PdfTarget> {
         let mut target = self.link.as_ref().ok()?.clone();
         target.page = self.page.get();
@@ -99,6 +108,11 @@ impl Desk {
                 editor.e.update(cx, |e, cx| e.refresh_spacers(cx));
             }
         }
+    }
+}
+impl Tab {
+    pub(crate) fn live_pdf_slots(&self) -> Vec<Rc<Slot>> {
+        self.surface().live.1.pdfs.borrow().clone()
     }
 }
 impl PdfEditor<'_> {

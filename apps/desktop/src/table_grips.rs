@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::menu::PopupMenu;
 
 #[derive(Clone)]
 struct Grip {
@@ -8,6 +9,9 @@ struct Grip {
     table: usize,
     column: bool,
     slot: usize,
+    count: usize,
+    data_rows: usize,
+    alignment: Option<vault::ColumnAlignment>,
     offset: usize,
 }
 impl Grip {
@@ -74,27 +78,139 @@ fn drop_part(
     w: &mut Window,
     cx: &mut Context<Desk>,
 ) -> vault::Result<()> {
-    let Some(t) = active_editor(desk, child) else {
-        return Err("Редактор таблицы недоступен".into());
-    };
     if !target.accepts(source) {
         return Ok(());
-    }
-    let editor = t.e.read(cx);
-    if source.editor != t.e.entity_id()
-        || t.n.rev != source.revision
-        || !ropes_are_instances(editor.text(), &source.text)
-        || editor.is_composing()
-        || !editor.is_editable()
-    {
-        return Err("Таблица изменилась. Повторите перенос".into());
     }
     let action = if source.column {
         vault::TableAction::ColumnTo(target.slot)
     } else {
         vault::TableAction::RowTo(target.slot)
     };
-    desk.move_table_part(source.editor, source.offset, action, w, cx)
+    apply(desk, child, source, &Cmd::Table(action), w, cx)
+}
+
+fn apply(
+    desk: &mut Desk,
+    child: Option<AnyWindowHandle>,
+    source: &Grip,
+    cmd: &Cmd,
+    w: &mut Window,
+    cx: &mut Context<Desk>,
+) -> vault::Result<()> {
+    let Some(t) = active_editor(desk, child) else {
+        return Err("Редактор таблицы недоступен".into());
+    };
+    let editor = t.e.read(cx);
+    if (child.is_some() && !popout::selected_editor(desk, w, cx, source.editor))
+        || desk.mcp_dialog_open()
+        || source.editor != t.e.entity_id()
+        || t.n.rev != source.revision
+        || !ropes_are_instances(editor.text(), &source.text)
+        || editor.is_composing()
+        || !editor.is_editable()
+    {
+        return Err("Таблица изменилась. Повторите действие".into());
+    }
+    desk.table_grip_action(source.editor, source.offset, cmd, w, cx)
+}
+
+impl Grip {
+    fn menu(
+        &self,
+        mut menu: PopupMenu,
+        owner: &WeakEntity<Desk>,
+        child: Option<AnyWindowHandle>,
+        report: impl Fn(Option<String>, &mut App) + Clone + 'static,
+    ) -> PopupMenu {
+        use live_table::Cells::*;
+        use vault::ColumnAlignment as Align;
+        use vault::TableAction::*;
+        let mut actions = vec![];
+        if self.column {
+            if self.count < 64 {
+                actions.push(("Вставить столбец слева", Cmd::Table(ColumnBefore)));
+                actions.push(("Вставить столбец справа", Cmd::Table(ColumnAfter)));
+                actions.push(("Дублировать столбец", Cmd::Table(DuplicateColumn)));
+            }
+            if self.slot > 0 {
+                actions.push(("Переместить влево", Cmd::Table(ColumnLeft)))
+            }
+            if self.slot + 1 < self.count {
+                actions.push(("Переместить вправо", Cmd::Table(ColumnRight)))
+            }
+            if self.data_rows > 1 {
+                actions.push(("По возрастанию", Cmd::Table(SortAscending)));
+                actions.push(("По убыванию", Cmd::Table(SortDescending)));
+            }
+            actions.extend([
+                ("По левому краю", Cmd::Table(AlignLeft)),
+                ("По центру", Cmd::Table(AlignCenter)),
+                ("По правому краю", Cmd::Table(AlignRight)),
+                ("Сбросить выравнивание", Cmd::Table(AlignDefault)),
+                ("Выделить столбец", Cmd::Cells(SelectColumn)),
+                ("Копировать столбец", Cmd::Cells(CopyColumn)),
+            ]);
+        } else {
+            actions.push(("Вставить строку выше", Cmd::Table(RowAbove)));
+            actions.push(("Вставить строку ниже", Cmd::Table(RowBelow)));
+            actions.push(("Дублировать строку", Cmd::Table(DuplicateRow)));
+            if self.slot > 0 {
+                actions.push(("Переместить вверх", Cmd::Table(RowUp)))
+            }
+            if self.slot + 1 < self.count {
+                actions.push(("Переместить вниз", Cmd::Table(RowDown)))
+            }
+            actions.push(("Выделить строку", Cmd::Cells(SelectRow)));
+            actions.push(("Копировать строку", Cmd::Cells(CopyRow)));
+        }
+        actions.push(("Выделить таблицу", Cmd::Cells(SelectTable)));
+        actions.push(("Копировать таблицу как TSV", Cmd::Cells(CopyTable)));
+        if self.column {
+            if self.data_rows > 0 {
+                actions.push(("Очистить под заголовком", Cmd::Table(ClearColumn)))
+            }
+            if self.count > 1 {
+                actions.push(("Удалить столбец", Cmd::Table(RemoveColumn)))
+            }
+        } else {
+            actions.push(("Очистить строку", Cmd::Table(ClearRow)));
+            actions.push(("Удалить строку", Cmd::Table(RemoveRow)));
+        }
+        menu = menu
+            .min_w(px(220.))
+            .max_h(px(420.))
+            .scrollable(true)
+            .label(self.label());
+        for (title, cmd) in actions {
+            let checked = matches!(
+                (&cmd, self.alignment),
+                (Cmd::Table(AlignLeft), Some(Align::Left))
+                    | (Cmd::Table(AlignCenter), Some(Align::Center))
+                    | (Cmd::Table(AlignRight), Some(Align::Right))
+                    | (Cmd::Table(AlignDefault), Some(Align::None))
+            );
+            let grip = self.clone();
+            let owner = owner.clone();
+            let report = report.clone();
+            menu = menu.item(PopupMenuItem::new(title).checked(checked).on_click(
+                move |_, w, cx| {
+                    if child.is_some_and(|h| h != w.window_handle()) {
+                        return;
+                    }
+                    let _ = owner.update(cx, |desk, cx| {
+                        let error = apply(desk, child, &grip, &cmd, w, cx).err();
+                        if child.is_some() {
+                            report(error, cx)
+                        } else if let Some(message) = error {
+                            desk.status = message
+                        }
+                        cx.notify()
+                    });
+                },
+            ));
+        }
+        menu
+    }
 }
 
 #[cfg(test)]
@@ -140,6 +256,17 @@ fn collect(t: &Tab, bounds: Bounds<Pixels>, cx: &App) -> Vec<(Grip, Bounds<Pixel
                 table: row.header,
                 column,
                 slot,
+                count: if column {
+                    row.cells.len()
+                } else {
+                    table.len().saturating_sub(2)
+                },
+                data_rows: table.len().saturating_sub(2),
+                alignment: if column {
+                    row.align.get(slot).copied()
+                } else {
+                    None
+                },
                 offset,
             },
             rect,
@@ -228,7 +355,13 @@ pub(crate) fn editor_layer(
                 let weak = owner.clone();
                 let report = report.clone();
                 let over = target.clone();
-                let tip = format!("{} · Перетащите на другой маркер", target.label());
+                let menu_target = target.clone();
+                let menu_owner = owner.clone();
+                let menu_report = report.clone();
+                let tip = format!(
+                    "{} · Перетащите для перемещения или нажмите правой кнопкой для меню",
+                    target.label()
+                );
                 let mut element = div()
                     .id((
                         if target.column {
@@ -238,6 +371,8 @@ pub(crate) fn editor_layer(
                         },
                         target.offset,
                     ))
+                    .role(Role::Button)
+                    .aria_label(tip.clone())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -277,6 +412,9 @@ pub(crate) fn editor_layer(
                             }
                             cx.notify();
                         });
+                    })
+                    .context_menu(move |menu, _, _| {
+                        menu_target.menu(menu, &menu_owner, child, menu_report.clone())
                     })
                     .into_any_element();
                 element.layout_as_root(rect.size.map(AvailableSpace::Definite), w, cx);

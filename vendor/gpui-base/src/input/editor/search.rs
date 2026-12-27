@@ -186,9 +186,27 @@ impl<M: InputModeKind> InputBaseState<M> {
         case_insensitive: bool,
         cx: &mut Context<Self>,
     ) {
+        self.set_search_options(
+            query,
+            case_insensitive,
+            self.search_session.is_whole_word(),
+            cx,
+        );
+    }
+
+    /// Apply both filters before revealing a match. An intermediate query
+    /// should never open an unrelated fold.
+    pub fn set_search_options(
+        &mut self,
+        query: impl Into<String>,
+        case_insensitive: bool,
+        whole_word: bool,
+        cx: &mut Context<Self>,
+    ) {
         let query = query.into();
         let query_changed = query != self.search_session.query
-            || case_insensitive != self.search_session.case_insensitive;
+            || case_insensitive != self.search_session.case_insensitive
+            || whole_word != self.search_session.is_whole_word();
         self.search_session.anchor_offset = if query_changed {
             self.last_layout
                 .as_ref()
@@ -198,9 +216,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         };
         self.search_session.activate();
         self.search_session.update_query(query, case_insensitive);
+        self.search_session.matcher.set_whole_word(whole_word);
         self.search_session.matcher.update(&self.text);
         if query_changed && let Some(anchor) = self.search_session.anchor_offset {
             self.search_session.matcher.update_cursor_by_offset(anchor);
+        }
+        if query_changed {
+            self.reveal_current_search_match(cx);
         }
         cx.notify();
     }
@@ -231,6 +253,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if let Some(anchor) = self.search_session.anchor_offset {
             self.search_session.matcher.update_cursor_by_offset(anchor);
         }
+        self.reveal_current_search_match(cx);
         cx.notify();
     }
 
@@ -252,18 +275,25 @@ impl<M: InputModeKind> InputBaseState<M> {
         let ranges = matcher.matched_ranges();
         let next = ranges.partition_point(|r| r.start < offset) % ranges.len();
         matcher.set_current_match_index(next);
-        self.scroll_to_with_padding(
-            ranges[next].start,
-            None,
-            ScrollPadding::SurroundingLines,
-            cx,
-        );
+        self.reveal_current_search_match(cx);
         cx.notify();
+    }
+
+    /// Reopen parents of the active match without changing the index or selection.
+    pub fn reveal_current_search_match(&mut self, cx: &mut Context<Self>) {
+        self.sync_search_matcher();
+        let matcher = &self.search_session.matcher;
+        if let Some(i) = matcher.current() {
+            let at = matcher.matched_ranges()[i].start;
+            self.unfold_offset(at, cx);
+            self.scroll_to_with_padding(at, None, ScrollPadding::SurroundingLines, cx);
+        }
     }
 
     pub fn next_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
         self.sync_search_matcher();
         let range = self.search_session.matcher.next()?;
+        self.unfold_offset(range.start, cx);
         // Match order does not describe viewport direction after a manual
         // scroll. Always allow search navigation to reveal the active match.
         self.scroll_to_with_padding(range.end, None, ScrollPadding::SurroundingLines, cx);
@@ -273,6 +303,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn previous_search_match(&mut self, cx: &mut Context<Self>) -> Option<Range<usize>> {
         self.sync_search_matcher();
         let range = self.search_session.matcher.next_back()?;
+        self.unfold_offset(range.start, cx);
         // Match order does not describe viewport direction after a manual
         // scroll. Always allow search navigation to reveal the active match.
         self.scroll_to_with_padding(range.start, None, ScrollPadding::SurroundingLines, cx);

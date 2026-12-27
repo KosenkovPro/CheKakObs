@@ -764,7 +764,7 @@ impl Desk {
             && let Some(t) = self.tabs.get(self.active)
             && let Some(i) = self.page.iter().position(|line| {
                 line.depth == 0
-                    && (line.source_row == row
+                    && (line.covers_row(row)
                         || line
                             .code
                             .as_ref()

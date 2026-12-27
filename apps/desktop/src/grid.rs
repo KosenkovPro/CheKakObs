@@ -1,4 +1,5 @@
 use super::*;
+mod dividers;
 mod movement;
 mod navigation;
 use file_window::FileState;
@@ -762,29 +763,7 @@ impl Desk {
             let second = slots[i + 2].take().unwrap();
             let ratio = p.state.ratio as f32 / 1000.;
             let bounds = p.bounds.clone();
-            let divider = div()
-                .id(("branch-divider", i))
-                .flex_none()
-                .bg(self.chrome_line())
-                .hover(|d| d.bg(self.accent()))
-                .when(p.state.down, |d| d.h(px(5.)).cursor(CursorStyle::ResizeRow))
-                .when(!p.state.down, |d| {
-                    d.w(px(5.)).cursor(CursorStyle::ResizeColumn)
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                        if let Some((_, pane)) = s.grid.branches.get_mut(i) {
-                            pane.resizing =
-                                (e.click_count == 1).then_some((e.position, pane.state.ratio));
-                            if e.click_count == 2 {
-                                pane.state.ratio = 500;
-                            }
-                            cx.stop_propagation();
-                            cx.notify();
-                        }
-                    }),
-                );
+            let divider = self.group_divider(i + 1, p, cx);
             slots[*parent] = Some(
                 div()
                     .relative()

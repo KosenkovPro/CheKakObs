@@ -3,10 +3,11 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 #[path = "reading_live.rs"]
 mod live_cards;
-pub use live_cards::{LiveAsset, LiveCard, LiveLink, LiveNotes, LiveRow};
+pub use live_cards::{LiveAsset, LiveCard, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow};
 
 #[derive(Clone, Default)]
 pub struct ReadingSources {
+    pub strict_line_breaks: bool,
     revisions: BTreeMap<String, Option<String>>,
     drafts: std::collections::BTreeSet<String>,
 }
@@ -14,7 +15,10 @@ pub struct ReadingSources {
 // Capture cheap immutable snapshots. Only expand the text of notes that
 // were actually reached via an unambiguous link in this vault.
 #[derive(Default)]
-pub struct ReadingBuffers(BTreeMap<String, Buffer>);
+pub struct ReadingBuffers {
+    drafts: BTreeMap<String, Buffer>,
+    strict_line_breaks: bool,
+}
 struct Buffer {
     bom: bool,
     crlf: bool,
@@ -22,8 +26,13 @@ struct Buffer {
     text: Box<dyn Fn() -> String + Send + Sync>,
 }
 impl ReadingBuffers {
+    pub fn with_strict_line_breaks(mut self, enabled: bool) -> Self {
+        self.strict_line_breaks = enabled;
+        self
+    }
+
     pub fn insert(&mut self, note: &Note, text: impl Fn() -> String + Send + Sync + 'static) {
-        self.0.insert(
+        self.drafts.insert(
             note.path.clone(),
             Buffer {
                 bom: note.bom,
@@ -34,7 +43,7 @@ impl ReadingBuffers {
         );
     }
     pub(crate) fn draft(&self, v: &Vault, path: &str) -> Option<Result<Note>> {
-        let b = self.0.get(path)?;
+        let b = self.drafts.get(path)?;
         let text = (b.text)();
         let data = match encode(&text, b.bom, b.crlf) {
             Ok(raw) => raw,
@@ -291,6 +300,8 @@ pub struct ReadingLine {
     pub base: Option<crate::bases::Embed>,
     pub media: Option<MediaEmbed>,
     pub pdf: Option<PdfTarget>,
+    /// Original link page, independent of temporary navigation in this occurrence.
+    pub pdf_initial: Option<u32>,
     pub picture: Option<Picture>,
     pub parent_callout: Option<usize>,
     pub callout: Option<Callout>,
@@ -544,6 +555,10 @@ impl Vault {
         let mut sources = ReadingSources::default();
         let mut changed_tags = Vec::new();
         sources.drafts = documents.drafts;
+        sources.strict_line_breaks = buffers.strict_line_breaks;
+        if buffers.strict_line_breaks {
+            rows = crate::reading_layout::paragraphs(rows);
+        }
         for (name, doc) in documents.notes {
             let rev = doc.as_ref().map(|n| n.rev.clone());
             if !sources.drafts.contains(&name)
@@ -595,7 +610,7 @@ impl Vault {
         let links = crate::web_links::clickable(&source, &visible, &defined);
         let headings = references::outline_projected(&source, &comments, Some(links.as_slice()));
         let mut links = links.filter(|(r, _, _)| r.start >= body_start).peekable();
-        let mut structure = crate::reading_layout::Structure::default();
+        let mut structure = crate::reading_layout::Structure::new(documents.buffers.strict_line_breaks);
         let mut markup = markup::Markup::parse_with_structure(
             &source[body_start..],
             body_start,
@@ -831,6 +846,7 @@ impl Vault {
                     Err(e) => (None, e),
                 };
                 rows.push(ReadingLine {
+                    pdf_initial: pdf.as_ref().map(|t|t.page),
                     pdf,
                     text,
                     source_row: row as u32,
@@ -880,6 +896,7 @@ impl Vault {
                         base: None,
                         media: None,
                         pdf: None,
+                        pdf_initial: None,
                         picture: None,
                         parent_callout: quote.parent,
                         callout: None,
@@ -939,6 +956,7 @@ impl Vault {
                     base: None,
                     media: None,
                     pdf: None,
+                    pdf_initial: None,
                     picture: None,
                     parent_callout: quote.parent,
                     callout: None,
@@ -1024,6 +1042,7 @@ impl Vault {
                 base: None,
                 media,
                 pdf: None,
+                pdf_initial: None,
                 picture: None,
                 parent_callout: quote.parent,
                 callout: quote.header,

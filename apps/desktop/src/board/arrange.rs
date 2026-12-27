@@ -1,7 +1,13 @@
 use super::*;
 use vault::board::Arrangement::{self, *};
 
-const ITEMS: [(&str, Arrangement); 8] = [
+const LAYERS: [(&str, Arrangement); 4] = [
+    ("На передний план", Front),
+    ("На слой выше", Forward),
+    ("На слой ниже", Backward),
+    ("На задний план", Back),
+];
+const ITEMS: [(&str, Arrangement); 12] = [
     ("По левому краю", Left),
     ("По центру по горизонтали", CenterX),
     ("По правому краю", Right),
@@ -10,7 +16,14 @@ const ITEMS: [(&str, Arrangement); 8] = [
     ("По нижнему краю", Bottom),
     ("Равные интервалы по горизонтали", SpaceX),
     ("Равные интервалы по вертикали", SpaceY),
+    LAYERS[0],
+    LAYERS[1],
+    LAYERS[2],
+    LAYERS[3],
 ];
+fn items(single: bool) -> &'static [(&'static str, Arrangement)] {
+    if single { &LAYERS } else { &ITEMS }
+}
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -21,8 +34,9 @@ pub(super) struct Menu {
 impl Desk {
     fn apply_arrangement(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(v) = &mut self.board else { return };
-        if v.arrange.is_none()
-            || v.multi.is_empty()
+        if v.read_only
+            || v.arrange.is_none()
+            || v.selected_node.is_none()
             || v.pending.is_some()
             || v.edit.is_some()
             || v.history.is_some()
@@ -33,8 +47,10 @@ impl Desk {
         {
             return;
         }
-        let (title, mode) = ITEMS[index];
-        match v.data.arrange_selection(&v.path, &v.multi, mode) {
+        let Some(&(title, mode)) = items(v.multi.is_empty()).get(index) else {
+            return;
+        };
+        match v.data.arrange_selection(&v.path, &v.selection(), mode) {
             Ok(draft) => {
                 v.arrange = None;
                 self.review_arrangement(title, draft, w, cx)
@@ -57,24 +73,54 @@ impl Desk {
         let Some(v) = &mut self.board else {
             return false;
         };
-        if v.edit.is_some()
+        if v.read_only
+            || v.edit.is_some()
             || v.history.is_some()
-            || v.multi.is_empty()
+            || v.selected_node.is_none()
             || !self.view_focus.is_focused(w)
         {
             return false;
+        }
+        let key = &e.keystroke;
+        let mods = key.modifiers;
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && !v.options_open
+            && v.drag.is_none()
+            && v.gesture.is_none()
+            && v.wire.is_none()
+            && v.external.is_none()
+            && let Some(mode) = match key.key.as_str() {
+                "]" | "}" => Some(if mods.shift { Front } else { Forward }),
+                "[" | "{" => Some(if mods.shift { Back } else { Backward }),
+                _ => None,
+            }
+            && let Some(index) = items(v.multi.is_empty())
+                .iter()
+                .position(|(_, item)| *item == mode)
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            if !e.is_held {
+                let menu = v.arrange.get_or_insert_with(Default::default);
+                menu.index = index;
+                menu.scroll.scroll_to_item(index);
+                self.apply_arrangement(index, w, cx);
+            }
+            return true;
         }
         let Some(menu) = &mut v.arrange else {
             return false;
         };
         let index = menu.index;
+        let count = items(v.multi.is_empty()).len();
         match e.keystroke.key.as_str() {
             "escape" => v.arrange = None,
             "up" | "down" => {
                 menu.index = if e.keystroke.key == "up" {
-                    (index + ITEMS.len() - 1) % ITEMS.len()
+                    (index + count - 1) % count
                 } else {
-                    (index + 1) % ITEMS.len()
+                    (index + 1) % count
                 };
                 menu.error = None;
                 menu.scroll.scroll_to_item(menu.index);
@@ -105,7 +151,16 @@ impl Desk {
             .flex()
             .flex_col()
             .gap_1();
-        for (i, (label, _)) in ITEMS.into_iter().enumerate() {
+        let selected = std::rc::Rc::new(v.selection());
+        for (i, &(label, mode)) in items(v.multi.is_empty()).iter().enumerate() {
+            let selected = selected.clone();
+            let shortcut = match mode {
+                Front => Some("Shift+]"),
+                Forward => Some("]"),
+                Backward => Some("["),
+                Back => Some("Shift+["),
+                _ => None,
+            };
             let bounds = v.bounds.clone();
             let tint = self.selected();
             list = list.child(
@@ -118,22 +173,63 @@ impl Desk {
                     .flex_none()
                     .rounded_md()
                     .cursor_pointer()
+                    .when(i == 8, |d| d.border_t_1().border_color(tint).mt_1())
                     .when(menu.index == i, |d| d.bg(tint))
                     .hover(move |d| d.bg(tint))
+                    .flex()
+                    .items_center()
+                    .justify_between()
                     .child(label)
+                    .when_some(shortcut, |row, key| {
+                        let modifier = if cfg!(target_os = "macos") {
+                            "Cmd"
+                        } else {
+                            "Ctrl"
+                        };
+                        row.child(
+                            div()
+                                .text_xs()
+                                .opacity(0.7)
+                                .child(format!("{modifier}+{key}")),
+                        )
+                    })
                     .on_click(cx.listener(move |s, _, w, cx| {
-                        if s.board
-                            .as_ref()
-                            .is_some_and(|b| std::rc::Rc::ptr_eq(&bounds, &b.bounds))
-                        {
+                        if s.board.as_ref().is_some_and(|b| {
+                            std::rc::Rc::ptr_eq(&bounds, &b.bounds) && b.selection() == *selected
+                        }) {
                             s.apply_arrangement(i, w, cx)
                         }
                     })),
             );
         }
-        div().absolute().top(px(50.)).right_2().w(px(314.)).max_w_full().occlude()
-            .bg(self.panel()).rounded_lg().shadow_lg().p_2().text_sm()
+        let hint=menu.error.clone().unwrap_or_else(||if v.multi.is_empty(){
+            "Alt + щелчок выбирает карточку под текущей. Группа меняет слой вместе с содержимым.".into()
+        }else{
+            "Группы перемещаются вместе с содержимым. Для интервалов выберите от трёх объектов.".into()
+        });
+        div()
+            .absolute()
+            .top(px(50.))
+            .right_2()
+            .w(px(314.))
+            .max_w_full()
+            .occlude()
+            .bg(self.panel())
+            .rounded_lg()
+            .shadow_lg()
+            .p_2()
+            .text_sm()
+            .when_some(v.selected_node.filter(|_| v.multi.is_empty()), |d, i| {
+                d.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(v.layer_label(i)),
+                )
+            })
             .child(list)
-            .child(div().p_2().text_xs().child(menu.error.clone().unwrap_or_else(||"Группы двигаются вместе с содержимым. Для интервалов выберите от трёх объектов.".into())))
+            .child(div().p_2().text_xs().child(hint))
     }
 }

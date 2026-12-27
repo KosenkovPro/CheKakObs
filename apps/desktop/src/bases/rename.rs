@@ -96,10 +96,9 @@ impl Edit {
         self.input.read(cx).is_composing()
             || self.summaries.as_ref().is_some_and(|s| s.composing(cx))
             || self.titles.as_ref().is_some_and(|t| t.composing(cx))
-            || self
-                .formula
-                .as_ref()
-                .is_some_and(|f| f.expression.read(cx).is_composing())
+            || self.formula.as_ref().is_some_and(|f| {
+                f.expression.read(cx).is_composing() || f.filter.read(cx).is_composing()
+            })
             || self.appearance.as_ref().is_some_and(|a| a.composing(cx))
             || self.grouping.as_ref().is_some_and(|g| g.composing(cx))
     }
@@ -288,8 +287,8 @@ impl Desk {
                     None
                 };
                 let formula = if matches!(step, Step::Formula) {
-                    match doc.base_formulas() {
-                        Ok(saved) => Some(formulas::Editor::new(saved, w, cx)),
+                    match doc.formula_catalog() {
+                        Ok(saved) => Some(formulas::Editor::new(saved, doc.views.clone(), w, cx)),
                         Err(error) => {
                             self.status = error;
                             cx.notify();
@@ -671,14 +670,26 @@ impl Desk {
                     Step::Preview => {
                         let name = edit.input.read(cx).value();
                         let result = if let Some(f) = &edit.formula {
-                            self.v.plan_base_formula(
-                                &view.path,
-                                doc,
-                                f.name(&name),
-                                &f.expression.read(cx).value(),
-                                f.selected.is_none(),
-                                f.show,
-                            )
+                            if f.rename.is_some() {
+                                self.v.plan_base_rename_formula(
+                                    &view.path,
+                                    doc,
+                                    f.name(&name),
+                                    name.as_ref(),
+                                )
+                            } else if f.remove {
+                                self.v
+                                    .plan_base_remove_formula(&view.path, doc, f.name(&name))
+                            } else {
+                                self.v.plan_base_formula(
+                                    &view.path,
+                                    doc,
+                                    f.name(&name),
+                                    &f.expression.read(cx).value(),
+                                    f.selected.is_none(),
+                                    f.show,
+                                )
+                            }
                         } else if let Some(from) = edit.moving {
                             name.trim()
                                 .parse::<usize>()
@@ -741,7 +752,9 @@ impl Desk {
                         match result {
                             Ok(plan) => {
                                 if edit.needs_preview() {
-                                    let temporary = if edit.descending.is_some() {
+                                    let temporary = if edit.descending.is_some()
+                                        || edit.formula.as_ref().is_some_and(|f| f.remove)
+                                    {
                                         None
                                     } else {
                                         view.sort
@@ -749,6 +762,7 @@ impl Desk {
                                     let key = edit
                                         .formula
                                         .as_ref()
+                                        .filter(|f| !f.remove && f.rename.is_none())
                                         .map(|f| format!("formula.{}", f.name(&name)));
                                     match preview::Preview::start(
                                         self.v.clone(),
@@ -786,7 +800,13 @@ impl Desk {
                         edit.error = None;
                         edit.reviewed = false;
                         if let Some(f) = &edit.formula {
-                            f.expression.update(cx, |i, cx| i.focus(w, cx));
+                            if f.rename.is_some() {
+                                edit.input.update(cx, |i, cx| i.focus(w, cx));
+                            } else if f.remove {
+                                self.view_focus.focus(w, cx);
+                            } else {
+                                f.expression.update(cx, |i, cx| i.focus(w, cx));
+                            }
                         } else if let Some(draft) =
                             edit.summaries.as_ref().and_then(|s| s.draft.as_ref())
                         {
@@ -827,6 +847,9 @@ impl Desk {
                             let changed_width = edit.width.is_some();
                             let changed_summaries = edit.summaries.is_some();
                             let changed_appearance = edit.appearance.is_some();
+                            let removed_formula = edit.formula.as_ref().is_some_and(|f| f.remove);
+                            let renamed_formula =
+                                edit.formula.as_ref().is_some_and(|f| f.rename.is_some());
                             let changed_formula = edit.formula.is_some();
                             let changed_group = edit.grouping.is_some();
                             let changed_sort = edit.descending.is_some();
@@ -847,6 +870,10 @@ impl Desk {
                                 "Сводки таблицы сохранены"
                             } else if changed_appearance {
                                 "Оформление сохранено"
+                            } else if renamed_formula {
+                                "Формула переименована. Ссылки в базе обновлены"
+                            } else if removed_formula {
+                                "Формула удалена из базы. Заметки не изменены"
                             } else if changed_formula {
                                 "Формула сохранена"
                             } else if changed_group {
@@ -1204,6 +1231,8 @@ impl Desk {
             } else if edit.appearance.is_some() {
                 area = area
                     .child("Проверьте образец, настройки оформления и дополнительные поля YAML.");
+            } else if edit.formula.as_ref().is_some_and(|f| f.rename.is_some()) {
+                area=area.child("Проверьте имя и ссылки в YAML. Пересчитываются перечисленные представления. Внешние файлы и неизвестные поля не изменятся.");
             } else if edit.formula.is_some() {
                 area=area.child("Проверьте результаты и поля YAML. Формула изменится во всей базе. Ниже показано только текущее представление.");
             } else if edit.grouping.is_some() {

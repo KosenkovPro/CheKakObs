@@ -55,6 +55,7 @@ impl Desk {
 
     pub(super) fn supports_view_command(&self, c: &Cmd) -> bool {
         !self.special_view()
+            || (self.board.is_some() && matches!(c, Cmd::FindInNote(false)))
             || (self.selected_link(false).is_some()
                 && matches!(
                     c,
@@ -69,11 +70,17 @@ impl Desk {
                         | Cmd::HistoryPeriod
                         | Cmd::Link(..)
                         | Cmd::CursorLink(_)
+                        | Cmd::CursorTag(_)
+                        | Cmd::SearchTag(..)
                         | Cmd::Rename
                         | Cmd::MoveCurrent
                         | Cmd::CopyUri
                         | Cmd::CopyPath
                         | Cmd::OpenExternal
+                        | Cmd::GoToLine
+                        | Cmd::FoldAll(_)
+                        | Cmd::ToggleFold
+                        | Cmd::FoldLevel(_)
                         | Cmd::FindInNote(false)
                         | Cmd::CopyVaultPath
                         | Cmd::CopyNoteLink
@@ -101,7 +108,7 @@ impl Desk {
             || (self.split.is_some()
                 && matches!(
                     c,
-                    Cmd::RotateGroups | Cmd::NextGroup | Cmd::PreviousGroup | Cmd::FocusGroup(_)
+                    Cmd::RotateGroups | Cmd::BalanceGroups | Cmd::NextGroup | Cmd::PreviousGroup | Cmd::FocusGroup(_)
                 ))
             || (matches!(c, Cmd::Menu)
                 && (self.web.active.is_some() || self.active_file_path().is_some()))
@@ -415,7 +422,7 @@ impl Desk {
         })
         .detach()
     }
-    fn right_tabs(&self) -> [(&'static str, (RightTab, Icon, &'static str)); 8] {
+    pub(super) fn right_tabs(&self) -> [(&'static str, (RightTab, Icon, &'static str)); 8] {
         use RightTab::*;
         let side = panel_order::Side::Right;
         let mut tabs = [

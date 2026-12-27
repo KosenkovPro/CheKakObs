@@ -13,6 +13,7 @@ pub(super) mod pdfs;
 #[path = "live_video.rs"]
 pub(super) mod video;
 struct Snapshot {
+    projected: bool,
     window: Range<usize>,
     tables: Vec<vault::MarkdownRow>,
     dimensions: Option<(usize, usize)>,
@@ -117,6 +118,25 @@ impl Index {
         {
             return vault::in_cell(&snapshot.tables, at);
         }
+        // While the asynchronous projection catches up, avoid parsing a large
+        // note for Enter in prose. A one-column header can lack its own pipe.
+        let text = editor.text();
+        let row = text.byte_to_line_idx(at, LineType::LF);
+        let start = text.line_to_byte_idx(row, LineType::LF);
+        let tail = text.slice(start..);
+        let mut lines = tail.chars();
+        if !lines
+            .by_ref()
+            .take_while(|c| *c != '\n')
+            .take(8193)
+            .any(|c| c == '|')
+            && !lines
+                .take_while(|c| *c != '\n')
+                .take(8193)
+                .any(|c| c == '|')
+        {
+            return false;
+        }
         vault::in_cell(&vault::markdown_rows(&editor.value()), at)
     }
     pub(super) fn next_cell(
@@ -216,7 +236,7 @@ impl Surface<'_> {
             if let Some(notes) = &s.media.notes {
                 for card in &notes.cards {
                     let hidden = editing(&card.range);
-                    for (_, asset) in card.rows.iter().flat_map(|r| &r.assets) {
+                    for (_, asset) in card.page_rows(s.media.card_page(card)).iter().flat_map(|r| &r.assets) {
                         if let vault::LiveAsset::Formula(f) = asset {
                             add(f, hidden)
                         }
@@ -242,7 +262,7 @@ impl Surface<'_> {
                     .notes
                     .iter()
                     .flat_map(|n| &n.cards)
-                    .flat_map(|card| &card.rows)
+                    .flat_map(|card| card.page_rows(snapshot.media.card_page(card)))
                     .flat_map(|r| &r.assets)
                     .filter_map(|(_, key)| {
                         if let vault::LiveAsset::Picture(p) = key {
@@ -401,6 +421,45 @@ impl Desk {
             }
         }))
     }
+    pub(super) fn turn_card_page(
+        &self,
+        id: EntityId,
+        window: Option<AnyWindowHandle>,
+        page: &Arc<vault::LiveNotes>,
+        index: usize,
+        from: usize,
+        to: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let view = self
+            .media_views()
+            .find_map(|(owner, v)| {
+                (owner == window && !v.reading && v.e.entity_id() == id).then_some(v)
+            })
+            .ok_or("Focus the note first")?;
+        let card = page.cards.get(index).ok_or("Card unavailable")?;
+        if !self.workspace.live || to >= card.page_count() || view.e.read(cx).is_composing() {
+            return Err("Card page unavailable");
+        }
+        {
+            let mut data = view.live.0.borrow_mut();
+            let s = data
+                .as_mut()
+                .filter(|s| {
+                    ropes_are_instances(&s.source, view.e.read(cx).text())
+                        && s.media.notes.as_ref().is_some_and(|n| Arc::ptr_eq(page, n))
+                        && s.card_visible(card)
+                        && s.media.card_page(card) == from
+                })
+                .ok_or("Card changed. Refresh desktop_note_cards")?;
+            s.media.card_pages.insert(card.range.start, to);
+        }
+        // Keep the new first row in sight when the footer was used.
+        video::reveal_embed(card.range.start, view.e, cx);
+        cx.notify();
+        Ok(())
+    }
+
     fn activate_card(
         &mut self,
         view_id: EntityId,
@@ -414,6 +473,11 @@ impl Desk {
             || self.move_progress.is_some()
             || self.graph.is_some()
         {
+            return;
+        }
+        // Paging only changes this surface. Do not move focus to a mirrored editor.
+        if let live_cards::Action::Page { card, from, to } = &action {
+            let _ = self.turn_card_page(view_id, None, &page, *card, *from, *to, cx);
             return;
         }
         let Some(view) = self
@@ -495,6 +559,14 @@ impl Desk {
             }
         } else {
             let cmd = match action {
+                live_cards::Action::Page { .. } => return,
+                live_cards::Action::Marker(marker, toggle) => {
+                    if let Err(message) = self.activate_card_marker(&page, &marker, toggle, w, cx) {
+                        self.status = message;
+                        cx.notify();
+                    }
+                    return;
+                }
                 live_cards::Action::Task(task) => {
                     self.change_task_from_card(task, &page, w, cx);
                     return;
@@ -506,6 +578,34 @@ impl Desk {
             self.action(cmd, w, cx);
         }
     }
+    pub(crate) fn activate_card_marker(
+        &mut self,
+        page: &vault::LiveNotes,
+        marker: &vault::LiveMarker,
+        toggle: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let t = self.tabs.get(self.active).ok_or("Заметка закрыта")?;
+        if !self.current_link_origin(&t.n.path, &marker.origin.path, &page.sources, cx) {
+            return Err("Источник вставки изменился".into());
+        }
+        match &marker.kind {
+            vault::LiveMarkerKind::Tag(tag) => self.select_tag(tag, toggle, w, cx),
+            vault::LiveMarkerKind::Footnote { row, .. } => {
+                self.jump_card_footnote(
+                    reading::source::Location::Pane(PaneTarget::Active),
+                    &marker.origin,
+                    *row,
+                    w,
+                    cx,
+                )?;
+            }
+        }
+        cx.notify();
+        Ok(())
+    }
+
     pub(super) fn live_task_key(&self, redo: bool, w: &Window, cx: &App) -> bool {
         if !self.workspace.live || self.graph.is_some() || self.special_view() || self.preview() {
             return false;
@@ -624,6 +724,13 @@ impl Desk {
                         .media_views()
                         .any(|(_, t)| t.path == from && Rc::ptr_eq(&index, &t.live.0))
                 {
+                    static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    s.media.notes_generation=NEXT_PAGE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                    s.media.card_pages.retain(|start,selected|{
+                        let Some(card)=notes.cards.iter().find(|c|c.range.start==*start) else {return false};
+                        *selected=(*selected).min(card.page_count().saturating_sub(1));
+                        *selected>0
+                    });
                     s.media.notes = Some(notes);
                 }
                 cx.notify();
@@ -679,12 +786,8 @@ impl Desk {
                 }
                 if let Some(notes) = &s.media.notes {
                     for (i, c) in notes.cards.iter().enumerate() {
-                        if !s
-                            .active
-                            .iter()
-                            .any(|a| a.start < c.range.end && c.range.start < a.end)
-                        {
-                            cards.push((notes.clone(), i));
+                        if s.card_visible(c) {
+                            cards.push((notes.clone(), i, s.media.card_page(c)));
                         }
                     }
                 }
@@ -973,11 +1076,24 @@ fn lines(text: &Rope, r: Range<usize>) -> Range<usize> {
 pub(super) fn analysis_delay(bytes: usize) -> Option<std::time::Duration> {
     (bytes >= 64 * 1024).then(|| std::time::Duration::from_millis(100))
 }
-pub(super) fn attach(editor: &Entity<EditorState>, cx: &mut Context<Desk>) -> Index {
+pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Context<Desk>) -> Index {
     let index = Index(Rc::new(RefCell::new(None)), Rc::default(), Rc::default());
     let projection = index.0.clone();
     let media = index.1.clone();
+    let live_input = Rc::new(std::cell::Cell::new(enabled));
+    let input_enabled = live_input.clone();
     let layer = editor.update(cx, |state, cx| {
+        state.set_typing_target(move |text, range| {
+            if !input_enabled.get()
+                || !text
+                    .slice(range.clone())
+                    .chars()
+                    .any(|c| matches!(c, '|' | '\n'))
+            {
+                return None;
+            }
+            vault::rectangle_origin(&text.to_string(), range)
+        });
         state.set_spacer_provider(Some(index.1.clone()), cx);
         let refresh = cx.weak_entity();
         let scheduled = Rc::new(std::cell::Cell::new(false));
@@ -1061,6 +1177,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, cx: &mut Context<Desk>) -> In
             desk.task_trail = Default::default();
         }
         let live = desk.workspace.live;
+        live_input.set(live);
         if inline_media.property_rows.get() != 0
             && (!live
                 || !desk.workspace.properties
@@ -1072,7 +1189,9 @@ pub(super) fn attach(editor: &Entity<EditorState>, cx: &mut Context<Desk>) -> In
             cx.notify();
             return;
         }
-        if (!live && !desk.workspace.page_preview) || state.is_composing() {
+        if (!live && !desk.workspace.page_preview && !desk.workspace.search_enabled)
+            || state.is_composing()
+        {
             if snapshot.take().is_some() {
                 drop(job.take());
                 if let Some(old) = cache.borrow_mut().take() {
@@ -1125,7 +1244,11 @@ pub(super) fn attach(editor: &Entity<EditorState>, cx: &mut Context<Desk>) -> In
                     .background_executor()
                     .spawn(async move {
                         let src = input.to_string();
-                        let (mut spans, mut ranges) = vault::live_model(&src);
+                        let (mut spans, mut ranges) = if live {
+                            vault::live_model(&src)
+                        } else {
+                            (vault::source_navigation(&src), vec![])
+                        };
                         let tables = if live {
                             vault::table_spans(&src, &mut spans)
                         } else {
@@ -1134,7 +1257,6 @@ pub(super) fn attach(editor: &Entity<EditorState>, cx: &mut Context<Desk>) -> In
                         let mut parts = if live {
                             vault::live_projection(&src, &spans)
                         } else {
-                            spans.retain(|(_, style)| matches!(style, LiveStyle::Link(_)));
                             vec![]
                         };
                         let media = if live {
@@ -1165,6 +1287,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, cx: &mut Context<Desk>) -> In
                 let _ = weak.update(cx, |s, cx| {
                     if ropes_are_instances(s.text(), &source) {
                         let mut parsed = Snapshot {
+                            projected: live,
                             window: 0..0,
                             tables,
                             dimensions: None,
@@ -1337,6 +1460,46 @@ pub(super) enum Hit {
 }
 
 impl Tab {
+    pub(crate) fn each_inline_span(
+        &self, cx: &App,
+        mut emit: impl FnMut(usize, Range<usize>, &LiveStyle),
+    ) -> Result<(), &'static str> {
+        let data = self.live.0.borrow();
+        let s = data.as_ref()
+            .filter(|s| ropes_are_instances(&s.source, self.e.read(cx).text()))
+            .ok_or("Wait for editor links to refresh")?;
+        for (range, style) in &s.spans {
+            if matches!(style, LiveStyle::Link(_) | LiveStyle::Tag(_) | LiveStyle::Footnote{..} | LiveStyle::Task(_)) {
+                let row = s.source.byte_to_line_idx(range.start, LineType::LF);
+                emit(row, range.clone(), style);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visible_base_defs(
+        &self,
+        limit: usize,
+        cx: &App,
+    ) -> Result<std::collections::BTreeMap<usize, vault::bases::Embed>, &'static str> {
+        let t = self.surface();
+        let data = t.live.0.borrow();
+        let s = data
+            .as_ref()
+            .filter(|s| ropes_are_instances(t.e.read(cx).text(), &s.source))
+            .ok_or("Wait for Live Preview")?;
+        Ok(s.media
+            .bases
+            .iter()
+            .take(limit)
+            .filter(|b| {
+                !s.active
+                    .iter()
+                    .any(|a| a.start < b.range.end && b.range.start < a.end)
+            })
+            .map(|d| (d.first, d.bind(&self.n.path)))
+            .collect())
+    }
     fn surface(&self) -> Surface<'_> {
         Surface {
             path: &self.n.path,
@@ -1356,18 +1519,21 @@ impl Tab {
     pub(super) fn live_press(&self, ev: &MouseDownEvent, cx: &App) {
         self.surface().press_inline(ev, cx)
     }
-    pub(super) fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<vault::PreviewTarget> {
+    pub(super) fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<(vault::PreviewTarget,Option<preview::CardAnchor>)> {
         self.surface().hover_link(ev, cx)
     }
 }
 impl Surface<'_> {
-    fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<vault::PreviewTarget> {
+    fn hover_link(&self, ev: &MouseMoveEvent, cx: &App) -> Option<(vault::PreviewTarget,Option<preview::CardAnchor>)> {
         if !ev.modifiers.control && !ev.modifiers.platform {
             return None;
         }
         let index = self.live.0.borrow();
+        if let Some((target,anchor))=self.live.1.cards.link_at(ev.position) {
+            return Some((target,Some(anchor)))
+        }
         match self.target_at(index.as_ref()?, ev.position, ev.modifiers, cx)? {
-            Hit::Link(Cmd::Link(from, l)) => Some(vault::PreviewTarget::Link(from, l)),
+            Hit::Link(Cmd::Link(from, l)) => Some((vault::PreviewTarget::Link(from, l),None)),
             _ => None,
         }
     }
@@ -1428,6 +1594,9 @@ impl Surface<'_> {
         match action {
             Hit::Link(Cmd::Link(from, target)) => {
                 Some(Hit::Link(Cmd::clicked_link(from, target, modifiers, true)))
+            }
+            Hit::Tag(name, toggle) if !current.projected && !modifiers.alt => {
+                Some(Hit::Tag(name, toggle))
             }
             _ if modifiers.shift || modifiers.alt => None,
             _ => Some(action),
@@ -1492,7 +1661,8 @@ impl Surface<'_> {
                 continue;
             }
             let action = match style {
-                LiveStyle::Tag(name) => Hit::Tag(name.clone(), follow),
+                LiveStyle::Tag(name) if current.projected => Hit::Tag(name.clone(), follow),
+                LiveStyle::Tag(name) if follow && !m.alt => Hit::Tag(name.clone(), m.shift),
                 LiveStyle::Footnote { body, .. }
                     if follow || !current.active.iter().any(|a| a.contains(&r.start)) =>
                 {
@@ -1543,6 +1713,39 @@ impl Desk {
             self.editor_preview(target, ev, editor, None, cx)
         }
     }
+    pub(super) fn current_card_anchor(
+        &self,
+        id: EntityId,
+        window: Option<AnyWindowHandle>,
+        anchor: &preview::CardAnchor,
+        cx: &App,
+    ) -> bool {
+        self.workspace.live
+            && self.media_views().any(|(owner, view)| {
+                owner == window
+                    && !view.reading
+                    && view.e.entity_id() == id
+                    && view.live.0.borrow().as_ref().is_some_and(|s| {
+                        ropes_are_instances(&s.source, view.e.read(cx).text())
+                            && s.media.notes.as_ref().is_some_and(|page| {
+                                anchor.0.ptr_eq(&Arc::downgrade(page))
+                                    && page.cards.get(anchor.1).is_some_and(|c| {
+                                        s.card_visible(c) && s.media.card_page(c) == anchor.2
+                                    })
+                            })
+                    })
+            })
+    }
+
+    pub(super) fn reader_preview_editor(
+        &self,
+        page: &std::sync::Weak<vault::ReadingSources>,
+    ) -> Option<Entity<EditorState>> {
+        self.live_views().find(|view| {
+            view.reading && self.generation(view.target)
+                .is_some_and(|g| page.ptr_eq(&Arc::downgrade(g)))
+        }).map(|view| view.e.clone())
+    }
     pub(super) fn has_live_editor(&self, id: EntityId) -> bool {
         self.live_views()
             .any(|v| !v.reading && v.e.entity_id() == id)
@@ -1581,7 +1784,7 @@ impl Desk {
             || self.graph.is_some()
             || t.e.read(cx).is_composing()
             || t.e.read(cx).text() != view.e.read(cx).text()
-            || (!self.workspace.live && !matches!(hit, Hit::Link(_)))
+            || (!self.workspace.live && !matches!(hit, Hit::Link(_) | Hit::Tag(..)))
         {
             return;
         }
@@ -1654,6 +1857,38 @@ impl Tab {
     }
 }
 
+impl Snapshot {
+    fn card_visible(&self, card: &vault::LiveCard) -> bool {
+        !self.active.iter().any(|a| a.start < card.range.end && card.range.start < a.end)
+    }
+    fn query_mask(&self) -> u16 {
+        let mut mask = 0u16;
+        for (i, q) in self.media.queries.iter().enumerate().take(16) {
+            if !self
+                .active
+                .iter()
+                .any(|a| a.start < q.range.end && q.range.start < a.end)
+            {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+}
+
+impl Tab {
+    pub(crate) fn current_queries(
+        &self,
+        cx: &App,
+    ) -> Result<(Arc<Vec<vault::bases::LiveQuery>>, u16), &'static str> {
+        let data = self.live.0.borrow();
+        let s = data.as_ref()
+            .filter(|s| ropes_are_instances(&s.source, self.e.read(cx).text()))
+            .ok_or("Wait for Live Preview")?;
+        Ok((s.media.queries.clone(), s.query_mask()))
+    }
+}
+
 impl Desk {
     fn block_surface(&self, host: bases::Host, cx: &App) -> Option<Surface<'_>> {
         match host {
@@ -1680,16 +1915,7 @@ impl Desk {
             if s.media.queries.is_empty() {
                 return None;
             }
-            let mut mask = 0u16;
-            for (i, q) in s.media.queries.iter().enumerate().take(16) {
-                if !s
-                    .active
-                    .iter()
-                    .any(|a| a.start < q.range.end && q.range.start < a.end)
-                {
-                    mask |= 1 << i;
-                }
-            }
+            let mask = s.query_mask();
             Some((t.path.to_owned(), Some(s.media.queries.clone()), mask))
         });
         let Some((owner, queries, mask)) = input else {
@@ -1948,6 +2174,31 @@ pub(super) enum WindowHit {
 }
 
 impl Tab {
+    pub(super) fn visible_note_cards(
+        &self,
+        cx: &App,
+    ) -> Result<Option<(Arc<vault::LiveNotes>, Vec<(usize, usize)>, u64)>, &'static str> {
+        let data = self.live.0.borrow();
+        let s = data
+            .as_ref()
+            .filter(|s| ropes_are_instances(&s.source, self.e.read(cx).text()))
+            .ok_or("Wait for Live Preview")?;
+        if s.media.embeds.is_empty() {
+            return Ok(None);
+        }
+        if s.media.rebuild || s.media.checking {
+            return Err("Wait for embedded notes to refresh");
+        }
+        let page = s.media.notes.as_ref().ok_or("Wait for embedded notes")?;
+        let visible = page
+            .cards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| s.card_visible(c).then(|| (i, s.media.card_page(c))))
+            .collect();
+        Ok(Some((page.clone(), visible, s.media.notes_generation)))
+    }
+
     pub(super) fn settled_live_notes(&self, cx: &App) -> Option<Arc<vault::LiveNotes>> {
         let current = self.live.0.borrow();
         let s = current.as_ref()?;

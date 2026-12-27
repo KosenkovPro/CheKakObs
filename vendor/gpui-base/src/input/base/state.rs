@@ -500,6 +500,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) indent_with_tab: bool,
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
+    // CheKakObs: only opted-in editors may wrap typed selections.
+    selection_pair: Option<fn(&Rope, usize, char) -> Option<char>>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
     pub(super) loading: bool,
     /// The cursors and selections.
@@ -655,6 +657,7 @@ pub struct InputBaseState<M: InputModeKind> {
     _pending_update: bool,
     /// A flag to indicate if we should ignore the next completion event.
     pub(super) silent_replace_text: bool,
+    typing_target: Option<Box<dyn Fn(&Rope, Range<usize>) -> Option<Range<usize>>>>,
     /// A flag to indicate if we should emit InputEvents.
     pub(super) emit_events: bool,
 
@@ -1087,6 +1090,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             indent_with_tab: true,
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
+            selection_pair: None,
             blink_cursor,
             undo_manager,
             inline_tokens: None,
@@ -1176,6 +1180,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             completion_inserting: false,
             overlay_action_handler: None,
             silent_replace_text: false,
+            typing_target: None,
             emit_events: true,
             _subscriptions,
             _pending_update: false,
@@ -1832,6 +1837,32 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// the call site.
     #[doc(hidden)]
     pub fn prepare(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
+    /// CheKakObs: a projected selection can span source delimiters. Narrow the
+    /// first keystroke or preedit without changing the undo selection or IME offsets.
+    pub fn set_typing_target(
+        &mut self,
+        target: impl Fn(&Rope, Range<usize>) -> Option<Range<usize>> + 'static,
+    ) {
+        self.typing_target = Some(Box::new(target));
+    }
+
+    fn typing_range(&self, range: Range<usize>) -> Range<usize> {
+        if !range.is_empty()
+            && !self.replaying_history
+            && self.ime_marked_range.is_none()
+            && self.selections.is_single()
+            && self.selected_range() == range
+            && let Some(target) = &self.typing_target
+            && let Some(cell) = target(&self.text, range.clone())
+            && range.start <= cell.start && cell.start <= cell.end && cell.end <= range.end
+            && self.text.is_char_boundary(cell.start) && self.text.is_char_boundary(cell.end)
+            && self.normalize_token_range(cell.clone()) == cell
+        {
+            return cell;
+        }
+        range
+    }
 
     /// CheKakObs: transform the layout of normal multiline rows after shaping.
     /// Preserve text, byte length and source coordinates.
@@ -3561,6 +3592,31 @@ impl<M: InputModeKind> InputBaseState<M> {
             ScrollPadding::Minimal
         };
         self.scroll_to_with_padding(offset, direction, padding, cx);
+    }
+
+    pub(crate) fn unfold_offset(&mut self, offset: usize, cx: &mut Context<Self>) -> bool {
+        if self.display_map.folded_ranges().is_empty() {
+            return false;
+        }
+        let line = self.text.offset_to_point(offset).row;
+        // A fold hides start_line + 1 ..= end_line - 1, so a line is hidden
+        // exactly when some folded range strictly contains it.
+        let covering: Vec<usize> = self
+            .display_map
+            .folded_ranges()
+            .iter()
+            .filter(|fold| line > fold.start_line && line < fold.end_line)
+            .map(|fold| fold.start_line)
+            .collect();
+        if covering.is_empty() {
+            return false;
+        }
+
+        for start_line in covering {
+            self.display_map.set_folded(start_line, false);
+        }
+        cx.notify();
+        true
     }
 
     /// Reveal an offset with independently chosen direction restriction and padding.
@@ -5294,6 +5350,67 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.silent_replace_text = false;
     }
 
+    /// CheKakObs: wrap each selected range as a single undoable operation.
+    /// The policy sees the earliest selected byte, independent of primary order.
+    pub fn surround_selections(
+        &mut self,
+        open: char,
+        policy: fn(&Rope, usize, char) -> Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut selections = self.selections();
+        if selections.iter().any(|(r, _)| !self.can_replace_exact_range(r)) {
+            return false;
+        }
+        let mut order: Vec<_> = (0..selections.len()).collect();
+        order.sort_by_key(|&i| selections[i].0.start);
+        let Some(&first) = order.first() else {
+            return false;
+        };
+        if order.windows(2).any(|pair| {
+            let left = &selections[pair[0]].0;
+            let right = &selections[pair[1]].0;
+            left.end > right.start || left.start == right.start
+        }) {
+            return false;
+        }
+        let Some(close) = policy(&self.text, selections[first].0.start, open) else {
+            return false;
+        };
+        if open.is_control() || close.is_control() {
+            return false;
+        }
+        let before = self.selections.iter().copied().collect();
+        let mut edits = Vec::with_capacity(order.len());
+        let mut shift = 0;
+        for i in order {
+            let range = &mut selections[i].0;
+            let value = format!("{open}{}{close}", self.text.slice(range.clone()));
+            edits.push((range.clone(), value));
+            range.start += shift + open.len_utf8();
+            range.end += shift + open.len_utf8();
+            shift += open.len_utf8() + close.len_utf8();
+        }
+        self.undo_manager.set_pending_intent(EditIntent::Atomic);
+        self.replace_text_in_ranges(&edits, window, cx);
+        self.set_selections(selections, cx);
+        self.undo_manager.record_selections(before, self.selections.iter().copied().collect());
+        true
+    }
+
+    /// CheKakObs: check the edit target before publishing a new attachment.
+    pub fn can_replace_exact_range(&self, range: &Range<usize>) -> bool {
+        self.is_code_editor()
+            && self.is_editable()
+            && !self.is_composing()
+            && range.start <= range.end
+            && range.end <= self.text.len()
+            && self.text.is_char_boundary(range.start)
+            && self.text.is_char_boundary(range.end)
+            && self.normalize_token_range(range.clone()) == *range
+    }
+
     /// CheKakObs: replace an exact UTF-8 byte range in a code editor without
     /// interactive auto-pairing, skipping delimiters or coalescing with typing.
     /// The batch path records the original selections and emits normal events.
@@ -5304,15 +5421,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.is_code_editor()
-            || !self.is_editable()
-            || self.is_composing()
-            || range.start > range.end
-            || range.end > self.text.len()
-            || !self.text.is_char_boundary(range.start)
-            || !self.text.is_char_boundary(range.end)
-            || self.normalize_token_range(range.clone()) != range
-            || replacement.contains(['\r', '\0'])
+        if !self.can_replace_exact_range(&range) || replacement.contains(['\r', '\0'])
         {
             return false;
         }
@@ -5789,6 +5898,30 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             .unwrap_or(self.selected_range());
         let range = self.normalize_token_range(range);
 
+        let range = if range_utf16.is_none() && !self.silent_replace_text {
+            self.typing_range(range)
+        } else {
+            range
+        };
+
+        // CheKakObs: a paste, IME commit, history replay or explicit replacement
+        // must never become an interactive surround operation.
+        if range_utf16.is_none()
+            && requested_intent.is_none()
+            && !ends_composition
+            && !self.silent_replace_text
+            && !self.replaying_history
+            && !range.is_empty()
+            && range == self.selected_range()
+            && let Some(policy) = self.selection_pair
+            && let Some(open) = new_text.chars().next()
+            && open.len_utf8() == new_text.len()
+            && self.selections.iter().all(|selection| !selection.is_empty())
+            && self.surround_selections(open, policy, window, cx)
+        {
+            return;
+        }
+
         // Skip-over as a pure cursor move: a typed closer that already follows
         // the cursor moves past it without touching text or history, so Undo
         // never exposes a transient duplicate. Only for interactive single
@@ -6052,7 +6185,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 self.range_from_utf16(&range)
             }))
             .unwrap_or(self.selected_range());
-        let range = self.normalize_token_range(range);
+        let range = self.typing_range(self.normalize_token_range(range));
 
         let auto_closed_pairs_before = self.mode.auto_closed_pairs().clone();
         let old_text = self.text.clone();
@@ -16469,25 +16602,7 @@ impl InputBaseState<crate::input::EditorMode> {
     /// Returns whether any fold was opened.
     pub fn unfold_at(&mut self, position: impl Into<Position>, cx: &mut Context<Self>) -> bool {
         let offset = self.text.position_to_offset(&position.into());
-        let line = self.text.offset_to_point(offset).row;
-        // A fold hides start_line + 1 ..= end_line - 1, so a line is hidden
-        // exactly when some folded range strictly contains it.
-        let covering: Vec<usize> = self
-            .display_map
-            .folded_ranges()
-            .iter()
-            .filter(|fold| line > fold.start_line && line < fold.end_line)
-            .map(|fold| fold.start_line)
-            .collect();
-        if covering.is_empty() {
-            return false;
-        }
-
-        for start_line in covering {
-            self.display_map.set_folded(start_line, false);
-        }
-        cx.notify();
-        true
+        self.unfold_offset(offset, cx)
     }
 
     /// Horizontal offset from the content area's left edge to unscrolled source text.
@@ -16559,6 +16674,16 @@ impl InputBaseState<crate::input::EditorMode> {
             *a = active_line_only_when_focused;
         }
         cx.notify();
+    }
+
+    /// CheKakObs: configure selection wrapping separately from empty-cursor pairing.
+    pub fn selection_pair(mut self, policy: Option<fn(&Rope, usize, char) -> Option<char>>) -> Self {
+        self.selection_pair = policy;
+        self
+    }
+
+    pub fn set_selection_pair(&mut self, policy: Option<fn(&Rope, usize, char) -> Option<char>>) {
+        self.selection_pair = policy;
     }
 
     /// Set enable/disable automatic closing brackets and quotes.

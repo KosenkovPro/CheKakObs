@@ -41,13 +41,7 @@ impl Reader {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Step(i32),
-    Original,
-    Link,
-    Embed,
-}
+use crate::pdf::CardAction as Action;
 
 #[derive(Clone)]
 struct Card {
@@ -73,6 +67,7 @@ impl Popout {
             generation: Arc::downgrade(&self.readers[&id].sources),
         };
         let reset = self.readers[&id].pdf_pages.contains_key(&i);
+        let items = Action::menu(target.page, d.pdf.page_count(target), reset);
         let buttons = card.clone();
         let owner = cx.weak_entity();
         d.pdf_card_for(target, i, cx, move |p, _, step, w, cx| {
@@ -80,14 +75,7 @@ impl Popout {
         })
         .id(("window-pdf-menu", i))
         .context_menu(move |mut menu, _, _| {
-            for (label, action) in [
-                ("Копировать ссылку на страницу", Action::Link),
-                ("Копировать встраивание страницы", Action::Embed),
-                ("Вернуться к исходной странице", Action::Original),
-            ] {
-                if !reset && matches!(action, Action::Original) {
-                    continue;
-                }
+            for &(label, action) in &items {
                 let owner = owner.clone();
                 let card = card.clone();
                 menu = menu.item(PopupMenuItem::new(label).on_click(move |_, w, cx| {
@@ -97,6 +85,27 @@ impl Popout {
             menu
         })
         .into_any_element()
+    }
+
+    pub(in crate::popout) fn run_reader_pdf(
+        &mut self,
+        id: EntityId,
+        index: usize,
+        target: PdfTarget,
+        action: Action,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.readers.get(&id) else {
+            return;
+        };
+        let card = Card {
+            editor: id,
+            index,
+            generation: Arc::downgrade(&r.sources),
+            target,
+        };
+        self.pdf_action(&card, action, w, cx);
     }
 
     fn pdf_action(&mut self, card: &Card, action: Action, w: &mut Window, cx: &mut Context<Self>) {

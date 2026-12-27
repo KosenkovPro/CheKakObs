@@ -7,12 +7,42 @@ pub(super) struct Choices {
     pub(super) rows: Vec<String>,
     pub(super) offset: usize,
     selected: usize,
+    pub(super) fragments: Option<bool>,
+    original: Vec<(String, String)>,
+    labels: Vec<String>,
+    filter: Option<SharedString>,
+    _watcher: Option<Subscription>,
     request: Option<(CardFiles, SharedString)>,
     generation: Arc<()>,
     loading: bool,
 }
 
 impl Choices {
+    fn filter_fragments(&mut self, query: SharedString) {
+        if self.filter.as_ref() == Some(&query) {
+            return;
+        }
+        let needle = query
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches('^')
+            .to_lowercase();
+        self.filter = Some(query);
+        self.offset = 0;
+        self.selected = 0;
+        self.generation = Arc::new(());
+        self.rows.clear();
+        self.labels.clear();
+        for (part, label) in &self.original {
+            if needle.is_empty()
+                || part.to_lowercase().contains(&needle)
+                || label.to_lowercase().contains(&needle)
+            {
+                self.rows.push(part.clone());
+                self.labels.push(label.clone());
+            }
+        }
+    }
     pub(super) fn page(&mut self, next: bool) {
         if next {
             if self.offset + PAGE < self.rows.len() {
@@ -26,6 +56,78 @@ impl Choices {
 }
 
 impl Desk {
+    pub(super) fn card_fragments(&mut self, blocks: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.board.as_mut().and_then(|v| v.edit.as_mut()) else {
+            return;
+        };
+        let (Some(input), Some(fragment)) = (&edit.input, &edit.fragment) else {
+            return;
+        };
+        let path = input.read(cx).value();
+        let initial = fragment.read(cx).value();
+        let scope = edit.choices.scope;
+        let watcher = cx.observe(fragment, |s, field, cx| {
+            let Some(edit) = s.board.as_mut().and_then(|v| v.edit.as_mut()) else {
+                return;
+            };
+            if edit.fragment.as_ref() != Some(&field)
+                || edit.choices.fragments.is_none()
+                || edit.choices.loading
+                || edit.composing(cx)
+            {
+                return;
+            }
+            edit.choices.filter_fragments(field.read(cx).value());
+            cx.notify();
+        });
+        edit.choices = Choices {
+            scope,
+            request: Some((scope, path.clone())),
+            fragments: Some(blocks),
+            loading: true,
+            _watcher: Some(watcher),
+            ..Default::default()
+        };
+        edit.error = None;
+        let id = Arc::downgrade(&edit.choices.generation);
+        fragment.update(cx, |field, cx| field.focus(w, cx));
+        let v = self.v.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { v.canvas_fragments(&path, blocks) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                let Some(edit) = s.board.as_mut().and_then(|v| v.edit.as_mut()) else {
+                    return;
+                };
+                if !id.ptr_eq(&Arc::downgrade(&edit.choices.generation)) {
+                    return;
+                }
+                edit.choices.loading = false;
+                match result {
+                    Ok((_, rows)) => {
+                        edit.choices.original = rows;
+                        let query = edit
+                            .fragment
+                            .as_ref()
+                            .map(|f| f.read(cx).value())
+                            .unwrap_or_default();
+                        if query == initial {
+                            edit.choices.filter_fragments(SharedString::default());
+                            edit.choices.filter = Some(initial.clone());
+                        } else {
+                            edit.choices.filter_fragments(query);
+                        }
+                    }
+                    Err(e) => edit.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub(super) fn refresh_card_files(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.board.as_mut() else {
             return;
@@ -51,12 +153,12 @@ impl Desk {
         {
             return;
         }
-        choices.request = Some((scope, query.clone()));
-        choices.offset = 0;
-        choices.selected = 0;
-        choices.rows.clear();
-        choices.loading = true;
-        choices.generation = Arc::new(());
+        *choices = Choices {
+            scope,
+            request: Some((scope, query.clone())),
+            loading: true,
+            ..Default::default()
+        };
         let generation = Arc::downgrade(&choices.generation);
         let token = generation.clone();
         let board = view.path.clone();
@@ -113,6 +215,17 @@ impl Desk {
             return;
         };
         edit.error = None;
+        let input = if choices.fragments.is_some() {
+            let Some(fragment) = &edit.fragment else {
+                return;
+            };
+            if fragment.read(cx).is_composing() {
+                return;
+            }
+            fragment
+        } else {
+            input
+        };
         input.update(cx, |field, cx| {
             field.set_value(path.clone(), w, cx);
             field.focus(w, cx);
@@ -134,7 +247,12 @@ impl Desk {
             || edit.pending
             || edit.plan.is_some()
             || e.keystroke.modifiers != gpui::Modifiers::default()
-            || !edit.input.as_ref().is_some_and(|input| {
+            || !(if edit.choices.fragments.is_some() {
+                edit.fragment.as_ref()
+            } else {
+                edit.input.as_ref()
+            })
+            .is_some_and(|input| {
                 input.read(cx).focus_handle(cx).is_focused(w) && !input.read(cx).is_composing()
             })
         {
@@ -176,7 +294,11 @@ impl Desk {
             return list.child("Поиск…");
         }
         if choices.rows.is_empty() {
-            return list.child("Нет совпадений. Измените запрос или выберите другой фильтр.");
+            return list.child(if choices.fragments.is_some() {
+                "Нет подходящих фрагментов. Можно ввести ссылку вручную."
+            } else {
+                "Нет совпадений. Измените запрос или выберите другой фильтр."
+            });
         }
         for (i, path) in choices
             .rows
@@ -186,7 +308,11 @@ impl Desk {
             .take(PAGE)
         {
             let generation = Arc::downgrade(&choices.generation);
-            let name = path.clone();
+            let name = choices
+                .labels
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| path.clone());
             let tint = self.selected();
             list = list.child(
                 div()

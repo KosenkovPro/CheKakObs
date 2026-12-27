@@ -166,7 +166,8 @@ impl Desk {
             cx.notify();
             return;
         }
-        if !self.workspace.canvas
+        if view.read_only
+            || !self.workspace.canvas
             || (!self.workspace.recovery_enabled
                 && !matches!(action, Action::Step(_))
                 && view.history.as_ref().is_none_or(|h| h.direction.is_none()))

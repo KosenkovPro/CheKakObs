@@ -6,53 +6,82 @@ impl Desk {
         if !self.enabled(&command) {
             return;
         }
-        if self.preview() {
+        if self.selected_link(false).is_none() && self.preview() {
             if let Cmd::FoldAll(closed) = command {
                 self.fold_reading(closed, cx);
             }
-        } else if let Some(tab) = self.tabs.get(self.active) {
-            let changed = tab.e.update(cx, |editor, cx| {
-                match command {
-                    Cmd::FoldAll(false) => editor.unfold_all(cx),
-                    Cmd::FoldAll(true) => {
-                        if editor.fold_candidates().is_empty() {
-                            return false;
-                        }
-                        editor.fold_all(cx);
-                    }
-                    Cmd::FoldLevel(level) => {
-                        if editor.fold_candidates().is_empty() {
-                            return false;
-                        }
-                        editor.fold_at_level(level, cx);
-                    }
-                    Cmd::ToggleFold => {
-                        let row = editor.cursor_position().line as usize;
-                        // Prefer the innermost block, including its own header.
-                        let Some(range) = editor
-                            .fold_candidates()
-                            .iter()
-                            .rev()
-                            .find(|r| r.start_line <= row && row < r.end_line)
-                            .copied()
-                        else {
-                            return false;
-                        };
-                        let closed = editor.display_map().is_folded_at(range.start_line);
-                        editor.set_folded(range.start_line, !closed, cx);
-                    }
-                    _ => return false,
-                }
-                move_hidden_carets(editor, cx);
-                true
-            });
-            if !changed {
+            self.focus_document(w, cx);
+        } else if let Some(editor) = self.navigation_editor(cx) {
+            if !apply(&editor, command, w, cx) {
                 self.status = "Нет блока для сворачивания".into();
             }
         }
-        self.focus_document(w, cx);
         cx.notify();
     }
+}
+
+pub(super) fn apply(
+    field: &Entity<EditorState>,
+    command: Cmd,
+    w: &mut Window,
+    cx: &mut App,
+) -> bool {
+    field.update(cx, |editor, cx| {
+        if editor.is_composing() {
+            return false;
+        }
+        editor.focus(w, cx);
+        match command {
+            Cmd::FoldAll(false) => editor.unfold_all(cx),
+            Cmd::FoldAll(true) => {
+                if editor.fold_candidates().is_empty() {
+                    return false;
+                }
+                editor.fold_all(cx);
+            }
+            Cmd::FoldLevel(level) => {
+                if editor.fold_candidates().is_empty() {
+                    return false;
+                }
+                editor.fold_at_level(level, cx);
+            }
+            Cmd::ToggleFold => {
+                let row = editor.cursor_position().line as usize;
+                // Prefer the innermost block, including its own header.
+                let Some(range) = editor
+                    .fold_candidates()
+                    .iter()
+                    .rev()
+                    .find(|r| r.start_line <= row && row < r.end_line)
+                    .copied()
+                else {
+                    return false;
+                };
+                let closed = editor.display_map().is_folded_at(range.start_line);
+                editor.set_folded(range.start_line, !closed, cx);
+            }
+            _ => return false,
+        }
+        move_hidden_carets(editor, cx);
+        true
+    })
+}
+
+pub(super) fn set(
+    field: &Entity<EditorState>,
+    line: usize,
+    closed: bool,
+    w: &mut Window,
+    cx: &mut App,
+) -> bool {
+    field.update(cx, |editor, cx| {
+        if editor.is_composing() || !editor.set_folded(line, closed, cx) {
+            return false;
+        }
+        move_hidden_carets(editor, cx);
+        editor.focus(w, cx);
+        true
+    })
 }
 
 // Collapse a selection with a hidden endpoint to a visible caret. Extending it

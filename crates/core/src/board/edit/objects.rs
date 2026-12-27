@@ -200,6 +200,7 @@ impl Vault {
             .collect();
         let columns = (paths.len() as f64).sqrt().ceil() as i32;
         let mut batch = Vec::new();
+        let mut targets = Vec::with_capacity(paths.len());
         for (i, path) in paths.iter().enumerate() {
             if path == &d.path
                 || !(self.paths.contains(path)
@@ -225,6 +226,7 @@ impl Vault {
             if x.abs() > 8_000_000 || y.abs() > 8_000_000 {
                 return Err("Карточки выходят за границы холста".into());
             }
+            targets.push(crate::CanvasMatch::Node(id.clone()));
             batch.push(json!({"id":id,"type":"file","file":path,"x":x,"y":y,"width":g.width,"height":g.height}));
         }
         let token = batch
@@ -255,9 +257,23 @@ impl Vault {
                 format!("{sep}\"nodes\":[{payload}]"),
             )
         };
-        cursor.finish(&d.path, &d.rev, vec![(end..end, insert)], expected, token)
+        let mut plan = cursor.finish(&d.path, &d.rev, vec![(end..end, insert)], expected, token)?;
+        plan.targets = targets;
+        Ok(plan)
     }
     pub fn plan_new_card(&self, d: &ObjectDraft, kind: NewCard, input: &str) -> Result<CardPlan> {
+        self.plan_new_card_with_fragment(d, kind, input, "")
+    }
+    pub fn plan_new_card_with_fragment(
+        &self,
+        d: &ObjectDraft,
+        kind: NewCard,
+        input: &str,
+        part: &str,
+    ) -> Result<CardPlan> {
+        if kind != NewCard::File && !part.is_empty() {
+            return Err("Фрагмент доступен только для файла".into());
+        }
         let (g, before) = match d.op {
             Operation::Insert(g) => (g, None),
             Operation::Wrap(g, index, _) if kind == NewCard::Group => (g, Some(index)),
@@ -269,7 +285,11 @@ impl Vault {
             return Err("Проверьте содержимое карточки".into());
         }
         let mut node = json!({"id":d.id,"x":g.x,"y":g.y,"width":g.width,"height":g.height});
-        let value = input.trim();
+        let value = if kind == NewCard::File {
+            input
+        } else {
+            input.trim()
+        };
         match kind {
             NewCard::Text => {
                 let text = input.replace("\r\n", "\n");
@@ -289,15 +309,11 @@ impl Vault {
                 }
             }
             NewCard::File => {
-                if !(self.paths.contains(value)
-                    || self.assets.contains(value)
-                    || self.bases.contains(value)
-                    || self.canvases.contains(value))
-                    || value == d.path
-                {
-                    return Err("Укажите путь к существующему файлу относительно хранилища".into());
+                self.check_card_file(&d.path, value)?;
+                self.check_card_fragment(value, part)?;
+                if !part.is_empty() {
+                    node["subpath"] = part.into();
                 }
-                self.canonical_file(value)?;
                 node["type"] = "file".into();
                 node["file"] = value.into()
             }
@@ -351,9 +367,39 @@ impl Vault {
             token.push('\n');
             token.push_str(&value);
         }
-        cursor.finish(&d.path, &d.rev, edits, expected, token)
+        let mut plan = cursor.finish(&d.path, &d.rev, edits, expected, token)?;
+        if kind == NewCard::File {
+            plan.file_target(value, part);
+        }
+        plan.targets.push(crate::CanvasMatch::Node(d.id.clone()));
+        if let Some(link) = &d.incoming {
+            plan.targets
+                .push(crate::CanvasMatch::Edge(link.edge_id.clone()));
+        }
+        Ok(plan)
+    }
+    pub(super) fn plan_cut_objects(
+        &self,
+        draft: &CardDraft,
+        removal: HashSet<String>,
+        clip: String,
+    ) -> Result<CardPlan> {
+        let d = ObjectDraft {
+            id: draft.id.clone(),
+            path: draft.path.clone(),
+            rev: draft.rev.clone(),
+            incoming: None,
+            op: Operation::Remove { edge: false },
+            removal,
+        };
+        let mut plan = self.plan_removal(&d, true)?;
+        plan.cut = Some(clip);
+        Ok(plan)
     }
     pub fn plan_remove_object(&self, d: &ObjectDraft) -> Result<CardPlan> {
+        self.plan_removal(d, false)
+    }
+    fn plan_removal(&self, d: &ObjectDraft, cut: bool) -> Result<CardPlan> {
         let Operation::Remove { edge } = d.op else {
             return Err("Нет объекта удаления".into());
         };
@@ -365,6 +411,8 @@ impl Vault {
             v.as_str()
                 .is_some_and(|id| id == d.id || d.removal.contains(id))
         };
+        let mut internal = 0usize;
+        let mut external = 0usize;
         let mut selected = 0usize;
         for (i, key) in ["nodes", "edges"].into_iter().enumerate() {
             let Some(items) = expected.get_mut(key).and_then(|v| v.as_array_mut()) else {
@@ -393,6 +441,15 @@ impl Vault {
                 }
                 if remove {
                     let span = ranges[j].clone();
+                    if cut && i == 1 {
+                        if selected_id(&item["fromNode"]) && selected_id(&item["toNode"]) {
+                            internal += 1;
+                            token.push_str("В буфер · ");
+                        } else {
+                            external += 1;
+                            token.push_str("Внешняя связь · удалится без копии · ");
+                        }
+                    }
                     let _ = writeln!(token, "{key}[{j}] · {}", &raw[span.clone()]);
                     edits.push((span, String::new()));
                 } else {
@@ -403,6 +460,9 @@ impl Vault {
         }
         if selected != d.removal.len().max(1) {
             return Err("Объект не найден".into());
+        }
+        if cut {
+            token.insert_str(0,&format!("В буфер · карточек {selected}, внутренних связей {internal}\nУдалится без копии · внешних связей {external}\n"));
         }
         cursor.finish(&d.path, &d.rev, edits, expected, token)
     }

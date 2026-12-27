@@ -7,11 +7,14 @@ mod fields;
 use fields::Field;
 mod connection;
 mod duplicate;
+mod fragment;
 mod objects;
 mod style;
+mod target;
 pub use background::{BackgroundDraft, BackgroundMode};
 pub use objects::{NewCard, ObjectDraft};
 pub use style::StyleDraft;
+pub use target::TargetDraft;
 mod history;
 pub use connection::Connection;
 pub use history::{CanvasHistory, CanvasRestore, CanvasSnapshot, CanvasStep};
@@ -81,8 +84,12 @@ pub struct CardDraft<G = Geometry> {
     text: String,
 }
 pub struct CardPlan {
+    cut: Option<String>,
+    targets: Vec<crate::CanvasMatch>,
     duplicates: std::collections::HashMap<String, String>,
     image: Option<(String, String)>,
+    target_file: Option<String>,
+    fragment: Option<fragment::Fragment>,
     path: String,
     rev: String,
     replacement: String,
@@ -91,6 +98,14 @@ pub struct CardPlan {
     token: String,
 }
 impl CardPlan {
+    pub fn cut_fragment(&self) -> Option<&str> {
+        self.cut.as_deref()
+    }
+    /// Stable IDs for reselecting created cards or an edited connection.
+    /// When a card and an edge are created together the card takes priority.
+    pub fn selection_targets(&self) -> &[crate::CanvasMatch] {
+        &self.targets
+    }
     pub fn duplicate_id(&self, id: &str) -> Option<&str> {
         self.duplicates.get(id).map(String::as_str)
     }
@@ -194,15 +209,16 @@ struct Cursor<'a> {
     extra: Vec<Field<'a>>,
     collection: &'static str,
     objects: [Vec<std::ops::Range<usize>>; 2],
-    copies: std::collections::HashMap<(usize, usize), usize>,
+    copies: std::collections::HashMap<(usize, usize), Vec<(String, String)>>,
     root_end: Option<usize>,
     nodes_end: Option<usize>,
     edges_end: Option<usize>,
     targets: HashSet<usize>,
     ends: std::collections::HashMap<usize, usize>,
     members: Vec<(bool, std::ops::Range<usize>)>,
-    color_key: Option<usize>,
+    color_keys: std::collections::HashMap<usize, usize>,
     spans: std::collections::HashMap<(usize, String), std::ops::Range<usize>>,
+    side_keys: std::collections::HashMap<(usize, String), std::ops::Range<usize>>,
 }
 #[derive(Clone, Copy)]
 enum Scope<'a> {
@@ -242,6 +258,14 @@ impl Cursor<'_> {
                 while self.peek()? != b'}' {
                     let key_start = self.pos;
                     let key = self.scalar::<String>()?;
+                    if let Scope::Item("edges", index) = scope
+                        && self.collection == "edges"
+                        && self.targets.contains(&index)
+                        && matches!(key.as_str(), "fromSide" | "toSide")
+                    {
+                        self.side_keys
+                            .insert((index, key.clone()), key_start..self.pos);
+                    }
                     if !keys.insert(key.clone()) {
                         return Err(format!("Повтор ключа JSON · {key:?}"));
                     }
@@ -266,10 +290,14 @@ impl Cursor<'_> {
                                 && self.collection == group
                                 && self.targets.len() == 1
                                 && self.targets.contains(&i)
-                                && v["type"] == "group"
+                                && matches!(v["type"].as_str(), Some("group" | "file"))
                             {
                                 self.members.push((
-                                    matches!(k, "background" | "backgroundStyle"),
+                                    if v["type"] == "file" {
+                                        k == "subpath"
+                                    } else {
+                                        matches!(k, "background" | "backgroundStyle")
+                                    },
                                     key_start..self.pos,
                                 ));
                             }
@@ -286,6 +314,9 @@ impl Cursor<'_> {
                                     "color"
                                         | "background"
                                         | "backgroundStyle"
+                                        | "url"
+                                        | "file"
+                                        | "subpath"
                                         | "fromEnd"
                                         | "toEnd"
                                         | "fromNode"
@@ -301,7 +332,7 @@ impl Cursor<'_> {
                                 )
                             {
                                 if k == "color" {
-                                    self.color_key = Some(key_start)
+                                    self.color_keys.insert(i, key_start);
                                 }
                                 self.spans.insert((i, key.clone()), start..self.pos);
                             }
@@ -593,8 +624,9 @@ impl<'a> Cursor<'a> {
             nodes_end: None,
             edges_end: None,
             members: vec![],
-            color_key: None,
+            color_keys: Default::default(),
             spans: Default::default(),
+            side_keys: Default::default(),
             ends: Default::default(),
             extra: Vec::new(),
         };
@@ -634,8 +666,12 @@ impl<'a> Cursor<'a> {
         }
         let (extra, removed_fields) = self.check_fields(&after, &removed)?;
         Ok(CardPlan {
+            cut: None,
+            targets: vec![],
             duplicates: Default::default(),
             image: None,
+            target_file: None,
+            fragment: None,
             path: path.into(),
             rev: rev.into(),
             replacement: raw,
@@ -660,12 +696,39 @@ impl Vault {
         if !reviewed {
             return Err("Проверьте изменения и дополнительные поля JSON".into());
         }
+        if let Some(file) = &plan.target_file {
+            self.check_card_file(&plan.path, file)?;
+            plan.check_fragment_snapshot(self, file)?;
+        }
         if let Some((path, revision)) = &plan.image
             && self.image_snapshot(path)?.0 != *revision
         {
             return Err("Изображение изменилось. Проверьте фон заново".into());
         }
         self.write_canvas_step(&plan.path, &plan.rev, &plan.replacement, None)
+    }
+}
+
+impl Cursor<'_> {
+    fn remove_members(&self, edits: &mut Vec<(std::ops::Range<usize>, String)>) -> Result<()> {
+        let mut retained = false;
+        for (i, (remove, span)) in self.members.iter().enumerate() {
+            // Keep one separator before every retained member except the first.
+            if i > 0 && (*remove || !retained) {
+                let start = self.members[i - 1].1.end;
+                let comma = start
+                    + self.raw[start..span.start]
+                        .find(',')
+                        .ok_or("Нет разделителя полей")?;
+                edits.push((comma..comma + 1, String::new()))
+            }
+            if *remove {
+                edits.push((span.clone(), String::new()))
+            } else {
+                retained = true
+            }
+        }
+        Ok(())
     }
 }
 

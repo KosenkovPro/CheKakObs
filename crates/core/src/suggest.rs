@@ -229,7 +229,7 @@ fn address(v: &Vault, from: &str, path: &str, duplicate: bool) -> String {
     rename::address(from, path, if note { "./" } else { "./asset.md" }, true)
 }
 
-fn fragments(text: &str, blocks: bool, needle: &str) -> Vec<(String, String)> {
+pub(crate) fn fragments(text: &str, blocks: bool, needle: &str) -> Vec<(String, String)> {
     let mut list = Vec::new();
     if blocks {
         let targets = references::block_targets(text, None);

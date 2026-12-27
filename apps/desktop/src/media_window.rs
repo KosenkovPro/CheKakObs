@@ -82,6 +82,11 @@ impl Viewport {
         }
     }
 
+    pub(super) fn copy_from(&self, source: &Self) {
+        self.scale.set(source.scale.get());
+        self.dimensions.set(source.dimensions.get());
+        self.scroll.set_offset(source.scroll.offset());
+    }
     fn restore(saved: Option<&MediaWindowState>) -> Rc<Self> {
         let view = Rc::new(Self::default());
         if let Some(state) = saved
@@ -114,7 +119,29 @@ impl Viewport {
 
 type PathToken = Rc<RefCell<String>>;
 pub(super) type Windows = BTreeMap<String, Slot>;
+pub(super) struct NoteOrigin {
+    pub window: AnyWindowHandle,
+    pub editor: EntityId,
+    pub popout: WeakEntity<popout::Popout>,
+}
+impl NoteOrigin {
+    fn current(&self, d: &Desk, cx: &App) -> bool {
+        d.window_tab(self.window).is_some_and(|t| {
+            t.e.entity_id() == self.editor && !t.opening && !t.e.read(cx).is_composing()
+        }) && !d
+            .window_blanks
+            .get(&self.window.window_id())
+            .is_some_and(|b| b.contains(&true))
+            && !d.window_slides.contains_key(&self.window.window_id())
+            && self.popout.upgrade().is_some()
+    }
+}
+struct Transfer {
+    viewport: std::rc::Weak<Viewport>,
+    note: Option<NoteOrigin>,
+}
 pub(super) struct Slot {
+    origin: Option<NoteOrigin>,
     viewport: Rc<Viewport>,
     path: PathToken,
     pub(super) window: Option<AnyWindowHandle>,
@@ -212,6 +239,164 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_media_window(path, kind, saved, None, w, cx)
+    }
+
+    pub(super) fn detach_picture(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.zoom.clone() else {
+            return false;
+        };
+        if self.v.local_media(&path) != Some(LocalMedia::Picture)
+            || self.media_out.contains_key(&path)
+            || self.window_move_pending()
+        {
+            return false;
+        }
+        let origin = Transfer {
+            viewport: Rc::downgrade(&self.pictures.viewport),
+            note: None,
+        };
+        self.start_media_window(path.clone(), LocalMedia::Picture, None, Some(origin), w, cx);
+        self.media_out.contains_key(&path)
+    }
+
+    pub(super) fn detach_from_note(
+        &mut self,
+        path: &str,
+        view: &Rc<Viewport>,
+        note: NoteOrigin,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.v.local_media(path) != Some(LocalMedia::Picture)
+            || self.media_out.contains_key(path)
+            || self.window_move_pending()
+            || self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || !note.current(self, cx)
+        {
+            return false;
+        }
+        let transfer = Transfer {
+            viewport: Rc::downgrade(view),
+            note: Some(note),
+        };
+        self.start_media_window(
+            path.to_owned(),
+            LocalMedia::Picture,
+            None,
+            Some(transfer),
+            w,
+            cx,
+        );
+        self.media_out.contains_key(path)
+    }
+
+    fn return_to_note(
+        &mut self,
+        path: &str,
+        source: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.v.local_media(path) != Some(LocalMedia::Picture)
+            || self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || self.window_move_pending()
+        {
+            return false;
+        }
+        let Some(slot) = self
+            .media_out
+            .get(path)
+            .filter(|s| s.window == Some(source))
+        else {
+            return false;
+        };
+        let Some(note) = slot.origin.as_ref().filter(|n| n.current(self, cx)) else {
+            return false;
+        };
+        if self
+            .hover
+            .as_ref()
+            .is_some_and(|p| p.in_window(Some(note.window)))
+        {
+            return false;
+        }
+        let returned = note
+            .window
+            .update(cx, |_, w, cx| {
+                note.popout
+                    .update(cx, |p, cx| {
+                        p.receive_picture(note.editor, path.to_owned(), &slot.viewport, w, cx)
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if returned {
+            self.pictures
+                .window_zoom
+                .insert(note.window.window_id(), path.to_owned());
+            self.finish_media_transfer(path, source, cx);
+        }
+        returned
+    }
+
+    pub(super) fn dock_media(
+        &mut self,
+        path: &str,
+        source: AnyWindowHandle,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(slot) = self
+            .media_out
+            .get(path)
+            .filter(|s| s.window == Some(source))
+        else {
+            return false;
+        };
+        match self.v.local_media(path) {
+            Some(LocalMedia::Picture)
+                if self.zoom.is_none()
+                    && !self.web_obscured()
+                    && !self.mcp_dialog_open()
+                    && !self.jump_busy(cx) =>
+            {
+                let view = slot.viewport.clone();
+                self.show_picture(Some(path.to_owned()), w, cx);
+                self.pictures.viewport.copy_from(&view);
+            }
+            Some(LocalMedia::Audio) => {}
+            _ => return false,
+        }
+        self.finish_media_transfer(path, source, cx);
+        w.activate_window();
+        true
+    }
+
+    fn finish_media_transfer(
+        &mut self,
+        path: &str,
+        source: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_out.remove(path);
+        self.pictures.window_zoom.remove(&source.window_id());
+        cx.defer(move |cx| {
+            let _ = source.update(cx, |_, win, _| win.remove_window());
+        });
+        cx.notify();
+    }
+
+    fn start_media_window(
+        &mut self,
+        path: String,
+        kind: LocalMedia,
+        saved: Option<&MediaWindowState>,
+        origin: Option<Transfer>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(slot) = self.media_out.get(&path) {
             if let Some(h) = slot.window {
                 if h.update(cx, |_, win, _| win.activate_window()).is_ok() && saved.is_none() {
@@ -254,6 +439,7 @@ impl Desk {
         self.media_out.insert(
             path,
             Slot {
+                origin: None,
                 viewport: viewport.clone(),
                 path: token.clone(),
                 window: None,
@@ -337,6 +523,30 @@ impl Desk {
                     }
                     if kind == LocalMedia::Picture {
                         s.pictures.window_zoom.insert(h.window_id(), path.clone());
+                        if let Some(transfer) = origin
+                            && let Some(view) = transfer.viewport.upgrade()
+                        {
+                            if let Some(note) = transfer.note {
+                                if note.current(s, cx)
+                                    && note
+                                        .popout
+                                        .update(cx, |p, cx| {
+                                            p.finish_picture_move(note.editor, &path, &view, cx)
+                                        })
+                                        .unwrap_or(false)
+                                {
+                                    let slot = s.media_out.get_mut(&path).unwrap();
+                                    slot.viewport.copy_from(&view);
+                                    slot.origin = Some(note);
+                                }
+                            } else if Rc::ptr_eq(&view, &s.pictures.viewport)
+                                && s.zoom.as_ref() == Some(&path)
+                            {
+                                s.media_out[&path].viewport.copy_from(&view);
+                                s.pictures.viewport = Default::default();
+                                s.zoom = None;
+                            }
+                        }
                     }
                     let _ = h.update(cx, |_, w, _| {
                         w.set_window_title(&format!("{path} — CheKakObs"))
@@ -575,7 +785,7 @@ impl Render for Viewer {
         } else {
             let time = vault::MediaTime::default();
             body = body.flex_col().gap_2().px_4();
-            if d.audio.current(&path, time) {
+            if d.audio.current_path() == Some(path.as_str()) {
                 body = body.child(d.playback_controls(
                     recorder::Bar::Embedded,
                     cx,
@@ -595,11 +805,40 @@ impl Render for Viewer {
                     body = body.child(message.to_owned())
                 }
             }
-            if let Some(error) = &self.error {
-                body = body.child(error.clone());
-            }
             body = body.child("Общий проигрыватель · закрытие окна не остановит звук");
         }
+        if let Some(error) = &self.error {
+            body = body.child(error.clone());
+        }
+        if d.media_out.get(&path).is_some_and(|s| s.origin.is_some()) {
+            bar = bar.child(
+                button("return-note", "В окно заметки").on_click(cx.listener(|v, _, w, cx| {
+                    let source = w.window_handle();
+                    v.with_owner(cx, move |s, _, cx, path| {
+                        if s.return_to_note(&path, source, cx) {
+                            Ok(())
+                        } else {
+                            Err(
+                                "Откройте исходную вкладку и завершите действие в окне заметки"
+                                    .into(),
+                            )
+                        }
+                    });
+                })),
+            );
+        }
+        bar = bar.child(button("dock-media", "В главное окно").on_click(cx.listener(
+            |v, _, w, cx| {
+                let source = w.window_handle();
+                v.with_owner(cx, move |s, w, cx, path| {
+                    if s.dock_media(&path, source, w, cx) {
+                        Ok(())
+                    } else {
+                        Err("Завершите действие в главном окне".into())
+                    }
+                });
+            },
+        )));
         bar = bar.child(button("close", "Закрыть").on_click(|_, w, _| w.remove_window()));
         area = area.child(bar).child(body);
         area.on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
@@ -687,19 +926,65 @@ impl Desk {
     ) -> chekakobs_mcp::Reply {
         let path = a["path"].as_str().ok_or("Missing path")?;
         let close = a["operation"] == "close";
+        if a["operation"] == "detach" {
+            if a["detached"] == true
+                || a.get("view").is_some()
+                || a.get("x").is_some()
+                || a.get("y").is_some()
+                || self.zoom.as_deref() != Some(path)
+                || !self.detach_picture(w, cx)
+            {
+                return Err("Expected an open main image with no existing separate window");
+            }
+            return Ok(serde_json::json!({"pending":true}));
+        }
         if a["detached"] == true {
             if a.get("view").is_some() || self.v.local_media(path) != Some(LocalMedia::Picture) {
                 return Err("Expected standalone image window");
             }
             let slot = self.media_out.get(path).ok_or("Image window unavailable")?;
             let window = slot.window.ok_or("Window opening")?;
+            if a["operation"] == "returnToNote" {
+                if a.get("x").is_some()
+                    || a.get("y").is_some()
+                    || !self.return_to_note(path, window, cx)
+                {
+                    return Err(
+                        "Focus the original note in its window and close any open dialog or image",
+                    );
+                }
+                return Ok(serde_json::json!({"detached":false,"returnedToNote":true}));
+            }
+            if a["operation"] == "dock" {
+                if a.get("x").is_some()
+                    || a.get("y").is_some()
+                    || !self.dock_media(path, window, w, cx)
+                {
+                    return Err("Cannot return picture while main view is busy");
+                }
+                return Ok(serde_json::json!({"detached":false}));
+            }
             return window
                 .update(cx, |_, win, _| {
                     if close {
                         win.remove_window();
                         return Ok(serde_json::json!({"closed":true}));
                     }
-                    let state = slot.viewport.mcp(name, a, &self.pictures, path)?;
+                    let mut state = slot.viewport.mcp(name, a, &self.pictures, path)?;
+                    state["originWindow"] = serde_json::json!(
+                        slot.origin
+                            .as_ref()
+                            .map(|note| format!("{:?}", note.window.window_id()))
+                    );
+                    state["originNote"] =
+                        serde_json::json!(slot.origin.as_ref().and_then(|note| {
+                            self.tabs
+                                .iter()
+                                .find(|t| {
+                                    t.e.entity_id() == note.editor && t.in_window(note.window)
+                                })
+                                .map(|t| &t.n.path)
+                        }));
                     if name == "desktop_picture_control" {
                         win.refresh();
                     }

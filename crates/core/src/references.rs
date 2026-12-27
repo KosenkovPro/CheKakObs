@@ -27,13 +27,12 @@ pub(crate) fn logical(link: &str) -> String {
 pub fn link_label(link: &str) -> String {
     let path = address(link);
     let alias = link.split_once('|').map_or("", |(_, s)| s);
-    let image = path.rsplit_once('.').is_some_and(|(_, ext)| {
-        matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
-        )
-    });
-    if !alias.is_empty() && !(image && alias.split('x').all(|v| v.parse::<usize>().is_ok())) {
+    let alias = if crate::pictures::is_image(path) {
+        crate::pictures::sized_caption(alias).unwrap_or(alias)
+    } else {
+        alias
+    };
+    if !alias.is_empty() {
         return alias.to_string();
     }
     percent_encoding::percent_decode_str(path)

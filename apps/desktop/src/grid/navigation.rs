@@ -99,7 +99,7 @@ impl Desk {
         best.map(|(_, id)| id)
     }
 
-    fn focus_group_id(&mut self, id: usize, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_group_id(&mut self, id: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.jump_busy(cx) {
             return;
         }

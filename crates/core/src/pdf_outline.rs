@@ -6,6 +6,15 @@ use hayro_interpret::hayro_syntax::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// Called in the isolated PDF worker. No outline or text extraction needed.
+pub fn pdf_page_count(bytes: Vec<u8>) -> crate::Result<u32> {
+    let doc = Pdf::new(bytes).map_err(|_| "Не удалось прочитать PDF")?;
+    u32::try_from(doc.pages().len())
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "Не удалось определить число страниц PDF".into())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PdfSection {
     pub title: String,

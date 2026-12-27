@@ -13,6 +13,11 @@ pub struct MarkdownRow {
     pub align: Arc<[ColumnAlignment]>,
 }
 impl MarkdownRow {
+    /// Only complete tables can be edited. A truncated prefix is read-only.
+    pub fn complete(&self) -> bool {
+        !self.incomplete
+    }
+
     pub fn contains_span(&self, span: &Range<usize>) -> bool {
         !self.divider()
             && self

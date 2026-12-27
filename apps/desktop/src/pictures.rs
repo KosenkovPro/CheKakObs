@@ -315,8 +315,34 @@ impl Desk {
         cx.notify()
     }
 
+    pub(super) fn picture_detach_button<V: 'static>(
+        &self,
+        path: &str,
+        cx: &Context<V>,
+        detach: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    ) -> Option<AnyElement> {
+        (!self.media_out.contains_key(path) && !self.window_move_pending()).then(|| {
+            div()
+                .id("detach-picture")
+                .role(Role::Button)
+                .aria_label("Открыть в отдельном окне")
+                .cursor_pointer()
+                .rounded_md()
+                .px_2()
+                .hover(|d| d.bg(rgba(0xffffff25)))
+                .child("Отдельное окно ↗")
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    detach(s, w, cx);
+                }))
+                .into_any_element()
+        })
+    }
     pub(super) fn picture_overlay(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
-        self.picture_layer(path, &self.pictures.viewport)
+        let detach = self.picture_detach_button(path, cx, |s, w, cx| {
+            s.detach_picture(w, cx);
+        });
+        self.picture_layer(path, &self.pictures.viewport, detach)
             .on_click(cx.listener(|s, _, w, cx| s.show_picture(None, w, cx)))
     }
 
@@ -324,6 +350,7 @@ impl Desk {
         &self,
         path: &str,
         viewport: &std::rc::Rc<media_window::Viewport>,
+        detach: Option<AnyElement>,
     ) -> Stateful<Div> {
         let mut label = path.to_owned();
         let content = match self.pictures.entries.get(path) {
@@ -406,6 +433,7 @@ impl Desk {
                             },
                         ),
                     )
+                    .children(detach)
                     .child(div().cursor_pointer().child("Закрыть  ×  Esc")),
             )
             .child(

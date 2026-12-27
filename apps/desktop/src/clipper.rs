@@ -1,5 +1,6 @@
 use super::*;
 use vault::web::{Clip, ClipDraft};
+mod mcp;
 
 pub(super) struct Panel {
     clip: Clip,
@@ -8,6 +9,9 @@ pub(super) struct Panel {
     title: Entity<InputState>,
     folder: Entity<InputState>,
     draft: Option<ClipDraft>,
+    review_id: u64,
+    source_digest: String,
+    draft_digest: String,
     template: Option<String>,
     choices: Option<(Vec<String>, usize)>,
     error: String,
@@ -69,12 +73,15 @@ impl Desk {
         });
         title.update(cx, |v, cx| v.focus(w, cx));
         self.clip = Some(Panel {
+            source_digest: crate::mcp_session::digest_hex(clip.preview()),
+            draft_digest: String::new(),
             clip,
             site,
             rule_status,
             title,
             folder,
             draft: None,
+            review_id: 0,
             template,
             choices: None,
             error: String::new(),
@@ -133,7 +140,11 @@ impl Desk {
                     .as_deref()
                     .map(|path| (&self.workspace.journal, path)),
             ) {
-                Ok(draft) => p.draft = Some(draft),
+                Ok(draft) => {
+                    p.review_id += 1;
+                    p.draft_digest = crate::mcp_session::digest_hex(draft.markdown());
+                    p.draft = Some(draft);
+                }
                 Err(e) => p.error = e,
             }
         }

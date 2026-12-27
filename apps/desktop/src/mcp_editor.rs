@@ -1,9 +1,30 @@
 //! MCP operates on the same GPUI editor as keyboard input, including unsaved text.
 use super::*;
+mod folds;
+mod table;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use vault::proposal::Proposal;
+
+fn image_size(args: &Value) -> Result<Option<vault::ImageSize>, &'static str> {
+    if args.get("width").is_none() && args.get("height").is_none() {
+        return Ok(None);
+    }
+    if args["id"] != "image-size" {
+        return Err("Supply width and optional height only for image-size");
+    }
+    let pixels = |n: &Value| {
+        n.as_u64()
+            .filter(|v| (1..=16384).contains(v))
+            .map(|v| v as u32)
+            .ok_or("Expected integer pixels from 1 to 16384")
+    };
+    Ok(Some(vault::ImageSize::Set(
+        pixels(&args["width"])?,
+        args.get("height").map(pixels).transpose()?,
+    )))
+}
 
 impl Desk {
     pub(super) fn mcp_dialog_open(&self) -> bool {
@@ -28,11 +49,14 @@ impl Desk {
     }
 
     pub(crate) fn mcp_background_except_forms(&self) -> bool {
+        self.clip.is_some() || self.mcp_background_except_clip()
+    }
+
+    pub(crate) fn mcp_background_except_clip(&self) -> bool {
         self.picker.is_some()
             || self.move_progress.is_some()
             || self.recovery_in_progress()
             || self.proposal.is_some()
-            || self.clip.is_some()
             || self.pairing.is_some()
             || self.publish.is_some()
             || self.slides.is_some()
@@ -40,7 +64,7 @@ impl Desk {
     }
 
     pub(super) fn mcp_editor(
-        &self,
+        &mut self,
         name: &str,
         args: &Value,
         hit: Option<&tab_search::Hit>,
@@ -84,10 +108,25 @@ impl Desk {
                 .iter()
                 .find(|t| t.e.entity_id() == id && t.in_window(handle) && !t.opening)
                 .ok_or("Window editor unavailable")?;
+            let owner = cx.weak_entity();
             return handle
                 .update(cx, |_, other, cx| {
                     if !popout::selected_editor(self, other, cx, id) {
                         return Err("Focus the requested note and close popout dialogs first");
+                    }
+                    if name == "desktop_editor_command" {
+                        self.mcp_buffer(tab, &tab.e, name, args, other, cx)?;
+                        let request = args.clone();
+                        // The main Desk is borrowed during the window update.
+                        // Recheck the target and token after that borrow ends.
+                        other.defer(cx, move |w, cx| {
+                            let _ = owner.update(cx, |desk, cx| {
+                                if popout::selected_editor(desk, w, cx, id) {
+                                    let _ = desk.mcp_editor_command(id, &request, w, cx);
+                                }
+                            });
+                        });
+                        return Ok(json!({"dispatched":true,"deferred":true,"id":args["id"]}));
                     }
                     self.mcp_buffer(tab, &tab.e, name, args, other, cx)
                 })
@@ -102,7 +141,46 @@ impl Desk {
         {
             return Err("Focus the requested Markdown editor first");
         }
+        if name == "desktop_editor_command" {
+            if tab.popout.is_some() {
+                return Err("Supply the detached editor view");
+            }
+            return self.mcp_editor_command(tab.e.entity_id(), args, w, cx);
+        }
         self.mcp_buffer(tab, &tab.e, name, args, w, cx)
+    }
+
+    fn mcp_editor_command(
+        &mut self,
+        id: EntityId,
+        args: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.e.entity_id() == id)
+            .ok_or("Editor closed")?;
+        let command = hotkeys::COMMANDS
+            .iter()
+            .find(|c| args["id"] == c.id)
+            .ok_or("Unknown command")?;
+        self.mcp_buffer(tab, &tab.e, "desktop_editor_command", args, w, cx)?;
+        let result = if let Some(size) = image_size(args)? {
+            self.format_note(id, &Cmd::ResizeImage(size), w, cx)
+        } else if let Cmd::PasteText(as_link) = command.action() {
+            let value = args["text"].as_str().ok_or("Supply text for paste")?;
+            self.paste_note_text(id, value, as_link, w, cx)
+        } else {
+            self.format_note(id, &command.action(), w, cx)
+        };
+        result.map_err(|message| {
+            self.status = message;
+            cx.notify();
+            "Command unavailable at this position. Refresh desktop_editor"
+        })?;
+        Ok(json!({"dispatched":true,"id":command.id}))
     }
 
     fn mcp_link_buffer(
@@ -113,7 +191,16 @@ impl Desk {
         w: &mut Window,
         cx: &mut App,
     ) -> Reply {
-        if !matches!(name, "desktop_editor" | "desktop_select") {
+        if !matches!(
+            name,
+            "desktop_editor"
+                | "desktop_select"
+                | "desktop_go_to_line"
+                | "desktop_folds"
+                | "desktop_fold_control"
+                | "desktop_table"
+                | "desktop_table_control"
+        ) {
             return Err(
                 "Use desktop_execute id read to edit here, then refresh desktop_views and desktop_editor",
             );
@@ -152,6 +239,10 @@ impl Desk {
         if !linked && tab.popout.is_none() {
             hash.update(format!("{:p}", Arc::as_ptr(&self.main_links[0].group)));
         }
+        hash.update(tab.picture_paste.sequence.to_le_bytes());
+        hash.update(self.workspace.attachment_folder.as_bytes());
+        hash.update([0]);
+        hash.update(format!("{:?}", self.workspace.links));
         hash.update(tab.n.path.as_bytes());
         hash.update([0]);
         hash.update(src.as_bytes());
@@ -166,13 +257,19 @@ impl Desk {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        if matches!(name, "desktop_folds" | "desktop_fold_control") {
+            return folds::request(editor, &token, name, args, self.mcp_dialog_open(), w, cx);
+        }
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-        if (name != "desktop_editor" || offset != 0 || args.get("token").is_some())
+        if (!matches!(name, "desktop_editor" | "desktop_table")
+            || offset != 0
+            || args.get("token").is_some()
+            || args.get("itemOffset").is_some())
             && args["token"] != token
         {
             return Err("Buffer, selection or tab changed. Restart desktop_editor at offset zero.");
         }
-        if offset > total {
+        if !matches!(name, "desktop_table" | "desktop_table_control") && offset > total {
             return Err("Offset exceeds buffer length");
         }
         let busy = self.mcp_dialog_open();
@@ -181,8 +278,56 @@ impl Desk {
             .as_ref()
             .is_some_and(|p| p.contains(editor.entity_id()));
         let editable = !linked && !busy && !saving && state.is_editable() && tab.conflict.is_none();
+        if name == "desktop_editor_command" {
+            image_size(args)?;
+            if args["id"] == "paste-image" && (tab.picture_paste.pending() || selections.len() != 1)
+            {
+                return Err(
+                    "Wait for the previous picture paste and select a single insertion point",
+                );
+            }
+            let paste = matches!(args["id"].as_str(), Some("paste-plain" | "paste-link"));
+            if (paste && args["text"].as_str().is_none_or(str::is_empty))
+                || (!paste && args.get("text").is_some())
+            {
+                return Err("Supply nonempty text only for paste-plain or paste-link");
+            }
+            if !editable
+                || tab.opening
+                || cx.has_active_drag()
+                || !editor_menu::groups(state, tab.live.in_cell(state))
+                    .any(|(_, ids)| ids.iter().any(|id| args["id"] == *id))
+            {
+                return Err("Editor busy or command unavailable. Refresh desktop_editor");
+            }
+            return Ok(Value::Null);
+        }
+        if name == "desktop_table" {
+            return table::page(&src, &tab.n.path, &token, editable, args);
+        }
+        if name == "desktop_table_control" {
+            if busy || cx.has_active_drag() {
+                return Err("Finish current operation first");
+            }
+            let writable = editable
+                && !tab.opening
+                && !matches!(
+                    args["operation"].as_str(),
+                    Some("select" | "copy" | "export")
+                )
+                && !self.v.changed(&tab.n.path, &tab.n.rev);
+            return table::control(editor, &src, args, writable, w, cx);
+        }
         if name == "desktop_editor" {
             let end = (offset + args["limit"].as_u64().unwrap_or(12000) as usize).min(total);
+            let (line, column) = status::cursor_position(state);
+            let menu = if editable && offset == 0 {
+                editor_menu::groups(state, tab.live.in_cell(state))
+                    .map(|(title, ids)| json!({"title":title,"ids":ids}))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             let page = &src[rope.char_to_byte_idx(offset)..rope.char_to_byte_idx(end)];
             let ranges = selections
                 .iter()
@@ -200,13 +345,28 @@ impl Desk {
                 .collect::<Vec<_>>();
             return Ok(
                 json!({"path":tab.n.path,"token":token,"text":page,"characters":total,
+                 "lines":rope.byte_to_line_idx(rope.len(),ropey::LineType::LF)+1,
+                 "cursor":{"line":line,"columnUtf16":column},
                  "offset":offset,"nextOffset":(end<total).then_some(end),"editable":editable,"linked":linked,
                  "saving":saving,"dirty":src.as_ref()!=tab.n.text,"conflict":tab.conflict.is_some(),
-                 "selections":ranges,"selectionCount":selections.len()}),
+                 "picturePaste":tab.picture_paste.snapshot(),"menu":menu,"selections":ranges,"selectionCount":selections.len()}),
             );
         }
         if busy {
             return Err("Close the current dialog first");
+        }
+        if name == "desktop_go_to_line" {
+            if cx.has_active_drag() {
+                return Err("Finish dragging first");
+            }
+            let input = args["position"].as_str().ok_or("Expected position")?;
+            let target = go_to::Target::new(editor, cx);
+            let at = match target.prepare(editor, input, cx) {
+                Ok(at) => at,
+                Err(message) => return Ok(json!({"state":"refused","message":message})),
+            };
+            at.apply(editor, w, cx);
+            return Ok(json!({"state":"selected","line":at.line,"columnUtf16":at.column}));
         }
         if name == "desktop_select" {
             let position = |key: &str| {
@@ -224,7 +384,12 @@ impl Desk {
                 selections.clear();
             }
             selections.push(selection);
+            let endpoints =
+                [anchor, head].map(|byte| rope.byte_to_line_idx(byte, ropey::LineType::LF));
             editor.update(cx, |field, cx| {
+                for row in endpoints {
+                    field.unfold_at(gpui_component::input::Position::new(row as u32, 0), cx);
+                }
                 field.focus(w, cx);
                 field.set_selections(selections, cx);
             });
@@ -235,6 +400,24 @@ impl Desk {
                 );
             }
             match name {
+                "desktop_insert_table" => {
+                    let [(range, _)] = selections.as_slice() else {
+                        return Err("Select one range or empty line");
+                    };
+                    let edit =
+                        match vault::table_from_tsv(&src, range.clone(), args["tsv"].as_str()) {
+                            Ok(edit) => edit,
+                            Err(message) => {
+                                return Ok(json!({"state":"refused","message":message}));
+                            }
+                        };
+                    let result = live_table::apply_edit(editor, &src, edit, w, cx);
+                    w.refresh();
+                    return Ok(match result {
+                        Ok(changed) => json!({"state":if changed{"edited"}else{"unchanged"}}),
+                        Err(message) => json!({"state":"refused","message":message}),
+                    });
+                }
                 "desktop_edit" => {
                     let edit = Proposal {
                         format: Proposal::FORMAT.into(),

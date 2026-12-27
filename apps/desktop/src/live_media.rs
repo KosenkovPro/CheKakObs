@@ -15,6 +15,9 @@ pub(super) struct Sources {
     resolved_embeds: std::collections::BTreeMap<usize, String>,
     pub(super) embeds: Arc<Vec<(usize, Range<usize>, String)>>,
     pub(super) notes: Option<Arc<vault::LiveNotes>>,
+    pub(super) notes_generation: u64,
+    // Source bytes distinguish repeated embeds even within one editor line.
+    pub(super) card_pages: std::collections::BTreeMap<usize, usize>,
     pub(super) checking: bool,
     pub(super) rebuild: bool,
     vault: Weak<vault::Vault>,
@@ -24,6 +27,14 @@ pub(super) struct Sources {
     pub(super) pictures: Vec<(usize, Range<usize>, vault::Picture)>,
 }
 impl Sources {
+    pub(super) fn card_page(&self, card: &vault::LiveCard) -> usize {
+        self.card_pages
+            .get(&card.range.start)
+            .copied()
+            .unwrap_or(0)
+            .min(card.page_count().saturating_sub(1))
+    }
+
     pub(super) fn parse(text: &str, spans: &[(Range<usize>, vault::LiveStyle)]) -> Self {
         let embeds = vault::live_embeds(text, spans);
         let hidden: Vec<_> = spans

@@ -4,7 +4,7 @@ Local Markdown desktop editor by Kosenkov Ivan · [Русский](README.ru.md)
 
 ## Windows x64 preview
 
-[Download v0.1.0-alpha.4](https://github.com/KosenkovPro/CheKakObs/releases/tag/v0.1.0-alpha.4) · [Known limitations](docs/KNOWN-ISSUES.md) · [Local MCP server](docs/MCP.md)
+[Download v0.1.0-alpha.5](https://github.com/KosenkovPro/CheKakObs/releases/tag/v0.1.0-alpha.5) · [Known limitations](docs/KNOWN-ISSUES.md) · [Local MCP server](docs/MCP.md)
 
 Extract the Windows ZIP into a new folder and run **CheKakObs.exe**. Use **copies of test notes only**. Autosave is enabled. Keep the optional read-only MCP executable alongside the app. It starts only when configured in an MCP client.
 

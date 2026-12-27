@@ -1,6 +1,7 @@
 use super::*;
 pub(crate) mod find;
-mod lists;
+pub(crate) mod fold_control;
+pub(crate) mod lists;
 mod task_history;
 pub(crate) use task_history::TaskTrail;
 pub(super) mod source;
@@ -79,6 +80,9 @@ impl Embeds {
 }
 
 pub(super) fn retain_folds(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine]) {
+    if lists::retain_reflow(old, new) {
+        return;
+    }
     lists::retain(old, new);
     // Match moved root callouts only when the kind and caption identify
     // exactly one header in both versions. Nested notes have separate owners.
@@ -251,7 +255,7 @@ impl Desk {
                     s.v.clone(),
                     t.n.clone(),
                     e.value(),
-                    s.reading_buffers(&t.n.path, cx),
+                    s.page_buffers(&t.n.path, cx),
                 ))
             }) else {
                 return;
@@ -278,6 +282,7 @@ impl Desk {
                     return;
                 }
                 if let Ok(mut page) = result {
+                    if page.sources.strict_line_breaks != s.workspace.strict_line_breaks { return; }
                     if pane_target == PaneTarget::Active {
                         retain_folds(&s.page, &mut page.lines);
                     }
@@ -348,6 +353,26 @@ impl Desk {
         self.pdf_pages(true, cx);
     }
 
+    pub(super) fn reflow_readers(&mut self, cx: &mut Context<Self>) {
+        self.poll_window_readers(cx);
+        let mut targets = self.inactive_readers();
+        if self.preview() { targets.push(PaneTarget::Active); }
+        for target in targets {
+            let path = if target == PaneTarget::Active {
+                self.tabs.get(self.active).map(|t| &t.n.path)
+            } else {
+                target.pane(self).map(|p| &p.state.selected)
+            };
+            if let Some(editor) = self.tabs.iter().find(|t|Some(&t.n.path)==path).map(|t|t.e.clone()) {
+                self.render_draft(&editor, target, false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn page_buffers(&self, path: &str, cx: &App) -> vault::ReadingBuffers {
+        self.reading_buffers(path, cx).with_strict_line_breaks(self.workspace.strict_line_breaks)
+    }
+
     pub(super) fn poll_readers(&mut self, cx: &mut Context<Self>) {
         self.poll_window_readers(cx);
         self.poll_bases(cx);
@@ -360,6 +385,7 @@ impl Desk {
 
     fn poll_page(&mut self, pane_target: PaneTarget, cx: &mut Context<Self>) {
         let vault = self.v.clone();
+        let strict = self.workspace.strict_line_breaks;
         let (path, embeds) = if pane_target != PaneTarget::Active {
             let Some(p) = pane_target.pane_mut(self).filter(|p| p.state.reading) else {
                 return;
@@ -371,7 +397,8 @@ impl Desk {
             };
             (&t.n.path, &mut self.embeds)
         };
-        let tree_changed = !embeds.tree.ptr_eq(&Arc::downgrade(&vault));
+        let tree_changed = !embeds.tree.ptr_eq(&Arc::downgrade(&vault))
+            || strict != embeds.sources.strict_line_breaks;
         if embeds.checking || (!tree_changed && embeds.sources.is_empty()) {
             return;
         }
@@ -432,7 +459,7 @@ impl Desk {
         let editor = tab.e.read(cx);
         let text = editor.committed_text().to_string();
         self.v
-            .reading_with_buffers(tab.n.clone(), text, None, &self.reading_buffers(path, cx))
+            .reading_with_buffers(tab.n.clone(), text, None, &self.page_buffers(path, cx))
     }
     pub(super) fn reload_other_page(&mut self, cx: &App) {
         self.reload_reader(PaneTarget::Secondary, cx);
@@ -678,6 +705,7 @@ impl Desk {
         let generation = self.generation(pane_target).map(Arc::downgrade);
         let hover_hit = hit.clone();
         let get_link = hit.clone();
+        let preview_page = generation.clone();
         let actions = names.clone();
         let cursor = canvas(
             |bounds, w, _| w.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -702,11 +730,11 @@ impl Desk {
                 if let Some(ix) = get_link(e.position)
                     && let vault::Inline::Link { from, target } = &actions[ix]
                 {
-                    s.hover_target(
-                        vault::PreviewTarget::Link(from.clone(), target.clone()),
-                        e,
-                        cx,
-                    )
+                    if let Some(page) = &preview_page
+                        && let Some(editor) = s.reader_preview_editor(page)
+                    {
+                        s.reader_link_preview(editor, None, page.clone(), from, target, e, cx)
+                    }
                 }
             }))
             .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
@@ -758,7 +786,7 @@ impl Desk {
                         unreachable!("picture split before text layout")
                     }
                     vault::Inline::Tag(name) => {
-                        s.select_tag(name, event.modifiers().control, w, cx)
+                        s.select_tag(name, event.modifiers().control || event.modifiers().platform, w, cx)
                     }
                     vault::Inline::Link { from, target } => s.action(
                         Cmd::clicked_link(from.clone(), target.clone(), event.modifiers(), false),
@@ -1002,14 +1030,25 @@ impl Desk {
                         .callout
                         .as_ref()
                         .is_some_and(|c| c.fold == Some(true));
-                if hidden[i] {
-                    // Preserve the scroll handle's source-to-child indices for fragment jumps.
-                    page = page.child(div().h(px(0.)));
-                    continue;
-                }
             }
-            if i < folded_until {
+            if hidden[i] || i < folded_until {
                 hidden[i] = true;
+                if let Some(f) = find
+                    && !(self.workspace.bases && line.base.is_some())
+                    && !line
+                        .code
+                        .as_ref()
+                        .and_then(|c| c.header.as_ref())
+                        .is_some_and(|h| {
+                            self.workspace.search_enabled && h.language == "query"
+                                || h.diagram
+                                    .as_ref()
+                                    .is_some_and(|key| self.figures.ready(key))
+                        })
+                {
+                    f.hidden_row(i, line, self, false);
+                }
+                // Preserve scroll indices even when searching collapsed rows.
                 page = page.child(div().h(px(0.)));
                 continue;
             }
@@ -1341,7 +1380,7 @@ impl Desk {
             page = page.child(panel);
         }
         if let Some(f) = find {
-            f.wrap(page, cx)
+            f.wrap(page, &self.embeds.sources, cx)
         } else {
             page.into_any_element()
         }

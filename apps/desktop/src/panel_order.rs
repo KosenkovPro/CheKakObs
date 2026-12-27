@@ -1,4 +1,5 @@
 use super::*;
+mod agent;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Side {
@@ -161,35 +162,41 @@ impl Desk {
         if self.v.name().is_none() || !source.vault.ptr_eq(&Arc::downgrade(&self.v)) {
             return;
         }
+        if let Err(e) = self.save_panel_order(source.side, source.key, change) {
+            self.status = e;
+        }
+        cx.notify();
+    }
+
+    fn save_panel_order(&mut self, side: Side, key: &str, change: Move) -> vault::Result<()> {
         let mut next = self.workspace.clone();
-        let mut keys = source.side.order(&next);
-        let saved = match source.side {
+        let mut keys = side.order(&next);
+        let saved = match side {
             Side::Left => &mut next.left_tab_order,
             Side::Right => &mut next.right_tab_order,
         };
         saved.retain(|k| !keys.contains(&k.as_str()));
         if let Move::To(dest) = change {
-            let Some(i) = keys.iter().position(|&k| k == source.key) else {
-                return;
-            };
-            let Some(j) = keys.iter().position(|&k| k == dest) else {
-                return;
-            };
+            let i = keys
+                .iter()
+                .position(|&k| k == key)
+                .ok_or("Неизвестная вкладка")?;
+            let j = keys
+                .iter()
+                .position(|&k| k == dest)
+                .ok_or("Неизвестная цель")?;
             if i == j {
-                return;
+                return Ok(());
             }
             let key = keys.remove(i);
             keys.insert(j, key);
             saved.extend(keys.into_iter().map(String::from));
         }
-        if next == self.workspace {
-            return;
+        if next != self.workspace {
+            self.v.save_workspace(&self.workspace, &next)?;
+            self.workspace = next;
         }
-        match self.v.save_workspace(&self.workspace, &next) {
-            Ok(()) => self.workspace = next,
-            Err(e) => self.status = e,
-        }
-        cx.notify();
+        Ok(())
     }
 
     pub(super) fn panel_tab(

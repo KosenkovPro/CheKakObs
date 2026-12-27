@@ -1,6 +1,9 @@
 use super::*;
 use std::ops::Range;
 
+mod editor;
+pub use editor::{SectionAction, edit_section};
+
 /// Permutation of outline indices for the two adjacent blocks exchanged by a move.
 /// Includes nested headings even when the client has collapsed their parents.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
