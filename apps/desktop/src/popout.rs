@@ -2664,6 +2664,28 @@ impl Render for Popout {
                                                 .font_family(font)
                                                 .text_size(size)
                                                 .id(("live-window", id))
+                                                .capture_key_down(cx.listener(move |p, ev: &KeyDownEvent, w, cx| {
+                                                    if live::CardCommand::shortcut(ev) && p.id == Some(id) && !p.readers.contains_key(&id)
+                                                        && p.desk.update(cx, |d,cx| {
+                                                            d.window_tab(w.window_handle()).is_some_and(|t|
+                                                                t.e.entity_id()==id && t.surface().keyboard_card_menu(d,ev,w,cx))
+                                                        }).unwrap_or(false) {
+                                                        cx.stop_propagation();
+                                                        w.prevent_default();
+                                                    }
+                                                }))
+                                                .on_action(cx.listener(move |p, command: &live::CardCommand, w, cx| {
+                                                    if p.id != Some(id) || p.readers.contains_key(&id) || p.field_sheet.is_some() || p.palette.is_some() || p.picture.is_some() || p.link_choice.is_some() {return;}
+                                                    let hit = p.desk.read_with(cx, |d,cx| {
+                                                        d.window_tab(w.window_handle())?.surface().card_command(d,command,cx)
+                                                    });
+                                                    if let Ok(Some((page,action))) = hit {
+                                                        p.activate_window_hit(id,live::WindowHit::Card(page,action),w,cx);
+                                                    } else {
+                                                        p.format_error = Some("Команда недоступна. Откройте меню вложения заново".into());
+                                                        cx.notify();
+                                                    }
+                                                }))
                                                 .on_action(cx.listener(move |p, action: &editor_menu::Run, w, cx| {
                                                     if p.id != Some(id) || p.readers.contains_key(&id) || p.field_sheet.is_some() || p.palette.is_some() || p.picture.is_some() || p.link_choice.is_some() {
                                                         return;

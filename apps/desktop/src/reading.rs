@@ -51,6 +51,7 @@ pub(super) fn callout_color(kind: &str, light: bool) -> Rgba {
 
 #[derive(Default)]
 pub(super) struct Embeds {
+    pub(super) syntax_requested: std::cell::Cell<bool>,
     pub(super) blocks: query_blocks::Blocks,
     pub(super) bases: bases::InlineBases,
     draft_render: Option<Task<()>>,
@@ -309,6 +310,7 @@ impl Desk {
             (&p.state.selected, &p.embeds.blocks)
         };
         let mut embeds = Embeds {
+            syntax_requested: Default::default(),
             bases: bases::InlineBases::new(&page.lines, owner, &self.window_epoch),
             viewport: self
                 .tabs
@@ -659,6 +661,10 @@ impl Desk {
         );
         let value = &line.text[range.clone()];
         let text = StyledText::new(value.to_owned());
+        let base = combine_highlights(
+            syntax::styles(line.code.as_ref().map(|c| &c.info), value, skip, self.appearance.light),
+            base,
+        );
         if let Some(f) = find {
             let marks = f.marks(value, text.layout());
             text.with_highlights(combine_highlights(base, marks))
@@ -1328,13 +1334,7 @@ impl Desk {
                         })
                 })
                 .when(line.heading, |s| {
-                    let size = match line.heading_level {
-                        1 => 26.,
-                        2 => 23.,
-                        3 => 20.,
-                        4 => 18.,
-                        _ => 16.,
-                    };
+                    let size = lists::heading_size(line.heading_level);
                     s.text_size(px(size))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(self.accent())

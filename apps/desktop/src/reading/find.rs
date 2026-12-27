@@ -328,11 +328,9 @@ impl Find {
             }
         } else if !window && line.code.is_some() {
             self.count_hidden_run(index, &line.text);
-        } else if window || !line.layout.rule {
+        } else if !line.layout.rule {
             let start = if line.task.is_some() {
                 "☐  ".len()
-            } else if window {
-                0
             } else {
                 line.layout.prefix_bytes
             };

@@ -1696,6 +1696,10 @@ impl Popout {
                         }
                     }
                     NoteAction::Command(cmd) => self.route_from(cmd,origin,None,w,cx),
+                    NoteAction::ReaderSource(target, action) => {
+                        let run=self.reader_source_runner(id,Some(target),cx);
+                        run(action,w,cx);
+                    }
                     NoteAction::ReaderJump(row) => self.follow_reader_marker(id,row,w,cx),
                     _ => return Err("Editor marker unavailable"),
                 }

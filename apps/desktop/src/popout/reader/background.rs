@@ -96,6 +96,7 @@ impl Popout {
             let result = seed
                 .render(&tree, content.to_string(), &buffers)
                 .map(|page| {
+                    syntax::prepare(syntax::blocks(&page.lines));
                     let images = pictures::reading_images(&page.lines);
                     let figures = page
                         .lines

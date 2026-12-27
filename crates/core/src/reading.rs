@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 #[path = "reading_live.rs"]
 mod live_cards;
-pub use live_cards::{LiveAsset, LiveCard, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow};
+pub use live_cards::{LiveAsset, LiveCard, LiveCode, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow};
 
 #[derive(Clone, Default)]
 pub struct ReadingSources {
@@ -233,6 +233,7 @@ pub enum Inline {
     Picture(Picture),
 }
 pub struct CodeLine {
+    pub info: LiveCode,
     pub header: Option<CodeHeader>,
     pub last: bool,
 }
@@ -323,11 +324,12 @@ fn append_block(
     depth: usize,
     diagram: Option<Figure>,
 ) {
+    let mut info = LiveCode::from_block(&block, 0, diagram.is_some(), true);
     let mut header = Some(CodeHeader {
         diagram,
         source_row: block.start as u32,
         language: block.language,
-        contents: block.text.as_str().into(),
+        contents: info.contents.clone(),
     });
     let mut lines = block.text.lines().peekable();
     let mut row = if block.text.is_empty() {
@@ -340,8 +342,11 @@ fn append_block(
             truncate_page(rows, row, depth);
             return;
         }
-        let text = lines.next().unwrap_or("").to_string();
+        let raw = lines.next().unwrap_or_default();
+        info.offset = if raw.is_empty() {0} else {raw.as_ptr() as usize - block.text.as_ptr() as usize};
+        let text = raw.to_string();
         let last = lines.peek().is_none();
+        info.last = last;
         rows.push(ReadingLine {
             source_row: row as u32,
             text,
@@ -352,6 +357,7 @@ fn append_block(
                 }
             }),
             code: Some(CodeLine {
+                info: info.clone(),
                 header: header.take(),
                 last,
             }),
@@ -361,6 +367,7 @@ fn append_block(
         if last {
             break;
         }
+        info.first = false;
         row += 1;
     }
 }

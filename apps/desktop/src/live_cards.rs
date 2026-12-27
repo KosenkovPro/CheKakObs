@@ -1,4 +1,5 @@
 use super::*;
+use crate::reading::source::Action as SourceAction;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -16,19 +17,82 @@ enum Item {
     Task,
     Link(usize),
     Marker(usize),
+    Source,
+    Edit,
+    MediaContext,
+    Cell(usize),
+    CopyCode,
+    Fold,
 }
 type Images = std::collections::HashMap<vault::LiveAsset, live_media::Tile>;
 type Placed = (Bounds<Pixels>, live_media::Tile);
 struct Block {
+    code_bands: Vec<Bounds<Pixels>>,
+    rules: Vec<Bounds<Pixels>>,
+    panels: Vec<(Bounds<Pixels>, Rgba)>,
     images: Vec<Placed>,
     regions: Vec<Region>,
     height: Pixels,
-    lines: Vec<(Point<Pixels>, WrappedLine)>,
+    lines: Vec<(Point<Pixels>, WrappedLine, Pixels)>,
 }
+pub(crate) enum Destination {
+    Tag(String),
+    Source(u32, SourceAction),
+}
+
+pub(crate) struct Target {
+    pub origin: Arc<vault::ReadingOrigin>,
+    pub kind: Destination,
+    pub code: Option<Arc<str>>,
+    pub table: Option<(std::ops::Range<usize>, Arc<str>)>,
+}
+
+impl Target {
+    pub fn source(line: &vault::LiveRow, action: SourceAction) -> Option<Self> {
+        let (origin, row) = line.source.as_ref()?;
+        Some(Self {
+            origin: origin.clone(),
+            table: line
+                .table
+                .as_ref()
+                .map(|t| (t.original.source.clone(), t.raw.clone())),
+            code: line.code.as_ref().map(|c| c.contents.clone()),
+            kind: Destination::Source(*row, action),
+        })
+    }
+}
+
+impl From<&vault::LiveMarker> for Target {
+    fn from(marker: &vault::LiveMarker) -> Self {
+        let kind = match &marker.kind {
+            vault::LiveMarkerKind::Tag(tag) => Destination::Tag(tag.clone()),
+            vault::LiveMarkerKind::Footnote { row, .. } => {
+                Destination::Source(*row, SourceAction::Jump)
+            }
+        };
+        Self {
+            origin: marker.origin.clone(),
+            code: None,
+            table: None,
+            kind,
+        }
+    }
+}
+
 pub(super) enum Action {
-    Page { card: usize, from: usize, to: usize },
+    Fold {
+        card: usize,
+        row: usize,
+        collapsed: bool,
+        nested: bool,
+    },
+    Page {
+        card: usize,
+        from: usize,
+        to: usize,
+    },
     Task(vault::Task),
-    Marker(vault::LiveMarker, bool),
+    Marker(Target, bool),
     Link(String, String, Modifiers),
 }
 
@@ -65,7 +129,8 @@ fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
     let links = combine_highlights(links, markers);
     let mut runs = Vec::new();
     let mut start = 0;
-    for (range, style) in combine_highlights(formats, links) {
+    let code = syntax::styles(row.code.as_ref(), &row.text, 0, light);
+    for (range, style) in combine_highlights(code, combine_highlights(formats, links)) {
         if start < range.start {
             runs.push(base.to_run(range.start - start));
         }
@@ -306,11 +371,14 @@ impl Cards {
             let card = &page.cards[*index];
             let mut y = px(6.);
             let mut placed = vec![];
+            let mut panels = vec![];
+            let mut code_bands = vec![];
+            let mut rules = vec![];
             let mut lines = vec![];
             let mut regions = vec![];
             let controls = |w: &Window,
                             y: Pixels,
-                            lines: &mut Vec<(Point<Pixels>, WrappedLine)>,
+                            lines: &mut Vec<(Point<Pixels>, WrappedLine, Pixels)>,
                             regions: &mut Vec<Region>| {
                 let count = card.page_count();
                 if count < 2 {
@@ -355,7 +423,7 @@ impl Cards {
                     {
                         for line in shaped {
                             let dx = ((space - line.size(lh).width) * 0.5).max(px(0.));
-                            lines.push((point(x + dx, y), line));
+                            lines.push((point(x + dx, y), line, lh));
                         }
                     }
                     if let Some(to) = destination {
@@ -373,8 +441,260 @@ impl Cards {
             y = controls(w, y, &mut lines, &mut regions);
             for (relative, row) in card.page_rows(*sheet).iter().enumerate() {
                 let row_index = card.page_start(*sheet) + relative;
-                let x = px(12. + row.depth as f32 * 10.).min(width * 0.4);
-                let available = (width - x - px(8.)).max(px(1.));
+                let lh = if row.heading {
+                    if !row.continuation {
+                        y += px(5.);
+                    }
+                    lh * (reading::lists::heading_size(row.heading_level) / 16.)
+                } else {
+                    lh
+                };
+                let layout = row.layout;
+                let list_indent = layout.list_depth.saturating_sub(1).min(12) as f32 * 18.;
+                let mut x = px(12. + row.depth as f32 * 10. + list_indent).min(width * 0.4);
+                let top = y;
+                let quote_start = rules.len();
+                let quotes = layout
+                    .quotes
+                    .saturating_sub(row.callout.map_or(0, |p| p.level + 1));
+                for _ in 0..quotes.min(8) {
+                    if x >= width * 0.48 {
+                        break;
+                    }
+                    rules.push(Bounds::new(point(x, top), size(px(2.), px(0.))));
+                    x += px(10.);
+                }
+                let quote_end = rules.len();
+                let mut title = None;
+                if let Some(panel) = row.callout {
+                    x = (x + px(14.) * panel.level.min(8) as f32).min(width * 0.4);
+                    let color = reading::callout_color(panel.kind, light);
+                    panels.push((
+                        Bounds::new(
+                            point(x, top),
+                            size((width - x - px(4.)).max(px(0.)), px(0.)),
+                        ),
+                        color,
+                    ));
+                    x += px(9.);
+                    if panel.header {
+                        title = Some(color);
+                        if !row.continuation {
+                            let arrow = match card.collapsed(row_index) {
+                                Some(true) => " ▸",
+                                Some(false) => " ▾",
+                                None => "",
+                            };
+                            let label = format!("{}{}", vault::callout_icon(panel.kind), arrow);
+                            let mut icon = style.clone();
+                            icon.color = color.into();
+                            let run = icon.to_run(label.len());
+                            if let Ok(shaped) = w.text_system().shape_text(
+                                label.into(),
+                                lh * 0.61,
+                                &[run],
+                                None,
+                                None,
+                            ) {
+                                for l in shaped {
+                                    let span = l.size(lh).width + px(6.);
+                                    if !arrow.is_empty() {
+                                        regions.push(Region {
+                                            area: Bounds::new(point(x, y), size(span, lh)),
+                                            page: Arc::downgrade(page),
+                                            card: *index,
+                                            row: row_index,
+                                            item: Item::Fold,
+                                        });
+                                    }
+                                    lines.push((point(x, y), l, lh));
+                                    x += span;
+                                }
+                            }
+                        }
+                    }
+                }
+                if layout.list_depth > 0 || row.heading {
+                    let mut style = style.clone();
+                    style.color = rgb(if light { 0x656571 } else { 0xaaaab4 }).into();
+                    let shape = |text: String| {
+                        let run = style.to_run(text.len());
+                        w.text_system()
+                            .shape_text(text.into(), lh * 0.58, &[run], None, None)
+                            .ok()?
+                            .into_iter()
+                            .next()
+                    };
+                    let fold_width = lh * 0.72;
+                    if layout.fold_end.is_some()
+                        && let Some(closed) = card.collapsed(row_index)
+                    {
+                        if let Some(arrow) = shape(if closed { "▸".into() } else { "▾".into() })
+                        {
+                            lines.push((point(x, y), arrow, lh));
+                            regions.push(Region {
+                                area: Bounds::new(point(x, y), size(fold_width, lh)),
+                                page: Arc::downgrade(page),
+                                card: *index,
+                                row: row_index,
+                                item: Item::Fold,
+                            });
+                        }
+                    }
+                    x += fold_width;
+                    if !row.heading && row.task.is_none() {
+                        let marker = reading::lists::marker_label(layout);
+                        let mut span = lh * 0.9;
+                        if !marker.is_empty()
+                            && let Some(label) = shape(marker)
+                        {
+                            span = span.max(label.size(lh).width + px(5.));
+                            lines.push((point(x, y), label, lh));
+                        }
+                        x += span;
+                    }
+                }
+                let finish_panel = |panels: &mut Vec<(Bounds<Pixels>, Rgba)>,
+                                    rules: &mut Vec<Bounds<Pixels>>,
+                                    bottom: Pixels| {
+                    for bar in &mut rules[quote_start..quote_end] {
+                        bar.size.height = bottom - top;
+                    }
+                    if row.callout.is_some()
+                        && let Some((area, _)) = panels.last_mut()
+                    {
+                        area.size.height = bottom - top;
+                    }
+                };
+                let gutter = if row.source.is_some() && width >= lh * 4. {
+                    lh
+                } else {
+                    px(0.)
+                };
+                let band_x = x;
+                if row.code.is_some() {
+                    x += px(7.);
+                }
+                let available = (width - x - px(8.) - gutter).max(px(1.));
+                if let Some(code) = &row.code
+                    && (code.first || relative == 0)
+                {
+                    let mut label = style.clone();
+                    label.color = rgb(if light { 0x653893 } else { 0xc9adff }).into();
+                    label.font_weight = FontWeight::MEDIUM;
+                    let font = lh * 0.52;
+                    let shape = |text: String| {
+                        let run = label.to_run(text.len());
+                        w.text_system()
+                            .shape_text(text.into(), font, &[run], None, None)
+                            .ok()?
+                            .into_iter()
+                            .next()
+                    };
+                    let mut room = available;
+                    y += px(3.);
+                    if row.source.is_some() {
+                        for button in ["Копировать", "⧉"] {
+                            let Some(line) = shape(button.into()) else {
+                                continue;
+                            };
+                            let span = line.size(lh).width + px(10.);
+                            if span > available
+                                || (button == "Копировать" && available - span < lh * 2.)
+                            {
+                                continue;
+                            }
+                            room = available - span;
+                            let left = x + room;
+                            regions.push(Region {
+                                area: Bounds::new(point(left, y), size(span, lh)),
+                                page: Arc::downgrade(page),
+                                card: *index,
+                                row: row_index,
+                                item: Item::CopyCode,
+                            });
+                            lines.push((point(left + px(5.), y), line, lh));
+                            break;
+                        }
+                    }
+                    let name = if code.language.is_empty() {
+                        "Код"
+                    } else {
+                        code.language.as_ref()
+                    };
+                    let mut text = name
+                        .chars()
+                        .take(48)
+                        .filter(|c| !c.is_control())
+                        .collect::<String>();
+                    if !code.first {
+                        text.push_str(" · …");
+                    }
+                    while !text.is_empty() {
+                        let Some(line) = shape(text.clone()) else {
+                            break;
+                        };
+                        if line.size(lh).width <= room {
+                            lines.push((point(x, y), line, lh));
+                            break;
+                        }
+                        if text.ends_with('…') {
+                            text.pop();
+                        }
+                        text.pop();
+                        if !text.is_empty() {
+                            text.push('…');
+                        }
+                    }
+                    y += lh;
+                }
+                let body_y = y;
+                let finish_code = |bands: &mut Vec<Bounds<Pixels>>, y: &mut Pixels| {
+                    if let Some(code) = &row.code {
+                        *y = (*y).max(body_y + lh);
+                        if code.last {
+                            *y += px(4.);
+                        }
+                        bands.push(Bounds::new(
+                            point(band_x, top),
+                            size((width - band_x - px(4.)).max(px(0.)), *y - top),
+                        ));
+                    }
+                };
+                let source_hits = |regions: &mut Vec<Region>, bottom: Pixels, text: bool| {
+                    if row.source.is_none() || bottom <= top {
+                        return;
+                    }
+                    let right = width - gutter - px(4.);
+                    let region = |item, left, span| Region {
+                        area: Bounds::new(point(left, top), size(span, bottom - top)),
+                        page: Arc::downgrade(page),
+                        card: *index,
+                        row: row_index,
+                        item,
+                    };
+                    if gutter > px(0.) {
+                        regions.push(region(Item::Edit, right, gutter));
+                    }
+                    // More specific text controls have already registered their hits.
+                    if right > x {
+                        let item = if text {
+                            Item::Source
+                        } else {
+                            Item::MediaContext
+                        };
+                        regions.push(region(item, x, right - x));
+                    }
+                };
+                if layout.rule || (row.text.is_empty() && row.code.is_none()) {
+                    if layout.rule {
+                        rules.push(Bounds::new(point(x, y + lh * 0.5), size(available, px(1.))));
+                    }
+                    y += lh;
+                    finish_panel(&mut panels, &mut rules, y);
+                    source_hits(&mut regions, y, true);
+                    continue;
+                }
                 let images = self.images.borrow();
                 if let [(r, f)] = row.assets.as_slice()
                     && !matches!(f,vault::LiveAsset::Formula(fig) if fig.kind==vault::FigureKind::Inline)
@@ -389,6 +709,9 @@ impl Cards {
                     let dest = Bounds::new(point(x + (available - sz.width) / 2., y + px(3.)), sz);
                     placed.push((dest, tile.clone()));
                     y += sz.height + px(6.);
+                    finish_code(&mut code_bands, &mut y);
+                    finish_panel(&mut panels, &mut rules, y);
+                    source_hits(&mut regions, y, false);
                     continue;
                 }
                 let mut run = style.clone();
@@ -399,8 +722,23 @@ impl Cards {
                     (false, false) => 0xd2d0d7,
                 })
                 .into();
-                if row.heading {
+                if row.task.as_ref().is_some_and(|task| task.done) {
+                    run.color = rgb(if light { 0x6a6a73 } else { 0x9b9ba6 }).into();
+                }
+                if let Some(color) = title {
+                    run.color = color.into();
+                }
+                if row.heading || title.is_some() {
                     run.font_weight = FontWeight::BOLD;
+                }
+                if row.code.is_some() {
+                    run.font_family = crate::fonts::mono().into();
+                }
+                if row.code.is_some() && row.text.trim().is_empty() {
+                    finish_code(&mut code_bands, &mut y);
+                    finish_panel(&mut panels, &mut rules, y);
+                    source_hits(&mut regions, y, true);
+                    continue;
                 }
                 let runs = runs(row, run, light);
                 if let Ok(shaped) = w.text_system().shape_text(
@@ -441,15 +779,21 @@ impl Cards {
                             });
                         }
                         let h = l.size(lh).height;
-                        lines.push((point(x, y), l));
+                        lines.push((point(x, y), l, lh));
                         y += h;
                     }
+                    finish_code(&mut code_bands, &mut y);
+                    finish_panel(&mut panels, &mut rules, y);
+                    source_hits(&mut regions, y, true);
                 }
             }
             if y > lh * 8. {
                 y = controls(w, y, &mut lines, &mut regions);
             }
             blocks.entry(card.line).or_default().push(Block {
+                panels,
+                rules,
+                code_bands,
                 images: placed,
                 regions,
                 height: y + px(6.),
@@ -488,6 +832,37 @@ impl Cards {
             .find(|h| matches!(h.item, Item::Link(_)))
             .map(|h| h.area.center())
     }
+    pub(super) fn menu_cards(
+        &self,
+        page: &Arc<vault::LiveNotes>,
+    ) -> BTreeMap<usize, Point<Pixels>> {
+        let mut cards = BTreeMap::new();
+        let weak = Arc::downgrade(page);
+        for hit in self.hits.borrow().iter() {
+            if hit.page.ptr_eq(&weak) {
+                cards.entry(hit.card).or_insert(hit.area.center());
+            }
+        }
+        cards
+    }
+    pub(super) fn menu_hit(
+        &self,
+        position: Point<Pixels>,
+    ) -> Option<(Arc<vault::LiveNotes>, usize, usize)> {
+        let hits = self.hits.borrow();
+        let hit = hits
+            .iter()
+            .find(|h| !matches!(h.item, Item::Page(_)) && h.area.contains(&position))?;
+        let page = hit.page.upgrade()?;
+        page.cards
+            .get(hit.card)?
+            .rows
+            .get(hit.row)?
+            .source
+            .as_ref()?;
+        Some((page, hit.card, hit.row))
+    }
+
     pub(super) fn link_at(
         &self,
         position: Point<Pixels>,
@@ -517,10 +892,7 @@ impl Cards {
 
     pub(super) fn press(&self, ev: &MouseDownEvent) -> bool {
         self.held.borrow_mut().take();
-        if ev.button != MouseButton::Left
-            || ev.click_count != 1
-            || (ev.modifiers.alt || ev.modifiers.shift)
-                && !(ev.modifiers.shift && (ev.modifiers.control || ev.modifiers.platform))
+        if ev.button != MouseButton::Left || !(1..=2).contains(&ev.click_count) || ev.modifiers.alt
         {
             return false;
         }
@@ -528,7 +900,35 @@ impl Cards {
         let Some(hit) = hits.iter().find(|h| h.area.contains(&ev.position)) else {
             return false;
         };
-        if matches!(hit.item, Item::Task | Item::Page(_)) && ev.modifiers != Modifiers::default() {
+        let shift_fold = hit.item == Item::Fold
+            && ev.modifiers
+                == Modifiers {
+                    shift: true,
+                    ..Default::default()
+                };
+        if ev.modifiers.shift && !shift_fold && !(ev.modifiers.control || ev.modifiers.platform) {
+            return false;
+        }
+        if hit.item == Item::MediaContext {
+            return false;
+        }
+        if matches!(hit.item, Item::Source | Item::Cell(_)) {
+            if ev.modifiers != Modifiers::default() {
+                return false;
+            }
+            // Keep the embed rendered until the second press.
+            if ev.click_count == 1 {
+                return true;
+            }
+        } else if ev.click_count != 1 {
+            return false;
+        }
+        if matches!(
+            hit.item,
+            Item::Task | Item::Page(_) | Item::Edit | Item::Fold | Item::CopyCode
+        ) && !shift_fold
+            && ev.modifiers != Modifiers::default()
+        {
             return false;
         }
         self.held
@@ -557,6 +957,18 @@ impl Cards {
         let page = down.page.upgrade()?;
         let row = &page.cards[down.card].rows[down.row];
         let action = match down.item {
+            Item::MediaContext => return None,
+            Item::Cell(column) => {
+                let action = reading::source::cell_action(row.table.as_ref()?, column)?;
+                Action::Marker(Target::source(row, action)?, false)
+            }
+            Item::CopyCode => Action::Marker(Target::source(row, SourceAction::CopyCode)?, false),
+            Item::Fold => Action::Fold {
+                card: down.card,
+                row: down.row,
+                collapsed: !page.cards[down.card].collapsed(down.row)?,
+                nested: modifiers.shift && row.layout.fold_end.is_some(),
+            },
             Item::Page(to) => Action::Page {
                 card: down.card,
                 from: page.cards[down.card].row_page(down.row)?,
@@ -566,9 +978,12 @@ impl Cards {
                 let link = &row.links[i];
                 Action::Link(link.from.clone(), link.target.clone(), modifiers)
             }
+            Item::Edit | Item::Source => {
+                Action::Marker(Target::source(row, SourceAction::Jump)?, false)
+            }
             Item::Task => Action::Task(row.task.clone()?),
             Item::Marker(i) => Action::Marker(
-                row.markers.get(i)?.clone(),
+                row.markers.get(i)?.into(),
                 modifiers.control || modifiers.platform,
             ),
         };
@@ -605,8 +1020,38 @@ impl Cards {
                     Bounds::new(at, size(px(3.), block.height)),
                     rgb(if light { 0x8364b2 } else { 0x9476c6 }),
                 ));
-                for (offset, shaped) in &block.lines {
-                    let _ = shaped.paint_background(at + *offset, lh, TextAlign::Left, None, w, cx);
+                for (relative, color) in &block.panels {
+                    let origin = at + relative.origin;
+                    w.paint_quad(fill(
+                        Bounds::new(origin, relative.size),
+                        Rgba { a: 0.105, ..*color },
+                    ));
+                    w.paint_quad(fill(
+                        Bounds::new(origin, size(px(3.), relative.size.height)),
+                        *color,
+                    ));
+                }
+                for rule in &block.rules {
+                    w.paint_quad(fill(
+                        Bounds::new(at + rule.origin, rule.size),
+                        rgb(if light { 0xb4a8cc } else { 0x685b80 }),
+                    ));
+                }
+                for band in &block.code_bands {
+                    w.paint_quad(fill(
+                        Bounds::new(at + band.origin, band.size),
+                        rgb(if light { 0xebeaf1 } else { 0x1e1e23 }),
+                    ));
+                }
+                for (offset, shaped, height) in &block.lines {
+                    let _ = shaped.paint_background(
+                        at + *offset,
+                        *height,
+                        TextAlign::Left,
+                        None,
+                        w,
+                        cx,
+                    );
                 }
                 for (relative, tile) in &block.images {
                     let dest = Bounds::new(at + relative.origin, relative.size);
@@ -624,15 +1069,42 @@ impl Cards {
                     visible.area.origin += at;
                     visible.area = visible.area.intersect(&w.content_mask().bounds);
                     if visible.area.size.width > px(0.) && visible.area.size.height > px(0.) {
-                        if visible.area.contains(&w.mouse_position()) {
+                        if !matches!(
+                            visible.item,
+                            Item::Source | Item::MediaContext | Item::Cell(_)
+                        ) && visible.area.contains(&w.mouse_position())
+                        {
                             w.paint_quad(fill(visible.area, rgba(0x9e81ef44)).corner_radii(px(3.)));
+                        }
+                        if visible.item == Item::Edit
+                            && visible.area.size.height >= lh * 0.75
+                            && Bounds::new(
+                                point(at.x, visible.area.top()),
+                                size(width, visible.area.size.height),
+                            )
+                            .contains(&w.mouse_position())
+                        {
+                            let mut style = w.text_style();
+                            style.color = rgb(if light { 0x653893 } else { 0xc9adff }).into();
+                            let arrow = "↗";
+                            let glyph = w.text_system().shape_line(
+                                arrow.into(),
+                                lh * 0.67,
+                                &[style.to_run(arrow.len())],
+                                None,
+                            );
+                            let pos = point(
+                                visible.area.center().x - glyph.width * 0.5,
+                                visible.area.top(),
+                            );
+                            let _ = glyph.paint(pos, lh, TextAlign::Left, None, w, cx);
                         }
                         self.hits.borrow_mut().push(visible);
                     }
                 }
-                for (offset, shaped) in &block.lines {
+                for (offset, shaped, height) in &block.lines {
                     if shaped
-                        .paint(at + *offset, lh, TextAlign::Left, None, w, cx)
+                        .paint(at + *offset, *height, TextAlign::Left, None, w, cx)
                         .is_ok()
                     {
                         #[cfg(test)]
@@ -653,10 +1125,17 @@ mod tests {
     #[test]
     fn link_style_composes_with_markdown_in_both_themes() {
         let row = vault::LiveRow {
+            table: None,
+            source: None,
+            code: None,
+            callout: None,
             continuation: false,
             markers: vec![],
             assets: vec![],
             text: "Ж ссылка!".into(),
+            render_index: 0,
+            layout: Default::default(),
+            heading_level: 0,
             heading: false,
             depth: 0,
             task: None,

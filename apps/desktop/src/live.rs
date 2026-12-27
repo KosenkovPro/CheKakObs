@@ -181,6 +181,10 @@ pub(super) struct Surface<'a> {
     pub(super) reading: bool,
     target: PaneTarget,
 }
+#[path = "live_card_menu.rs"]
+mod card_menu;
+pub(super) use card_menu::CardCommand;
+
 impl Surface<'_> {
     fn press_block(&self, ev: &MouseDownEvent, cx: &App) -> bool {
         let media = &self.live.1;
@@ -353,11 +357,34 @@ impl Desk {
         id: EntityId,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        body.capture_any_mouse_down(cx.listener(move |s, ev: &MouseDownEvent, w, cx| {
+        body.capture_key_down(cx.listener(move |s, ev: &KeyDownEvent, w, cx| {
+            if CardCommand::shortcut(ev)
+                && s.live_views().any(|view| {
+                    view.e.entity_id() == id && view.keyboard_card_menu(s, ev, w, cx)
+                })
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+        }))
+        .on_action(cx.listener(move |s, command: &CardCommand, w, cx| {
+            let selected = s
+                .live_views()
+                .find(|v| v.e.entity_id() == id)
+                .and_then(|v| v.card_command(s, command, cx));
+            if let Some((page, action)) = selected {
+                s.activate_card(id, page, action, w, cx);
+            } else {
+                s.status = "Команда недоступна. Откройте меню вложения заново".into();
+                cx.notify();
+            }
+        }))
+        .capture_any_mouse_down(cx.listener(move |s, ev: &MouseDownEvent, w, cx| {
             if s.live_views().any(|t| {
                 !t.reading
                     && t.e.entity_id() == id
-                    && ((s.workspace.live && t.press_media(&s.v, ev, cx))
+                    && (t.card_menu(s, ev, w, cx)
+                        || (s.workspace.live && t.press_media(&s.v, ev, cx))
                         || (!t.e.read(cx).is_composing() && t.live.1.press_picture(ev))
                         || t.press_block(ev, cx)
                         || t.press_fold(ev, cx)
@@ -421,6 +448,52 @@ impl Desk {
             }
         }))
     }
+    pub(super) fn fold_card_block(
+        &self,
+        id: EntityId,
+        window: Option<AnyWindowHandle>,
+        page: &Arc<vault::LiveNotes>,
+        index: usize,
+        row: usize,
+        collapsed: bool,
+        nested:bool,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let view = self
+            .media_views()
+            .find_map(|(owner, v)| {
+                (owner == window && !v.reading && v.e.entity_id() == id).then_some(v)
+            })
+            .ok_or("Focus the note first")?;
+        let card = page.cards.get(index).ok_or("Card unavailable")?;
+        let mut data = view.live.0.borrow_mut();
+        let e = view.e.read(cx);
+        let s = data
+            .as_mut()
+            .filter(|s| {
+                self.workspace.live
+                    && !s.media.rebuild
+                    && !e.is_composing()
+                    && ropes_are_instances(&s.source, e.text())
+                    && s.media.notes.as_ref().is_some_and(|p| Arc::ptr_eq(p, page))
+                    && s.card_visible(card)
+                    && card.row_page(row) == Some(s.media.card_page(card))
+            })
+            .ok_or("Card changed. Refresh desktop_note_cards")?;
+        let before = card
+            .collapsed(row)
+            .ok_or("Choose a foldable block or callout")?;
+        if before != collapsed || nested {
+            let next = page
+                .fold_block(index, row, collapsed,nested)
+                .ok_or("Block unavailable")?;
+            s.media.set_notes(Arc::new(next));
+            drop(data);
+            cx.notify();
+        }
+        Ok(())
+    }
+
     pub(super) fn turn_card_page(
         &self,
         id: EntityId,
@@ -473,6 +546,16 @@ impl Desk {
             || self.move_progress.is_some()
             || self.graph.is_some()
         {
+            return;
+        }
+        if let live_cards::Action::Fold {
+            card,
+            row,
+            collapsed,
+            nested,
+        } = &action
+        {
+            let _ = self.fold_card_block(view_id, None, &page, *card, *row, *collapsed,*nested, cx);
             return;
         }
         // Paging only changes this surface. Do not move focus to a mirrored editor.
@@ -559,7 +642,7 @@ impl Desk {
             }
         } else {
             let cmd = match action {
-                live_cards::Action::Page { .. } => return,
+                live_cards::Action::Page { .. } | live_cards::Action::Fold { .. } => return,
                 live_cards::Action::Marker(marker, toggle) => {
                     if let Err(message) = self.activate_card_marker(&page, &marker, toggle, w, cx) {
                         self.status = message;
@@ -581,7 +664,7 @@ impl Desk {
     pub(crate) fn activate_card_marker(
         &mut self,
         page: &vault::LiveNotes,
-        marker: &vault::LiveMarker,
+        marker: &crate::live_cards::Target,
         toggle: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -591,12 +674,15 @@ impl Desk {
             return Err("Источник вставки изменился".into());
         }
         match &marker.kind {
-            vault::LiveMarkerKind::Tag(tag) => self.select_tag(tag, toggle, w, cx),
-            vault::LiveMarkerKind::Footnote { row, .. } => {
-                self.jump_card_footnote(
+            crate::live_cards::Destination::Tag(tag) => self.select_tag(tag, toggle, w, cx),
+            crate::live_cards::Destination::Source(row, action) => {
+                self.card_source_action(
                     reading::source::Location::Pane(PaneTarget::Active),
                     &marker.origin,
                     *row,
+                    marker.table.as_ref(),
+                    marker.code.as_deref(),
+                    *action,
                     w,
                     cx,
                 )?;
@@ -682,6 +768,7 @@ impl Desk {
         media.rebuild = false;
         let buffers = self.reading_buffers(t.path, cx);
         let old = media.notes.clone();
+        let generation = media.notes_generation;
         let embeds = media.embeds.clone();
         let source = snapshot.source.clone();
         let from = t.path.to_owned();
@@ -700,12 +787,14 @@ impl Desk {
                     {
                         return None;
                     }
-                    Some(Arc::new(vault.live_notes_with_buffers(
-                        &path,
-                        source.to_string(),
-                        &input,
-                        &buffers,
-                    )))
+                    let mut notes = vault.live_notes_with_buffers(
+                        &path, source.to_string(), &input, &buffers,
+                    );
+                    if let Some(previous) = old.as_ref() {
+                        notes.restore_folds(previous);
+                    }
+                    syntax::prepare(notes.cards.iter().flat_map(|card|card.code_blocks()));
+                    Some(Arc::new(notes))
                 })
                 .await;
             let _ = this.update(cx, |desk, cx| {
@@ -724,14 +813,13 @@ impl Desk {
                         .media_views()
                         .any(|(_, t)| t.path == from && Rc::ptr_eq(&index, &t.live.0))
                 {
-                    static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                    s.media.notes_generation=NEXT_PAGE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                    s.media.card_pages.retain(|start,selected|{
-                        let Some(card)=notes.cards.iter().find(|c|c.range.start==*start) else {return false};
-                        *selected=(*selected).min(card.page_count().saturating_sub(1));
-                        *selected>0
-                    });
-                    s.media.notes = Some(notes);
+                    if s.media.notes_generation == generation {
+                        s.media.set_notes(notes);
+                    } else {
+                        // A fold changed during the background read. Rebase on the
+                        // current view on the next poll instead of reverting it.
+                        s.media.rebuild = true;
+                    }
                 }
                 cx.notify();
             });
@@ -1500,7 +1588,7 @@ impl Tab {
             .map(|d| (d.first, d.bind(&self.n.path)))
             .collect())
     }
-    fn surface(&self) -> Surface<'_> {
+    pub(super) fn surface(&self) -> Surface<'_> {
         Surface {
             path: &self.n.path,
             e: &self.e,

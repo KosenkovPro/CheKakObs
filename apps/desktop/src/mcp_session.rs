@@ -531,7 +531,7 @@ impl Desk {
                     match action {
                         NoteAction::CardMarker(page,marker,toggle) => {
                             self.activate_card_marker(&page,&marker,toggle,w,cx)
-                                .map_err(|_|"Marker unavailable. Refresh desktop_note_cards")?;
+                                .map_err(|_|"Card target unavailable. Refresh desktop_note_cards")?;
                         }
                         NoteAction::CardTask(page,task) => {
                             self.focus_document(w,cx);
@@ -550,6 +550,11 @@ impl Desk {
                             }
                         }
                         NoteAction::Command(cmd) => self.action(cmd,w,cx),
+                        NoteAction::ReaderSource(target,action) => {
+                            self.resolve_reader_action(reading::source::Location::Pane(PaneTarget::Active),&target,action,w,cx)
+                                .map_err(|_|"Reader action unavailable. Refresh desktop_note_markers")?;
+                            cx.notify();
+                        }
                         NoteAction::ReaderJump(row) => {
                             Self::reveal_reading_row(&mut self.page,row);
                             self.tabs[self.active].reading_scroll.scroll_to_top_of_item(row);

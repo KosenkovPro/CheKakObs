@@ -27,6 +27,18 @@ pub(super) struct Sources {
     pub(super) pictures: Vec<(usize, Range<usize>, vault::Picture)>,
 }
 impl Sources {
+    pub(super) fn set_notes(&mut self, notes: Arc<vault::LiveNotes>) {
+        static NEXT_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.notes_generation = NEXT_PAGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.card_pages.retain(|start, selected| {
+            let Some(card) = notes.cards.iter().find(|c| c.range.start == *start) else {
+                return false;
+            };
+            *selected = (*selected).min(card.page_count().saturating_sub(1));
+            *selected > 0
+        });
+        self.notes = Some(notes);
+    }
     pub(super) fn card_page(&self, card: &vault::LiveCard) -> usize {
         self.card_pages
             .get(&card.range.start)

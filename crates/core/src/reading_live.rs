@@ -1,19 +1,45 @@
 use super::*;
 use std::ops::Range;
+use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+pub struct LiveCallout {
+    pub kind: &'static str,
+    pub level: usize,
+    pub header: bool,
+    id: usize,
+    parent: Option<usize>,
+    initial: Option<bool>,
+}
+
+#[derive(Clone)]
 pub struct LiveNotes {
     pub sources: ReadingSources,
-    pub cards: Vec<LiveCard>,
+    pub cards: Vec<Arc<LiveCard>>,
 }
+#[derive(Clone)]
 pub struct LiveCard {
     pub line: usize,
     pub range: Range<usize>,
-    pub rows: Vec<LiveRow>,
+    pub rows: Vec<Arc<LiveRow>>,
+    all: Arc<[Arc<LiveRow>]>,
+    folds: BTreeMap<usize, bool>,
     starts: Vec<usize>,
 }
 impl LiveCard {
     pub const PAGE_SIZE: usize = 16;
     const PAGE_TEXT: usize = 4096;
+
+    pub fn code_blocks(&self) -> impl Iterator<Item = &LiveCode> {
+        let rows = if self.all.is_empty() {
+            self.rows.as_slice()
+        } else {
+            &self.all
+        };
+        rows.iter()
+            .filter_map(|row| row.code.as_ref())
+            .filter(|code| code.first)
+    }
 
     pub fn page_count(&self) -> usize {
         self.starts.len()
@@ -27,11 +53,81 @@ impl LiveCard {
         (row < self.rows.len()).then(|| self.starts.partition_point(|start| *start <= row) - 1)
     }
 
-    pub fn page_rows(&self, page: usize) -> &[LiveRow] {
+    pub fn page_rows(&self, page: usize) -> &[Arc<LiveRow>] {
         &self.rows[self.page_start(page)..self.page_start(page.saturating_add(1))]
     }
 
+    pub fn collapsed(&self, row: usize) -> Option<bool> {
+        let r = self.rows.get(row)?;
+        if r.continuation {
+            return None;
+        }
+        self.folds.get(&r.render_index).copied()
+    }
+
+    fn headers(&self) -> impl Iterator<Item = (usize, (&str, u32, &str, usize, &str, bool))> {
+        self.all.iter().filter_map(|row| {
+            if row.continuation || !self.folds.contains_key(&row.render_index) {
+                return None;
+            }
+            let (origin, number) = row.source.as_ref()?;
+            let (kind, level, initial) = if row.layout.fold_end.is_some() {
+                if row.heading {
+                    ("heading", row.heading_level, false)
+                } else {
+                    ("list", row.layout.list_depth, false)
+                }
+            } else {
+                let c = row.callout?;
+                (c.kind, c.level, c.initial?)
+            };
+            Some((
+                row.render_index,
+                (
+                    origin.path.as_str(),
+                    *number,
+                    kind,
+                    level,
+                    row.text.as_str(),
+                    initial,
+                ),
+            ))
+        })
+    }
+
+    fn project(&mut self) {
+        let mut hidden = std::collections::BTreeSet::new();
+        self.rows.clear();
+        let mut folded = None;
+        for row in self.all.iter() {
+            if folded
+                .is_some_and(|(header, end)| row.render_index > header && row.render_index < end)
+            {
+                continue;
+            }
+            if let Some(panel) = row.callout {
+                if panel.parent.is_some_and(|id| hidden.contains(&id)) {
+                    if panel.header {
+                        hidden.insert(panel.id);
+                    }
+                    continue;
+                }
+                if panel.header && self.folds.get(&panel.id) == Some(&true) {
+                    hidden.insert(panel.id);
+                }
+            }
+            if let Some(end) = row.layout.fold_end
+                && self.folds.get(&row.render_index) == Some(&true)
+            {
+                folded = Some((row.render_index, end));
+            }
+            self.rows.push(row.clone());
+        }
+        self.paginate();
+    }
+
     fn paginate(&mut self) {
+        self.starts.clear();
         use unicode_segmentation::UnicodeSegmentation;
         let mut used = 0;
         for (index, row) in self.rows.iter().enumerate() {
@@ -51,16 +147,70 @@ impl LiveCard {
     }
 
     fn append(&mut self, mut row: LiveRow) {
+        // Render quote and list markers in their own gutter. Rebase all
+        // interactive UTF-8 ranges before pagination splits the display text.
+        let skip = std::mem::take(&mut row.layout.prefix_bytes);
+        if skip > 0
+            && row.text.is_char_boundary(skip)
+            && row.links.iter().all(|l| l.range.start >= skip)
+            && row.markers.iter().all(|m| m.range.start >= skip)
+            && row.assets.iter().all(|(r, _)| r.start >= skip)
+            && row.formats.iter().all(|(r, _)| r.start >= skip)
+        {
+            row.text.drain(..skip);
+            for range in row
+                .links
+                .iter_mut()
+                .map(|l| &mut l.range)
+                .chain(row.markers.iter_mut().map(|m| &mut m.range))
+                .chain(row.assets.iter_mut().map(|(r, _)| r))
+                .chain(row.formats.iter_mut().map(|(r, _)| r))
+            {
+                range.start -= skip;
+                range.end -= skip;
+            }
+        }
+        if row.layout.fold_end.is_some() {
+            self.folds.insert(row.render_index, false);
+        }
+        self.rows.extend(Self::split(row).into_iter().map(Arc::new));
+    }
+
+    fn split(mut row: LiveRow) -> Vec<LiveRow> {
+        // The Markdown reader already bounds table rows to 8192 source bytes.
+        // Splitting one would invalidate cell offsets and column alignment.
+        if row.table.is_some() {
+            return vec![row];
+        }
         let starts = row.parts();
         if starts.len() == 1 {
-            self.rows.push(row);
-            return;
+            return vec![row];
         }
-        let first = self.rows.len();
+        let mut parts = Vec::with_capacity(starts.len());
         for (i, &start) in starts.iter().enumerate() {
             let end = starts.get(i + 1).copied().unwrap_or(row.text.len());
-            self.rows.push(LiveRow {
+            parts.push(LiveRow {
+                table: None,
+                render_index: row.render_index,
+                heading_level: row.heading_level,
+                layout: if i == 0 {
+                    row.layout
+                } else {
+                    ReadingLayout {
+                        marker: None,
+                        fold_end: None,
+                        ..row.layout
+                    }
+                },
                 text: row.text[start..end].to_owned(),
+                source: row.source.clone(),
+                code: row.code.clone().map(|mut code| {
+                    code.offset += start;
+                    code.first &= i == 0;
+                    code.last &= i + 1 == starts.len();
+                    code
+                }),
+                callout: row.callout,
                 continuation: i != 0,
                 task: row.task.take(),
                 heading: row.heading,
@@ -71,7 +221,6 @@ impl LiveCard {
                 markers: vec![],
             });
         }
-        let parts = &mut self.rows[first..];
         let index = |byte: usize| starts.partition_point(|s| *s <= byte) - 1;
         let text_len = row.text.len();
         let rebase = |range: &mut Range<usize>| {
@@ -105,6 +254,73 @@ impl LiveCard {
                 parts[i].formats.push((local, style));
             }
         }
+        parts
+    }
+}
+
+impl LiveNotes {
+    /// Keep a user's open panels when a checkbox or other body content changes.
+    /// The render indices can shift when earlier embeds change size.
+    pub fn restore_folds(&mut self, previous: &Self) {
+        for next in &mut self.cards {
+            if next.folds.is_empty() {
+                continue;
+            }
+            let Some(old) = previous.cards.iter().find(|c| c.range == next.range) else {
+                continue;
+            };
+            if next.folds.len() != old.folds.len() {
+                continue;
+            }
+            let changes = next
+                .headers()
+                .zip(old.headers())
+                .filter_map(|((id, key), (prior, other))| {
+                    if key != other {
+                        return None;
+                    }
+                    let state = *old.folds.get(&prior)?;
+                    (next.folds.get(&id) != Some(&state)).then_some((id, state))
+                })
+                .collect::<Vec<_>>();
+            if !changes.is_empty() {
+                let card = Arc::make_mut(next);
+                card.folds.extend(changes);
+                card.project();
+            }
+        }
+    }
+
+    /// A fold only changes presentation. The resulting page gets a new identity.
+    pub fn fold_block(
+        &self,
+        index: usize,
+        row: usize,
+        collapsed: bool,
+        nested: bool,
+    ) -> Option<Self> {
+        let card = self.cards.get(index)?;
+        card.collapsed(row)?;
+        let header = &card.rows[row];
+        let id = header.render_index;
+        let end = if nested {
+            header.layout.fold_end?
+        } else {
+            id + 1
+        };
+        let mut next = self.clone();
+        let card = Arc::make_mut(&mut next.cards[index]);
+        for line in card
+            .all
+            .iter()
+            .filter(|l| l.render_index >= id && l.render_index < end && !l.continuation)
+        {
+            if line.render_index == id || line.layout.fold_end.is_some() {
+                card.folds.insert(line.render_index, collapsed);
+            }
+        }
+        card.project();
+        Some(next)
     }
 }
 
@@ -155,6 +371,7 @@ impl LiveRow {
         starts
     }
 }
+#[derive(Clone)]
 pub struct LiveLink {
     pub range: Range<usize>,
     pub from: String,
@@ -176,7 +393,55 @@ pub enum LiveMarkerKind {
     Tag(String),
     Footnote { number: usize, row: u32, back: bool },
 }
+#[derive(Clone)]
+pub struct LiveCode {
+    pub language: Arc<str>,
+    pub contents: Arc<str>,
+    pub identity: Arc<()>,
+    /// UTF-8 start of this rendered line or continuation in the complete code block.
+    pub offset: usize,
+    pub editable_language: bool,
+    pub start: u32,
+    pub first: bool,
+    pub last: bool,
+    pub fenced: bool,
+    pub diagram: bool,
+}
+
+impl LiveCode {
+    pub(crate) fn from_block(
+        block: &references::Block,
+        offset: u32,
+        diagram: bool,
+        editable: bool,
+    ) -> Self {
+        let fenced = block.content_start > block.start;
+        Self {
+            language: Arc::from(block.language.as_str()),
+            contents: Arc::from(block.text.as_str()),
+            identity: Arc::new(()),
+            offset: 0,
+            start: offset + block.start as u32,
+            first: true,
+            last: false,
+            fenced,
+            editable_language: editable && fenced,
+            diagram,
+        }
+    }
+}
+
+#[derive(Default)]
 pub struct LiveRow {
+    pub table: Option<Arc<ReadingRow>>,
+    /// Index in the unfiltered reading projection, shared by continuations.
+    pub render_index: usize,
+    pub layout: ReadingLayout,
+    pub heading_level: usize,
+    pub code: Option<LiveCode>,
+    pub callout: Option<LiveCallout>,
+    /// Physical Markdown line, shared by all display fragments of the line.
+    pub source: Option<(std::sync::Arc<ReadingOrigin>, u32)>,
     pub continuation: bool,
     pub markers: Vec<LiveMarker>,
     pub assets: Vec<(Range<usize>, LiveAsset)>,
@@ -237,7 +502,10 @@ impl Vault {
         let mut sources = ReadingSources::default();
         let mut cards = Vec::<LiveCard>::new();
         if anchors.is_empty() {
-            return LiveNotes { sources, cards };
+            return LiveNotes {
+                sources,
+                cards: vec![],
+            };
         }
         let root = Note {
             path: path.to_owned(),
@@ -282,7 +550,8 @@ impl Vault {
             })
             .collect::<BTreeMap<_, _>>();
         let mut diagram_body = false;
-        for row in rows {
+        let mut panels = BTreeMap::<usize, LiveCallout>::new();
+        for (id, row) in rows.into_iter().enumerate() {
             if diagram_body
                 && let Some(code) = &row.code
                 && code.header.is_none()
@@ -304,6 +573,8 @@ impl Vault {
                     range: range.clone(),
                     rows: vec![],
                     starts: vec![],
+                    all: Arc::default(),
+                    folds: BTreeMap::new(),
                 });
                 if !row.embed_warning {
                     continue;
@@ -312,14 +583,26 @@ impl Vault {
             let Some(card) = cards.last_mut() else {
                 continue;
             };
+            let code = row.code.as_ref().map(|line| {
+                let mut code = line.info.clone();
+                code.last = line.last || code.diagram;
+                code
+            });
             let value = if let Some(f) = &diagram {
                 f.source.to_string()
+            } else if code.is_some() {
+                row.text
             } else if let Some(pic) = &row.picture {
                 format!("▧ {}", pic.path)
             } else {
                 row.text.replace('\u{fffc}', "▧")
             };
-            if value.trim().is_empty() {
+            if value.trim().is_empty()
+                && code.is_none()
+                && !row.layout.rule
+                && row.layout.marker.is_none()
+                && row.table.is_none()
+            {
                 continue;
             }
             // The replacement for U+FFFC above has the same UTF-8 length.
@@ -392,7 +675,40 @@ impl Vault {
                 .into_iter()
                 .filter(|(r, _)| !r.is_empty() && value.get(r.clone()).is_some())
                 .collect();
+            let parent = row.parent_callout.and_then(|p| panels.get(&p).copied());
+            let callout = if let Some(header) = row.callout {
+                if let Some(collapsed) = header.fold {
+                    card.folds.insert(id, collapsed);
+                }
+                let panel = LiveCallout {
+                    kind: header.kind,
+                    initial: header.fold,
+                    level: parent.map_or(0, |p| p.level + 1),
+                    header: true,
+                    id,
+                    parent: parent.map(|p| p.id),
+                };
+                panels.insert(id, panel);
+                Some(panel)
+            } else {
+                parent.map(|p| LiveCallout {
+                    header: false,
+                    parent: Some(p.id),
+                    ..p
+                })
+            };
             card.append(LiveRow {
+                table: row.table.map(Arc::new),
+                render_index: id,
+                heading_level: row.heading_level,
+                layout: row.layout,
+                code,
+                callout,
+                source: if row.embed_warning || row.depth == 0 {
+                    None
+                } else {
+                    row.origin.map(|origin| (origin, row.source_row))
+                },
                 continuation: false,
                 markers,
                 assets,
@@ -406,9 +722,17 @@ impl Vault {
         }
         cards.retain(|c| !c.rows.is_empty());
         for card in &mut cards {
-            card.paginate()
+            if card.folds.is_empty() {
+                card.paginate()
+            } else {
+                card.all = std::mem::take(&mut card.rows).into();
+                card.project();
+            }
         }
-        LiveNotes { sources, cards }
+        LiveNotes {
+            sources,
+            cards: cards.into_iter().map(Arc::new).collect(),
+        }
     }
 }
 

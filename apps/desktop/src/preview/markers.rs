@@ -1,6 +1,7 @@
 use super::links::{Reader, visible_note_rows};
 use super::*;
 use crate::mcp_session::record_page;
+use crate::reading::source;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
@@ -8,15 +9,17 @@ use std::ops::Range;
 pub(crate) enum NoteAction {
     Command(Cmd),
     CardPreview(PreviewTarget, CardAnchor),
-    CardMarker(Arc<vault::LiveNotes>, vault::LiveMarker, bool),
+    CardMarker(Arc<vault::LiveNotes>, crate::live_cards::Target, bool),
     CardTask(Arc<vault::LiveNotes>, vault::Task),
     CardLink(Arc<vault::LiveNotes>, Cmd),
     ReaderJump(usize),
+    ReaderSource(source::Target, source::Action),
     EditorJump(usize, Range<usize>),
     EditorTask(usize),
 }
 
 enum Marker {
+    Source(usize),
     Tag(String),
     ReaderNote(Arc<vault::ReadingOrigin>, vault::Inline),
     EditorNote(usize, usize, Range<usize>),
@@ -35,6 +38,17 @@ impl Desk {
     ) -> Result<(Value, Option<NoteAction>), &'static str> {
         let kind = a["kind"].as_str().ok_or("Choose a marker kind")?;
         let read = name == "desktop_note_markers";
+        if kind == "source" && reader.is_none() {
+            return Err("Use reading view for source markers");
+        }
+        let commands = |line: &vault::ReadingLine| {
+            source::commands(
+                line.code.as_ref().map(|c| c.info.editable_language),
+                line.callout.is_some() || line.parent_callout.is_some(),
+                self.workspace.bookmarks_enabled,
+                self.workspace.files_enabled,
+            )
+        };
         let mode = if reader.is_some() {
             "reading"
         } else if self.workspace.live {
@@ -69,6 +83,20 @@ impl Desk {
             hash.update(path.len().to_le_bytes());
             hash.update(path.as_bytes());
             let details = match &marker {
+                Marker::Source(_) => {
+                    let line = &reader.expect("source marker requires reader").0[row];
+                    if let Some(origin) = &line.origin {
+                        hash.update(origin.revision.as_bytes());
+                    }
+                    hash.update(line.source_row.to_le_bytes());
+                    hash.update([
+                        u8::from(line.code.is_some()),
+                        u8::from(line.callout.is_some() || line.parent_callout.is_some()),
+                        u8::from(self.workspace.bookmarks_enabled),
+                        u8::from(self.workspace.files_enabled),
+                    ]);
+                    Value::Null
+                }
                 Marker::Tag(tag) => json!({"tag":tag}),
                 Marker::ReaderNote(origin, action) => {
                     hash.update(origin.revision.as_bytes());
@@ -104,9 +132,27 @@ impl Desk {
                 record["index"] = json!(index);
                 record["row"] = json!(row);
                 record["path"] = json!(path);
-                if kind == "task" {
+                if kind == "source"
+                    && let Some((lines, _)) = reader
+                {
+                    let line = &lines[row];
+                    super::cards::layout_fields(&mut record, line.layout, line.heading_level);
+                    record["sourceRow"] = json!(line.source_row);
+                    record["actions"] =
+                        json!(commands(line).map(|(key, _, _)| key).collect::<Vec<_>>());
+                    if let Some(code) = &line.code {
+                        record["language"] = json!(code.info.language.as_ref());
+                        record["grammar"] = json!(crate::syntax::grammar(&code.info));
+                        record["codeStart"] = json!(code.info.start);
+                    }
+                }
+                if matches!(kind, "source" | "task") {
                     let text: String = if let Some((lines, _)) = reader {
-                        lines[row].text.chars().take(512).collect()
+                        let line = &lines[row];
+                        line.text[line.layout.prefix_bytes..]
+                            .chars()
+                            .take(512)
+                            .collect()
                     } else {
                         let text = editor.text();
                         let start = text.line_to_byte_idx(row, ropey::LineType::LF);
@@ -122,7 +168,31 @@ impl Desk {
             }
         };
         if let Some((lines, _)) = reader {
+            let mut hidden_code = false;
             for (row, line) in visible_note_rows(lines) {
+                if kind == "source" {
+                    if let Some(code) = &line.code {
+                        if let Some(header) = &code.header {
+                            hidden_code = !code.last
+                                && ((self.workspace.bases && line.base.is_some())
+                                    || (self.workspace.search_enabled
+                                        && header.language == "query")
+                                    || header
+                                        .diagram
+                                        .as_ref()
+                                        .is_some_and(|f| self.figures.ready(f)));
+                        } else if hidden_code {
+                            hidden_code = !code.last;
+                            continue;
+                        }
+                    }
+                    if let Some(origin) = &line.origin
+                        && !line.embed_warning
+                    {
+                        emit(row, &origin.path, Marker::Source(row));
+                    }
+                    continue;
+                }
                 if kind == "task" {
                     if let Some(task) = &line.task {
                         emit(row, &task.path, Marker::ReaderTask(task.clone()))
@@ -198,10 +268,32 @@ impl Desk {
         }
         if (kind != "tag" && (a.get("tag").is_some() || a.get("toggle").is_some()))
             || (kind != "task" && a.get("done").is_some())
+            || (kind != "source" && a.get("sourceAction").is_some())
         {
             return Err("Unexpected marker argument");
         }
         let action = match marker {
+            Marker::Source(row) => {
+                let (lines, page) = reader.ok_or("Reader closed")?;
+                let line = &lines[row];
+                let key = a["sourceAction"].as_str().ok_or("Supply sourceAction")?;
+                let (_, _, action) = commands(line)
+                    .find(|(k, _, _)| *k == key)
+                    .ok_or("Unavailable source action")?;
+                if self.v.changed(&t.n.path, &t.n.rev)
+                    || self.tabs.iter().any(|tab| {
+                        tab.n.path == path
+                            && path != t.n.path
+                            && self.v.changed(&tab.n.path, &tab.n.rev)
+                    })
+                {
+                    return Err("Source changed on disk");
+                }
+                NoteAction::ReaderSource(
+                    source::Target::new(line, page).ok_or("Missing source")?,
+                    action,
+                )
+            }
             Marker::Tag(tag) => {
                 if !self.workspace.search_enabled || a["tag"] != tag {
                     return Err("Enable search and supply the exact tag");

@@ -1,6 +1,24 @@
 use super::*;
 use vault::ListMarker;
 
+pub(crate) fn marker_label(style: vault::ReadingLayout) -> String {
+    match style.marker {
+        Some(ListMarker::Number(n)) => format!("{n}."),
+        Some(ListMarker::Bullet) => ["•", "◦", "▪"][style.list_depth.saturating_sub(1) % 3].into(),
+        None => String::new(),
+    }
+}
+
+pub(crate) fn heading_size(level: usize) -> f32 {
+    match level {
+        1 => 26.,
+        2 => 23.,
+        3 => 20.,
+        4 => 18.,
+        _ => 16.,
+    }
+}
+
 // Compare the complete source sequence before carrying folds across a change
 // of line-break mode. Matching by path alone would alias repeated embeds.
 pub(super) fn retain_reflow(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine]) -> bool {
@@ -162,13 +180,7 @@ impl Desk {
             gutter = gutter.child(toggle)
         }
         if line.task.is_none() && !line.heading {
-            let label = match style.marker {
-                Some(ListMarker::Number(n)) => format!("{n}."),
-                Some(ListMarker::Bullet) => {
-                    ["•", "◦", "▪"][style.list_depth.saturating_sub(1) % 3].into()
-                }
-                None => String::new(),
-            };
+            let label = marker_label(style);
             gutter = gutter.child(
                 div()
                     .min_w(px(23.))

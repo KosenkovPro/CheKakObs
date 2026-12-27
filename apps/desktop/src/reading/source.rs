@@ -1,17 +1,68 @@
 use super::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Action {
     Jump,
     Cell(usize, usize),
     CalloutType,
     CodeLanguage,
+    CopyCode,
     Select,
     Copy,
     Reveal,
     Link,
     Embed,
     Bookmark,
+}
+
+pub(crate) fn cell_action(table: &vault::ReadingRow, column: usize) -> Option<Action> {
+    let cell = table.original.cells.get(column)?;
+    Some(Action::Cell(cell.start, cell.end))
+}
+
+pub(crate) fn commands(
+    code: Option<bool>,
+    callout: bool,
+    bookmarks: bool,
+    files: bool,
+) -> impl Iterator<Item = (&'static str, &'static str, Action)> {
+    [
+        ("jump", "Перейти к строке в редакторе", Action::Jump),
+        ("copyCode", "Копировать код без разметки", Action::CopyCode),
+        (
+            "codeLanguage",
+            "Изменить язык блока кода",
+            Action::CodeLanguage,
+        ),
+        (
+            "calloutType",
+            "Изменить тип выноски в редакторе",
+            Action::CalloutType,
+        ),
+        ("select", "Выделить исходный блок", Action::Select),
+        ("copy", "Копировать блок Markdown", Action::Copy),
+        ("link", "Копировать ссылку на блок или раздел", Action::Link),
+        (
+            "embed",
+            "Копировать вложение блока или раздела",
+            Action::Embed,
+        ),
+        ("bookmark", "В закладки · блок или раздел", Action::Bookmark),
+        (
+            "reveal",
+            "Показать исходный файл в проводнике",
+            Action::Reveal,
+        ),
+    ]
+    .into_iter()
+    .filter(move |(_, _, action)| match action {
+        Action::CodeLanguage => code == Some(true),
+        Action::CopyCode => code.is_some(),
+        Action::CalloutType => callout,
+        Action::Bookmark => bookmarks,
+        Action::Reveal => files,
+        _ => true,
+    })
 }
 
 pub(crate) enum Location {
@@ -24,6 +75,7 @@ pub(crate) struct Target {
     pub(crate) page: std::sync::Weak<vault::ReadingSources>,
     pub(crate) origin: Arc<vault::ReadingOrigin>,
     pub(crate) row: u32,
+    code: Option<Arc<str>>,
     pub(crate) table: Option<(std::ops::Range<usize>, Arc<str>)>,
 }
 
@@ -36,6 +88,7 @@ impl Target {
             page: Arc::downgrade(page),
             origin: line.origin.clone()?,
             row: line.source_row,
+            code: line.code.as_ref().map(|c| c.info.contents.clone()),
             table: line
                 .table
                 .as_ref()
@@ -116,29 +169,12 @@ impl Desk {
                 }
             })
         };
-        let code = line.code.is_some();
+        let code = line.code.as_ref().map(|c| c.info.editable_language);
         let callout = line.callout.is_some() || line.parent_callout.is_some();
         let bookmarks = self.workspace.bookmarks_enabled;
         let files = self.workspace.files_enabled;
         row.context_menu(move |mut menu, _, _| {
-            for (title, action) in [
-                ("Перейти к строке в редакторе", Action::Jump),
-                ("Изменить язык блока кода", Action::CodeLanguage),
-                ("Изменить тип выноски в редакторе", Action::CalloutType),
-                ("Выделить исходный блок", Action::Select),
-                ("Копировать блок Markdown", Action::Copy),
-                ("Копировать ссылку на блок или раздел", Action::Link),
-                ("Копировать вложение блока или раздела", Action::Embed),
-                ("В закладки · блок или раздел", Action::Bookmark),
-                ("Показать исходный файл в проводнике", Action::Reveal),
-            ] {
-                if (!code && matches!(action, Action::CodeLanguage))
-                    || (!callout && matches!(action, Action::CalloutType))
-                    || (!bookmarks && matches!(action, Action::Bookmark))
-                    || (!files && matches!(action, Action::Reveal))
-                {
-                    continue;
-                }
+            for (_, title, action) in commands(code, callout, bookmarks, files) {
                 let run = run.clone();
                 menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
                     run(action, w, cx);
@@ -162,21 +198,55 @@ impl Desk {
             &target.origin,
             target.row,
             target.table.as_ref(),
+            target.code.as_deref(),
             action,
             w,
             cx,
         )
     }
 
-    pub(crate) fn jump_card_footnote(
+    pub(crate) fn card_source_action(
         &mut self,
         location: Location,
         origin: &vault::ReadingOrigin,
         row: u32,
+        table: Option<&(std::ops::Range<usize>, Arc<str>)>,
+        code: Option<&str>,
+        action: Action,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
-        self.resolve_source_action(location, origin, row, None, Action::Jump, w, cx)
+        // The editor may still contain the old revision while a filesystem
+        // notification is queued. Do not navigate using stale line numbers.
+        if self.tabs.iter().any(|t| {
+            t.n.path == origin.path
+                && (t.opening
+                    || t.conflict.is_some()
+                    || t.e.read(cx).is_composing()
+                    || self.v.changed(&t.n.path, &t.n.rev))
+        }) {
+            return Err("Источник вставки изменился".into());
+        }
+        // The root of Live Preview is an immutable editor snapshot, including
+        // unsaved self-embeds. Its page identity was checked by the caller.
+        let root;
+        let origin = if origin.revision.is_empty() {
+            let t = match &location {
+                Location::Pane(PaneTarget::Active) => self.tabs.get(self.active),
+                Location::Window(h) => self.window_tab(*h),
+                _ => None,
+            }
+            .filter(|t| t.n.path == origin.path)
+            .ok_or("Источник вставки изменился")?;
+            root = vault::ReadingOrigin {
+                path: origin.path.clone(),
+                revision: self.v.buffer_revision(&t.n, &t.e.read(cx).value())?,
+            };
+            &root
+        } else {
+            origin
+        };
+        self.resolve_source_action(location, origin, row, table, code, action, w, cx)
     }
 
     fn resolve_source_action(
@@ -185,6 +255,7 @@ impl Desk {
         origin: &vault::ReadingOrigin,
         source_row: u32,
         table: Option<&(std::ops::Range<usize>, Arc<str>)>,
+        code: Option<&str>,
         action: Action,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -218,6 +289,13 @@ impl Desk {
         };
         if rev != origin.revision {
             return Err(stale.into());
+        }
+        if matches!(action, Action::CopyCode) {
+            let code = code.ok_or(stale)?.to_owned();
+            cx.write_to_clipboard(ClipboardItem::new_string(code));
+            self.status = "Код скопирован".into();
+            cx.notify();
+            return Ok(());
         }
         if matches!(action, Action::Link | Action::Embed | Action::Bookmark) {
             let mark = vault::Bookmark::reading_target(path, &text, source_row)?;

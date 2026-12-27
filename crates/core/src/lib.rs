@@ -125,7 +125,7 @@ pub use index::{QueryWatch, SearchIndex, SearchStats};
 pub use preferences::{Appearance, CanvasOptions, Destination, Workspace};
 pub use reader::{BodyEditor, VaultReader};
 pub use reading::{
-    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow, MediaEmbed,
+    CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveCode, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow, MediaEmbed,
     ReadingBuffers, ReadingLine, ReadingOrigin, ReadingPage, ReadingSeed, ReadingSources, Task,
     visit_tasks,
 };

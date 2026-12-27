@@ -2,7 +2,7 @@
 name="chekakobs-desktop"
 default-run="CheKakObs"
 autobins=false
-version="0.1.0-alpha.5"
+version="0.1.0-alpha.6"
 edition="2024"
 license="MIT"
 [dependencies]
@@ -24,7 +24,7 @@ vault={path="../../crates/core"}
 rfd="0.15"
 gpui="=0.3.0"
 gpui_platform="=0.3.0"
-gpui-component={version="1",features=["tree-sitter-markdown"]}
+gpui-component={version="1",features=["tree-sitter-languages"]}
 cpal = { version = "0.16.0", default-features = false }
 
 [[bin]]

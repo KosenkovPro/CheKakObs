@@ -83,21 +83,25 @@ impl Explanation<'_> {
             if let Some(block) = blocks.next_if(|b| b.start == row) {
                 block_end = block.end;
                 // Code is display-only, including query and base fences.
+                let mut info = crate::LiveCode::from_block(&block, note.row, false, false);
                 let mut lines = block.text.lines().peekable();
-                let mut at = block.content_start;
+                let mut at = if block.text.is_empty() { block.start } else { block.content_start };
                 loop {
                     let content = lines.next().unwrap_or("");
+                    info.offset = if content.is_empty() {0} else {content.as_ptr() as usize - block.text.as_ptr() as usize};
                     let last = lines.peek().is_none();
+                    info.last = last;
                     rows.push(ReadingLine {
                         source_row: at as u32,
                         depth,
                         text: content.to_owned(),
-                        code: Some(CodeLine { header: None, last }),
+                        code: Some(CodeLine { info: info.clone(), header: None, last }),
                         ..Default::default()
                     });
                     if last || rows.len() >= 5000 {
                         break;
                     }
+                    info.first = false;
                     at += 1;
                 }
                 continue;

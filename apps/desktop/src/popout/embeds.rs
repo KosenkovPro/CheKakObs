@@ -146,6 +146,20 @@ impl Popout {
         {
             return;
         }
+        if ev.button == MouseButton::Right
+            && self
+                .desk
+                .update(cx, |d, cx| {
+                    d.window_tab(w.window_handle()).is_some_and(|t| {
+                        t.e.entity_id() == id && t.surface().card_menu(d, ev, w, cx)
+                    })
+                })
+                .unwrap_or(false)
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         if let Ok(Some(press)) = self.desk.read_with(cx, |d, cx| {
             let t = d.window_tab(w.window_handle())?;
             if !d.workspace.live || t.e.entity_id() != id {
@@ -188,6 +202,16 @@ impl Popout {
         });
         cx.notify();
         let Ok(Some(hit)) = hit else { return };
+        self.activate_window_hit(id, hit, w, cx);
+    }
+
+    pub(super) fn activate_window_hit(
+        &mut self,
+        id: EntityId,
+        hit: live::WindowHit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match hit {
             live::WindowHit::Media(press) => {
                 let path = press.attachment.media.path.clone();
@@ -217,6 +241,29 @@ impl Popout {
                     cx,
                 );
             }
+            live::WindowHit::Card(
+                page,
+                live_cards::Action::Fold {
+                    card,
+                    row,
+                    collapsed,
+                    nested,
+                },
+            ) => {
+                let _ = self.desk.update(cx, |d, cx| {
+                    d.fold_card_block(
+                        id,
+                        Some(w.window_handle()),
+                        &page,
+                        card,
+                        row,
+                        collapsed,
+                        nested,
+                        cx,
+                    )
+                });
+                cx.notify();
+            }
             live::WindowHit::Card(page, live_cards::Action::Page { card, from, to }) => {
                 let _ = self.desk.update(cx, |d, cx| {
                     d.turn_card_page(id, Some(w.window_handle()), &page, card, from, to, cx)
@@ -236,7 +283,7 @@ impl Popout {
         &mut self,
         id: EntityId,
         page: Arc<vault::LiveNotes>,
-        marker: vault::LiveMarker,
+        marker: crate::live_cards::Target,
         toggle: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -254,12 +301,12 @@ impl Popout {
                 })
         };
         match marker.kind {
-            vault::LiveMarkerKind::Tag(tag) => {
+            crate::live_cards::Destination::Tag(tag) => {
                 if self.desk.read_with(cx, current).unwrap_or(false) {
                     self.search_tag(&tag, toggle, w, cx);
                 }
             }
-            vault::LiveMarkerKind::Footnote { row, .. } => {
+            crate::live_cards::Destination::Source(row, action) => {
                 let owner = self.owner;
                 let desk = self.desk.clone();
                 let view = cx.weak_entity();
@@ -277,10 +324,13 @@ impl Popout {
                             {
                                 return;
                             }
-                            let result = d.jump_card_footnote(
+                            let result = d.card_source_action(
                                 reading::source::Location::Window(h),
                                 &origin,
                                 row,
+                                marker.table.as_ref(),
+                                marker.code.as_deref(),
+                                action,
                                 main,
                                 cx,
                             );

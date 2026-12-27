@@ -408,12 +408,8 @@ impl Popout {
                 )
                 .when(line.heading, |b| {
                     b.mt_3()
-                        .text_size(px(match line.heading_level {
-                            1 => 28.,
-                            2 => 23.,
-                            3 => 20.,
-                            _ => 18.,
-                        }))
+                        .text_size(px(reading::lists::heading_size(line.heading_level)))
+                        .text_color(d.accent())
                         .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(line.code.is_some(), |b| {
@@ -481,6 +477,11 @@ impl Popout {
                     );
                 }
             }
+            if line.layout.rule && line.code.is_none() && line.table.is_none() {
+                let rule=div().w_full().h(px(1.)).bg(d.selected());
+                page=page.child(self.source_row(d,id,r,row.py_3().child(rule),i,cx));
+                continue;
+            }
             if let Some(target) = r.pdf_pages.get(&i).or(line.pdf.as_ref()) {
                 row = row.child(self.reader_pdf(d, id, i, target, cx));
             } else if let Some(attachment) = self.reader_attachment(d, i, line, cx) {
@@ -490,7 +491,12 @@ impl Popout {
             } else if line.table.is_some() {
                 row = row.py_0().min_w_0();
             } else {
-                let mut start = 0;
+                let mut start = line.layout.prefix_bytes;
+                if line.layout.list_depth>0 && line.task.is_none() && !line.heading && line.code.is_none() {
+                    let marker=reading::lists::marker_label(line.layout);
+                    row=row.flex().items_start().child(div().min_w(px(23.)).flex_none()
+                        .pr_2().text_right().text_color(d.accent()).child(marker));
+                }
                 if let Some(task) = line.task.clone() {
                     let displayed = Arc::downgrade(&r.sources);
                     start = "☐  ".len();
@@ -524,23 +530,17 @@ impl Popout {
         }
     }
 
-    fn source_row(
+    pub(super) fn reader_source_runner(
         &self,
-        d: &Desk,
         id: EntityId,
-        reader: &Reader,
-        row: Stateful<Div>,
-        i: usize,
+        target: Option<reading::source::Target>,
         cx: &Context<Self>,
-    ) -> AnyElement {
-        use reading::source::{Action, Location, Target};
-        let line = &reader.rows[i];
-        let target = Target::new(line, &reader.sources);
-        let enabled = target.is_some();
+    ) -> impl Fn(reading::source::Action, &mut Window, &mut App) + Clone + use<> {
+        use reading::source::{Action, Location};
         let view = cx.weak_entity();
         let owner = self.owner;
         let desk = self.desk.clone();
-        let run = move |action, w: &mut Window, cx: &mut App| {
+        move |action, w: &mut Window, cx: &mut App| {
             let Some(target) = &target else { return };
             let h = w.window_handle();
             let (view, desk, target) = (view.clone(), desk.clone(), target.clone());
@@ -580,7 +580,23 @@ impl Popout {
                     });
                 });
             });
-        };
+        }
+    }
+
+    fn source_row(
+        &self,
+        d: &Desk,
+        id: EntityId,
+        reader: &Reader,
+        row: Stateful<Div>,
+        i: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use reading::source::Target;
+        let line = &reader.rows[i];
+        let target = Target::new(line, &reader.sources);
+        let enabled = target.is_some();
+        let run = self.reader_source_runner(id, target, cx);
         let row = if let Some(table) = &line.table {
             row.child(d.table_row(
                 table,

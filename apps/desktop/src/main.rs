@@ -37,6 +37,7 @@ mod mark_edit;
 mod sidebar;
 mod suggestions;
 mod sync_scroll;
+mod syntax;
 use vault::RightTab;
 mod external;
 mod folding;
@@ -2641,6 +2642,7 @@ impl Render for Desk {
                 cx,
             );
         }
+        syntax::request_readers(self,cx);
         self.sync_live_media(cx);
         self.sync_pdf_editors(w.window_handle(), cx);
         self.pdf_pages(false, cx);

@@ -2,6 +2,18 @@ use super::*;
 use crate::mcp_session::{digest_hex, record_page};
 use serde_json::{Value, json};
 
+pub(super) fn layout_fields(row: &mut Value, layout: vault::ReadingLayout, level: usize) {
+    row["headingLevel"] = json!(level);
+    row["quotes"] = json!(layout.quotes);
+    row["listDepth"] = json!(layout.list_depth);
+    row["rule"] = json!(layout.rule);
+    row["marker"] = match layout.marker {
+        Some(vault::ListMarker::Bullet) => json!({"kind":"bullet"}),
+        Some(vault::ListMarker::Number(number)) => json!({"kind":"number","number":number}),
+        None => Value::Null,
+    };
+}
+
 fn row_record(card: usize, line: usize, row: usize, r: &vault::LiveRow) -> Value {
     let links = r
         .links
@@ -34,7 +46,11 @@ fn row_record(card: usize, line: usize, row: usize, r: &vault::LiveRow) -> Value
         .task
         .as_ref()
         .map(|t| json!({"path":t.path,"sourceRow":t.row,"done":t.done}));
-    json!({"card":card,"line":line,"row":row,"text":r.text,"depth":r.depth,"continuation":r.continuation,"heading":r.heading,"links":links,"markers":markers,"task":task})
+    let source = r
+        .source
+        .as_ref()
+        .map(|(origin, row)| json!({"path":origin.path,"row":row}));
+    json!({"source":source,"card":card,"line":line,"row":row,"text":r.text,"depth":r.depth,"continuation":r.continuation,"heading":r.heading,"links":links,"markers":markers,"task":task})
 }
 
 impl Desk {
@@ -88,6 +104,23 @@ impl Desk {
                 .take(limit)
                 .map(|(i, card, p, j, r)| {
                     let mut row = row_record(i, card.line, j, r);
+                    if r.source.is_some() {
+                        row["source"]["actions"] = json!(
+                            self.card_commands(r)
+                                .map(|(key, _, _)| key)
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    layout_fields(&mut row,r.layout,r.heading_level);
+                    if let Some(collapsed)=card.collapsed(j) {
+                        row["fold"]=json!({"kind":if r.layout.fold_end.is_some() {"block"} else {"callout"},"collapsed":collapsed});
+                    }
+                    if let Some(code)=&r.code {
+                        row["code"]=json!({"language":code.language.as_ref(),"grammar":crate::syntax::grammar(code),"start":code.start,"first":code.first,"last":code.last,"fenced":code.fenced,"diagram":code.diagram});
+                    }
+                    if let Some(panel)=r.callout {
+                        row["callout"]=json!({"kind":panel.kind,"level":panel.level,"header":panel.header && !r.continuation,"collapsed":if panel.header {card.collapsed(j)} else {None}});
+                    }
                     row["page"] = json!(p);
                     row["pages"] = json!(card.page_count());
                     row["rowCount"] = json!(card.rows.len());
@@ -116,6 +149,9 @@ impl Desk {
             "page",
             "row",
             "path",
+            "sourceAction",
+            "collapsed",
+            "nested",
             "done",
             "link",
             "target",
@@ -126,8 +162,10 @@ impl Desk {
         ] {
             let valid = match key {
                 "page" => op == "page",
+                "collapsed" | "nested" => op == "fold",
+                "sourceAction" => op == "source",
                 "row" => !matches!(op, "reveal" | "page"),
-                "path" => matches!(op, "task" | "tag" | "footnote"),
+                "path" => matches!(op, "task" | "tag" | "footnote" | "source"),
                 "marker" => matches!(op, "tag" | "footnote"),
                 "tag" | "toggle" => op == "tag",
                 "done" => op == "task",
@@ -169,6 +207,53 @@ impl Desk {
             return Err("Choose a row on the current card page");
         }
         let row = card.rows.get(row_number).ok_or("Missing card row")?;
+        if op == "fold" {
+            let collapsed = a["collapsed"].as_bool().ok_or("Expected collapsed")?;
+            let nested = match a.get("nested") {
+                None => false,
+                Some(v) if row.layout.fold_end.is_some() => {
+                    v.as_bool().ok_or("Expected boolean nested")?
+                }
+                _ => return Err("Use nested only for block folds"),
+            };
+            self.fold_card_block(
+                t.e.entity_id(),
+                window,
+                &page,
+                index,
+                row_number,
+                collapsed,
+                nested,
+                cx,
+            )?;
+            return Ok((dispatched, None));
+        }
+        if op == "source" {
+            let key = match a.get("sourceAction") {
+                None => "jump",
+                Some(value) => value.as_str().ok_or("Expected sourceAction")?,
+            };
+            let (_, _, action) = self
+                .card_commands(row)
+                .find(|(k, _, _)| *k == key)
+                .ok_or("Unavailable source action")?;
+            let source = row
+                .source
+                .as_ref()
+                .filter(|(origin, _)| a["path"] == origin.path)
+                .ok_or("Check the card row and source path")?;
+            if !self.current_link_origin(&t.n.path, &source.0.path, &page.sources, cx) {
+                return Err("Embedded note changed");
+            }
+            return Ok((
+                dispatched,
+                Some(NoteAction::CardMarker(
+                    page.clone(),
+                    crate::live_cards::Target::source(row, action).ok_or("Missing source")?,
+                    false,
+                )),
+            ));
+        }
         if matches!(op, "tag" | "footnote") {
             let marker = row
                 .markers
@@ -189,7 +274,7 @@ impl Desk {
                 dispatched,
                 Some(NoteAction::CardMarker(
                     page.clone(),
-                    marker.clone(),
+                    marker.into(),
                     a["toggle"] == true,
                 )),
             ));
