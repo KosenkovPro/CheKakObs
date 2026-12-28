@@ -7,6 +7,26 @@ struct Located {
     summaries: BTreeMap<String, serde_saphyr::Spanned<String>>,
 }
 impl Document {
+    /// Index references once even when many columns use the same definition.
+    pub fn summary_definitions(&self) -> Result<Vec<Value>> {
+        let def: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
+        let mut usage = BTreeMap::<&str, Vec<Value>>::new();
+        for (index, view) in def.views.iter().enumerate() {
+            if let Some(rules) = view.get("summaries").and_then(Value::as_object) {
+                for (column, name) in rules {
+                    if let Some(key) = name.as_str() {
+                        usage.entry(key).or_default().push(serde_json::json!({
+                            "viewIndex":index,"view":view.get("name"),"property":column
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(def.summaries.iter().map(|(name,expression)| serde_json::json!({
+            "name":name,"expression":expression.as_str(),"uses":usage.remove(name.as_str()).unwrap_or_default()
+        })).collect())
+    }
+
     pub fn summary_definition(&self, name: &str) -> Result<String> {
         let def: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
         def.summaries
@@ -20,8 +40,17 @@ impl Document {
     }
     pub fn summary_options(&self) -> Result<(BTreeMap<String, String>, Vec<String>)> {
         let (_, index) = self.origin.as_ref().ok_or("Откройте файл базы")?;
+        self.summary_options_at(*index)
+    }
+    pub fn summary_options_at(
+        &self,
+        index: usize,
+    ) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+        if self.revision != super::super::position_revision(&self.source, index) {
+            return Err("Обновите представление базы".into());
+        }
         let root: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
-        let selected = root.views.get(*index).ok_or("Нет представления")?;
+        let selected = root.views.get(index).ok_or("Нет представления")?;
         let view: View = serde_json::from_value(selected.clone()).map_err(err)?;
         if view.presentation()? != Presentation::Table {
             return Err("Сводки доступны только для таблиц".into());
@@ -51,12 +80,63 @@ impl Vault {
         {
             return Err("Обновите базу и выберите поддерживаемую таблицу".into());
         }
+        Self::summary_update(path, doc, rules, definition, rev, index)
+    }
+
+    pub fn plan_embedded_summary(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        key: &str,
+        name: &str,
+        definition: Option<(&str, bool)>,
+        route: &[(String, String)],
+    ) -> Result<super::EmbeddedEdit> {
+        let table = doc.table.as_ref().map_err(Clone::clone)?;
+        if !(0..table.headers.len()).any(|col| table.column_key(col) == Some(key)) {
+            return Err("Выберите столбец текущей таблицы".into());
+        }
+        if let Some((expression, _)) = definition
+            && (name.is_empty()
+                || expression.len() > 8192
+                || expression.chars().any(char::is_control))
+        {
+            return Err("Для сводки нужны имя и выражение в одну строку до 8192 байт".into());
+        }
+        let (mut rules, _) = doc.summary_options_at(index)?;
+        if name.is_empty() {
+            rules.remove(key);
+        } else {
+            rules.insert(key.into(), name.into());
+        }
+        self.plan_embedded_definition(path, doc, route, |target, rev| {
+            Self::summary_update(
+                target,
+                doc,
+                &rules,
+                definition.map(|(expr, create)| (name, expr, create)),
+                rev,
+                &index,
+            )
+        })
+    }
+
+    fn summary_update(
+        path: &str,
+        doc: &Document,
+        rules: &BTreeMap<String, String>,
+        definition: Option<(&str, &str, bool)>,
+        rev: &str,
+        index: &usize,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
         {
             return Err("Для записи нужны единые окончания строк".into());
         }
-        let previous = doc.summary_rules()?;
+        let previous = doc.summary_options_at(*index)?.0;
         if &previous == rules && definition.is_none() {
             return Err("Сводки не изменились".into());
         }
@@ -210,7 +290,7 @@ impl Vault {
         Ok(RenamePlan {
             remap: None,
             path: path.into(),
-            rev: rev.clone(),
+            rev: rev.to_owned(),
             original: raw.clone(),
             replacement,
             extra,

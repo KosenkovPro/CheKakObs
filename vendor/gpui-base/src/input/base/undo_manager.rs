@@ -19,6 +19,8 @@ pub(crate) enum EditIntent {
 
 #[derive(Debug)]
 struct UndoTransaction {
+    // Lives exactly as long as this step, including moves between stacks.
+    key: Option<std::sync::Arc<()>>,
     intent: EditIntent,
     changes: Vec<Change>,
     /// How many changes the most recently appended batch contributed. A batch
@@ -67,6 +69,7 @@ pub(crate) struct Replay {
 /// several already-bracketed edits into one undo entry.
 #[derive(Debug)]
 pub(crate) struct UndoManager {
+    revision: u64,
     undo_transactions: Vec<UndoTransaction>,
     redo_transactions: Vec<UndoTransaction>,
     enabled: bool,
@@ -82,6 +85,7 @@ pub(crate) struct UndoManager {
 impl UndoManager {
     pub(super) fn new() -> Self {
         Self {
+            revision: 0,
             undo_transactions: Vec::new(),
             redo_transactions: Vec::new(),
             enabled: true,
@@ -198,6 +202,8 @@ impl UndoManager {
             return;
         }
 
+        // Also invalidate snapshots for edits coalesced into an existing step.
+        self.revision = self.revision.wrapping_add(1);
         self.redo_transactions.clear();
         let group_interval_elapsed = self.group_interval.is_some_and(|interval| {
             self.last_changed_at
@@ -242,6 +248,7 @@ impl UndoManager {
             self.undo_transactions.remove(0);
         }
         self.undo_transactions.push(UndoTransaction {
+            key: None,
             intent,
             last_batch_len: changes.len(),
             recorded_changes: changes.len(),
@@ -356,7 +363,12 @@ impl UndoManager {
         }
     }
 
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(super) fn clear(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.undo_transactions.clear();
         self.redo_transactions.clear();
         self.transaction_depth = 0;
@@ -366,9 +378,39 @@ impl UndoManager {
         self.last_changed_at = None;
     }
 
+    pub(super) fn can_mark_step(&self) -> bool {
+        self.transaction_depth == 0 && !self.is_ignoring()
+    }
+
+    pub(super) fn mark_step(&mut self) -> Option<std::sync::Weak<()>> {
+        if !self.can_mark_step() {
+            return None;
+        }
+        let step = self.undo_transactions.last_mut()?;
+        let key = step.key.get_or_insert_with(Default::default);
+        self.coalescing_boundary = true;
+        Some(std::sync::Arc::downgrade(key))
+    }
+
+    pub(super) fn next_step_key(&self, undo: bool) -> Option<std::sync::Weak<()>> {
+        if !self.can_mark_step() {
+            return None;
+        }
+        let stack = if undo { &self.undo_transactions } else { &self.redo_transactions };
+        stack.last()?.key.as_ref().map(std::sync::Arc::downgrade)
+    }
+
+    pub(super) fn available_steps(&self) -> (usize, usize) {
+        if self.transaction_depth > 0 || !self.enabled || self.ignoring {
+            return (0, 0);
+        }
+        (self.undo_transactions.len(), self.redo_transactions.len())
+    }
+
     pub(super) fn undo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.undo_transactions.pop()?;
+        self.revision = self.revision.wrapping_add(1);
         let replay = Replay {
             changes: transaction.changes.iter().rev().cloned().collect(),
             selections: transaction.selections_before.clone(),
@@ -383,6 +425,7 @@ impl UndoManager {
     pub(super) fn redo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
         let transaction = self.redo_transactions.pop()?;
+        self.revision = self.revision.wrapping_add(1);
         let replay = Replay {
             changes: transaction.changes.clone(),
             selections: transaction.selections_after.clone(),

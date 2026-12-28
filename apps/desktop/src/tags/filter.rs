@@ -83,6 +83,13 @@ impl Desk {
         cx.notify();
     }
 
+    pub(crate) fn tag_filter_composing(&self, window: Option<WindowId>, cx: &App) -> bool {
+        self.tags.as_ref()
+            .and_then(|p| p.view(window))
+            .and_then(|v| v.filter.input.as_ref())
+            .is_some_and(|q| q.read(cx).is_composing())
+    }
+
     pub(crate) fn tag_filter_focused(
         &self,
         window: Option<WindowId>,

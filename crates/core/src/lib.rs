@@ -19,7 +19,7 @@ pub mod bases;
 pub mod board;
 mod callouts;
 mod counts;
-pub use callouts::{Callout, callout_icon, edit_callouts, wrap_callout};
+pub use callouts::{kind as callout_kind, Callout, CalloutContext, callout_context, callout_icon, edit_callouts, wrap_callout};
 mod trash;
 pub use counts::Counts;
 pub use trash::Deleted;
@@ -29,69 +29,85 @@ mod pdf;
 mod pdf_outline;
 pub use pdf_outline::{PdfSection, pdf_outline, pdf_page_count};
 mod pdf_text;
-pub use pdf::{PdfAnnotation, PdfGeometry, PdfTarget};
-pub use pdf_text::{PdfHit, PdfSearch, PdfText, pdf_matches, pdf_text};
+pub use pdf::{PdfAnnotation, PdfGeometry, PdfLink, PdfRegion, PdfTarget, PdfTextSelection};
+pub use pdf_text::{PdfHit, PdfSearch, PdfText, pdf_matches, pdf_text, pdf_text_page};
 mod paste_picture;
 mod pictures;
+mod file_link;
+pub use file_link::{FileKind, FileTarget};
 pub use paste_picture::PreparedPicture;
 mod bookmarks;
 mod mark_order;
 pub use mark_order::{MarkChange, MarkItem, MarkRow, mark_parent};
 mod preferences;
+pub mod shortcut_import;
+pub mod editor_import;
+pub mod theme_colors;
+pub mod journal_import;
 pub use bookmarks::{Bookmark, GraphBookmark};
 pub use pictures::{LocalMedia, Picture};
 pub mod properties;
 pub mod tags;
 mod templates;
 pub use layout::{
-    BaseState, BlankWindow, BoardState, EmptySlots, FileView, GraphState, GroupGrid, Layout,
+    PageState,
+    DetachedReading, ReadingFolds, EditorFolds, BaseState, BlankWindow, BoardState, EmptySlots, FileView, GraphState, GraphWindowState, GroupGrid, Layout, LinkedSizes,
     Layouts, MainPanel, MainSearch, MediaWindowState, OutlineFilter, OutlineState, PdfState,
-    Placement, QuickTab, RightTab, Split, View, Visit, WindowBacklinks, WindowOutline, WindowPanel,
+    Placement, QuickTab, ReadingSearch, RightTab, Split, View, Visit, WindowBacklinks, WindowOutline, WindowPanel,
     WindowSearch, WindowTags,
 };
 pub use templates::{DateLocale, Journal, TemplateInsertion, check_body_position, check_insertion};
 mod defined_links;
 mod formatting;
+mod occurrences;
+pub use occurrences::{Occurrence, select_occurrences, word_at};
 mod link_edit;
 mod web_links;
 pub use defined_links::{definition_use_count, reference_embeds};
 pub use link_edit::{ImageSize, LinkEdit, cursor_link, edit_link, paste_note_text, web_destination};
 mod delimiters;
-pub use delimiters::{code_language, toggle_code_blocks, toggle_comments};
+pub use delimiters::{code_language, insert_math, insert_mermaid, insert_base_block, base_markdown, insert_query, query_markdown, toggle_code_blocks, toggle_comments};
 mod lines;
 mod list_edit;
-pub use list_edit::{LineAction, ListKey, list_edit, reorder_lines};
+mod indent_folds;
+pub use indent_folds::{IndentRow, indent_rows};
+pub use list_edit::{LineAction, ListKey, copy_lines, list_edit, list_key_edit, paste_lines, reorder_lines};
 pub mod extensions;
 pub mod launch;
 pub mod pair;
 mod profile;
 pub mod publish;
 mod slash;
+mod spelling;
+pub use spelling::{SpellingLanguages, spelling_words};
 mod slides;
 pub mod web;
 pub use lines::{LineStyle, format_lines};
-pub use slash::slash_position;
+pub use slash::{markdown_pair_positions, slash_position};
 pub use slides::Slides;
 mod markup;
 pub use formatting::{FormatEdit, toggle_format};
 pub use markup::Format;
 mod live;
+mod live_code;
+pub use live_code::{CodeSection, EditorCode, code_sections, selected_code_sections, source_code_blocks};
 pub use live::{
-    LiveFold, LiveStyle, cursor_tag, live_embeds, live_model, live_projection, live_properties,
-    live_spans, source_navigation,
+    list_bullet,
+    LiveFold, LiveListItem, editor_with_lists, LiveStyle, cursor_tag, live_embeds, live_model, live_editor_model, live_projection, live_properties, live_yaml_end,
+    horizontal_rules, live_spans, source_editor_model, source_navigation,
 };
 mod figures;
 pub use figures::{Figure, FigureKind, FigureSpan, figures};
 mod markdown_rows;
 mod table_edit;
 pub use table_edit::{
-    CellSelection, TableAction, TableCopy, copy_cells, copy_table_part, edit_table, in_cell,
+    CellSelection, TableAction, TableCopy, append_tsv_cell, copy_cells, copy_table_part, edit_table, in_cell,
     is_cell_rectangle, paste_cell_text, rectangle_origin, replace_cells, selected_cells,
-    table_from_tsv, table_selection,
+    table_from_tsv, table_selection, table_selection_bounds,
 };
 mod preview;
 pub use markdown_rows::{
-    ColumnAlignment, MarkdownRow, ReadingRow, adjacent_cell, cell_content, markdown_rows,
+    ColumnAlignment, MarkdownRow, ReadingRow, adjacent_cell, adjacent_cell_range, cell_content, markdown_rows,
     table_spans,
 };
 mod reading;
@@ -110,9 +126,14 @@ pub use link_format::{LinkFormat, LinkPath};
 pub mod block_links;
 mod sections;
 pub mod suggest;
-pub use sections::{SectionAction, SectionMove, SectionOrder, edit_section};
+pub use sections::{
+    SectionAction, SectionMove, SectionOrder, SectionReorder, edit_section, edit_section_with_order,
+    outline_digest, plan_section_move,
+};
 mod composer;
 mod rename;
+mod undo_plan;
+pub use undo_plan::{UndoPlan, UndoFile, UndoState};
 pub use composer::{ComposeRequest, Composition, PlacementMode, Replacement};
 mod exclusions;
 mod index;
@@ -122,7 +143,7 @@ mod reader;
 mod search;
 pub use exclusions::Exclusions;
 pub use index::{QueryWatch, SearchIndex, SearchStats};
-pub use preferences::{Appearance, CanvasOptions, Destination, Workspace};
+pub use preferences::{Folding, Appearance, CanvasOptions, DefaultView, Destination, PropertyDisplay, UiLanguage, Workspace};
 pub use reader::{BodyEditor, VaultReader};
 pub use reading::{
     CodeHeader, CodeLine, Inline, LiveAsset, LiveCard, LiveCode, LiveLink, LiveMarker, LiveMarkerKind, LiveNotes, LiveRow, MediaEmbed,
@@ -131,13 +152,13 @@ pub use reading::{
 };
 pub use recovery::{
     Draft, HistoryQuery, RecoveryCatalog, RecoveryListing, RecoveryPreview, RecoveryVersion,
-    Snapshot, SnapshotPreview,
+    Snapshot, SnapshotDay, SnapshotPreview,
 };
-pub use references::{Backlink, Heading, Outgoing, fragment_row, link_label, outgoing, outline};
-pub use rename::{LinkPolicy, RenamePlan, relocated};
+pub use references::{SectionFold, section_folds, Backlink, BlockMarker, block_markers, Heading, Outgoing, FragmentResolution, resolve_fragment, fragment_row, heading_fragment_parts, link_label, outgoing, outline};
+pub use rename::{LinkPolicy, RecoveryLinks, RenamePlan, relocated};
 pub use search::{
-    CanvasMatch, Group as SearchGroup, Hit as SearchHit, NoteQuery, Results, SearchOrder,
-    SearchPosition, SearchPreferences, SearchRequest,
+    CanvasMatch, Group as SearchGroup, Hit as SearchHit, NoteQuery, Results, SearchCopy, SearchOrder,
+    SearchPosition, SearchPreferences, SearchRequest, selected_query,
 };
 use serde::Serialize;
 use std::{
@@ -155,6 +176,7 @@ enum DocumentKind {
     Base,
     Canvas,
     RestoreCanvas,
+    RestoreBase,
 }
 #[derive(Default, Clone)]
 pub struct Vault {
@@ -673,13 +695,13 @@ impl Vault {
         let structured = kind != DocumentKind::Note;
         let (section, extension, limit) = match kind {
             DocumentKind::Note => ("history", "md", 0),
-            DocumentKind::Base => ("base-history", "base", 1_048_576),
+            DocumentKind::Base | DocumentKind::RestoreBase => ("base-history", "base", 1_048_576),
             DocumentKind::Canvas | DocumentKind::RestoreCanvas => {
                 ("canvas-history", "canvas", 8_388_608)
             }
         };
         let resolve = || {
-            if (kind == DocumentKind::Base && self.is_base(path))
+            if (matches!(kind, DocumentKind::Base | DocumentKind::RestoreBase) && self.is_base(path))
                 || (matches!(kind, DocumentKind::Canvas | DocumentKind::RestoreCanvas)
                     && self.is_board(path))
             {
@@ -741,7 +763,7 @@ impl Vault {
         if fs::read(tmp.path()).map_err(err)? != data.as_bytes() {
             return Err("Ошибка записи".into());
         }
-        if kind == DocumentKind::RestoreCanvas || self.snapshots_enabled() {
+        if matches!(kind, DocumentKind::RestoreCanvas | DocumentKind::RestoreBase) || self.snapshots_enabled() {
             let mut copy = tempfile::Builder::new()
                 .prefix(&format!("{rev}-"))
                 .suffix(".part")

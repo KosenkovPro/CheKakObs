@@ -6,13 +6,14 @@ impl Desk {
         let Some(v) = self.board.as_mut().filter(|v| v.nudge_preview().is_some()) else {
             return;
         };
-        if review && v.external.is_some() {
+        if review && (v.external.is_some() || !v.compatible_preview(self.workspace.canvas_options))
+        {
             return;
         }
-        if let Some((draft, next, _)) = v.finish_drag()
+        if let Some((draft, next, duplicate)) = v.finish_drag()
             && review
         {
-            self.review_geometry(draft, next, false, w, cx);
+            self.review_geometry(draft, next, duplicate, w, cx);
         } else {
             self.view_focus.focus(w, cx);
         }
@@ -89,18 +90,34 @@ impl Desk {
         next: Geometry,
         cx: &Context<Self>,
     ) -> Div {
-        let delta = format!(
-            "X {} ({:+})    Y {} ({:+})",
-            next.x,
-            next.x - old.x,
-            next.y,
-            next.y - old.y
-        );
+        let kind = v.gesture.as_ref().map(|g| g.kind());
+        let delta = if kind == Some("resize") {
+            format!(
+                "Размер · {} × {} → {} × {}",
+                old.width, old.height, next.width, next.height
+            )
+        } else {
+            format!(
+                "{} · X {} ({:+})    Y {} ({:+})",
+                if kind == Some("duplicate") {
+                    "Копирование"
+                } else {
+                    "Перемещение"
+                },
+                next.x,
+                next.x - old.x,
+                next.y,
+                next.y - old.y
+            )
+        };
+        let target = v.nudge_preview().map(|(draft, _)| draft.id().to_owned());
+        let compatible = v.compatible_preview(self.workspace.canvas_options);
         let mut actions = div().flex().gap_2().items_center();
         for (review, label) in [(false, "Отмена · Esc"), (true, "Проверить · Enter")]
         {
             let bounds = v.bounds.clone();
-            let disabled = review && (old == next || v.external.is_some());
+            let target = target.clone();
+            let disabled = review && (old == next || v.external.is_some() || !compatible);
             let tint = self.selected();
             actions = actions.child(
                 div()
@@ -118,7 +135,10 @@ impl Desk {
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 if s.board.as_ref().is_some_and(|b| {
                                     std::rc::Rc::ptr_eq(&bounds, &b.bounds)
-                                        && b.nudge_preview().is_some_and(|(_, g)| g == next)
+                                        && b.gesture.as_ref().map(|g| g.kind()) == kind
+                                        && b.nudge_preview().is_some_and(|(draft, g)| {
+                                            g == next && Some(draft.id()) == target.as_deref()
+                                        })
                                 }) {
                                     s.end_nudge(review, w, cx);
                                 }
@@ -147,6 +167,9 @@ impl Desk {
                     .shadow_lg()
                     .text_sm()
                     .child(delta)
+                    .when(!compatible, |d| {
+                        d.child("Окно или привязка изменились. Отмените и повторите жест.")
+                    })
                     .child(div().text_xs().child(format!(
                         "Стрелки · 1     Shift + стрелки · {}",
                         self.workspace.canvas_options.spacing

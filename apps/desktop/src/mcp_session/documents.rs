@@ -1,4 +1,6 @@
 use super::*;
+mod canvas_history;
+mod history;
 mod property;
 use sha2::{Digest, Sha256};
 
@@ -8,18 +10,29 @@ pub(super) struct Reviews {
     pending: Option<Pending>,
     canvas_cut: Option<(String, String)>,
     fragment_list: Option<Arc<Vault>>,
+    history: Option<history::Job>,
+    canvas_history: Option<canvas_history::Job>,
     evaluation: Option<PreviewJob>,
 }
 enum PreviewJob {
     Fragment(Arc<Vault>),
+    BaseLinks(Arc<Vault>, vault::bases::BaseLinkCheck),
     Table(Evaluation),
+    EmbeddedDefinition(Arc<Vault>, &'static str),
     Image(String, Vec<u8>),
 }
 impl PreviewJob {
     fn run(self, expired: Arc<AtomicBool>, deadline: Instant, change: &mut Change) -> Reply {
         match self {
+            Self::BaseLinks(vault, check) => {
+                let cancelled = || expired.load(Ordering::Acquire) || Instant::now() >= deadline;
+                let links = check
+                    .scan(&vault, cancelled)
+                    .map_err(|_| "Base changed or link scan expired. Prepare again.")?;
+                Ok(json!({"viewLinks":links}))
+            }
             Self::Fragment(vault) => {
-                let Change::Board(plan, _) = change else {
+                let Change::Board(plan, ..) = change else {
                     return Err("Missing canvas plan");
                 };
                 let cancelled = || expired.load(Ordering::Acquire) || Instant::now() >= deadline;
@@ -33,6 +46,15 @@ impl PreviewJob {
                 plan.fragment_review()
                     .cloned()
                     .ok_or("Missing fragment review")
+            }
+            Self::EmbeddedDefinition(vault, field) => {
+                let Change::Embedded(plan)=change else { return Err("Missing embedded definition plan"); };
+                let cancelled=||expired.load(Ordering::Acquire) || Instant::now()>=deadline;
+                let (report,_,links)=plan.inspected_job()(&vault,&cancelled)
+                    .map_err(|_|"Embedded definition evaluation failed or expired. Check affected views and refresh the block.")?;
+                let mut evaluation=json!({(field):report});
+                if let Some(links)=links {evaluation["viewLinks"]=json!(links);}
+                Ok(evaluation)
             }
             Self::Table(job) => job.run(expired, deadline),
             Self::Image(path, bytes) => {
@@ -72,7 +94,14 @@ struct Pending {
 enum Change {
     Property(Box<property::Plan>),
     Cell(Box<bases::CellPlan>),
-    Board(vault::board::CardPlan, std::sync::Weak<()>),
+    Range(Box<bases::PastePlan>),
+    Embedded(Box<bases::DefinitionPlan>),
+    CanvasHistory(board::CanvasHistoryScope, vault::board::CanvasRestore),
+    Board(
+        vault::board::CardPlan,
+        std::sync::Weak<()>,
+        Vec<vault::CanvasMatch>,
+    ),
     Base(vault::bases::RenamePlan, std::sync::Weak<()>, Option<usize>),
 }
 
@@ -155,13 +184,57 @@ impl Evaluation {
         )
     }
 }
+fn base_review(a: &Value, plan: &vault::bases::RenamePlan) -> Value {
+    json!({"request":a,"before":plan.before(),"after":plan.after(),"preview":plan.preview(),
+                    "removedView":plan.removed_view(),"extraFields":plan.fields(),"replacedSource":plan.restored_source()})
+}
+
 impl Reviews {
+    fn prepare(
+        &mut self,
+        vault: &Arc<Vault>,
+        owner: EntityId,
+        path: &str,
+        change: Change,
+        review: Value,
+    ) -> Reply {
+        let review = review.to_string();
+        self.sequence += 1;
+        let plan = digest(&[&format!("{owner:?}/{}", self.sequence), &review]);
+        let approval = digest(&[&review, &plan]);
+        let mut pending = Pending {
+            tree: Arc::downgrade(vault),
+            owner,
+            path: path.into(),
+            plan,
+            approval,
+            change,
+            review,
+            cursor: 0,
+        };
+        let reply = if self.evaluation.is_some() {
+            Value::Null
+        } else {
+            pending.page(0)?
+        };
+        self.pending = Some(pending);
+        Ok(reply)
+    }
+
     pub(super) async fn finish(
         &mut self,
         reply: Reply,
         req: &Request,
         executor: &BackgroundExecutor,
     ) -> Reply {
+        if let Some(job) = self.canvas_history.take() {
+            reply?;
+            return self.finish_canvas_history(job, req, executor).await;
+        }
+        if let Some(job) = self.history.take() {
+            reply?;
+            return self.finish_history(job, req, executor).await;
+        }
         if let Some(v) = self.fragment_list.take() {
             reply?;
             let a = req.args.clone();
@@ -215,10 +288,18 @@ impl Reviews {
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) -> Reply {
-        if name == "desktop_properties" {
-            return property::read(d, views, a, cx);
+        if matches!(name, "desktop_properties" | "desktop_follow_property") {
+            return property::inspect(d, views, a, name == "desktop_follow_property", w, cx);
         }
         let path = a["path"].as_str().ok_or("Missing path")?;
+        if name == "desktop_base" {
+            self.history = Some(history::Job::list(d, a)?);
+            return Ok(Value::Null);
+        }
+        if name == "desktop_canvas" && a.get("section").is_some() {
+            self.canvas_history = Some(canvas_history::Job::new(d, a, None)?);
+            return Ok(Value::Null);
+        }
         if name == "desktop_canvas" {
             check_parameters(
                 a,
@@ -249,11 +330,25 @@ impl Reviews {
             "desktop_canvas_plan"
                 | "desktop_base_plan"
                 | "desktop_cell_plan"
+                | "desktop_range_plan"
+                | "desktop_range_recovery_plan"
                 | "desktop_property_plan"
         ) {
             self.pending = None;
             if d.mcp_dialog_open() || d.jump_busy(cx) {
                 return Err("Workspace busy");
+            }
+            if name == "desktop_canvas_plan"
+                && matches!(a["operation"].as_str(), Some("restore" | "undo" | "redo"))
+            {
+                self.canvas_history = Some(canvas_history::Job::new(d, a, Some(owner))?);
+                return Ok(Value::Null);
+            }
+            if name == "desktop_base_plan"
+                && matches!(a["operation"].as_str(), Some("restore" | "previousName"))
+            {
+                self.history = Some(history::Job::plan(d, a, owner)?);
+                return Ok(Value::Null);
             }
             let (change, review) = if name == "desktop_canvas_plan" {
                 let clip = self
@@ -261,6 +356,7 @@ impl Reviews {
                     .as_ref()
                     .filter(|(token, _)| a["clipToken"] == *token)
                     .map(|(_, text)| text.as_str());
+                let selected = d.canvas_geometry_selection(a);
                 let (plan, generation, sample) = d.mcp_plan_canvas(a, clip, cx)?;
                 if plan.has_fragment() {
                     self.evaluation = Some(PreviewJob::Fragment(d.v.clone()));
@@ -270,8 +366,17 @@ impl Reviews {
                         bytes,
                     ));
                 }
-                let targets = plan
-                    .selection_targets()
+                let focus = if plan.selection_targets().is_empty() {
+                    selected
+                        .iter()
+                        .map(|id| {
+                            vault::CanvasMatch::Node(plan.duplicate_id(id).unwrap_or(id).to_owned())
+                        })
+                        .collect()
+                } else {
+                    plan.selection_targets().to_vec()
+                };
+                let targets = focus
                     .iter()
                     .map(|target| match target {
                         vault::CanvasMatch::Node(id) => json!({"node":id}),
@@ -279,15 +384,33 @@ impl Reviews {
                     })
                     .collect::<Vec<_>>();
                 let review = json!({"request":a,"preview":plan.token(),"targets":targets,"extraFields":plan.fields(),"removedFields":plan.removed_fields()});
-                (Change::Board(plan, generation), review)
+                (Change::Board(plan, generation, focus), review)
             } else if name == "desktop_property_plan" {
                 let (plan, review) = property::prepare(d, views, a, cx)?;
                 (Change::Property(Box::new(plan)), review)
+            } else if name == "desktop_range_recovery_plan" {
+                let (plan,review)=d.mcp_plan_range_recovery(a,cx)?;
+                (Change::Range(Box::new(plan)),review)
+            } else if name == "desktop_range_plan" && matches!(a["mode"].as_str(),Some("editFormula" | "createFormula" | "renameFormula" | "removeFormula" | "setSummary" | "setColumns" | "setSort" | "setGrouping" | "setFilters" | "setAppearance" | "setWidth" | "addView" | "duplicateView" | "renameView" | "moveView" | "removeView")) {
+                let (plan,review)=d.mcp_embedded_edit(a,cx)?;
+                let field=match a["mode"].as_str(){
+                    Some("setSummary")=>"summaryViews",
+                    Some("setColumns"|"setSort"|"setGrouping"|"setFilters"|"setAppearance"|"setWidth"|"addView"|"duplicateView"|"renameView"|"moveView"|"removeView")=>"tablePreview",
+                    _=>"formulaViews"
+                };
+                self.evaluation=Some(PreviewJob::EmbeddedDefinition(d.v.clone(),field));
+                (Change::Embedded(Box::new(plan)),review)
+            } else if name == "desktop_range_plan" {
+                let (plan,review)=d.mcp_plan_paste(a,cx)?;
+                (Change::Range(Box::new(plan)),review)
             } else if name == "desktop_cell_plan" {
                 let (plan, review) = d.mcp_plan_cell(a, cx)?;
                 (Change::Cell(Box::new(plan)), review)
             } else {
                 let (plan, generation, added) = d.mcp_plan_base(a)?;
+                if let Some(check) = plan.link_check() {
+                    self.evaluation = Some(PreviewJob::BaseLinks(d.v.clone(), check));
+                }
                 if matches!(
                     a["operation"].as_str(),
                     Some(
@@ -326,31 +449,10 @@ impl Reviews {
                         summary,
                     }));
                 }
-                let review = json!({"request":a,"before":plan.before(),"after":plan.after(),"preview":plan.preview(),
-                    "removedView":plan.removed_view(),"extraFields":plan.fields()});
+                let review = base_review(a, &plan);
                 (Change::Base(plan, generation, added), review)
             };
-            let review = review.to_string();
-            self.sequence += 1;
-            let plan = digest(&[&format!("{owner:?}/{}", self.sequence), &review]);
-            let approval = digest(&[&review, &plan]);
-            let mut pending = Pending {
-                tree: Arc::downgrade(&d.v),
-                owner,
-                path: path.into(),
-                plan,
-                approval,
-                change,
-                review,
-                cursor: 0,
-            };
-            let reply = if self.evaluation.is_some() {
-                Value::Null
-            } else {
-                pending.page(0)?
-            };
-            self.pending = Some(pending);
-            return Ok(reply);
+            return self.prepare(&d.v, owner, path, change, review);
         }
         let p = self
             .pending
@@ -383,6 +485,24 @@ impl Reviews {
                 let pending = self.pending.take().ok_or("No pending plan")?;
                 match pending.change {
                     Change::Property(plan) => return plan.apply(d, path, w, cx),
+                    Change::Embedded(plan) => {
+                        let target=d.apply_embedded_edit(&plan,cx).map_err(|e|{
+                            d.status=e;
+                            cx.notify();
+                            "Embedded Base write unconfirmed. Refresh the block and review again"
+                        })?;
+                        return Ok(json!({"saved":true,"path":target,"note":path,"plan":pending.plan}));
+                    }
+                    Change::Range(plan) => {
+                        let outcome=d.apply_paste(&plan,w,cx).map_err(|e|{
+                            d.status=e;
+                            cx.notify();
+                            "Range write failed. Inspect desktop status and affected notes before retrying"
+                        })?;
+                        return Ok(json!({"saved":outcome.changed>0,"base":path,"notes":outcome.changed,
+                            "archived":outcome.archived,"recoveryPending":!outcome.unresolved.is_empty(),
+                            "unresolved":outcome.unresolved,"plan":pending.plan}));
+                    }
                     Change::Cell(plan) => {
                         let note = d.mcp_commit_cell(path, *plan, w, cx)?;
                         d.view_focus.focus(w, cx);
@@ -391,8 +511,11 @@ impl Reviews {
                             json!({"saved":true,"path":note,"base":path,"plan":pending.plan}),
                         );
                     }
-                    Change::Board(plan, generation) => {
-                        d.mcp_commit_canvas(path, &plan, &generation, cx)?;
+                    Change::CanvasHistory(scope, plan) => {
+                        d.commit_canvas_history(path, scope, &plan, cx)?;
+                    }
+                    Change::Board(plan, generation, focus) => {
+                        d.mcp_commit_canvas(path, &plan, focus, &generation, cx)?;
                         if let Some(clip) = plan.cut_fragment() {
                             self.canvas_cut = Some((pending.plan.clone(), clip.to_owned()));
                             d.view_focus.focus(w, cx);

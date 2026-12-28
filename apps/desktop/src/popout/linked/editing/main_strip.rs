@@ -79,6 +79,7 @@ impl Linked {
         before: &gpui_component::input::Rope,
     ) -> Rc<Self> {
         view.reading = Some(false);
+        view.reading_folds = None;
         view.reading_anchor = None;
         view.reading_y = 0;
         view.pinned = pinned;
@@ -101,13 +102,25 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.try_edit_main_link(target, w, cx);
+    }
+
+    pub(crate) fn try_edit_main_link(
+        &mut self,
+        target: PaneTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.guard_file_edit(cx) {
-            return;
+            return false;
         }
-        if let Err(message) = self.promote_main_link(target, w, cx) {
-            self.status = message;
-        }
+        let result = self.promote_main_link(target, w, cx);
         cx.notify();
+        if let Err(message) = result {
+            self.status = message;
+            return false;
+        }
+        true
     }
 
     fn check_link_writer(&self, id: EntityId, cx: &App) -> vault::Result<&Tab> {
@@ -246,6 +259,7 @@ impl Desk {
         writer.reading = false;
         writer.pinned = incoming.pinned.get();
         writer.outline.clear_restore();
+        writer.live.queue_folds(&here,editor.read(cx));
         plan.apply(self);
         groups::restore_editor(&editor, &here, cx);
         self.tab_menu = false;

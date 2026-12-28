@@ -52,7 +52,7 @@ impl Desk {
             .live_outline(owner, cx)
             .ok_or("Open the Outline panel and wait for headings")?;
         let tree = &t.outline;
-        let input = self.outline_panel.as_ref().ok_or("Open Outline first")?;
+        let input = self.outline_input().ok_or("Open Outline first")?;
         if !self.outline_valid(owner, &live.token, cx)
             || input.read(cx).value().as_ref() != tree.filter_text
         {
@@ -112,6 +112,12 @@ impl Desk {
         };
         let query = filter.trim().to_lowercase();
         let following = tree.following();
+        let target = actions::Target {
+            owner,
+            token: source.clone(),
+            window: window.map(|(h, _)| h),
+        };
+        let editable = target.editable(self, w, cx);
         let token = digest_hex(
             &json!([
                 format!("{owner:?}"),
@@ -123,11 +129,15 @@ impl Desk {
                 t.n.rev,
                 filter,
                 tree.folded,
-                tree.page_start(),
+                tree.display_start(&query),
+                tree.choice(),
+                current,
                 display_limit,
                 pinned,
                 following,
                 active,
+                editable,
+                self.workspace.links.markdown,
                 saved
             ])
             .to_string(),
@@ -142,17 +152,46 @@ impl Desk {
             return Err(STALE);
         }
         if name == "desktop_outline" {
+            if a.get("format").is_some() || a.get("line").is_some() {
+                if a["token"] != token {
+                    return Err(STALE);
+                }
+                check_parameters(a, &["view", "format", "line", "itemOffset"])?;
+                let op = match a["format"].as_str() {
+                    Some("section") => "copySection",
+                    Some("link") => "copyLink",
+                    Some("embed") => "copyEmbed",
+                    _ => return Err("Specify format section, link or embed"),
+                };
+                let row = a["line"]
+                    .as_u64()
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or("Specify a one-based line")? as usize;
+                if !tree.visible(&query).any(|(_, h)| h.row == row) {
+                    return Err("Heading hidden or unavailable");
+                }
+                let value = match target.extract(self, row, op, w, cx) {
+                    Ok(value) => value,
+                    Err(message) => return Ok(json!({"state":"refused","message":message})),
+                };
+                let (items, _) = record_page(a, 0, 1, std::iter::once(json!({"text":value})))?;
+                return Ok(
+                    json!({"path":t.n.path,"token":token,"line":row+1,"format":a["format"],"items":items}),
+                );
+            }
             let total = tree.visible(&query).count();
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
             let (items,next)=record_page(a,offset,total,tree.visible_from(&query,offset).take(limit).map(|(i,h)|{
                 json!({"line":h.row+1,"level":h.level,"depth":h.depth,"title":h.title,"parent":tree.parent(i),
-                    "folded":tree.folded.contains(&i),"current":current==Some(i)})
+                    "syntax":if h.underline.is_some() {"setext"} else {"atx"},
+                    "underlineLine":h.underline.map(|row|row+1),
+                    "folded":tree.folded.contains(&i),"current":current==Some(i),"selected":tree.choice()==Some(i)})
             }))?;
 
             return Ok(
                 json!({"path":t.n.path,"revision":t.n.rev,"saved":saved,"active":active,"pinned":pinned,
-                "following":following,"filter":filter,"token":token,"items":items,"total":total,"nextOffset":next,
-                "displayStart":if query.is_empty(){tree.page_start()}else{0},"displayLimit":display_limit,
+                "editable":editable,"following":following,"filter":filter,"token":token,"items":items,"total":total,"nextOffset":next,
+                "selectedLine":tree.choice().and_then(|i|tree.headings.get(i)).map(|h|h.row+1),"displayStart":tree.display_start(&query),"displayLimit":display_limit,
                 "scrollY":-f32::from(scroll.offset().y),"maxScrollY":f32::from(scroll.max_offset().y)}),
             );
         }
@@ -176,12 +215,16 @@ impl Desk {
             if window.is_some() && !active {
                 return Err("Focus the pinned note in this window and refresh desktop_outline");
             }
-            if !saved || !query.is_empty() || a["revision"] != t.n.rev {
-                return Err("Use a saved, unfiltered outline with the current revision");
+            if !query.is_empty() || a["revision"] != t.n.rev {
+                return Err("Use an unfiltered outline with the current revision");
+            }
+            if !saved && (!editable || !active) {
+                return Err("Focus the draft in its editor and refresh desktop_outline");
             }
             let (_, from) = heading("fromLine")?;
             let (_, onto) = heading("ontoLine")?;
             let drag = |h: &vault::Heading| DragHeading {
+                buffer: !saved,
                 owner,
                 main: window.is_none().then(|| source.clone()),
                 window: window.map(|(w, r)| (w.window_id(), source.clone(), r)),
@@ -205,13 +248,18 @@ impl Desk {
                 .iter()
                 .find(|t| t.e.entity_id() == owner)
                 .map(|t| &t.n.rev);
-            return Ok(json!({"moved":true,"revision":revision}));
+            return Ok(
+                json!({"moved":true,"revision":revision,"mode":if saved {"saved"} else {"buffer"}}),
+            );
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
         check_parameters(
             a,
             match op {
+                _ if actions::ACTIONS.iter().any(|&(id, _, _)| id == op) => &["view", "line"],
+                "setLevel" => &["view", "line", "level"],
                 "filter" => &["view", "query"],
+                "navigate" => &["view", "direction"],
                 "go" | "duplicate" | "fold" | "unfold" => &["view", "line"],
                 "follow" | "pin" => &["view", "enabled"],
                 "scroll" => &["view", "pixels"],
@@ -220,25 +268,61 @@ impl Desk {
         )?;
         let enabled = || a["enabled"].as_bool().ok_or("Specify enabled");
         match op {
+            "setLevel" => {
+                let row = heading("line")?.1.row;
+                let level = a["level"].as_u64().filter(|n| (1..=6).contains(n))
+                    .ok_or("Specify a heading level from 1 to 6")? as usize;
+                return Ok(match target.set_level(self, row, level, w, cx) {
+                    Ok(changed) => json!({"dispatched":true,"changed":changed,"level":level}),
+                    Err(message) => json!({"dispatched":false,"message":message}),
+                });
+            }
             "filter" => {
                 let text = a["query"]
                     .as_str()
                     .filter(|s| !s.chars().any(char::is_control))
                     .ok_or("Specify a single-line filter")?;
                 input.update(cx, |field, cx| field.set_value(text.to_owned(), w, cx));
-                if window.is_none() {
+                if let Some((h, _)) = window {
+                    self.reset_window_outline_filter(h);
+                } else {
                     self.panel_note_mut(RightTab::Outline)
                         .ok_or(STALE)?
                         .outline
                         .sync_filter(cx);
                 }
             }
-            "go" | "duplicate" => {
-                let (_, h) = heading("line")?;
-                if let Some((win, _)) = window {
-                    self.window_outline_go(win, source, h.row, op == "duplicate", cx)?;
+            _ if actions::ACTIONS.iter().any(|&(id, _, _)| id == op) => {
+                let row = heading("line")?.1.row;
+                if let Err(message) = target.run(self, row, op, w, cx) {
+                    return Ok(json!({"dispatched":false,"message":message}));
+                }
+            }
+            "navigate" => {
+                let direction = a["direction"].as_str().ok_or("Specify direction")?;
+                let (tree, _) = self.outline_parts(window)?;
+                let line = tree.navigate(&query, direction, display_limit, &scroll, current)?;
+                cx.notify();
+                return Ok(json!({"dispatched":true,"selectedLine":line}));
+            }
+            "clearSelection" => tree.clear_choice(),
+            "go" | "duplicate" | "openSelected" | "duplicateSelected" => {
+                let h = if matches!(op, "go" | "duplicate") {
+                    heading("line")?.1
                 } else {
-                    self.go_heading(owner, h.row, &source, op == "duplicate", w, cx);
+                    let selected = tree
+                        .choice()
+                        .ok_or("Select a heading with navigate first")?;
+                    tree.visible(&query)
+                        .find(|(i, _)| *i == selected)
+                        .ok_or(STALE)?
+                        .1
+                };
+                let duplicate = matches!(op, "duplicate" | "duplicateSelected");
+                if let Some((win, _)) = window {
+                    self.window_outline_go(win, source, h.row, duplicate, cx)?;
+                } else {
+                    self.go_heading(owner, h.row, &source, duplicate, w, cx);
                 }
             }
             "pin" => {
@@ -256,11 +340,7 @@ impl Desk {
             }
             "more" => {
                 let (tree, limit) = self.outline_parts(window)?;
-                let start = if query.is_empty() {
-                    tree.page_start()
-                } else {
-                    0
-                };
+                let start = tree.display_start(&query);
                 if tree
                     .visible_from(&query, start)
                     .nth(display_limit)
@@ -273,6 +353,7 @@ impl Desk {
                     }
                 }
             }
+            "previous" if !query.is_empty() => tree.earlier_matches(display_limit, &scroll),
             _ if !query.is_empty() => return Err("Clear the heading filter first"),
             "fold" | "unfold" => {
                 let (i, _) = heading("line")?;
@@ -285,6 +366,8 @@ impl Desk {
             }
             "foldAll" | "unfoldAll" => {
                 let (tree, _) = self.outline_parts(window)?;
+                tree.reset_navigation();
+                tree.history.dormant.clear();
                 tree.folded.clear();
                 if op == "foldAll" {
                     tree.toggle(None);

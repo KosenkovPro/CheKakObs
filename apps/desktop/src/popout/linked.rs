@@ -1,5 +1,15 @@
 use super::*;
 mod editing;
+mod correction;
+pub(crate) use correction::Correction;
+mod task;
+mod marker;
+
+pub(crate) enum MarkerAction {
+    Toggle(task::Intent),
+    Navigate(marker::Visit),
+}
+mod table;
 use std::{cell::RefCell, rc::Rc};
 
 // A linked tab occupies a pathless slot, never a second Desk::tabs entry.
@@ -25,6 +35,12 @@ pub(crate) struct SlotIdentity {
 }
 
 impl SlotIdentity {
+    // For restoring a highlight only. Dispatch still requires the complete slot identity.
+    pub(crate) fn same_content(&self, other: &Self) -> bool {
+        (self.link.strong_count() > 0 && self.link.ptr_eq(&other.link))
+            || (self.query.strong_count() > 0 && self.query.ptr_eq(&other.query))
+    }
+
     pub(crate) fn linked_view(&self) -> Option<Rc<Linked>> {
         self.link.upgrade()
     }
@@ -58,12 +74,27 @@ impl PartialEq for SlotIdentity {
 impl Eq for SlotIdentity {}
 
 struct Mirror {
+    last_reference: std::cell::Cell<Option<usize>>,
+    marker_press: RefCell<Option<(Point<Pixels>, marker::Visit)>>,
+    task_press: RefCell<Option<(Point<Pixels>, task::Intent)>>,
+    cards: Rc<live::MirrorCards>,
+    styles: live::LinkedStyles,
     display: settings::EditorDisplay,
     editor: Entity<EditorState>,
     _subscription: Subscription,
 }
 
+impl Mirror {
+    fn capture(&self, tab: &Tab, cx: &App) -> vault::View {
+        let mut view = tab.capture(&self.editor,cx);
+        view.reading_folds = None;
+        view.editor_folds = self.styles.capture(&tab.live,self.editor.read(cx));
+        view
+    }
+}
+
 pub(crate) struct MirrorInput {
+    styles: live::LinkedSource,
     source: Entity<EditorState>,
     restore: Option<vault::View>,
     display: settings::EditorDisplay,
@@ -133,6 +164,7 @@ impl Linked {
             }
         });
         Some(MirrorInput {
+            styles: t.live.linked_source(&source,d.appearance.light),
             source,
             restore,
             display: settings::EditorDisplay::from(&d.workspace),
@@ -145,6 +177,7 @@ impl Linked {
         cx: &mut Context<T>,
     ) -> Entity<EditorState> {
         let MirrorInput {
+            styles,
             source,
             restore,
             display,
@@ -158,11 +191,18 @@ impl Linked {
                     .replaceable(false)
                     .default_value(text)
             });
+            let styles = live::LinkedStyles::new(&editor, styles.clone(), cx);
             if let Some(view) = restore {
+                styles.queue(&view,editor.read(cx));
                 groups::restore_editor(&editor, &view, cx);
             }
             let subscription = cx.observe(&source, |_, _, cx| cx.notify());
             Mirror {
+                last_reference: Default::default(),
+                marker_press: Default::default(),
+                task_press: Default::default(),
+                cards: live::MirrorCards::new(editor.clone(), styles.media(), cx),
+                styles,
                 display,
                 editor,
                 _subscription: subscription,
@@ -174,12 +214,121 @@ impl Linked {
             mirror.display = display;
         }
         if source.read(cx).committed_text() != editor.read(cx).text() {
+            mirror.last_reference.set(None);
+            mirror.marker_press.take();
             let text = source.read(cx).committed_text().to_string();
             let old = editor.read(cx).value();
             editor.update(cx, |e, cx| reload::replace(e, &old, &text, w, cx));
         }
+        mirror.styles.sync(&editor, styles, cx);
         editor
     }
+    pub(crate) fn play_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
+        let mirror = self.mirror.borrow();
+        let m = mirror.as_ref()?;
+        m.styles.play_at(m.editor.read(cx), position)
+    }
+
+    pub(crate) fn sync_visuals(&self, desk: &Desk, host: live_media::PlayerHost, cx: &mut Context<Desk>) {
+        if let Some(m) = self.mirror.borrow().as_ref() {
+            m.styles.sync_visuals(&m.editor, desk, host, cx);
+        }
+    }
+
+    pub(crate) fn cards(&self) -> Option<Rc<live::MirrorCards>> {
+        self.mirror.borrow().as_ref().map(|m| m.cards.clone())
+    }
+
+    pub(crate) fn editor_container(self: &Rc<Self>, desk: WeakEntity<Desk>,
+        run: impl Fn(&live::CardCommand, &mut Window, &mut App) + 'static) -> Div {
+        let body = self.mirror.borrow().as_ref().map_or_else(div, |m| m.styles.table_keys(m.editor.downgrade(),desk.clone()));
+        let pointer = Rc::downgrade(self);
+        let keyboard = pointer.clone();
+        let action = pointer.clone();
+        let handler = desk.clone();
+        let owner = desk.clone();
+        body.capture_key_down(move |ev, w, cx| {
+            if !live::CardCommand::shortcut(ev) { return; }
+            let Some(link) = keyboard.upgrade() else { return };
+            if ev.is_held { return; }
+            if owner.update(cx, |d, cx| {
+                if hotkeys::chord(&ev.keystroke).is_some_and(|key| d.resolve_shortcut(&key).is_some()) {
+                    return false;
+                }
+                link.table_menu(d, None, w, cx).is_some() || link.cards().is_some_and(|cards| {
+                    cards.menu_view(d, &link, cx).is_some_and(|v| v.keyboard_card_menu(d, ev, w, cx))
+                })
+            }).unwrap_or(false) {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+        }).capture_any_mouse_down(move |ev, w, cx| {
+            if ev.button != MouseButton::Right { return; }
+            let Some(link) = pointer.upgrade() else { return };
+            if desk.update(cx, |d, cx| {
+                link.table_menu(d, Some(ev.position), w, cx).is_some() || link.cards().is_some_and(|cards| {
+                    cards.menu_view(d, &link, cx).is_some_and(|v| v.card_menu(d, ev, w, cx))
+                })
+            }).unwrap_or(false) {
+                cx.stop_propagation();
+                w.prevent_default();
+            }
+        }).on_action(move |cmd: &table::TableCommand, w, cx| {
+            let Some(link) = action.upgrade() else { return };
+            let _ = handler.update(cx, |d, cx| link.table_command(d, cmd, w, cx));
+        }).on_action(run)
+    }
+
+    pub(crate) fn table_layer(
+        &self, owner: WeakEntity<Desk>, lang: vault::UiLanguage,
+        child: Option<(AnyWindowHandle, WeakEntity<Popout>)>,
+    ) -> Option<AnyElement> {
+        self.mirror.borrow().as_ref().map(|m| {
+            let id = m.editor.entity_id();
+            let handle = child.as_ref().map(|(h,_)| *h);
+            m.styles.table_layer(self.source, m.editor.downgrade(), owner, lang, handle, move |message,cx| {
+                if let Some((_,view)) = &child {
+                    let _ = view.update(cx, |p,cx| {
+                        if p.link_focus == Some(id) {
+                            p.format_error = message;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+        })
+    }
+
+    pub(crate) fn property_form(&self, cx: &App) -> Option<live::LinkedForm> {
+        self.mirror.borrow().as_ref().and_then(|m| m.styles.form(m.editor.read(cx)))
+    }
+
+    pub(crate) fn live_callout(&self, cx: &App) -> Option<serde_json::Value> {
+        let mirror = self.mirror.borrow();
+        let m = mirror.as_ref()?;
+        let editor = m.editor.read(cx);
+        if m.styles.preview(editor) != Some(true) { return None; }
+        m.styles.media().panels.at_cursor(editor)
+    }
+
+    pub(crate) fn inline_preview(&self, cx: &App) -> Option<bool> {
+        self.mirror.borrow().as_ref().and_then(|m| m.styles.preview(m.editor.read(cx)))
+    }
+
+    pub(crate) fn queue_folds(&self, view: &vault::View, cx:&App) {
+        if let Some(m) = self.mirror.borrow().as_ref() {
+            m.styles.queue(view,m.editor.read(cx));
+        }
+    }
+
+    pub(crate) fn deferred_count(&self, cx:&App) -> usize {
+        self.mirror.borrow().as_ref().map_or(0, |m|m.styles.deferred_count(m.editor.read(cx)))
+    }
+
+    pub(crate) fn restoring(&self) -> bool {
+        self.mirror.borrow().as_ref().is_some_and(|m|m.styles.pending())
+    }
+
     pub(crate) fn editor(&self) -> Option<Entity<EditorState>> {
         self.mirror.borrow().as_ref().map(|m| m.editor.clone())
     }
@@ -192,11 +341,13 @@ impl Linked {
         let path = || {
             // Keep the pin without attributing the writer's selection to the mirror.
             let mut view = tab.capture(&tab.e, cx);
+            view.editor_folds = None;
             view.selections = vec![(0, 0, false)];
             view.scroll = (0, 0);
             view.scroll_anchor = None;
             view.pinned = self.pinned.get();
             view.reading = Some(false);
+            view.reading_folds = None;
             view.reading_anchor = None;
             view.reading_y = 0;
             vault::Visit::Linked {
@@ -209,9 +360,10 @@ impl Linked {
             return path();
         }
         let mut view = if let Some(mirror) = self.mirror.borrow().as_ref() {
-            let mut view = tab.capture(&mirror.editor, cx);
+            let mut view = mirror.capture(tab, cx);
             // A hidden mirror can lag behind the saved source. Remap its ranges
             // against the same snapshot used for the canonical tab.
+            view.reading_folds = None;
             view.reading_anchor = None;
             groups::track_ranges(&mut view, mirror.editor.read(cx).text(), source.text());
             view
@@ -229,6 +381,7 @@ impl Linked {
         };
         view.pinned = self.pinned.get();
         view.reading = Some(false);
+        view.reading_folds = None;
         view.reading_anchor = None;
         view.reading_y = 0;
         vault::Visit::Linked {
@@ -260,7 +413,7 @@ impl Linked {
             return;
         };
         let mut view = if let Some(mirror) = mirror {
-            let mut view = t.capture(&mirror.editor, cx);
+            let mut view = mirror.capture(t, cx);
             groups::track_ranges(&mut view, mirror.editor.read(cx).text(), current);
             view
         } else if let (Some(before), Some(mut saved)) = (baseline, self.saved.borrow().clone()) {
@@ -271,6 +424,7 @@ impl Linked {
             return;
         };
         view.reading = Some(false);
+        view.reading_folds = None;
         view.reading_anchor = None;
         view.reading_y = 0;
         view.pinned = self.pinned.get();
@@ -482,7 +636,7 @@ impl Desk {
             .collect()
     }
 
-    pub(super) fn linked_tab(&self, h: AnyWindowHandle, index: usize) -> Option<Rc<Linked>> {
+    pub(crate) fn linked_tab(&self, h: AnyWindowHandle, index: usize) -> Option<Rc<Linked>> {
         self.window_rows
             .get(&h.window_id())?
             .links
@@ -513,7 +667,7 @@ impl Desk {
                 return None;
             }
             if let Some(mirror) = link.mirror.borrow().as_ref() {
-                let mut v = t.capture(&mirror.editor, cx);
+                let mut v = mirror.capture(t, cx);
                 groups::track_ranges(&mut v, mirror.editor.read(cx).text(), writer.text());
                 v
             } else if let Some(before) = link.baseline.borrow().as_ref() {
@@ -542,6 +696,7 @@ impl Desk {
         view.pinned = false;
         view.reading = Some(false);
         view.reading_y = 0;
+        view.reading_folds = None;
         view.reading_anchor = None;
         Some(view)
     }
@@ -700,11 +855,19 @@ impl Popout {
         };
         let d = parent.read(cx);
         let input = link.prepare(d, cx)?;
+        let previous = link.editor().map(|editor| editor.read(cx).text().clone());
         let editor = link.sync_editor(input, w, cx);
+        if previous.as_ref().is_none_or(|old| !ropey::extra::esoterica::ropes_are_instances(old, editor.read(cx).text())) {
+            cx.notify();
+            cx.defer({ let owner = parent.downgrade(); move |cx| {
+                if let Some(parent) = owner.upgrade() { cx.notify(parent.entity_id()); }
+            }});
+        }
         let id = editor.entity_id();
         if self.blank.quick.is_none()
             && self.palette.is_none()
             && self.link_choice.is_none()
+            && self.picture.is_none()
             && self.link_focus != Some(id)
         {
             editor.update(cx, |e, cx| e.focus(w, cx));
@@ -746,19 +909,60 @@ impl Popout {
         });
     }
 
+    pub(crate) fn follow_property(&mut self, jump: &crate::properties::mirror::Jump, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        let h = w.window_handle();
+        if self.palette.is_some() || self.link_choice.is_some() || self.field_sheet.is_some() { return false; }
+        let Ok(Some(cmd)) = self.desk.read_with(cx, |d, cx| {
+            if let Some(i) = self.blank.active {
+                if !d.window_blanks.get(&h.window_id())?.get(i).copied()? { return None; }
+                let link = d.linked_tab(h, i)?;
+                return jump.linked(d, &link, cx);
+            }
+            let tab = d.window_tab(h)?;
+            jump.command(d, tab, &tab.e, cx)
+        }) else { return false };
+        if matches!(cmd, Cmd::Property(..)) {
+            let Some(index) = self.blank.active else {
+                if self.pending_property.is_some() || self.search.input.read(cx).is_composing()
+                    || jump.check_movement().is_err() { return false; }
+                self.resume_linked_property(jump.clone(), w, cx);
+                return self.field_sheet.is_some();
+            };
+            if self.pending_property.is_some() || !self.can_transfer(cx)
+                || self.search.input.read(cx).is_composing() { return false; }
+            if let Err(message) = jump.check_movement() {
+                self.format_error = Some(message);
+                cx.notify();
+                return false;
+            }
+            self.edit_linked(index, w, cx);
+            if self.format_error.is_some() { return false; }
+            // The new tab ID and active blank are synchronized during render.
+            self.pending_property = Some(jump.clone());
+            cx.notify();
+            return true;
+        }
+        if let Cmd::SearchProperty(query) = cmd {
+            return self.try_property_or_tag_search("", false, Some(query), w, cx);
+        }
+        self.route_link(cmd, w, cx);
+        true
+    }
+
     pub(super) fn linked_body(
         &self,
-        link: &Linked,
+        link: &Rc<Linked>,
         editor: Option<&Entity<EditorState>>,
         h: AnyWindowHandle,
         d: &Desk,
         cx: &Context<Self>,
     ) -> Div {
+        let lang = d.appearance.language;
         let mut body = div().flex().flex_col().flex_1().min_h_0().min_w_0();
         let Some(editor) = editor else {
             return body
                 .p_4()
-                .child("Исходная вкладка закрыта. Откройте заметку заново через быстрый переход.");
+                .child(lang.text("Исходная вкладка закрыта. Откройте заметку заново через быстрый переход.", "Source tab closed. Reopen the note with Quick switcher."));
         };
         let breadcrumb = d.link_source(link.source).map(|tab| {
             note_path::NotePath::detached(
@@ -771,9 +975,16 @@ impl Popout {
             )
         });
         let mirror_id = editor.entity_id();
+        let expected = Rc::downgrade(link);
+        let pin = if link.pinned.get() {
+            lang.text("Открепить вкладку", "Unpin tab")
+        } else {
+            lang.text("Закрепить вкладку", "Pin tab")
+        };
+        let edit_here = lang.text("Редактировать здесь", "Edit here");
         let label = hotkeys::Command::lookup(&Cmd::Read)
-            .map(|cmd| cmd.label(&d.workspace))
-            .unwrap_or_default();
+            .map(|cmd| cmd.view_label(&d.workspace, lang, hotkeys::CommandView::linked(link.pinned.get())))
+            .unwrap_or_else(|| edit_here.into());
         body = body.child(
             div()
                 .flex()
@@ -791,17 +1002,19 @@ impl Popout {
                 .when(d.linked_sources.contains_key(&link.source), |row| {
                     row.child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_xs()
-                            .text_color(d.accent())
-                            .child("Сохранённая версия · редактор закрыт"),
+                            .text_color(d.muted_text())
+                            .child(lang.text("Сохранённая версия · редактор закрыт", "Saved version · editor closed")),
                     )
                 })
                 .child(
                     d.link_tool(
                         "edit-linked-here",
                         Icon::New,
-                        "Редактировать здесь",
-                        format!("Редактировать здесь · {label}"),
+                        edit_here,
+                        label,
                     )
                     .on_click(cx.listener(move |p, _, w, cx| {
                         if p.link_focus == Some(mirror_id)
@@ -810,6 +1023,18 @@ impl Popout {
                             p.edit_linked(i, w, cx);
                         }
                     })),
+                )
+                .child(
+                    d.link_tool("pin-linked-here", Icon::PinView, pin, pin.into())
+                        .when(link.pinned.get(), |button| button.bg(d.panel_active()))
+                        .on_click(cx.listener(move |p, _, w, cx| {
+                            if p.link_focus == Some(mirror_id)
+                                && let Some(i) = p.blank.active
+                                && let Some(link) = expected.upgrade()
+                            {
+                                p.pin_link(i, Some(&link), w, cx);
+                            }
+                        })),
                 )
                 .when_some(
                     d.link_source(link.source).and_then(|t| t.conflict.as_ref()),
@@ -832,11 +1057,122 @@ impl Popout {
                 .flex()
                 .justify_center()
                 .child(
-                    div()
+                    link.editor_container(self.desk.clone(), cx.listener(move |p, command, w, cx| {
+                        if p.link_focus != Some(mirror_id) { return; }
+                        let Some(i) = p.blank.active else { return };
+                        let h = w.window_handle();
+                        let result = p.desk.update(cx, |d, cx| {
+                            let link = d.linked_tab(h,i).ok_or("Linked tab closed")?;
+                            let jump = d.mirror_card_command(&link,command,cx)?;
+                            Ok::<_, &'static str>((link,jump))
+                        });
+                        match result {
+                            Ok(Ok((link, Some(jump)))) => p.mirror_card_jump(&link,jump,w,cx),
+                            Ok(Err(message)) => { p.format_error = Some(message.into()); cx.notify(); }
+                            _ => {}
+                        }
+                    }))
                         .size_full()
                         .id("window-linked-body")
+                        .on_mouse_move(cx.listener(move |p, ev: &MouseMoveEvent, w, cx| {
+                            let Some(i) = p.blank.active else { return };
+                            let h = w.window_handle();
+                            let _ = p.desk.update(cx, |d, cx| {
+                                if let Some(link) = d.linked_tab(h,i) {
+                                    d.hover_mirror_card(&link, Some(h), ev, cx);
+                                }
+                            });
+                        }))
+                        .capture_any_mouse_down(cx.listener(move |p, ev: &MouseDownEvent, w, cx| {
+                            if p.link_focus != Some(mirror_id) { return; }
+                            let Some(i) = p.blank.active else { return };
+                            let h = w.window_handle();
+                            if p.desk.read_with(cx, |d, cx| d.linked_tab(h,i)
+                                .is_some_and(|l| {
+                                    l.press_marker(d,ev,cx);
+                                    l.press_media(d,ev,cx) || l.press_task(d,ev,cx) || l.cards().is_some_and(|cards| cards.press(ev))
+                                })).unwrap_or(false) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                            }
+                        }))
+                        .capture_any_mouse_up(cx.listener(move |p, ev: &MouseUpEvent, w, cx| {
+                            if p.link_focus != Some(mirror_id) { return; }
+                            let Some(i) = p.blank.active else { return };
+                            let h = w.window_handle();
+                            if let Ok(Some(press)) = p.desk.read_with(cx, |d,cx| d.linked_tab(h,i)?.release_media(d,ev,cx)) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                p.activate_window_hit(mirror_id, live::WindowHit::Media(press), w, cx);
+                                return;
+                            }
+                            if let Ok(Some(task)) = p.desk.read_with(cx, |d,cx| d.linked_tab(h,i)?.release_task(ev,cx)) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                p.window_mirror_task(task,w,cx);
+                                return;
+                            }
+                            if let Ok(Some(visit)) = p.desk.read_with(cx, |d,cx| d.linked_tab(h,i)?.release_visual(d, ev, cx)) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                p.window_mirror_marker(visit,w,cx);
+                                return;
+                            }
+                            let Ok(Some((link, result))) = p.desk.update(cx, |d, cx| {
+                                let link = d.linked_tab(h,i)?;
+                                let (page, action) = link.cards()?.release(ev)?;
+                                let result = d.mirror_card_click(&link,page,action,cx);
+                                Some((link,result))
+                            }) else { return };
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            match result {
+                                Ok(Some(jump)) => { p.mirror_card_jump(&link,jump,w,cx); }
+                                Err(message) => { p.format_error = Some(message.into()); cx.notify(); }
+                                _ => {}
+                            }
+                        }))
+                        .on_action(cx.listener(move |p, action: &editor_menu::PaneCommand, w, cx| {
+                            let Some(i) = p.blank.active else { return };
+                            if p.link_focus != Some(mirror_id) || !p.can_transfer(cx) || cx.has_active_drag()
+                                || p.search.input.read(cx).is_composing() { return; }
+                            let h = w.window_handle();
+                            let Ok(Some(id)) = p.desk.read_with(cx, |d, cx| {
+                                let link = d.linked_tab(h, i)?;
+                                let (_, editor) = d.linked_input(&link, cx).ok()?;
+                                action.current(d, d.link_source(link.source)?, &editor, true, cx).then_some(link.source)
+                            }) else { return };
+                            if !p.promote_link_for_action(i, id, w, cx) { return; }
+                            if let Ok(result) = p.desk.update(cx, |d, cx| action.apply(d, true, w, cx)) {
+                                p.format_error = result.err();
+                            }
+                            cx.notify();
+                        }))
+                        .on_action(cx.listener(move |p, action: &Correction, w, cx| {
+                            p.correct_linked_word(action, w, cx);
+                        }))
+                        .on_action(cx.listener(move |p, action: &editor_menu::Run, w, cx| {
+                            if p.link_focus != Some(mirror_id) || p.palette.is_some() { return; }
+                            let Some(index) = p.blank.active else { return };
+                            if let Some(desk) = p.desk.upgrade() {
+                                let result = desk.update(cx, |d, cx| {
+                                    let link = d.linked_tab(w.window_handle(), index)
+                                        .ok_or("Связанная вкладка закрыта")?;
+                                    p.run_linked_command(d, action.heading_jump(), w, cx,
+                                        |w, cx| d.run_link_menu(&link, action, w, cx))
+                                });
+                                p.format_error = result.err();
+                                cx.notify();
+                            }
+                        }))
                         .on_click(cx.listener(move |p, event: &ClickEvent, w, cx| {
                             if p.link_focus != Some(mirror_id) {
+                                return;
+                            }
+                            if let Some(slot)=p.blank.active
+                                && let Ok(Some(visit))=p.desk.read_with(cx,|d,_|d.linked_tab(w.window_handle(),slot)?.take_marker(event)) {
+                                cx.stop_propagation();
+                                p.window_mirror_marker(visit,w,cx);
                                 return;
                             }
                             let Some(click) = Desk::linked_click(&mirror, event, cx) else {
@@ -848,17 +1184,90 @@ impl Popout {
                         .when(d.workspace.readable, |b| {
                             b.max_w(px(d.workspace.readable_width() as f32))
                         })
+                        .when(d.appearance.font_wheel, |b| b.relative().child(crate::font_wheel::capture(self.desk.clone(), Some(self.owner))))
                         .child(
                             Editor::new(editor)
+                                .context_menu(editor_menu::linked_menu(self.desk.clone(), link.source, editor.downgrade(), lang))
                                 .readonly(true)
                                 .size_full()
                                 .appearance(false)
                                 .bordered(false)
                                 .font_family(crate::fonts::note(d.appearance.mono))
                                 .text_size(px(d.appearance.font as f32))
-                                .aria_label("Связанная заметка · только чтение"),
-                        ),
+                                .aria_label(lang.text("Связанная заметка · только чтение", "Linked note · read only")),
+                        ).relative()
+                        .children(link.table_layer(self.desk.clone(), lang, Some((h,cx.weak_entity()))))
+                        .child(Desk::mirror_property_layer(Rc::downgrade(link), self.desk.clone(),
+                            cx.listener(|p, jump, w, cx| { p.follow_property(jump, w, cx); }))),
                 ),
         )
+    }
+}
+
+impl Popout {
+    pub(crate) fn apply_link_anchor(
+        &mut self,
+        edit: bases::AnchorEdit,
+        at: (bases::Host, usize),
+        clear: bool,
+        token: std::sync::Weak<()>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.blank.active else { return };
+        let window = w.window_handle();
+        if !self.can_transfer(cx) || self.search.input.read(cx).is_composing()
+            || !edit.matches_editor(self.link_focus)
+            || !self.desk.read_with(cx, |d, cx| {
+                d.linked_tab(window, index).is_some_and(|link| {
+                    edit.matches_editor(link.editor().map(|e| e.entity_id()))
+                }) && d.prepare_anchor(at, clear, &token, window, cx).is_ok_and(|fresh| fresh == edit)
+            }).unwrap_or(false)
+        {
+            self.format_error = Some("Связанная вкладка или представление базы изменились".into());
+            cx.notify();
+            return;
+        }
+        self.edit_linked(index, w, cx);
+        if self.format_error.is_some() { return; }
+        self.format_error = self.desk.update(cx, |d, cx| edit.apply(d, true, w, cx))
+            .unwrap_or_else(|_| Err("Главное окно недоступно".into())).err();
+        cx.notify();
+    }
+
+    pub(crate) fn mirror_card_jump(&mut self, link:&Rc<Linked>, jump:crate::preview::NoteAction, w:&mut Window, cx:&mut Context<Self>) {
+        let Some(i) = self.blank.active else { return };
+        if self.palette.is_some() || self.link_choice.is_some() || self.field_sheet.is_some() { return; }
+        let h = w.window_handle();
+        if let crate::preview::NoteAction::CardTask(page,task) = jump {
+            let Ok(Some(intent)) = self.desk.read_with(cx, |d,cx| {
+                if !d.linked_tab(h,i).is_some_and(|l|Rc::ptr_eq(link,&l)) { return None; }
+                link.card_task_intent(d,&page,task,cx)
+            }) else {
+                self.format_error = Some("Обновите встроенную заметку".into());
+                cx.notify();
+                return;
+            };
+            self.window_mirror_task(intent,w,cx);
+            return;
+        }
+        if let crate::preview::NoteAction::CardPicture(page,path) = jump {
+            let Ok(Some(id)) = self.desk.read_with(cx, |d,cx| {
+                if !d.linked_tab(h,i).is_some_and(|l|Rc::ptr_eq(link,&l)) { return None; }
+                d.mirror_picture_owner(link,&page,&path,cx)
+            }) else { return };
+            self.clear_preview(w,cx);
+            self.install_picture(id,path,w,cx);
+            return;
+        }
+        let result = self.desk.update(cx, |d,cx| {
+            if !d.linked_tab(h,i).is_some_and(|l|Rc::ptr_eq(link,&l)) { return Err("Linked tab changed"); }
+            d.mirror_card_target(link,jump,reading::source::Location::Window(h),w,cx)
+        });
+        match result {
+            Ok(Ok(Some(cmd))) => self.route_link(cmd,w,cx),
+            Ok(Err(message)) => { self.format_error = Some(message.into()); cx.notify(); }
+            _ => {}
+        }
     }
 }

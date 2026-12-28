@@ -28,7 +28,10 @@ impl Desk {
             return Err("Finish current operation before moving the page");
         }
         match op {
-            "detach" if p.host.is_none() && (p.browser.is_some() || p.portable.is_some()) => {
+            "detach"
+                if p.host.is_none()
+                    && (p.text_only || p.browser.is_some() || p.portable.is_some()) =>
+            {
                 self.detach_page(i, w, cx);
                 if !self.web.items[i].opening {
                     return Err("Could not start opening the page window");
@@ -43,6 +46,41 @@ impl Desk {
             _ => return Err("Use detach on an embedded page or dock on its separate window"),
         }
         Ok(())
+    }
+
+    pub(crate) fn mcp_open_web(
+        &mut self,
+        a: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
+        if a["reviewed"] != true {
+            return Err("Review the exact destination first");
+        }
+        if self.window_move_pending()
+            || self.web_obscured()
+            || self.mcp_dialog_open()
+            || self.jump_busy(cx)
+            || cx.has_active_drag()
+            || !self.workspace.web
+            || !self.enabled(&Cmd::Web)
+        {
+            return Err("Web viewer disabled or desktop busy");
+        }
+        let url = vault::web::address(a["url"].as_str().ok_or("Missing URL")?)
+            .map_err(|_| "Expected an HTTP(S) address without credentials")?;
+        if vault::web::Filter::parse(&self.workspace.web_domains)
+            .map_err(|_| "Invalid domain filter")?
+            .blocks(&url)
+        {
+            return Err("Domain blocked in settings");
+        }
+        let count = self.web.items.len();
+        // The MCP operation explicitly targets an internal tab. Avoid a blocking
+        // open-in-browser dialog that could outlive the client request.
+        self.open_view(url, None, Default::default(), w, cx);
+        let page = self.web.items.get(count).ok_or("Could not open web tab")?;
+        Ok(json!({"dispatched":true,"textOnly":page.text_only,"pagePosition":count+1}))
     }
 
     pub(crate) fn mcp_page(
@@ -71,39 +109,116 @@ impl Desk {
         let mut actions = vec![];
         if !busy {
             actions.extend(["close", "focus"]);
-            if p.browser.is_some() {
+            if !p.suspended && (p.text_only || p.browser.is_some()) {
                 actions.push(if p.host.is_some() { "dock" } else { "detach" });
-                actions.extend(["back", "forward", "reload"]);
+                if p.can_move(Op::Back) {
+                    actions.push("back");
+                }
+                if p.can_move(Op::Forward) {
+                    actions.push("forward");
+                }
+                if !p.nav.links.is_empty() {
+                    actions.push("follow");
+                    actions.push("revealLink");
+                    if p.nav.focus.is_some() {
+                        actions.push("clearLink");
+                    }
+                }
+                if text.is_some()
+                    && p.loaded
+                    && p.presented.get()
+                    && p.nav.scroll.bounds().size.height > px(0.)
+                {
+                    actions.push("scroll");
+                }
+                if !p.text_only || !p.reader_pending {
+                    actions.push("reload");
+                }
                 if text.is_some() {
-                    actions.extend(["page", "save"]);
+                    actions.extend(["select", "selectAll"]);
+                    if p.host.is_some() || self.web.active == Some(i) {
+                        actions.push("find");
+                        if let Some(f) = &p.find {
+                            actions.push("closeFind");
+                            if f.current().is_some() {
+                                actions.extend(["findNext", "findPrevious", "selectMatch"]);
+                            }
+                        }
+                    }
+                    if p.selected().is_some() {
+                        actions.extend(["clearSelection", "copy", "revealStart", "revealEnd"]);
+                    }
+                    if !p.text_only {
+                        actions.push("page");
+                    }
+                    actions.push("save");
                     if p.host.is_none() && self.web.active == Some(i) {
                         actions.push("clip")
                     }
-                } else if p.loaded && !p.reader_pending {
+                } else if !p.text_only && p.loaded && !p.reader_pending {
                     actions.push("reader")
                 }
             }
         }
         let mut state = json!({"view":a["view"],"title":p.title,"url":p.url,"loaded":p.loaded,"active":self.web.active==Some(i),
-            "detached":p.host.is_some(),"busy":busy,"readerPending":p.reader_pending,"reader":text.is_some(),
-            "message":p.message,"blocked":p.blocked,"folder":self.workspace.web_folder,"actions":actions});
+            "detached":p.host.is_some(),"busy":busy,"textOnly":p.text_only,"readerPending":p.reader_pending,"reader":text.is_some(),
+            "find":p.find.as_ref().map(find::Find::state),"selection":p.selected(),"textBytes":text.map(str::len),"focusedLink":p.nav.focus,"linkCount":p.nav.links.len(),"linksTruncated":p.nav.truncated,"message":p.message,"blocked":p.blocked,"folder":self.workspace.web_folder,"actions":actions});
         let token = crate::mcp_session::digest_hex(
             &json!([
                 p.player_id,
                 p.generation,
+                self.workspace.web_domains,
                 state,
                 text.map(crate::mcp_session::digest_hex)
             ])
             .to_string(),
         );
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
-        if (name == "desktop_web_control" || a.get("token").is_some() || offset != 0)
+        if (name == "desktop_web_control"
+            || a.get("token").is_some()
+            || a.get("itemOffset").is_some()
+            || offset != 0)
             && a["token"] != token
         {
             return Err("Web page changed. Refresh desktop_views and desktop_web");
         }
         if name == "desktop_web" {
             state["token"] = json!(token);
+            if text.is_some() && p.loaded && p.presented.get() {
+                state["scrollY"] = json!(-f32::from(p.nav.scroll.offset().y));
+                state["maxScrollY"] = json!(f32::from(p.nav.scroll.max_offset().y));
+            }
+            if a["links"] == true {
+                if a["selectedText"] == true {
+                    return Err("Choose links or selectedText");
+                }
+                let links = &p.nav.links;
+                if offset > links.len() {
+                    return Err("Invalid link offset");
+                }
+                let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+                let filter = p.filter.borrow();
+                let rows=links.iter().enumerate().skip(offset).take(limit).map(|(index,link)|{
+                    json!({"index":index,"url":link.url,"range":link.range,"blocked":filter.blocks(&link.url),
+                        "label":text.and_then(|t|t.get(link.range.clone())).map(|t|t.chars().take(240).collect::<String>())})
+                });
+                let (items, next) = crate::mcp_session::record_page(a, offset, links.len(), rows)?;
+                state["items"] = json!(items);
+                state["nextOffset"] = json!(next);
+                return Ok(state);
+            }
+            if a.get("itemOffset").is_some() || a.get("limit").is_some() {
+                return Err("Use limit and itemOffset only with links=true");
+            }
+            let text = if a["selectedText"] == true {
+                let range = p.selected().ok_or("Select reader text first")?;
+                Some(
+                    text.and_then(|s| s.get(range))
+                        .ok_or("Reader selection changed")?,
+                )
+            } else {
+                text
+            };
             let body = text.unwrap_or_default();
             if !body.is_char_boundary(offset) {
                 return Err("Use nextOffset from the same reader snapshot");
@@ -117,7 +232,95 @@ impl Desk {
         if !actions.contains(&op) {
             return Err("Operation unavailable on this page");
         }
+        if !matches!(op, "follow" | "revealLink")
+            && (a.get("index").is_some() || a.get("url").is_some())
+        {
+            return Err("Use index and url only with follow or revealLink");
+        }
+        if op != "scroll" && a.get("y").is_some() {
+            return Err("Use y only with scroll");
+        }
+        if op != "select" && (a.get("anchor").is_some() || a.get("head").is_some()) {
+            return Err("Use anchor and head only with select");
+        }
+        if op != "find"
+            && ["query", "caseSensitive", "wholeWord"]
+                .iter()
+                .any(|key| a.get(*key).is_some())
+        {
+            return Err("Use query, caseSensitive and wholeWord only with find");
+        }
         match op {
+            "find" | "findNext" | "findPrevious" | "selectMatch" | "closeFind" => {
+                let action = match op {
+                    "find" => find::Action::Open,
+                    "findNext" => find::Action::Next,
+                    "findPrevious" => find::Action::Previous,
+                    "selectMatch" => find::Action::Select,
+                    _ => find::Action::Close,
+                };
+                let options = if op == "find" {
+                    let q = a["query"].as_str().ok_or("Pass a search query")?;
+                    if q.len() > 4096 || q.contains(['\n', '\r', '\0']) {
+                        return Err("Use one line up to 4096 UTF-8 bytes");
+                    }
+                    Some((q, a["caseSensitive"] == true, a["wholeWord"] == true))
+                } else {
+                    None
+                };
+                let owner = cx.weak_entity();
+                let lang = self.appearance.language;
+                let page = &mut self.web.items[i];
+                if let Some(host) = page.host {
+                    host.update(cx, |_, window, cx| {
+                        page.find_action(action, options, owner, lang, window, cx)
+                    })
+                    .map_err(|_| "Window closed")??;
+                } else {
+                    page.find_action(action, options, owner, lang, w, cx)?;
+                }
+                cx.notify();
+            }
+            "select" | "selectAll" => {
+                let (anchor, head) = if op == "selectAll" {
+                    (0, text.ok_or("Open the reader first")?.len())
+                } else {
+                    (
+                        a["anchor"].as_u64().ok_or("Missing anchor")? as usize,
+                        a["head"].as_u64().ok_or("Missing head")? as usize,
+                    )
+                };
+                self.web.items[i].select(anchor, head)?;
+                cx.notify();
+            }
+            "clearSelection" => {
+                self.web.items[i].selection = Default::default();
+                cx.notify();
+            }
+            "copy" => p.copy_selection(cx)?,
+            "revealStart" | "revealEnd" => {
+                p.reveal_selection(op == "revealEnd")?;
+                cx.notify();
+            }
+            "scroll" => {
+                let y = a["y"].as_u64().ok_or("Pass an absolute pixel offset")?;
+                let scroll = &p.nav.scroll;
+                scroll.set_offset(point(px(0.), -px(y as f32).min(scroll.max_offset().y)));
+                cx.notify();
+            }
+            "clearLink" => self.web.items[i].reveal_link(None, cx),
+            "follow" | "revealLink" => {
+                let index = a["index"].as_u64().ok_or("Missing link index")? as usize;
+                let link = p.nav.links.get(index).ok_or("Unknown link")?;
+                if a["url"] != link.url {
+                    return Err("Review the exact link URL first");
+                }
+                if op == "follow" {
+                    self.web.items[i].follow(index, cx)?;
+                } else {
+                    self.web.items[i].reveal_link(Some(index), cx);
+                }
+            }
             "focus" => {
                 if let Some(h) = p.host {
                     h.update(cx, |_, window, _| window.activate_window())

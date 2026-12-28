@@ -11,7 +11,7 @@ pub(crate) struct TemplateList {
     revision: String,
     editor: EntityId,
     window: Option<AnyWindowHandle>,
-    pub selection: (std::ops::Range<usize>, bool),
+    pub selections: Vec<(std::ops::Range<usize>, bool)>,
     settings: vault::Journal,
     session: std::sync::Weak<()>,
 }
@@ -37,16 +37,16 @@ impl Desk {
     pub(super) fn module_available(&self, c: &Cmd) -> bool {
         match c {
             Cmd::Palette => self.workspace.palette,
-            Cmd::Compose(_) | Cmd::UndoComposition => self.workspace.composer,
+            Cmd::Compose(_) | Cmd::CompositionLog | Cmd::UndoComposition => self.workspace.composer,
             Cmd::Tags => self.workspace.tags,
-            Cmd::CursorTag(_) | Cmd::SearchTag(..) => self.workspace.search_enabled,
+            Cmd::CursorTag(_) | Cmd::SearchProperty(_) | Cmd::SearchTag(..) => self.workspace.search_enabled,
             Cmd::Footnotes => self.workspace.footnotes,
             Cmd::Outline => self.workspace.outline,
             Cmd::Properties
             | Cmd::AllProperties
             | Cmd::Property(..)
             | Cmd::AddProperty
-            | Cmd::AddInlineProperty => self.workspace.properties,
+            | Cmd::NoteProperties | Cmd::AddInlineProperty => self.workspace.properties,
             Cmd::NewBase | Cmd::InsertBase => self.workspace.bases,
             Cmd::NewCanvas => self.workspace.canvas,
             Cmd::Backlinks
@@ -68,6 +68,7 @@ impl Desk {
             Cmd::History
             | Cmd::HistoryEdge(_)
             | Cmd::ReloadHistory
+            | Cmd::HistoryArchive(_)
             | Cmd::HistoryPeriod
             | Cmd::PreviewExpiry
             | Cmd::RecoverExpiry(_)
@@ -86,7 +87,9 @@ impl Desk {
             Cmd::Layouts | Cmd::SaveLayout | Cmd::LoadLayout(_) | Cmd::RemoveLayout(_) => {
                 self.workspace.workspaces
             }
-            Cmd::Graph(_) | Cmd::ResumeGraph | Cmd::GraphControl(_) => self.workspace.graph,
+            Cmd::Graph(_) | Cmd::LocalGraphWindow | Cmd::ResumeGraph | Cmd::GraphControl(_) => {
+                self.workspace.graph
+            }
             _ => true,
         }
     }
@@ -95,6 +98,15 @@ impl Desk {
             return false;
         }
         match c {
+            Cmd::LocalGraphWindow => {
+                self.graph_host.is_none() && self.visible_note().is_some_and(|t| !t.opening)
+            }
+            _ if self.selected_link(false).is_some() && editor_menu::linked_action(c) => {
+                self.review.is_none() && self.move_progress.is_none()
+                    && self.selected_link(false).is_some_and(|link| link.editor().is_some()
+                        && self.link_source(link.source).is_some_and(|t|
+                            !t.opening && t.conflict.is_none() && !t.picture_paste.pending()))
+            }
             Cmd::CursorLink(_) if self.selected_link(false).is_some() => {
                 self.review.is_none()
                     && self.move_progress.is_none()
@@ -105,6 +117,9 @@ impl Desk {
                                 .is_some_and(|t| !t.opening && t.conflict.is_none())
                     })
             }
+            Cmd::NoteProperties => self.visible_note().is_some_and(|t| !t.opening && t.popout.is_none()) && self.review.is_none() && self.move_progress.is_none(),
+            Cmd::RefreshReading => self.preview() && self.visible_note().is_some_and(|t| !t.opening)
+                && self.review.is_none() && self.move_progress.is_none(),
             Cmd::Read if self.selected_link(false).is_some() => {
                 self.review.is_none()
                     && self.move_progress.is_none()
@@ -112,6 +127,18 @@ impl Desk {
                         .selected_link(false)
                         .and_then(|l| self.link_source(l.source))
                         .is_some_and(|t| !t.opening)
+            }
+            Cmd::Read => {
+                self.review.is_none()
+                    && self.move_progress.is_none()
+                    && self.visible_note().is_some_and(|t| !t.opening)
+            }
+            Cmd::Pin => {
+                self.graph.is_some()
+                    || self.web.active.is_some()
+                    || self.active_file_path().is_some()
+                    || self.selected_link(false).is_some()
+                    || self.visible_note().is_some()
             }
             Cmd::LinkedTab | Cmd::LinkedPopout => {
                 self.review.is_none()
@@ -130,12 +157,12 @@ impl Desk {
             Cmd::CycleRight(_) => self.can_cycle_right(),
             Cmd::LoadLayout(name) => self.can_switch_layout(name),
             Cmd::NewBase => self.v.name().is_some(),
-            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldLevel(_)
+            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldCursor(_) | Cmd::FoldLevel(_)
                 if self.selected_link(false).is_some() =>
             {
                 self.enabled(&Cmd::GoToLine)
             }
-            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldLevel(_) => {
+            Cmd::FoldAll(_) | Cmd::ToggleFold | Cmd::FoldCursor(_) | Cmd::FoldLevel(_) => {
                 self.graph.is_none()
                     && !self.special_view()
                     && self.empty_index().is_none()
@@ -144,7 +171,7 @@ impl Desk {
                         .get(self.active)
                         .is_some_and(|t| t.popout.is_none() && !t.opening)
                     && (!self.preview()
-                        || (matches!(c, Cmd::FoldAll(_))
+                        || (matches!(c, Cmd::FoldAll(_) | Cmd::FoldLevel(_))
                             && self.page.iter().any(|r| {
                                 r.layout.fold_end.is_some()
                                     || r.callout.as_ref().is_some_and(|c| c.fold.is_some())
@@ -166,13 +193,21 @@ impl Desk {
                         .get(self.active)
                         .is_some_and(|t| t.popout.is_none())
             }
-            Cmd::CursorTag(_) | Cmd::GoToLine => {
+            Cmd::GoToLine | Cmd::GoToHeading | Cmd::GoToBlock if self.selected_link(false).is_none() && self.preview() => {
+                self.review.is_none()
+                    && self.move_progress.is_none()
+                    && self.visible_note().is_some_and(|t| t.reading && t.popout.is_none() && !t.opening)
+            }
+            Cmd::CursorTag(_) | Cmd::GoToLine | Cmd::GoToHeading | Cmd::GoToBlock | Cmd::CycleCursor(_) => {
                 self.review.is_none()
                     && self.move_progress.is_none()
                     && self.visible_note().is_some_and(|t| !t.opening)
                     && self
                         .selected_link(false)
                         .map_or_else(|| !self.preview(), |l| l.editor().is_some())
+            }
+            Cmd::FindInNote(false) if self.active_web_reader().is_some() => {
+                self.review.is_none() && self.move_progress.is_none()
             }
             Cmd::FindInNote(false) if self.selected_link(false).is_some() => {
                 self.review.is_none()
@@ -193,12 +228,15 @@ impl Desk {
                         .visible_note()
                         .is_some_and(|t| !t.opening && t.conflict.is_none())
             }
-            Cmd::OpenExternal | Cmd::CopyUri | Cmd::CopyVaultPath | Cmd::CopyNoteLink => {
+            Cmd::OpenExternal | Cmd::CopyUri | Cmd::CopyObsidianUri | Cmd::CopyVaultPath | Cmd::CopyNoteLink => {
                 self.visible_note().is_some()
             }
             Cmd::ExportNote => {
                 self.graph.is_none() && !self.special_view() && self.tabs.get(self.active).is_some()
             }
+            Cmd::FontLarger => self.appearance.font < 32,
+            Cmd::FontSmaller => self.appearance.font > 10,
+            Cmd::FontReset => self.appearance.font != vault::Appearance::default().font,
             Cmd::ToggleTitle | Cmd::ToggleHeader | Cmd::ToggleWidth => self.v.name().is_some(),
             Cmd::LinkedBacklinks if self.selected_link(false).is_some() => {
                 self.visible_note().is_some_and(|t| !t.opening)
@@ -220,29 +258,45 @@ impl Desk {
                         .get(self.active)
                         .is_some_and(|t| t.conflict.is_none() && t.popout.is_none())
             }
-            Cmd::BalanceGroups => self.split.is_some() && self.graph.is_none(),
+            Cmd::BalanceGroups => self.split.is_some(),
             Cmd::RotateGroups | Cmd::NextGroup | Cmd::PreviousGroup => self.split.is_some(),
             Cmd::FocusGroup(direction) => self.adjacent_group(*direction).is_some(),
             Cmd::Spread(_) => self.active_file_path().is_some() && self.split.is_none(),
+            Cmd::LocalLinkHistory(undo) => !self.preview() && self.graph.is_none()
+                && self.review.is_none() && self.visible_note().is_some_and(|t|
+                    t.popout.is_none() && !t.opening && t.conflict.is_none()
+                    && self.wiki.pairs.get(&t.e.entity_id()).is_some_and(|pairs|
+                        pairs.iter().any(|(key,pair)| key.strong_count() > 0 && pair.applied() == *undo))),
             Cmd::VisitFootnote
             | Cmd::InsertCallout
             | Cmd::Callout(_)
             | Cmd::ToggleComment
             | Cmd::ToggleFence
+            | Cmd::InsertMath(_)
+            | Cmd::InsertMermaid
+            | Cmd::InsertQuery
+            | Cmd::InsertBaseBlock
             | Cmd::CopyBlockLink(_)
             | Cmd::CursorLink(_)
             | Cmd::PastePicture
-            | Cmd::PasteText(_)
+            | Cmd::PasteText(_) | Cmd::PasteHtml
             | Cmd::ResizeImage(_)
             | Cmd::ToggleEmbed
             | Cmd::EditCaption
             | Cmd::EditLink
             | Cmd::RemoveLink
+            | Cmd::Occurrence(_)
+            | Cmd::CursorVertical(_)
             | Cmd::ReorderLines(_)
+            | Cmd::LineClipboard(_)
+            | Cmd::PasteLines
             | Cmd::ListEdit(_)
             | Cmd::Section(_)
             | Cmd::Surround(_)
             | Cmd::CodeLanguage
+            | Cmd::CopySection
+            | Cmd::CopyCodeBlock
+            | Cmd::SelectCodeBlock
             | Cmd::InsertFootnote(_)
             | Cmd::Format(_)
             | Cmd::Lines(_)
@@ -309,7 +363,7 @@ impl Desk {
             }
             Cmd::CopyTreeLinks => {
                 !self.selection.files.is_empty()
-                    && self.selection.files.iter().all(|p| self.v.contains_note(p))
+                    && self.selection.files.iter().all(|p| self.v.visible_file(p, &self.collapsed))
             }
             Cmd::MoveTreeFiles => {
                 !self.special_view()
@@ -372,6 +426,37 @@ impl Desk {
         };
         self.refresh(cx);
         Ok(path)
+    }
+
+    // Called once after restoring panes and checking both recovery journals.
+    // Avoid the interactive command's sync step: startup must not save other tabs.
+    pub(super) fn open_startup_daily(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.mcp_dialog_open() || self.jump_busy(cx)
+            || self.layout_error.is_some() || self.move_log.is_some()
+            || self.split.iter().chain(self.grid.branches.iter().map(|(_, p)| p))
+                .any(|p| p.mirror.read(cx).is_composing())
+            || self.tabs.iter().chain(self.linked_sources.values()).any(|t| {
+                t.e.read(cx).is_composing() || t.e.read(cx).value().as_str() != t.n.text
+            })
+        {
+            return;
+        }
+        let journal = &self.workspace.journal;
+        if !journal.daily || !journal.autorun { return; }
+        match Arc::make_mut(&mut self.v).today(journal) {
+            Ok(path) => {
+                self.refresh(cx);
+                self.navigate(path, w, cx);
+            }
+            Err(error) => {
+                let message = self.appearance.language.text(
+                    "Не удалось открыть сегодняшнюю заметку",
+                    "Could not open today's note",
+                );
+                self.status = format!("{message} · {error}");
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn journal_action(
@@ -475,21 +560,16 @@ impl Desk {
             return Err("Заметка изменилась. Проверьте её перед вставкой".into());
         }
         let editor = t.e.read(cx);
-        if editor.is_composing() || editor.selections().len() != 1 {
-            return Err("Завершите ввод и оставьте один курсор".into());
+        if editor.is_composing() || !editor.is_editable() {
+            return Err("Завершите ввод в доступной для правки заметке".into());
         }
         let src = editor.value();
-        let selection = editor.selected_range();
-        if !editor.is_editable() {
-            return Err("Заметка доступна только для чтения".into());
-        }
-        let text = self.workspace.journal.clock_text(time)?;
+        let edit = self
+            .workspace
+            .journal
+            .plan_clock(time, &src, &editor.selections())?;
         let target = t.e.clone();
-        vault::check_insertion(&src, selection.start, &text)?;
-        t.e.update(cx, |e, cx| {
-            e.focus(w, cx);
-            e.replace(text, w, cx);
-        });
+        apply_insertion(t, &src, &edit, w, cx)?;
         self.preview_draft(&target, cx);
         self.status = "Вставлено · Ctrl+Z для отмены".into();
         self.checkpoint(cx);
@@ -530,13 +610,10 @@ impl Desk {
             || t.conflict.is_some()
             || !e.is_editable()
             || e.is_composing()
-            || e.selections().len() != 1
         {
-            return Err(
-                "Завершите ввод и оставьте один курсор в доступной для правки заметке".into(),
-            );
+            return Err("Завершите ввод в доступной для правки заметке".into());
         }
-        let selection = e.selections()[0].clone();
+        let selections = e.selections();
         let text = e.value();
         let target = t.n.path.clone();
         let mut paths = self.v.templates(&self.workspace.journal)?;
@@ -560,7 +637,7 @@ impl Desk {
             target,
             editor,
             window,
-            selection,
+            selections,
             revision: t.n.rev.clone(),
             settings: self.workspace.journal.clone(),
             session: Arc::downgrade(&self.vault_session),
@@ -601,7 +678,7 @@ impl Desk {
             || !e.is_editable()
             || e.is_composing()
             || e.value().as_ref() != t.n.text
-            || e.selections().as_slice() != std::slice::from_ref(&list.selection)
+            || e.selections() != list.selections
             || self.v.changed(&t.n.path, &t.n.rev)
         {
             return Err(
@@ -645,12 +722,12 @@ impl Desk {
         if !list.paths.iter().any(|p| p == path) || !self.v.contains_note(path) {
             return Err("Шаблон больше не доступен".into());
         }
-        let plan = self.v.plan_template(
+        let plan = self.v.plan_template_many(
             &list.settings,
             path,
             &list.target,
             &t.n.text,
-            list.selection.clone(),
+            &list.selections,
         )?;
         if plan.preview.is_some() {
             self.check_template_source(&plan, cx)?;
@@ -670,26 +747,45 @@ impl Desk {
         let t = self.template_target(&review.list, w, cx)?;
         let plan = &review.plan;
         self.check_template_source(plan, cx)?;
-        let edit = &plan.edit;
-        let start = t.n.text[..edit.range.start].encode_utf16().count();
-        let end = start + t.n.text[edit.range.clone()].encode_utf16().count();
         let editor = t.e.clone();
-        let mut candidate = t.n.text.clone();
-        candidate.replace_range(edit.range.clone(), &edit.text);
-        t.n.encoded(&candidate)?;
+        apply_insertion(t, &t.n.text, &plan.edit, w, cx)?;
         if review.list.window.is_none() {
             self.dismiss_picker(w, cx);
         }
-        editor.update(cx, |e, cx| {
-            e.focus(w, cx);
-            e.set_selections(vec![review.list.selection.clone()], cx);
-            e.replace_text_in_range(Some(start..end), &edit.text, w, cx);
-            e.set_selections(edit.selections.clone(), cx);
-        });
         self.preview_draft(&editor, cx);
         self.status = "Шаблон вставлен · Ctrl+Z для отмены".into();
         self.checkpoint(cx);
         cx.notify();
         Ok(())
     }
+}
+
+fn apply_insertion(
+    t: &Tab,
+    src: &str,
+    edit: &vault::FormatEdit,
+    w: &mut Window,
+    cx: &mut App,
+) -> vault::Result<()> {
+    let mut candidate = src.to_owned();
+    candidate.replace_range(edit.range.clone(), &edit.text);
+    t.n.encoded(&candidate)?;
+    t.e.update(cx, |field, cx| {
+        if field.value().as_ref() != src || !field.can_replace_exact_range(&edit.range) {
+            return Err("Редактор или текст заметки изменился".into());
+        }
+        field.focus(w, cx);
+        if candidate == src {
+            field.set_selections(edit.selections.clone(), cx);
+        } else if !field.replace_exact_selection_edit(
+            edit.range.clone(),
+            edit.text.clone(),
+            edit.selections.clone(),
+            w,
+            cx,
+        ) {
+            return Err("Редактор отклонил вставку".into());
+        }
+        Ok(())
+    })
 }

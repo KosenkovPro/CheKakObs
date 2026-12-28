@@ -22,6 +22,16 @@ impl Retention {
             Self::Year => Self::Unlimited,
         }
     }
+    pub fn label_in(self, lang: crate::UiLanguage) -> &'static str {
+        lang.text(self.label(), match self {
+            Self::Unlimited => "Unlimited",
+            Self::Week => "7 days",
+            Self::Month => "30 days",
+            Self::Quarter => "90 days",
+            Self::Year => "365 days",
+        })
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Unlimited => "Бессрочно",
@@ -57,6 +67,9 @@ impl HistoryPlan {
     }
     pub fn path(&self) -> &str {
         &self.path
+    }
+    pub fn revision(&self) -> &str {
+        &self.rev
     }
     pub fn retention(&self) -> Retention {
         self.policy

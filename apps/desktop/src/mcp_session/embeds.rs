@@ -77,6 +77,8 @@ impl Desk {
     pub(crate) fn media_catalog(
         &self,
         t: &Tab,
+        surface: live::Surface<'_>,
+        mirror: Option<&live::MirrorCards>,
         reader: Option<(&[vault::ReadingLine], &Arc<vault::ReadingSources>)>,
         pages: Option<&std::collections::BTreeMap<usize, vault::PdfTarget>>,
         name: &str,
@@ -86,7 +88,11 @@ impl Desk {
         if self.mcp_dialog_open() || self.jump_busy(cx) || t.opening || t.conflict.is_some() {
             return Err("Finish current operation or resolve the note conflict first");
         }
-        let editor = t.e.read(cx);
+        let field = mirror.map_or(surface.e, |cards| &cards.editor);
+        let editor = field.read(cx);
+        if editor.is_composing() || t.e.read(cx).is_composing() || surface.path != t.n.path {
+            return Err(STALE);
+        }
         let mut records = Vec::new();
         let mut selected = None;
         let mut add = |row: usize,
@@ -118,7 +124,7 @@ impl Desk {
                         path: path.to_owned(),
                         time,
                         live,
-                        editor: t.e.clone(),
+                        editor: field.clone(),
                     }),
                     None => ResultPage::Picture {
                         row,
@@ -165,7 +171,14 @@ impl Desk {
             if !self.workspace.live {
                 return Err("Use Reading or Live Preview");
             }
-            for (row, attachment) in t.media_rows(&self.v, cx)? {
+            let media = surface.media_rows(
+                &self.v,
+                &t.n.rev,
+                mirror.map(|cards| &cards.editor),
+                None,
+                cx,
+            )?;
+            for (row, attachment) in media {
                 add(
                     row,
                     &t.n.path,
@@ -176,7 +189,8 @@ impl Desk {
                     None,
                 );
             }
-            for (row, marker, path) in t.picture_rows(cx)? {
+            let pictures = surface.pictures_for(field, cx)?;
+            for (row, marker, path) in pictures {
                 add(row, &t.n.path, row, &path, None, None, Some(marker));
             }
         }
@@ -200,7 +214,7 @@ impl Desk {
                 selected = Some(ResultPage::Pdf(PdfOccurrence {
                     row,
                     target: target.clone(),
-                    editor: t.e.clone(),
+                    editor: field.clone(),
                     slot,
                     action: pdf_action(a, target, count)?,
                 }));
@@ -222,7 +236,11 @@ impl Desk {
                 }
             }
         } else {
-            for slot in t.live_pdf_slots() {
+            let slots = mirror.map_or_else(
+                || surface.live_pdf_slots(),
+                live::MirrorCards::live_pdf_slots,
+            );
+            for slot in slots {
                 if let Some(target) = slot.target()
                     && slot.valid(self, cx)
                 {
@@ -243,6 +261,7 @@ impl Desk {
         let token = digest_hex(
             &json!([
                 format!("{:?}", t.e.entity_id()),
+                format!("{:?}/{}", field.entity_id(), t.n.rev),
                 t.n.path,
                 mode,
                 generation,
@@ -283,7 +302,26 @@ impl Desk {
             }
             return Ok(target);
         }
+        // Playback is transient. Do not invalidate pagination when a player starts.
+        let (video, audio) =
+            self.embed_player_rows(field.entity_id(), reader.map(|(_, sources)| sources), cx);
         for record in &mut records {
+            if matches!(record["kind"].as_str(), Some("audio" | "mixed" | "video")) {
+                if let Some((_, id)) = video.as_ref().filter(|(row, _)| record["row"] == *row) {
+                    record["player"] = json!(id);
+                }
+                // Readers expose the controls at every occurrence of the playing fragment.
+                let attached = if let Some((rows, _)) = reader {
+                    record.get("player").is_none()
+                        && record["row"]
+                            .as_u64()
+                            .and_then(|row| rows.get(row as usize)?.media.as_ref())
+                            .is_some_and(|media| self.audio.current(&media.path, media.time))
+                } else {
+                    audio.is_some_and(|row| record["row"] == row)
+                };
+                record["audioAttached"] = json!(attached);
+            }
             if record["kind"] == "pdf"
                 && let Some(row) = record["row"].as_u64()
             {
@@ -299,43 +337,58 @@ impl Desk {
             records.into_iter().skip(offset).take(limit),
         )?;
         Ok(ResultPage::List(
-            json!({"note":t.n.path,"mode":mode,"token":token,"items":items,"total":total,"nextOffset":next}),
+            json!({"note":t.n.path,"linked":mirror.is_some(),"mode":mode,"token":token,"items":items,"total":total,"nextOffset":next}),
         ))
     }
 
     pub(crate) fn mcp_embeds(
         &mut self,
+        pane: PaneTarget,
         name: &str,
         a: &Value,
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) -> Reply {
-        let t = self
-            .tabs
-            .get(self.active)
-            .filter(|_| !self.special_view() && self.graph.is_none())
-            .ok_or("Focus a Markdown note first")?;
-        let reader = if self.preview() {
-            if !self.embeds.media_ready(t, cx) {
-                return Err("Wait for the reader to refresh");
-            }
-            Some((self.page.as_slice(), &self.embeds.sources))
+        let (t, surface, reader) = if pane == PaneTarget::Active {
+            let t = self
+                .tabs
+                .get(self.active)
+                .filter(|_| !self.special_view() && self.graph.is_none())
+                .ok_or("Focus a Markdown note first")?;
+            let reader = if self.preview() {
+                if !self.embeds.media_ready(t, cx) {
+                    return Err("Wait for the reader to refresh");
+                }
+                Some((self.page.as_slice(), &self.embeds.sources))
+            } else {
+                None
+            };
+            (t, t.surface(), reader)
         } else {
-            None
+            let (t, p) = self.split_note(pane, cx)?;
+            let surface = self
+                .live_views()
+                .find(|view| view.target == pane)
+                .ok_or(STALE)?;
+            let reader = p
+                .state
+                .reading
+                .then_some((p.page.as_slice(), &p.embeds.sources));
+            (t, surface, reader)
         };
-        let target = match self.media_catalog(t, reader, None, name, a, cx)? {
+        let field = surface.e.clone();
+        let target = match self.media_catalog(t, surface, None, reader, None, name, a, cx)? {
             ResultPage::List(page) => return Ok(page),
             ResultPage::Pdf(pdf) => {
                 let host = if let Some(slot) = &pdf.slot {
                     pdf.reveal_live(cx);
                     crate::pdf::InlineHost::Editor(Rc::downgrade(slot))
                 } else {
-                    Self::reveal_reading_row(&mut self.page, pdf.row);
-                    t.reading_scroll.scroll_to_top_of_item(pdf.row);
+                    self.reveal_note_row(pane, pdf.row)?;
                     crate::pdf::InlineHost::Reader(
-                        PaneTarget::Active,
+                        pane,
                         pdf.row,
-                        Arc::downgrade(&self.embeds.sources),
+                        Arc::downgrade(self.generation(pane).ok_or(STALE)?),
                     )
                 };
                 if let Some(action) = pdf.action {
@@ -349,17 +402,15 @@ impl Desk {
                     return Err("Close the current picture first");
                 }
                 if let Some(marker) = marker {
-                    live::video::reveal_embed(marker, &t.e, cx);
+                    live::video::reveal_embed(marker, &field, cx);
                 } else {
-                    Self::reveal_reading_row(&mut self.page, row);
-                    t.reading_scroll.scroll_to_top_of_item(row);
+                    self.reveal_note_row(pane, row)?;
                 }
                 self.show_picture(Some(path), w, cx);
                 return Ok(json!({"dispatched":true,"kind":"image"}));
             }
             ResultPage::Open(target) => target,
         };
-        let pane = PaneTarget::Active;
         let anchor = if let Some(attachment) = target.live {
             if !attachment.valid(self, pane, cx) {
                 return Err("Move the caret outside the embed and refresh Live Preview");
@@ -367,16 +418,26 @@ impl Desk {
             attachment.reveal(&target.editor, cx);
             web::Anchor::editor(pane, target.row, attachment)
         } else {
-            Self::reveal_reading_row(&mut self.page, target.row);
-            t.reading_scroll.scroll_to_top_of_item(target.row);
+            self.reveal_note_row(pane, target.row)?;
             web::Anchor::new(self, pane, target.row).ok_or(STALE)?
         };
-        if self.v.local_media(&target.path) == Some(vault::LocalMedia::Video) {
-            self.play_inline(anchor, target.path, target.time, w, cx);
-        } else if self.audio.current(&target.path, target.time) {
+        self.dispatch_media(anchor, target.path, target.time, w, cx)
+    }
+
+    pub(crate) fn dispatch_media(
+        &mut self,
+        anchor: web::Anchor,
+        path: String,
+        time: vault::MediaTime,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Reply {
+        if self.v.local_media(&path) == Some(vault::LocalMedia::Video) {
+            self.play_inline(anchor, path, time, w, cx);
+        } else if self.audio.current(&path, time) {
             self.audio.move_inline_playback(anchor);
         } else {
-            self.play_audio(Ok(target.path), target.time, Some(anchor), w, cx)
+            self.play_audio(Ok(path), time, Some(anchor), w, cx)
                 .map_err(|_| "Audio unavailable")?;
         }
         cx.notify();

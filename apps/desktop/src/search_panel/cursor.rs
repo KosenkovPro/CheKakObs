@@ -60,12 +60,12 @@ pub(super) struct Cursor {
     exceptions: std::collections::BTreeSet<String>,
     index: Option<usize>,
     scroll: ScrollHandle,
-    enter: Option<sidebar::Enter<(sidebar::Origin, bool)>>,
+    enter: Option<sidebar::Enter<(sidebar::Origin, SearchOpen)>>,
     stamp: Arc<()>,
     pub(super) turning: Option<usize>,
 }
 impl Cursor {
-    fn cancel(&mut self) {
+    pub(super) fn cancel(&mut self) {
         self.enter = None;
         self.turning = None;
         if Arc::weak_count(&self.stamp) > 0 {
@@ -369,7 +369,7 @@ impl Desk {
     fn activate_search_row(
         &mut self,
         index: usize,
-        duplicate: bool,
+        opening: SearchOpen,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -379,7 +379,7 @@ impl Desk {
         let Some(key) = self.select_search_row(index, false) else {
             return;
         };
-        self.open_search_anchor(key, duplicate, w, cx);
+        self.open_search_anchor(key, opening, w, cx);
     }
     pub(crate) fn click_search_row(
         &mut self,
@@ -387,7 +387,7 @@ impl Desk {
         index: usize,
         path: &str,
         hit: Option<&vault::SearchHit>,
-        duplicate: bool,
+        opening: SearchOpen,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -404,16 +404,40 @@ impl Desk {
             return;
         }
         self.select_search_row(index, false);
-        self.open_search_anchor(Anchor::new(path.to_owned(), hit.cloned()), duplicate, w, cx);
+        self.open_search_anchor(Anchor::new(path.to_owned(), hit.cloned()), opening, w, cx);
     }
     fn open_search_anchor(
         &mut self,
         key: Anchor,
-        duplicate: bool,
+        opening: SearchOpen,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Anchor { path, hit } = key;
+        if let SearchOpen::Split { down } = opening && self.v.contains_note(&path) {
+            if let Some(hit) = hit {
+                let task = crate::search_navigation::WindowHit::start(self, path.clone(), hit, cx);
+                let group = Arc::downgrade(&self.main_links[0].group);
+                let stamp = Arc::downgrade(&self.search_panel.cursor.stamp);
+                self.defer_hit(task, w, cx, move |checked, d, w, cx| {
+                    if !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group))
+                        || !stamp.ptr_eq(&Arc::downgrade(&d.search_panel.cursor.stamp))
+                        || !d.search_ready(cx)
+                    {
+                        return;
+                    }
+                    if let Err(message) = d.split_search_result(&path, down, Some(checked), w, cx) {
+                        d.status = message;
+                    }
+                    cx.notify();
+                });
+            } else if let Err(message) = self.note_in_split(&path, down, w, cx) {
+                self.status = message;
+            }
+            cx.notify();
+            return;
+        }
+        let duplicate = opening != SearchOpen::Current;
         if self.search_viewer(&path, duplicate, w, cx) {
             return;
         }
@@ -451,16 +475,43 @@ impl Desk {
         if self.q.read(cx).is_composing() {
             return true;
         }
+        if self.search_panel.menu.is_some() || k.modifiers.alt {
+            let term = self.q.read(cx).value();
+            let complete = term.as_ref() == self.term && self.results.as_ref()
+                .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
+            if let Some(key) = self.search_menu_key(e, &term, self.case_sensitive, self.search_panel.menu, complete, &self.search_panel.menu_cursor) {
+                w.prevent_default();
+                cx.stop_propagation();
+                match key {
+                    MenuKey::Close => self.search_panel.menu = None,
+                    MenuKey::Select(index, action) => self.search_panel.menu_cursor.select(index, action),
+                    MenuKey::Run(action) => self.panel_action(action, w, cx),
+                    MenuKey::Ignore => {}
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        let value = self.q.read(cx).value();
+        if value.is_empty() {
+            if self.term.is_empty() && self.search_panel.menu.is_none() {
+                let rows = self.search_suggestion_rows();
+                if let Some(pick) = self.search_panel.suggestions.key(e, &rows) {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    self.pick_search(pick,w,cx);
+                    return true;
+                }
+            }
+            return false;
+        }
         if !matches!(
             k.key.as_str(),
             "enter" | "down" | "up" | "pageup" | "pagedown"
         ) {
             return false;
         }
-        let value = self.q.read(cx).value().to_string();
-        if value.is_empty() {
-            return false;
-        }
+        let value = value.to_string();
         w.prevent_default();
         cx.stop_propagation();
         if k.key == "enter" && (e.is_held || self.search_panel.cursor.turning.is_some()) {
@@ -495,11 +546,11 @@ impl Desk {
         self.search_panel.cursor.cancel();
         if k.key == "enter" {
             if let Some(index) = self.search_choice() {
-                self.activate_search_row(index, ctrl, w, cx);
+                self.activate_search_row(index, SearchOpen::from_modifiers(k.modifiers), w, cx);
             } else if self.results.is_none() {
                 self.search_panel.cursor.enter = Some(sidebar::Enter::new(
                     &self.q,
-                    (sidebar::Origin::capture(self), ctrl),
+                    (sidebar::Origin::capture(self), SearchOpen::from_modifiers(k.modifiers)),
                     w,
                     cx,
                 ));

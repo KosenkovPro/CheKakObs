@@ -7,14 +7,23 @@ use std::ops::Range;
 pub enum LiveStyle {
     Comment,
     Marker,
-    Heading,
+    Heading(usize),
+    TableHeader,
+    SetextUnderline { title_start: usize },
     Task(bool),
+    Bullet(char),
+    OrderedMarker,
     Footnote {
         number: usize,
         body: Range<usize>,
     },
     TableRule(char),
+    HorizontalRule,
     Callout {
+        /// Absolute source row and innermost header, independent of wrapping.
+        row: usize,
+        header_row: usize,
+        identifier: std::sync::Arc<str>,
         kind: &'static str,
         glyph: Option<char>,
     },
@@ -33,7 +42,13 @@ pub fn live_embeds(
     let mut row = 0;
     let mut offset = 0;
     for (r, style) in spans {
-        if !matches!(style, LiveStyle::Link(_)) || r.start <= offset {
+        if !matches!(style, LiveStyle::Link(_)) || r.start < offset {
+            continue;
+        }
+        if source.get(r.clone()).is_some_and(|s| !crate::graph::linked_images(s).is_empty()) {
+            row += source.as_bytes()[offset..r.start].iter().filter(|&&b| b == b'\n').count();
+            offset = r.start;
+            found.push((row, r.clone()));
             continue;
         }
         let Some(prefix) = source.get(..r.start).and_then(|s| s.strip_suffix('!')) else {
@@ -70,9 +85,9 @@ fn live_embeds_keep_source_positions() {
     );
 }
 
-/// Byte offset of the body and number of fields for a compact properties header.
-/// Only offer a fold when the same parser as the editable panel accepts the YAML.
-pub fn live_properties(source: &str) -> Option<(usize, usize)> {
+/// Complete frontmatter with a following line for the caret. Hiding it does
+/// not imply that the property editor can safely modify the contents.
+pub fn live_yaml_end(source: &str) -> Option<usize> {
     if !source.starts_with("---\n") {
         return None;
     }
@@ -80,9 +95,13 @@ pub fn live_properties(source: &str) -> Option<(usize, usize)> {
     let prefix = &source[..source.floor_char_boundary(64 * 1024)];
     let body = properties::body(prefix);
     let offset = prefix.len() - body.len();
-    if offset == 0 || body.is_empty() {
-        return None;
-    }
+    // A delimiter truncated at the byte limit may be the start of a longer line.
+    (offset > 0 && offset < source.len() && prefix[..offset].ends_with('\n')).then_some(offset)
+}
+
+/// Only offer the property form when the editable parser accepts the YAML.
+pub fn live_properties(source: &str) -> Option<(usize, usize)> {
+    let offset = live_yaml_end(source)?;
     let fields = properties::fields(&source[..offset]).ok()?;
     (!fields.is_empty()).then_some((offset, fields.len()))
 }
@@ -124,6 +143,35 @@ fn navigation(body: &str, visible: &str, add: &mut impl FnMut(Range<usize>, Live
     for t in tags {
         add(t.span, LiveStyle::Tag(t.name));
     }
+}
+
+// Do not consume the newline or project text obscured by a masked comment.
+fn rule_range(source: &str, body: &str, range: Range<usize>) -> Option<Range<usize>> {
+    let marker = body[range.clone()].trim_end_matches(['\r', '\n']);
+    let span = range.start..range.start + marker.len();
+    (!marker.is_empty() && !marker.contains('\n') && source.get(span.clone()) == Some(marker))
+        .then_some(span)
+}
+
+/// Source mode has no permanent layout and can run without the link index.
+/// Parse dividers only when requested, not on every edit.
+pub fn horizontal_rules(source: &str) -> Vec<Range<usize>> {
+    let base = source.len() - properties::body(source).len();
+    if base == 0 && (source.starts_with("---\n") || source.starts_with("---\r\n")) {
+        return vec![];
+    }
+    let (projected, _) = crate::delimiters::project(source);
+    let body = &projected[base..];
+    Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_MATH)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            if !matches!(event, Event::Rule) {
+                return None;
+            }
+            let marker = rule_range(&source[base..], body, range)?;
+            Some(base + marker.start..base + marker.end)
+        })
+        .collect()
 }
 
 /// Source mode needs link and tag hits, without inline rendering or block layout.
@@ -172,8 +220,50 @@ pub fn cursor_tag(
 }
 
 pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
+    parse_model(source, None, true, None)
+}
+
+pub fn live_editor_model(source: &str) -> (LiveSpans, Vec<LiveFold>, Vec<crate::EditorCode>) {
+    let mut code = crate::live_code::Collector::default();
+    let (spans, folds) = parse_model(source, Some(&mut code), true, None);
+    (spans, folds, code.blocks)
+}
+
+/// Byte offsets in the original document, including the front matter.
+#[derive(Clone, Debug)]
+pub struct LiveListItem {
+    pub marker: Range<usize>,
+    pub end: usize,
+    pub depth: usize,
+}
+
+pub fn editor_with_lists(source: &str, preview: bool) -> (LiveSpans, Vec<LiveFold>, Vec<crate::EditorCode>, Vec<LiveListItem>) {
+    let mut code = crate::live_code::Collector::default();
+    let mut items = Vec::new();
+    let (spans, folds) = parse_model(source, Some(&mut code), preview, Some(&mut items));
+    (spans, folds, code.blocks, items)
+}
+
+/// Keep literal delimiters and link targets in source mode. Skip preview-only
+/// work such as replacement glyphs, task controls, fold ranges and footnotes.
+pub fn source_editor_model(source: &str) -> (LiveSpans, Vec<crate::EditorCode>) {
+    let mut code = crate::live_code::Collector::default();
+    let (spans, _) = parse_model(source, Some(&mut code), false, None);
+    (spans, code.blocks)
+}
+
+pub fn list_bullet(depth: usize) -> char {
+    ['•', '◦', '▪'][depth.saturating_sub(1) % 3]
+}
+
+fn parse_model(
+    source: &str,
+    mut code: Option<&mut crate::live_code::Collector>,
+    preview: bool,
+    mut items: Option<&mut Vec<LiveListItem>>,
+) -> (LiveSpans, Vec<LiveFold>) {
     let body = properties::body(source);
-    if source.starts_with("---\n") && source.len() == body.len() {
+    if (source.starts_with("---\n") || source.starts_with("---\r\n")) && source.len() == body.len() {
         return Default::default();
     }
     let base = source.len() - body.len();
@@ -185,20 +275,96 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
             spans.push((base + r.start..base + r.end, style));
         }
     };
+    let mut syntax = markup::TextSyntax::default();
+    let mut depth = 0usize;
+    let mut bullets = Vec::new();
     for (event, range) in
         Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_MATH)
             .into_offset_iter()
     {
+        if let Some(code) = code.as_deref_mut() {
+            code.event(source, base, &event, &range);
+        }
+        if let Some(at) = syntax.escape(body, &event, &range) {
+            add(at..at + 1, LiveStyle::Marker);
+            continue;
+        }
         let s = &body[range.clone()];
         let (kind, n) = match event {
-            Event::Start(Tag::Heading { .. }) => {
-                let hashes = s.bytes().take_while(|c| *c == b'#').count();
-                if hashes > 0 {
-                    add(range.start..range.start + hashes, LiveStyle::Marker);
-                    add(
-                        range.start + hashes..range.start + s.trim_end().len(),
-                        LiveStyle::Heading,
-                    );
+            Event::Start(Tag::List(_)) if preview || items.is_some() => {
+                depth += 1;
+                continue;
+            }
+            Event::End(pulldown_cmark::TagEnd::List(_)) if preview || items.is_some() => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            Event::Start(Tag::Item) if preview || items.is_some() => {
+                let item = s.trim_start_matches([' ', '\t']);
+                let at = range.end - item.len();
+                let width = if item.starts_with(['-', '+', '*'])
+                    && source.as_bytes()[base + at] == item.as_bytes()[0]
+                {
+                    if preview { bullets.push((at, list_bullet(depth))); }
+                    1
+                } else {
+                    let digits = item.bytes().take_while(u8::is_ascii_digit).take(10).count();
+                    if (1..=9).contains(&digits)
+                        && matches!(item.as_bytes().get(digits), Some(b'.' | b')'))
+                        && source[base + at..].starts_with(&item[..=digits])
+                    {
+                        if preview { add(at..at + digits + 1, LiveStyle::OrderedMarker); }
+                        digits + 1
+                    } else {
+                        continue;
+                    }
+                };
+                if let Some(items) = items.as_deref_mut() {
+                    let start = base + at;
+                    // Ignore blank separator lines, even in a loose list. Use
+                    // original bytes, so trailing comments stay inside the item.
+                    let end = start + source[start..base + range.end]
+                        .trim_end_matches([' ', '\t', '\r', '\n']).len();
+                    // A leaf row still owns its marker. It must not inherit a
+                    // syntax fold spanning all its siblings.
+                    items.push(LiveListItem { marker: start..start + width, end, depth });
+                }
+                continue;
+            }
+            Event::Rule => {
+                if let Some(marker) = rule_range(&source[base..], body, range) {
+                    add(marker, LiveStyle::HorizontalRule);
+                }
+                continue;
+            }
+            Event::Start(Tag::Heading { level, .. }) => {
+                let block = s.trim_end_matches(['\r', '\n']);
+                if let Some((title, marker)) = block.rsplit_once('\n') {
+                    // A Setext title can span several physical lines. Style
+                    // each independently so editing one reveals its syntax.
+                    let mut at = range.start;
+                    for line in title.split_inclusive('\n') {
+                        add(at..at + line.trim_end().len(), LiveStyle::Heading(level as usize));
+                        at += line.len();
+                    }
+                    let start = range.start + block.len() - marker.len();
+                    let end = start + marker.len();
+                    let trimmed = marker.trim();
+                    if !trimmed.is_empty()
+                        && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
+                        && source.get(base + start..base + end) == Some(marker)
+                    {
+                        add(start..end, LiveStyle::SetextUnderline { title_start: base + range.start });
+                    }
+                } else if let Some((level, title)) = crate::references::heading(block) {
+                    let content = crate::references::atx_title(title);
+                    let end = range.start + block.trim_end().len();
+                    let title_start = range.start + block.len() - block[level..].trim_start().len();
+                    add(range.start..range.start + level, LiveStyle::Marker);
+                    add(title_start..title_start + content.len(), LiveStyle::Heading(level as usize));
+                    if content.len() < title.len() {
+                        add(title_start + content.len()..end, LiveStyle::Marker);
+                    }
                 }
                 continue;
             }
@@ -210,11 +376,16 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
             Event::Code(_) => (Format::Code, s.bytes().take_while(|c| *c == b'`').count()),
             _ => continue,
         };
-        if n == 0 || s.len() <= 2 * n || s.contains('\n') {
+        if n == 0 || s.len() <= 2 * n || (kind != Format::Code && s.contains('\n')) {
             continue;
         }
         add(range.start..range.start + n, LiveStyle::Marker);
-        add(range.start + n..range.end - n, LiveStyle::Inline(kind));
+        let mut at = range.start + n;
+        for line in body[at..range.end - n].split_inclusive('\n') {
+            let end = at + line.trim_end_matches(['\r', '\n']).len();
+            add(at..end, LiveStyle::Inline(kind));
+            at += line.len();
+        }
         add(range.end - n..range.end, LiveStyle::Marker);
     }
     for r in markup::highlights(body) {
@@ -224,13 +395,21 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
     }
     let visible = crate::references::mask_code(body);
     navigation(body, &visible, &mut add);
+    if !preview {
+        spans.retain(|(_, style)| !matches!(style,
+            LiveStyle::HorizontalRule | LiveStyle::SetextUnderline { .. }));
+        spans.extend(comments.into_iter().map(|r| (r, LiveStyle::Comment)));
+        spans.sort_by_key(|(r, _)| r.start);
+        return (spans, Vec::new());
+    }
     let tasks = crate::reading::visible_tasks(body, &visible);
+    let mut bullets = bullets.into_iter().peekable();
     let mut offset = 0;
     let first = source[..base].bytes().filter(|b| *b == b'\n').count();
     let mut folds = Vec::<LiveFold>::new();
     let mut open = Vec::<(usize, Option<usize>)>::new();
     let mut quotes = crate::callouts::Quotes::default();
-    let mut headers = std::collections::BTreeMap::new();
+    let mut headers = std::collections::BTreeMap::<usize, (&'static str, std::sync::Arc<str>)>::new();
     for (row, line) in body.split_inclusive('\n').enumerate() {
         let raw = line.trim_end_matches(['\r', '\n']);
         let masked = &visible[offset..offset + raw.len()];
@@ -258,14 +437,14 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
             let prefix = &raw[..quote.prefix];
             let markers = prefix.split_once("[!").map_or(prefix, |(start, _)| start);
             let mut bars = markers.match_indices('>').map(|(i, _)| i).peekable();
-            let parent = quote.parent.and_then(|i| headers.get(&i).copied());
+            let parent = quote.parent.and_then(|i| headers.get(&i).cloned());
             while let Some(i) = bars.next() {
                 let start = offset + i;
                 if let Some(header) = &quote.header
                     && bars.peek().is_none()
                 {
                     let kind = header.kind;
-                    headers.insert(row, kind);
+                    headers.insert(row, (kind, header.identifier.clone()));
                     let index = header.fold.map(|closed| {
                         folds.push(LiveFold {
                             row: first + row,
@@ -277,10 +456,13 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
                     });
                     open.push((row, index));
                     let glyph = |c| LiveStyle::Callout {
+                        row: first + row,
+                        header_row: first + row,
+                        identifier: header.identifier.clone(),
                         kind,
                         glyph: Some(c),
                     };
-                    let title = LiveStyle::Callout { kind, glyph: None };
+                    let title = LiveStyle::Callout { row: first + row, header_row: first + row, kind, identifier: header.identifier.clone(), glyph: None };
                     let end = offset + quote.prefix;
                     if quote.fallback.is_empty() {
                         let space = usize::from(prefix.ends_with([' ', '\t']));
@@ -294,26 +476,37 @@ pub fn live_model(source: &str) -> (LiveSpans, Vec<LiveFold>) {
                         add(id + 1..id + quote.fallback.len(), title);
                         add(id + quote.fallback.len()..end, LiveStyle::Marker);
                     }
-                } else if let Some(kind) = parent {
+                } else if let Some((kind, identifier)) = &parent {
                     add(
                         start..start + 1,
                         LiveStyle::Callout {
+                            row: first + row,
+                            header_row: first + quote.parent.unwrap_or(row),
                             kind,
+                            identifier: identifier.clone(),
                             glyph: Some('│'),
                         },
                     );
                 }
             }
         }
+        let mut hidden_bullet = None;
         if let Some(&(col, done)) = tasks.get(&row) {
             let mark = offset + col;
             // Keep indentation, quote bars and ordered list numbers. The checkbox
             // has its own three-byte range for hit testing and undo.
             let prefix = raw[..col - 1].trim_end();
             if prefix.ends_with(['-', '*', '+']) {
+                hidden_bullet = Some(offset + prefix.len() - 1);
                 add(offset + prefix.len() - 1..mark - 1, LiveStyle::Marker);
             }
             add(mark - 1..mark + 2, LiveStyle::Task(done));
+        }
+        // Tasks already hide the list prefix and own the interactive checkbox.
+        while let Some((at, glyph)) = bullets.next_if(|(at, _)| *at < offset + line.len()) {
+            if Some(at) != hidden_bullet {
+                add(at..at + 1, LiveStyle::Bullet(glyph));
+            }
         }
         offset += line.len();
     }
@@ -483,7 +676,9 @@ pub fn live_projection(
                     start = end;
                 }
             }
-            LiveStyle::TableRule(c) => parts.push((r.clone(), Some(*c))),
+            LiveStyle::Bullet(c) | LiveStyle::TableRule(c) => parts.push((r.clone(), Some(*c))),
+            // Keep a shaped position for the inline painter and pointer hits.
+            LiveStyle::HorizontalRule => parts.push((r.clone(), Some(' '))),
             LiveStyle::Marker => {
                 let space = usize::from(raw.starts_with('#') && source[r.end..].starts_with(' '));
                 parts.push((r.start..r.end + space, None));
@@ -516,17 +711,40 @@ pub fn live_projection(
                         let start = inner.find('|').map_or(0, |i| i + 1);
                         2 + start..raw.len() - 2
                     }
-                } else if let Some(label) = crate::defined_links::caption(raw) {
-                    if embed
-                        && let Some(title) = crate::pictures::sized_caption(&raw[label.clone()])
+                } else if let Some((inner, at, image)) = crate::graph::linked_image(raw) {
+                    let Some(alt) = crate::graph::inline_caption(&raw[inner.clone()]) else {continue};
+                    let start = inner.start + alt.start;
+                    let label = &raw[start..inner.start + alt.end];
+                    let title = crate::pictures::sized_caption(label).unwrap_or(label);
+                    if title.trim().is_empty() { at..at + image.len() } else { start..start + title.len() }
+                } else if embed && let Some(label) = crate::defined_links::caption(raw) {
+                    if let Some(title) = crate::pictures::sized_caption(&raw[label.clone()])
                         && !title.is_empty()
                     {
                         label.start..label.start + title.len()
                     } else {
                         label
                     }
-                } else if let Some(end) = raw.find("](") {
-                    let caption = &raw[1..end];
+                } else if let Some(label) = crate::graph::caption_range(raw) {
+                    for (inner, address) in crate::graph::linked_images(raw) {
+                        // Resolved reference pictures replace their entire source span.
+                        let Some((at, image)) = address else { continue };
+                        let Some(alt) = crate::graph::caption_range(&raw[inner.clone()]) else {
+                            continue;
+                        };
+                        let start = inner.start + alt.start;
+                        let text = &raw[start..inner.start + alt.end];
+                        let title = crate::pictures::sized_caption(text).unwrap_or(text);
+                        let shown = if title.trim().is_empty() {
+                            at..at + image.len()
+                        } else {
+                            start..start + title.len()
+                        };
+                        parts.push((r.start + inner.start - 1..r.start + shown.start, None));
+                        parts.push((r.start + shown.end..r.start + inner.end, None));
+                    }
+                    let end = label.end;
+                    let caption = &raw[label.clone()];
                     let title = if embed && let Some(alt) = crate::pictures::sized_caption(caption)
                     {
                         alt

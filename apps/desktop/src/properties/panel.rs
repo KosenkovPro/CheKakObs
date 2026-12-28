@@ -1,5 +1,6 @@
 use super::*;
-use rows::{Event, matches_field};
+use crate::sidebar::link_cursor::{self, Cursor, Step};
+use rows::Event;
 const PAGE: usize = 100;
 type Fields = std::rc::Rc<vault::Result<Vec<yaml::Field>>>;
 
@@ -7,6 +8,8 @@ type Fields = std::rc::Rc<vault::Result<Vec<yaml::Field>>>;
 pub(crate) struct Panel {
     pub(crate) input: Option<Entity<InputState>>,
     current: Option<Snapshot>,
+    pub(crate) list_source: Option<std::rc::Rc<crate::popout::fields::Snapshot>>,
+    pub(super) property_links: std::cell::RefCell<super::inline::PropertyLinks>,
     inline: std::cell::RefCell<Option<(Rope, Fields)>>,
 }
 impl Panel {
@@ -43,11 +46,30 @@ struct Snapshot {
     enter: Option<sidebar::Enter<bool>>,
     pending: Option<Task<()>>,
     _watch: Subscription,
+    start: usize,
+    cursor: Cursor,
     limit: usize,
     expanded: Option<(usize, usize)>,
     scroll: ScrollHandle,
 }
 impl Snapshot {
+    fn reset_list(&mut self) {
+        self.enter = None;
+        self.limit = PAGE;
+        self.start = 0;
+        self.expanded = None;
+        self.cursor.select(None);
+        self.scroll = ScrollHandle::new();
+    }
+    fn apply_step(&mut self, step: Step) {
+        if self.start != step.start {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.start = step.start;
+        self.expanded = step.expanded;
+        self.cursor.select(step.selected);
+    }
+
     fn matches(&self, t: &Tab, e: &Entity<EditorState>, cx: &App) -> bool {
         t.e.entity_id() == self.owner
             && e.entity_id() == self.editor
@@ -60,7 +82,7 @@ impl Desk {
         if !self.workspace.properties
             || self.sidebar.catalog.active
             || !self.sidebar_visible()
-            || self.right_tab() != RightTab::Properties
+            || !self.inspector_shows(RightTab::Properties)
         {
             return None;
         }
@@ -120,7 +142,7 @@ impl Desk {
         if panel.input.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder("Найти свойство или значение")
+                    .placeholder(self.appearance.language.text("Найти свойство или значение", "Find property or value"))
                     .default_value(self.sidebar.saved.properties.clone())
             });
             cx.subscribe(
@@ -131,9 +153,7 @@ impl Desk {
                         && matches!(ev, gpui_component::input::InputEvent::Change)
                     {
                         if let Some(s) = &mut p.current {
-                            s.limit = PAGE;
-                            s.expanded = None;
-                            s.scroll = ScrollHandle::new();
+                            s.reset_list();
                         }
                         cx.notify();
                     }
@@ -205,6 +225,8 @@ impl Desk {
             enter: None,
             pending: Some(pending),
             _watch: cx.observe(&editor, |_, _, cx| cx.notify()),
+            start: 0,
+            cursor: Default::default(),
             limit: previous.as_ref().map_or(PAGE, |s| s.limit),
             expanded: None,
             scroll: previous.map_or_else(ScrollHandle::new, |s| s.scroll),
@@ -250,7 +272,9 @@ impl Desk {
         let path = s.path.clone();
         match event {
             Event::Page(i, to) => {
-                self.sidebar.properties.current.as_mut().unwrap().expanded = Some((i, to));
+                let s = self.sidebar.properties.current.as_mut().unwrap();
+                s.cursor.select(None);
+                s.expanded = Some((i, to));
                 cx.notify();
             }
             Event::Edit(key, op) => {
@@ -306,11 +330,21 @@ impl Desk {
         let query = q.read(cx).value().trim().to_lowercase();
         if let Some(s) = &self.sidebar.properties.current
             && let Some(Ok(fields)) = s.fields.as_deref()
-            && let Some(f) = fields.iter().find(|f| matches_field(f, &query))
+            && let Some(event) = rows::selected(
+                fields,
+                &query,
+                &s.cursor,
+                s.start,
+                s.limit,
+                duplicate,
+                self.property_source().is_some_and(|(t, e)| {
+                    s.owner == s.editor && t.conflict.is_none() && e.read(cx).is_editable()
+                }),
+            )
         {
             let token = s.token.clone();
 
-            self.panel_property_event(&token, Event::Source(f.row, duplicate), w, cx);
+            self.panel_property_event(&token, event, w, cx);
         }
     }
     pub(crate) fn property_key(
@@ -337,8 +371,37 @@ impl Desk {
         if q.read(cx).is_composing() {
             return true;
         }
+        if let Some(dir) = link_cursor::direction(e, q.read(cx).value().is_empty()) {
+            w.prevent_default();
+            cx.stop_propagation();
+            self.sync_properties(w, cx);
+            let query = q.read(cx).value().trim().to_lowercase();
+            if !cx.has_active_drag()
+                && let Some(s) = self.sidebar.properties.current.as_mut()
+            {
+                s.enter = None;
+                if let Some(Ok(fields)) = s.fields.as_deref()
+                    && let Some(step) = rows::step(
+                        fields, &query, &s.cursor, s.start, s.limit, s.expanded, &s.scroll, dir,
+                    )
+                {
+                    s.apply_step(step);
+                    cx.notify();
+                }
+            }
+            return true;
+        }
         match e.keystroke.key.as_str() {
             "escape" if !e.is_held => {
+                if let Some(s) = self.sidebar.properties.current.as_mut() {
+                    if q.read(cx).value().is_empty() {
+                        s.cursor.select(None);
+                        s.enter = None;
+                    } else {
+                        s.reset_list();
+                    }
+                    cx.notify();
+                }
                 if q.read(cx).value().is_empty() {
                     self.focus_document(w, cx);
                 } else {
@@ -374,18 +437,19 @@ impl Desk {
         true
     }
     pub(crate) fn properties_view(&self, t: &Tab, cx: &Context<Self>) -> (Div, Div, ScrollHandle) {
+        let lang = self.appearance.language;
         let panel = &self.sidebar.properties;
         let mut header = div().flex().flex_col().gap_1().px_2();
         let mut body = div().flex().flex_col().gap_1();
         let (Some(q), Some(s)) = (&panel.input, &panel.current) else {
-            return (header, body.child("Загрузка…"), ScrollHandle::new());
+            return (header, body.child(lang.text("Загрузка…", "Loading…")), ScrollHandle::new());
         };
         header = header.child(Input::new(q));
         let Some(fields) = s.fields.as_ref().filter(|_| {
             self.property_source()
                 .is_some_and(|(t, e)| s.matches(t, &e, cx))
         }) else {
-            return (header, body.child("Обновление…"), s.scroll.clone());
+            return (header, body.child(lang.text("Обновление…", "Updating…")), s.scroll.clone());
         };
         let writable = s.owner == s.editor
             && t.conflict.is_none()
@@ -397,20 +461,51 @@ impl Desk {
             fields,
             writable.then_some((s.owner, &s.text)),
             true,
+            &s.cursor,
+            &s.scroll,
+            s.start,
             &query,
             s.limit,
             s.expanded,
             move |d, event, w, cx| d.panel_property_event(&token, event, w, cx),
             cx,
         );
+        if s.start > 0 {
+            let token = s.token.clone();
+            body = body.child(
+                div()
+                    .id("earlier-properties")
+                    .role(Role::Button)
+                    .py_1()
+                    .cursor_pointer()
+                    .text_color(self.accent())
+                    .child(lang.text("← Ранее", "← Previous"))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if let Some(s) = d
+                            .sidebar
+                            .properties
+                            .current
+                            .as_mut()
+                            .filter(|s| Arc::ptr_eq(&s.token, &token))
+                        {
+                            s.apply_step(Step {
+                                start: s.start.saturating_sub(s.limit),
+                                expanded: None,
+                                selected: None,
+                            });
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         body = body.children(rows);
         if total == 0 {
             body = body.child(if query.is_empty() {
-                "В этой заметке нет свойств"
+                lang.text("В этой заметке нет свойств", "No properties in this note")
             } else {
-                "Нет совпадений"
+                lang.text("Нет совпадений", "No matches")
             });
-        } else if total > s.limit {
+        } else if total > s.start + s.limit {
             let token = s.token.clone();
             body = body.child(
                 div()
@@ -419,7 +514,7 @@ impl Desk {
                     .py_2()
                     .cursor_pointer()
                     .text_color(self.accent())
-                    .child("Показать ещё")
+                    .child(lang.text("Показать ещё", "Show more"))
                     .on_click(cx.listener(move |d, _, _, cx| {
                         if let Some(s) = d
                             .sidebar
@@ -435,5 +530,72 @@ impl Desk {
             );
         }
         (header.child(controls), body, s.scroll.clone())
+    }
+}
+
+impl Desk {
+    pub(crate) fn main_properties_mcp(
+        &mut self,
+        session: &mut crate::mcp_session::references::Session,
+        name: &str,
+        a: &serde_json::Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use crate::mcp_session::references::{self as refs, Data, Effect, WAIT};
+        if self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag() {
+            return Err(WAIT);
+        }
+        let (t, e) = self.property_source().ok_or(WAIT)?;
+        let p = &self.sidebar.properties;
+        let s = p
+            .current
+            .as_ref()
+            .filter(|s| s.matches(t, &e, cx) && !e.read(cx).is_composing())
+            .ok_or(WAIT)?;
+        let input = p.input.as_ref().ok_or(WAIT)?;
+        let fields = s
+            .fields
+            .as_deref()
+            .ok_or(WAIT)?
+            .as_ref()
+            .map_err(|_| "Cannot display YAML properties")?;
+        let ids = rows::indices(fields, &input.read(cx).value().trim().to_lowercase());
+        let writable = s.owner == s.editor
+            && t.conflict.is_none()
+            && e.read(cx).is_editable()
+            && !fields.iter().any(|f| f.read_only);
+        let token = s.token.clone();
+        let panel = refs::Panel {
+            active: self.visible_note().map(|t| t.e.entity_id()),
+            path: &s.path,
+            source: &s.token,
+            input,
+            scroll: &s.scroll,
+            pinned: self.panel_path(RightTab::Properties).is_some(),
+            start: s.start,
+            limit: s.limit,
+            paged: false,
+            expanded: s.expanded,
+            cursor: Some(&s.cursor),
+            data: Data::Properties(fields, &ids, writable),
+        };
+        let effect = session.dispatch(panel, self.appearance.language, name, a, w, cx)?;
+        let s = self.sidebar.properties.current.as_mut().ok_or(WAIT)?;
+        match effect {
+            Effect::Done(reply) => {
+                if name == "desktop_reference_control" && a["operation"] == "filter" {
+                    s.reset_list();
+                }
+                return Ok(reply);
+            }
+            Effect::Navigate(step) => s.apply_step(step),
+            Effect::More => s.limit += PAGE,
+            Effect::Property(event) => self.panel_property_event(&token, event, w, cx),
+            Effect::Pin(_) => self.toggle_panel_pin(RightTab::Properties),
+            _ => return Err(WAIT),
+        }
+        cx.notify();
+        Ok(refs::dispatched())
     }
 }

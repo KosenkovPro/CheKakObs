@@ -53,8 +53,9 @@ impl Popout {
         }
         let vault = d.v.clone();
         let strict = d.workspace.strict_line_breaks;
+        let folding = d.workspace.folding();
         let full = force
-            || strict != r.sources.strict_line_breaks
+            || strict != r.sources.strict_line_breaks || folding != r.sources.folding
             || r.queued
             || r.revision.is_empty()
             || r.error.is_some()
@@ -148,7 +149,7 @@ impl Popout {
                 let current = d.window_tab(h).is_some_and(|t| t.e.entity_id() == id)
                     && s.blank.active.is_none();
                 let stale = r.queued
-                    || strict != d.workspace.strict_line_breaks
+                    || strict != d.workspace.strict_line_breaks || folding != d.workspace.folding()
                     || !Arc::ptr_eq(&vault, &d.v)
                     || t.n.path != path
                     || t.n.rev != revision
@@ -195,6 +196,9 @@ impl Popout {
                         r.history.retain_visible(&prepared.page.lines);
                         r.images = prepared.images;
                         r.figures = prepared.figures;
+                        let same_note = current && r.path == path
+                            && r.tree.ptr_eq(&Arc::downgrade(&vault))
+                            && r.revision == prepared.page.root_revision;
                         r.path = path;
                         r.revision = prepared.page.root_revision;
                         if r.section
@@ -203,10 +207,19 @@ impl Popout {
                         {
                             r.section = None;
                         }
-                        r.sources = Arc::new(prepared.page.sources);
+                        let sources = Arc::new(prepared.page.sources);
+                        if same_note && let Some(selection) = d.refreshed_selection(
+                            &s.reader_selection, &r.sources, &r.rows, &sources, &prepared.page.lines,
+                        ) {
+                            s.reader_selection = selection;
+                        }
+                        r.sources = sources;
                         r.tree = Arc::downgrade(&vault);
                         r.source = source;
                         r.retain_pdf_pages(&prepared.page.lines, prepared.pdf_indices);
+                        r.tables = Default::default();
+                        r.code = Default::default();
+                        r.scroll.install_folds(&r.sources, &r.revision, &mut prepared.page.lines);
                         r.rows = prepared.page.lines;
                         r.map = Some(std::rc::Rc::new(prepared.map));
                         r.error = None;
@@ -216,6 +229,11 @@ impl Popout {
                             r.restore_visit(&view, cursor);
                         } else if first || cursor != r.cursor {
                             r.reveal(cursor);
+                            if first && current && !e.selected_range().is_empty() {
+                                s.reader_selection.show_editor_selection(
+                                    e, &r.sources, &r.rows, &d.selection_hidden(&r.rows), &r.scroll,
+                                );
+                            }
                         }
                     }
                     Err(error) => r.error = Some(error),

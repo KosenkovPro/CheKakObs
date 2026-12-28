@@ -117,131 +117,27 @@ impl Popout {
         }
     }
 
-    pub(super) fn search_suggestions(&self, d: &Desk, cx: &Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("window-search-suggestions")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
-        let hover = d.selected();
-        let row = |i: usize, term: String, case: Option<bool>, title: String| {
-            let tooltip = term.clone();
-            div()
-                .id(("window-query", i))
-                .role(Role::Button)
-                .cursor_pointer()
-                .px_1()
-                .py_1()
-                .truncate()
-                .hover(move |b| b.bg(hover))
-                .child(title)
-                .tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
-                })
-                .on_click(cx.listener(move |p, _, w, cx| {
-                    let s = &mut p.search;
-                    if !s.visible
-                        || s.input.read(cx).is_composing()
-                        || !s.input.read(cx).value().trim().is_empty()
-                    {
-                        return;
-                    }
-                    let valid = p
-                        .desk
-                        .read_with(cx, |d, _| {
-                            let ws = &d.workspace;
-                            ws.search_enabled
-                                && match case {
-                                    Some(case_sensitive) => {
-                                        ws.bookmarks_enabled
-                                            && ws.targets.contains(&Bookmark::Search {
-                                                term: term.clone(),
-                                                case_sensitive,
-                                            })
-                                    }
-                                    None => {
-                                        !ws.search.history_off && ws.search.recent.contains(&term)
-                                    }
-                                }
-                        })
-                        .unwrap_or(false);
-                    if !valid {
-                        return;
-                    }
-                    if let Some(case) = case {
-                        s.case = case;
-                    }
-                    s.input.update(cx, |q, cx| {
-                        q.set_value(term.clone(), w, cx);
-                        q.focus(w, cx);
-                        q.select_all(w, cx);
-                    });
-                    p.start_search(0, true, cx);
-                }))
-        };
-        let ws = &d.workspace;
-        let mut index = 0;
-        if !ws.search.history_off && !ws.search.recent.is_empty() {
-            list = list.child(
-                div()
-                    .py_2()
-                    .text_color(d.accent())
-                    .child("Недавние запросы"),
-            );
-            for term in &ws.search.recent {
-                let query = term.clone();
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            row(index, term.clone(), None, term.clone())
-                                .min_w_0()
-                                .flex_1(),
-                        )
-                        .child(d.forget_query_button(index, term).on_click(cx.listener(
-                            move |p, _, _, cx| {
-                                p.option(search_panel::Action::ForgetOne(query.clone()), cx)
-                            },
-                        ))),
-                );
-                index += 1;
-            }
+    pub(super) fn pick_search_suggestion(&mut self, pick: search_panel::Pick,w:&mut Window,cx:&mut Context<Self>) {
+        use search_panel::Pick;
+        let s = &self.search;
+        if !s.visible || s.input.read(cx).is_composing() || !s.input.read(cx).value().trim().is_empty() || s.menu.is_some() {
+            return;
         }
-        if ws.bookmarks_enabled
-            && ws
-                .targets
-                .iter()
-                .any(|b| matches!(b, Bookmark::Search { .. }))
-        {
-            list = list.child(
-                div()
-                    .py_2()
-                    .text_color(d.accent())
-                    .child("Запросы в закладках"),
-            );
-            for item in ws.mark_rows() {
-                if let MarkItem::Target(Bookmark::Search {
-                    term,
-                    case_sensitive,
-                }) = item.item
-                {
-                    let label = if item.title.is_empty() {
-                        term.clone()
-                    } else {
-                        item.title
-                    };
-                    let title = if case_sensitive {
-                        format!("Aa · {label}")
-                    } else {
-                        label
-                    };
-                    list = list.child(row(index, term, Some(case_sensitive), title));
-                    index += 1;
+        match pick {
+            Pick::Run(item) => {
+                if self.desk.read_with(cx,|d,_|d.workspace.search_enabled && d.search_suggestion_rows().contains(&item)).unwrap_or(false) {
+                    self.saved_search(item.term, item.case.unwrap_or(self.search.case),w,cx);
                 }
             }
+            Pick::Forget(term) => self.option(search_panel::Action::ForgetOne(term),w,cx),
+            Pick::Handled => {}
         }
-        list
+        cx.notify();
+    }
+
+    pub(super) fn search_suggestions(&self, d:&Desk, cx:&Context<Self>) -> impl IntoElement {
+        d.suggestion_list(&self.search.suggestions,|button,pick| {
+            button.on_click(cx.listener(move|p,_,w,cx|p.pick_search_suggestion(pick.clone(),w,cx)))
+        })
     }
 }

@@ -19,6 +19,7 @@ pub(super) struct Panel {
     generation: u64,
     pending: std::collections::BTreeMap<String, vault::tags::NoteTags>,
     main: bool,
+    companion: bool,
     primary: View,
     windows: std::collections::HashMap<WindowId, View>,
 }
@@ -52,6 +53,7 @@ impl Default for Panel {
             generation: 0,
             pending: Default::default(),
             main: false,
+            companion: false,
             primary: Default::default(),
             windows: Default::default(),
         }
@@ -171,15 +173,40 @@ impl Desk {
     pub(crate) fn window_tag_state(&self, id: WindowId) -> Option<vault::WindowTags> {
         self.tags.as_ref()?.windows.get(&id).map(View::snapshot)
     }
-    pub(crate) fn main_tags(&self) -> Option<&Panel> {
-        self.tags.as_ref().filter(|p| p.main)
+    pub(crate) fn main_tag_state(&self) -> Option<vault::WindowTags> {
+        self.tags.as_ref()?.view(None).map(View::snapshot)
     }
+    pub(crate) fn main_tags(&self) -> Option<&Panel> {
+        self.tags.as_ref().filter(|p| p.main && !p.companion)
+    }
+    pub(crate) fn companion_tags(&self) -> bool {
+        self.companion_kind() == Some(RightTab::Tags)
+    }
+
+    pub(crate) fn focus_tags(&self, window: Option<WindowId>, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.tags.as_ref().and_then(|p| p.view(window))
+            .and_then(|v| v.filter.input.as_ref()) {
+            input.update(cx, |q, cx| q.focus(w, cx));
+        }
+    }
+
     pub(crate) fn close_tags(&mut self) {
+        if self.workspace.navigation_inspectors.contains("tags") && self.split_inspector()
+            && let Some(p) = self.tags.as_mut().filter(|p| p.main) {
+            // Switching inspectors must not discard the docked filter or its focus.
+            p.companion = true;
+            return;
+        }
+        self.release_main_tags();
+    }
+
+    fn release_main_tags(&mut self) {
         if let Some(p) = self.tags.as_mut() {
             if p.main {
                 self.sidebar.saved.tags = Some(p.primary.snapshot());
             }
             p.main = false;
+            p.companion = false;
             p.primary = Default::default();
             if p.windows.is_empty() {
                 self.tags = None;
@@ -191,12 +218,27 @@ impl Desk {
             self.tags = None;
             return;
         }
+        if self.companion_tags() {
+            let p = self.tags.get_or_insert_with(Panel::default);
+            if !p.main {
+                if let Some(state) = self.sidebar.saved.tags.take() {
+                    p.primary.restore(state);
+                }
+                p.primary.rebuild(&p.catalog);
+                p.main = true;
+                p.companion = true;
+            }
+        } else if !self.workspace.navigation_inspectors.contains("tags")
+            && self.tags.as_ref().is_some_and(|p| p.companion) {
+            self.release_main_tags();
+        }
         if let Some(p) = &mut self.tags {
             p.windows.retain(|id, view| {
                 let Some(rail) = self.window_mentions.get_mut(id) else {
                     return false;
                 };
-                if rail.visible && rail.kind == RightTab::Tags {
+                // Keep the filter entity when another docked tab temporarily covers Tags.
+                if rail.docked.contains("tags") || rail.visible && rail.kind == RightTab::Tags {
                     return true;
                 }
                 rail.tags = Some(view.snapshot());
@@ -209,7 +251,7 @@ impl Desk {
         for (id, rail) in self
             .window_mentions
             .iter_mut()
-            .filter(|(_, r)| r.visible && r.kind == RightTab::Tags)
+            .filter(|(_, r)| r.visible && (r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags)))
         {
             let p = self.tags.get_or_insert_with(Panel::default);
             p.windows.entry(*id).or_insert_with(|| {
@@ -242,7 +284,7 @@ impl Desk {
         self.right = true;
         self.drafts = None;
         self.trash = None;
-        self.history = None;
+        self.close_primary_history();
         let p = self.tags.get_or_insert_with(Panel::default);
         if !p.main
             && let Some(state) = self.sidebar.saved.tags.take()
@@ -250,6 +292,7 @@ impl Desk {
             p.primary.restore(state);
         }
         p.main = true;
+        p.companion = false;
         p.primary.rebuild(&p.catalog);
         self.sync_tag_views(cx);
     }
@@ -292,8 +335,8 @@ impl Desk {
 
     pub(super) fn poll_tag_changes(&mut self, cx: &mut Context<Self>) {
         if self.move_progress.is_some()
-            || (!self.right || self.graph.is_some() || self.main_tags().is_none())
-                && !self.tags.as_ref().is_some_and(|p| !p.windows.is_empty())
+            || !(self.sidebar_visible() && (self.main_tags().is_some() || self.companion_tags()))
+                && !self.window_mentions.values().any(|r| r.visible && (r.companion == Some(RightTab::Tags) || r.kind == RightTab::Tags))
         {
             return;
         }
@@ -369,11 +412,11 @@ impl Desk {
                     && p.view(window).is_some_and(|v| Arc::ptr_eq(&v.stamp, stamp))
             })
             && match window {
-                None => self.sidebar_visible(),
+                None => self.sidebar_visible() && (self.main_tags().is_some() || self.companion_tags()),
                 Some(id) => self
                     .window_mentions
                     .get(&id)
-                    .is_some_and(|r| r.visible && r.kind == RightTab::Tags),
+                    .is_some_and(|r| r.visible && (r.kind == RightTab::Tags || r.companion == Some(RightTab::Tags))),
             }
     }
     fn tag_tool(
@@ -469,7 +512,7 @@ impl Desk {
                     .items_center()
                     .child(div().px_2().text_xs().child("ТЕГИ"))
                     .child(button("reload-tags", "↻", Tool::Refresh))
-                    .when(window.is_none(), |d| {
+                    .when(window.is_none() && !panel.companion, |d| {
                         d.child(self.btn(80103, "×".into(), Cmd::Tags, cx))
                     }),
             )

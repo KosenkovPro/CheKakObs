@@ -22,9 +22,20 @@ impl Cache {
         matches!(self.entries.get(key), Some(Some(_)))
     }
     pub(super) fn view(&self, key: &Figure) -> Option<AnyElement> {
+        self.scaled_view(key, 1.)
+    }
+    pub(super) fn status(&self, key: &Figure) -> &'static str {
+        match self.entries.get(key) {
+            Some(Some(_)) => "rendered",
+            Some(None) => "fallback",
+            None if self.pending.as_ref() == Some(key) => "rendering",
+            None => "source",
+        }
+    }
+    pub(super) fn scaled_view(&self, key: &Figure, scale: f32) -> Option<AnyElement> {
         let r = self.entries.get(key)?.as_ref()?;
         let image = div()
-            .w(px(r.width))
+            .w(px(r.width * scale))
             .max_w_full()
             .aspect_ratio(r.width / r.height)
             .child(
@@ -48,6 +59,7 @@ impl Cache {
             line,
             image: Arc::downgrade(&r.image),
             path: None,
+            link: None,
             width: r.width,
             height: r.height,
         })
@@ -104,13 +116,47 @@ impl Desk {
         let mut hidden = HashSet::new();
         if self.workspace.live {
             for (_, view) in self.media_views().filter(|(_, v)| !v.reading) {
-                view.visit_figures(&mut |f, editing| {
+                view.visit_figures(true, &mut |f, editing| {
                     if !editing {
                         add(f)
                     } else if self.figures.ready(f) {
                         hidden.insert(f.clone());
                     }
                 });
+            }
+        }
+        if self.workspace.live {
+            for link in self.visible_mirrors() {
+                if let Some(cards) = link.cards() {
+                    if let Some(tab) = self.link_source(link.source) {
+                        tab.surface().visit_figures(false, &mut |f, _| add(f));
+                    }
+                    cards.assets(|asset| {
+                        if let vault::LiveAsset::Formula(f) = asset {
+                            add(f);
+                        }
+                    });
+                }
+            }
+        }
+        for v in self.board.iter().chain(
+            self.split
+                .iter()
+                .chain(self.grid.branches.iter().map(|(_, pane)| pane))
+                .filter_map(|p| match p.file.as_ref()? {
+                    pane_file::Preview::Board(v) => Some(v.as_ref()),
+                    _ => None,
+                }),
+        ) {
+            v.request_card_syntax(cx);
+            v.visit_card_figures(&mut add);
+        }
+        // Preview math shares the raster budget, behind the workspace and visible cards.
+        if let Some(Ok(content)) = self.hover.as_ref().and_then(|h| h.result.as_ref()) {
+            for (_, line) in content.page_lines() {
+                for f in reading::source::formulas(line) {
+                    add(f);
+                }
             }
         }
         if order.iter().all(|f| self.figures.entries.contains_key(f)) {

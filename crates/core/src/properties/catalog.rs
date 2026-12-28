@@ -1,5 +1,5 @@
 //! Vault-wide read-only property inventory. Never retain note bodies or values.
-use super::{Kind, fields, nested, read};
+use super::{Format, Kind, fields, nested, read};
 use crate::{Result, Vault};
 use serde_json::Value;
 use std::{
@@ -9,15 +9,19 @@ use std::{
     sync::Arc,
 };
 
+// Retain the safe writer's classification separately from the display
+// label. The nested fallback cannot certify a lossless conversion.
+type Observation = (String, &'static str, Option<Format>);
+
 struct Header {
     stamp: crate::index::Stamp,
     read_at: std::time::Instant,
-    fields: Arc<Vec<(String, &'static str)>>,
+    fields: Arc<Vec<Observation>>,
 }
 
 pub struct Catalog {
     pub recovery: Option<super::PropertyRename>,
-    root: std::path::PathBuf,
+    pub(super) root: std::path::PathBuf,
     cache: BTreeMap<Arc<str>, Header>,
     pub watch: Arc<crate::QueryWatch>,
     pub keys: Vec<CatalogKey>,
@@ -29,9 +33,46 @@ pub struct CatalogKey {
     pub folded: String,
     pub types: BTreeSet<&'static str>,
     pub files: Vec<Arc<str>>,
+    formats: Vec<Option<Format>>,
+    counts: [usize; 6],
 }
 
-fn kinds(text: &str) -> Option<Vec<(String, &'static str)>> {
+impl CatalogKey {
+    pub fn file_format(&self, index: usize) -> Option<Format> {
+        self.formats.get(index).copied().flatten()
+    }
+
+    pub fn mismatches(&self, expected: Option<Format>) -> usize {
+        expected.map_or(0, |kind| self.counts.iter().sum::<usize>() - self.counts[kind as usize])
+    }
+
+    pub fn file_mismatch(&self, index: usize, expected: Option<Format>) -> bool {
+        self.file_format(index).zip(expected).is_some_and(|(actual, wanted)| actual != wanted)
+    }
+
+    /// Restrict suggestions to keys the lossless form writer can create.
+    /// Empty values carry no type evidence. Never guess a mixed type.
+    pub fn suggested_format(&self) -> Option<super::Format> {
+        use super::Format;
+        super::changes::check_name(&[], &self.name, None).ok()?;
+        let mut kinds = self.types.iter().copied().filter(|kind| *kind != "Пусто");
+        let kind = kinds.next();
+        if kinds.next().is_some() {
+            return None;
+        }
+        match kind {
+            Some("Число") => Some(Format::Number),
+            Some("Флажок") => Some(Format::Boolean),
+            Some("Дата") => Some(Format::Date),
+            Some("Дата и время") => Some(Format::DateTime),
+            Some("Список") => Some(Format::List),
+            Some("Текст") | None => Some(Format::Text),
+            _ => None,
+        }
+    }
+}
+
+fn kinds(text: &str) -> Option<Vec<Observation>> {
     if let Ok(fields) = fields(text) {
         return Some(
             fields
@@ -49,7 +90,8 @@ fn kinds(text: &str) -> Option<Vec<(String, &'static str)>> {
                             Some(Kind::Text) => "Текст",
                         }
                     };
-                    (f.key, kind)
+                    let format = f.format();
+                    (f.key, kind, format)
                 })
                 .collect(),
         );
@@ -68,6 +110,7 @@ fn kinds(text: &str) -> Option<Vec<(String, &'static str)>> {
                         Value::Number(_) => "Число",
                         Value::String(_) => "Текст",
                     },
+                    None,
                 )
             })
             .collect(),
@@ -129,7 +172,7 @@ impl Vault {
                     + 160
                     + fields
                         .iter()
-                        .map(|(name, _)| name.len() + 48)
+                        .map(|(name, _, _)| name.len() + 56)
                         .sum::<usize>();
                 if cost <= cache_budget {
                     cache_budget -= cost;
@@ -147,22 +190,28 @@ impl Vault {
                 continue;
             }
             budget = budget.saturating_sub(path.len() + 32);
-            for (name, kind) in fields.iter() {
+            for (name, kind, format) in fields.iter() {
                 let folded = name.to_lowercase();
                 let entry = keys.entry(folded.clone()).or_insert_with(|| {
-                    budget = budget.saturating_sub(320 + name.len() + 2 * folded.len());
+                    budget = budget.saturating_sub(400 + name.len() + 2 * folded.len());
                     CatalogKey {
                         name: name.clone(),
                         folded,
                         types: Default::default(),
                         files: vec![],
+                        formats: vec![],
+                        counts: [0; 6],
                     }
                 });
                 budget = budget
-                    .checked_sub(32)
+                    .checked_sub(36)
                     .ok_or("Слишком большой список свойств")?;
                 entry.types.insert(*kind);
                 entry.files.push(path.clone());
+                entry.formats.push(*format);
+                if let Some(kind) = format {
+                    entry.counts[*kind as usize] += 1;
+                }
             }
         }
         catalog.keys = keys.into_values().collect();

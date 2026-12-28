@@ -6,6 +6,7 @@ mod agent;
 const PAGE: usize = vault::QuickTab::PAGE;
 
 pub(super) struct Start {
+    filter_focus: FocusHandle,
     slot: Option<tabs::QuickTab>,
     window: Option<WindowId>,
     enter: Option<sidebar::Enter<QuickTarget>>,
@@ -73,6 +74,7 @@ impl Start {
         )
         .detach();
         Self {
+            filter_focus: cx.focus_handle(),
             input,
             slot: None,
             window: None,
@@ -127,7 +129,11 @@ impl Desk {
             .any(|other| other.window_id() == h.window_id())
     }
     pub(super) fn forget_window(&mut self, h: AnyWindowHandle) {
+        if self.graph_editor.get() == Some(h) {
+            self.graph_editor.set(None);
+        }
         self.sync_scroll.forget(h.window_id());
+        self.wiki.windows.remove(&h.window_id());
         self.window_mentions.remove(&h.window_id());
         self.window_blocks.retain(|_, v| v.window != h);
         self.close_window_video(h);
@@ -184,8 +190,8 @@ impl Desk {
                 .is_some_and(|t| t.e.read(cx).is_composing())
             || self.window_mentions.get(&h.window_id()).is_some_and(|r| {
                 r.visible
-                    && (r.panel.filter.read(cx).is_composing()
-                        || r.index.input.read(cx).is_composing())
+                    && (r.report_composing(cx)
+                        || r.index.composing(cx))
             })
         {
             return None;
@@ -245,6 +251,11 @@ impl Desk {
 
 impl Popout {
     pub(super) fn show_quick(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.show_scoped_quick(String::new(),w,cx);
+    }
+
+    pub(super) fn show_scoped_quick(&mut self, query:String,w:&mut Window,cx:&mut Context<Self>)->bool{
+        if self.blank.input.read(cx).is_composing() {return false}
         let source = if let Some(i) = self.blank.active {
             self.desk
                 .read_with(cx, |d, _| {
@@ -255,14 +266,46 @@ impl Popout {
         } else {
             self.id
         };
-        let Some(id) = source else { return };
+        if source.is_none() && (query.is_empty() || self.blank.active.is_none()) {return false}
         self.clear_preview(w, cx);
-        self.blank.quick = Some(id);
+        self.blank.quick = source;
+        let end=query.len();
         self.blank.input.update(cx, |q, cx| {
-            q.set_value("", w, cx);
+            q.set_value(query, w, cx);
             q.focus(w, cx);
+            q.set_selected_range(end..end,cx);
         });
         self.search(cx);
+        true
+    }
+
+    pub(super) fn relocate_quick_input(
+        &mut self,
+        moves: &[(String,String)],
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = self.blank.input.read(cx);
+        if (self.blank.quick.is_none() && self.blank.slot.is_none())
+            || input.is_composing() || input.value().as_ref() != self.blank.query
+        {
+            return;
+        }
+        let mut updated = vault::QuickTab { query:self.blank.query.clone(), ..Default::default() };
+        for (old,new) in moves {
+            updated.relocate(old,new);
+        }
+        if updated.query == self.blank.query {return}
+        // Retain a blank tab's already relocated anchor. Never replace a newer
+        // typed query if focus moved while this window update was queued.
+        if self.blank.quick.is_none() && self.blank.slot.as_ref()
+            .is_none_or(|slot|slot.borrow().query != updated.query) {return}
+        self.blank.input.update(cx,|field,cx|{
+            let end=updated.query.len();
+            field.set_value(updated.query,w,cx);
+            field.set_selected_range(end..end,cx);
+        });
+        self.search_page(self.blank.offset,cx);
     }
 
     fn cancel_quick(&mut self, cx: &mut Context<Self>) {
@@ -667,6 +710,9 @@ impl Popout {
                 },
             };
             let active = tabs[i];
+            let visual = d.window_rows.get(&h.window_id()).map_or(note_count + i, |row| {
+                row.slots.visual(note_count + i, note_count, 0)
+            });
             let quick = d
                 .window_rows
                 .get(&h.window_id())
@@ -690,12 +736,6 @@ impl Popout {
                 d.resume_quick_tab(quick, main, cx);
                 main.activate_window();
             } else {
-                let visual = d
-                    .window_rows
-                    .get(&h.window_id())
-                    .map_or(note_count + i, |row| {
-                        row.slots.visual(note_count + i, note_count, 0)
-                    });
                 let link = d
                     .window_rows
                     .get(&h.window_id())
@@ -728,12 +768,17 @@ impl Popout {
             self.blank.cancel_enter();
             self.blank.context = None;
             self.blank.active = None;
-            if !tabs.is_empty() {
-                let next = i.min(tabs.len() - 1);
-                tabs[next] = true;
-            } else {
+            if tabs.is_empty() {
                 d.window_blanks.remove(&h.window_id());
-                self.resume_editor = true;
+            }
+            let next = d.window_neighbor(h, visual);
+            self.resume_editor = matches!(next, Some(palette::Target::Editor(_)));
+            if next.is_none() {
+                // Commit the local history before a subsequent MCP request can
+                // observe an empty editor window waiting for its next render.
+                d.archive_window_tabs(h, Some(&self.closed), cx);
+                d.forget_window(h);
+                w.remove_window();
             }
             d.prune_linked_sources();
             cx.notify();
@@ -786,6 +831,9 @@ impl Popout {
         let active = self.blank.active;
         let draft = self.blank.slot.clone();
         let query = self.blank.input.read(cx).value().to_string();
+        if create && vault::quick::SwitcherQuery::parse(&query).filtered() {
+            return;
+        }
         if path.is_some() && (self.blank.pending || query != self.blank.query) {
             return;
         }
@@ -843,15 +891,19 @@ impl Popout {
                     let local = target != QuickTarget::Current;
                     if let Some(file) = path
                         .as_deref()
-                        .filter(|file| target == QuickTarget::Right || !d.v.contains_note(file))
+                        .filter(|file| matches!(target, QuickTarget::Right | QuickTarget::Down | QuickTarget::Window) || !d.v.contains_note(file))
                     {
                         let outcome = if d.v.contains_note(file) {
                             if d.picker.is_some() || d.rename.is_some() || d.deleting.is_some() {
                                 Err("Завершите действие в главном окне".into())
+                            } else if target == QuickTarget::Window {
+                                d.quick_note_window(file, main, cx)
                             } else {
-                                d.note_to_right(file, main, cx)
+                                d.note_in_split(file, target == QuickTarget::Down, main, cx)
                                     .map(|_| main.activate_window())
                             }
+                        } else if let Some(message) = target.split_error(d.appearance.language) {
+                            Err(message)
                         } else {
                             d.open_quick_file(file, local, main, cx)
                         };
@@ -945,6 +997,9 @@ impl Popout {
                             }
                             let already = d.window_tabs(h).iter().any(|t| t.n.path == path);
                             d.send_tree_notes(&[path.clone()].into(), &path, h, main, cx);
+                            if create && let Some(t) = d.window_tab(h).filter(|t| t.n.path == path) {
+                                t.open_window_reader.set(false);
+                            }
                             if d.window_tab(h).is_some_and(|t| t.n.path == path)
                                 && source.is_none()
                                 && !linked_slot
@@ -998,6 +1053,10 @@ impl Popout {
         if self.blank.input.read(cx).is_composing() {
             return true;
         }
+        if e.keystroke.key=="enter" && self.blank.filter_focus.contains_focused(w,cx) {
+            self.blank.cancel_enter();
+            return true;
+        }
         if !e.is_held || e.keystroke.key != "enter" {
             self.blank.cancel_enter();
         }
@@ -1010,15 +1069,25 @@ impl Popout {
                     self.turn_page(e.keystroke.key == "pagedown", cx);
                 }
             }
-            "enter" if e.keystroke.modifiers.shift => {
+            "enter" if QuickTarget::create_chord(e.keystroke.modifiers) => {
                 if !e.is_held {
-                    self.submit_note(None, true, QuickTarget::Tab, w, cx);
+                    if vault::quick::SwitcherQuery::parse(&self.blank.input.read(cx).value()).filtered() {
+                        if let Some(owner) = self.desk.upgrade() {
+                            self.blank.error = Some(owner.read(cx).appearance.language.text(
+                                "Для создания заметки уберите фильтры",
+                                "Clear filters to create a note",
+                            ).into());
+                            cx.notify();
+                        }
+                    } else {
+                        self.submit_note(None, true, QuickTarget::Tab, w, cx);
+                    }
                 }
             }
             "enter" => {
                 if !e.is_held {
                     let m = e.keystroke.modifiers;
-                    let local = QuickTarget::from_keys(m.control || m.platform, m.alt);
+                    let local = QuickTarget::from_modifiers(m);
                     if self.blank.input.read(cx).value().as_ref() != self.blank.query {
                         self.search(cx);
                     }
@@ -1084,9 +1153,12 @@ impl Popout {
     }
 
     pub(super) fn start_page(&self, d: &Desk, cx: &Context<Self>) -> Div {
+        let lang = d.appearance.language;
         let hover = d.selected();
         let accent = d.accent();
         let overlay = self.blank.quick.is_some();
+        let existing_only = d.workspace.quick_existing_only
+            || vault::quick::SwitcherQuery::parse(&self.blank.query).filtered();
         let file = self
             .blank
             .hits
@@ -1095,11 +1167,11 @@ impl Popout {
         let message = if let Some(error) = &self.blank.error {
             error.as_str()
         } else if self.blank.pending {
-            "Поиск…"
+            lang.text("Поиск…", "Searching…")
         } else if self.blank.hits.is_empty() {
-            "Файлы не найдены"
+            lang.text("Файлы не найдены", "No files found")
         } else {
-            "Быстрый переход"
+            lang.text("Быстрый переход", "Quick switcher")
         };
         let page_button = |next: bool| {
             div()
@@ -1113,9 +1185,9 @@ impl Popout {
                 .cursor_pointer()
                 .hover(move |r| r.bg(hover))
                 .child(if next {
-                    "Далее →"
+                    lang.text("Далее →", "Next →")
                 } else {
-                    "← Назад"
+                    lang.text("← Назад", "← Previous")
                 })
                 .on_mouse_down(MouseButton::Left, |_, w, cx| {
                     w.prevent_default();
@@ -1133,8 +1205,9 @@ impl Popout {
                 let path = hit.path.clone();
                 let stamp = Arc::downgrade(&self.blank.token);
                 let recent = hit.recent && self.blank.query.trim().is_empty();
-                let text = picker::quick_label(&path, hit.alias.as_deref(), recent);
-                let (title, details) = text.split_once("   ").unwrap_or((&text, ""));
+                let (title, details) = picker::QuickLabel::new(
+                    &path, hit.alias.as_deref(), hit.matched.as_ref(), recent, lang,
+                ).styled(d.appearance.light);
                 let icon = if recent {
                     Icon::Clock
                 } else if d.v.is_board(&path) {
@@ -1144,10 +1217,12 @@ impl Popout {
                 } else {
                     Icon::File
                 };
+                let hint = picker::QuickLabel::hint(hit);
                 let remove = path.clone();
                 let token = Arc::downgrade(&self.blank.token);
                 div()
                     .id(("window-hit", i))
+                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -1159,14 +1234,14 @@ impl Popout {
                     .when(i == self.blank.selected, |d| d.bg(hover))
                     .hover(move |d| d.bg(hover))
                     .child(d.glyph(icon, 16.))
-                    .child(div().min_w_0().flex_1().truncate().child(title.to_owned()))
+                    .child(div().min_w_0().flex_1().truncate().child(title))
                     .child(
                         div()
                             .max_w(relative(0.52))
                             .truncate()
                             .text_xs()
                             .text_color(accent)
-                            .child(details.to_owned()),
+                            .child(details),
                     )
                     .when(recent, |row| {
                         row.child(
@@ -1175,15 +1250,15 @@ impl Popout {
                                 .size(px(21.))
                                 .flex_none()
                                 .role(Role::Button)
-                                .aria_label("Убрать из недавних")
+                                .aria_label(lang.text("Убрать из недавних", "Remove from recent files"))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .rounded_sm()
                                 .hover(|item| item.bg(rgba(0x98989a44)))
                                 .child(d.glyph(Icon::Close, 13.))
-                                .tooltip(|w, cx| {
-                                    gpui_component::tooltip::Tooltip::new("Убрать из недавних")
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(lang.text("Убрать из недавних", "Remove from recent files"))
                                         .build(w, cx)
                                 })
                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -1207,10 +1282,7 @@ impl Popout {
                         s.submit_note(
                             Some(path.clone()),
                             false,
-                            QuickTarget::from_keys(
-                                modifiers.control || modifiers.platform,
-                                modifiers.alt,
-                            ),
+                            QuickTarget::from_modifiers(modifiers),
                             w,
                             cx,
                         )
@@ -1220,20 +1292,37 @@ impl Popout {
         div().when(!overlay, |row| row.flex_1()).w_full().min_h_0().flex().justify_center().child(
             div().w_full().min_h_0().max_w(px(540.)).flex().flex_col()
                 .when(!overlay, |panel| panel.p_6()
-                    .child(div().text_xl().py_3().child(stack::EMPTY_TITLE))
+                    .child(div().text_xl().py_3().child(lang.text(stack::EMPTY_TITLE, "New tab")))
                     .child(div().id("new-note").py_2().px_3().rounded_md()
                         .cursor_pointer().text_color(accent).hover(move |d|d.bg(hover))
                         .flex().items_center().justify_between()
-                        .child("+ Новая заметка")
+                        .child(lang.text("+ Новая заметка", "+ New note"))
                         .when_some(hotkeys::Command::lookup(&Cmd::New), |row,command| row.child(
                             div().text_xs().child(hotkeys::display_keys(&command.keys(&d.workspace)))))
                         .on_click(cx.listener(|s,_,w,cx|s.open_from_blank(None,w,cx)))))
                 .child(div().py_2().child(Input::new(&self.blank.input)))
+                .child({
+                    let owner = cx.weak_entity();
+                    let token = Arc::downgrade(&self.blank.token);
+                    let path = self.blank.hits.get(self.blank.selected).map(|h| h.path.as_str());
+                    picker::scope_bar(d, &self.blank.query, path, &self.blank.filter_focus, move |query, w, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if token.upgrade().is_none() || s.blank.input.read(cx).is_composing()
+                                || s.blank.input.read(cx).value().as_ref() != s.blank.query { return; }
+                            s.blank.cancel_enter();
+                            s.blank.input.update(cx, |field, cx| {
+                                field.set_value(query, w, cx);
+                                field.focus(w, cx);
+                            });
+                            s.search(cx);
+                        });
+                    })
+                })
                 .child(div().flex().items_center().gap_2().text_xs().py_2().text_color(accent)
                     .child(div().flex_1().min_w_0().child(message.to_owned()))
                     .when(!d.recent_documents.is_empty(), |row| row.child(
                         div().id("window-clear-recent").cursor_pointer().rounded_md().px_2().py_1()
-                            .hover(move|item| item.bg(hover)).child("Очистить недавние")
+                            .hover(move|item| item.bg(hover)).child(lang.text("Очистить недавние", "Clear recent files"))
                             .on_mouse_down(MouseButton::Left, |_,w,cx|{ w.prevent_default();cx.stop_propagation(); })
                             .on_click(cx.listener(move|p,_,_,cx|p.forget_recent(None,&token,cx)))
                     )))
@@ -1243,24 +1332,37 @@ impl Popout {
                         .when(self.blank.offset>0,|row|row.child(page_button(false)))
                         .child(format!("Страница {}", self.blank.offset/PAGE+1))
                         .when(self.blank.more,|row|row.child(page_button(true)))))
-                .when(!file && !d.workspace.quick_existing_only && d.workspace.new_note_folder != "/", |panel| {
+                .when(!file && !existing_only && d.workspace.new_note_folder != "/", |panel| {
                     let origin = self.blank.quick.and_then(|id| d.link_source(id)).map(|t| t.n.path.as_str());
                     panel.child(div().text_xs().child(d.new_note_hint(origin)))
                 })
-                .when(!file && !self.blank.hits.is_empty(), |row| row.child(
-                    div().text_xs().child(hotkeys::display_chord("Ctrl+Alt+Enter  Справа в главном окне"))
-                ))
+                .when(!file && !self.blank.pending, |row| {
+                    let Some(hit) = self.blank.hits.get(self.blank.selected) else {return row};
+                    row.child(d.quick_note_actions(true, |target,button| {
+                        let path = hit.path.clone();
+                        let token = Arc::downgrade(&self.blank.token);
+                        button.on_click(cx.listener(move|s,_,w,cx|{
+                            cx.stop_propagation();
+                            if token.upgrade().is_none() || s.blank.pending
+                                || s.blank.input.read(cx).is_composing()
+                                || !s.blank.hits.get(s.blank.selected).is_some_and(|h|h.path==path)
+                            {return;}
+                            s.blank.cancel_enter();
+                            s.submit_note(Some(path.clone()),false,target,w,cx);
+                        }))
+                    }))
+                })
                 .child(div().text_xs().py_2().child(hotkeys::display_chord(if self.blank.hits.is_empty() {
-                    if d.workspace.quick_existing_only { "Esc  Закрыть" } else { "Shift+Enter  Создать заметку    Esc  Закрыть" }
+                    if existing_only { lang.text("Esc  Закрыть", "Esc  Close") } else { lang.text("Shift+Enter  Создать заметку    Esc  Закрыть", "Shift+Enter  Create note    Esc  Close") }
                 } else if file {
-                    "Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть"
-                } else if d.workspace.quick_existing_only && overlay {
-                    "Enter  Открыть    Ctrl+Enter  Новая вкладка    Esc  Закрыть"
-                } else if d.workspace.quick_existing_only {
-                    "Enter  Открыть    Esc  Закрыть"
+                    lang.text("Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть", "Enter  Open file    Ctrl+Enter  New window    Esc  Close")
+                } else if existing_only && overlay {
+                    lang.text("Enter  Открыть    Ctrl+Enter  Новая вкладка    Esc  Закрыть", "Enter  Open    Ctrl+Enter  New tab    Esc  Close")
+                } else if existing_only {
+                    lang.text("Enter  Открыть    Esc  Закрыть", "Enter  Open    Esc  Close")
                 } else if overlay {
-                    "Enter  Открыть    Ctrl+Enter  Новая вкладка    Shift+Enter  Создать    Esc  Закрыть"
-                } else {"Enter  Открыть    Shift+Enter  Создать заметку    Esc  Закрыть"})))
+                    lang.text("Enter  Открыть    Ctrl+Enter  Новая вкладка    Shift+Enter  Создать    Esc  Закрыть", "Enter  Open    Ctrl+Enter  New tab    Shift+Enter  Create    Esc  Close")
+                } else {lang.text("Enter  Открыть    Shift+Enter  Создать заметку    Esc  Закрыть", "Enter  Open    Shift+Enter  Create note    Esc  Close")})))
         )
     }
 }

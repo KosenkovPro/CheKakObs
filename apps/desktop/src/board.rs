@@ -5,14 +5,17 @@ mod find;
 mod geometry;
 mod history;
 mod markdown;
+mod note_tasks;
 mod mcp;
 mod nudge;
 mod open;
 mod options;
 mod search;
 mod selection;
+mod card_scroll;
+mod card_code;
 mod traversal;
-pub(super) use history::Cache;
+pub(super) use history::{Cache, CanvasHistoryScope};
 use vault::CanvasOptions as Options;
 #[cfg(test)]
 pub(crate) mod limits;
@@ -24,6 +27,7 @@ use vault::board::{Board, End, Kind, Node, Side};
 pub(super) struct View {
     generation: Arc<()>,
     checking: bool,
+    refresh_cards: bool,
     cards: Arc<vault::board::CardWatch>,
     external: Option<String>,
     history: Option<history::History>,
@@ -37,8 +41,13 @@ pub(super) struct View {
     pub(super) error: Option<String>,
     pub path: String,
     pub images: Arc<Vec<String>>,
+    primary_images: usize,
     pub data: Board,
     pub previews: std::collections::HashMap<String, vault::board::CardPreview>,
+    card_folds: markdown::CardFolds,
+    unwrapped: card_code::Unwrapped,
+    code_queue: std::cell::RefCell<Vec<vault::LiveCode>>,
+    figure_sources: std::collections::HashMap<String,std::collections::BTreeMap<usize,vault::Figure>>,
     pub bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub(super) marked: Option<vault::CanvasMatch>,
     excerpt: Option<search::Excerpt>,
@@ -53,6 +62,8 @@ pub(super) struct View {
     selected_node: Option<usize>,
     multi: std::collections::BTreeSet<usize>,
     toolbar_scroll: ScrollHandle,
+    card_scroll: card_scroll::Positions,
+    scroll_drag: Option<(Pixels,f32,f32)>,
     pending_selection: Vec<String>,
     pending_edge: Option<String>,
     marquee: Option<Bounds<Pixels>>,
@@ -60,6 +71,65 @@ pub(super) struct View {
     camera: Option<(Point<Pixels>, f32)>,
     drag: Option<(Point<Pixels>, Point<Pixels>)>,
 }
+impl Desk {
+    pub(crate) fn preview_explorer_cards(
+        &mut self,
+        files: Vec<String>,
+        aim: tree_selection::TreeAim,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use gpui_component::WindowExt as _;
+        if w.has_active_dialog(cx) || self.mcp_dialog_open() || self.jump_busy(cx) {
+            return false;
+        }
+        let Some(view) = self.board.as_ref() else {
+            return false;
+        };
+        let bounds = view.bounds.get();
+        let local = match aim {
+            tree_selection::TreeAim::Pointer(screen) => screen - w.bounds().origin,
+            tree_selection::TreeAim::Canvas { path, revision }
+                if path == view.path && revision == view.data.file_revision() =>
+            {
+                bounds.origin + middle(view)
+            }
+            _ => return false,
+        };
+        let pos = local - bounds.origin;
+        if !bounds.contains(&local) || pos.y < px(48.) || !view.accepts_file_cards() {
+            return false;
+        }
+        self.drop_canvas_files(files, pos, w, cx);
+        if self.board.as_ref().is_some_and(|v| v.edit.is_some()) {
+            w.activate_window();
+            cx.notify();
+            return true;
+        }
+        false
+    }
+}
+
+impl View {
+    pub(crate) fn accepts_file_cards(&self) -> bool {
+        !self.read_only
+            && self.viewport_ready()
+            && self.external.is_none()
+            && !self.options_open
+            && self.find.is_none()
+            && self.camera.is_none()
+            && self.nudge_preview().is_none()
+            && !self.data.file_revision().is_empty()
+    }
+
+    pub(crate) fn graph_source_current(&self, revision: &str) -> bool {
+        self.data.file_revision() == revision && self.pending.is_none()
+            && self.edit.is_none() && self.external.is_none()
+            && self.nudge_preview().is_none() && self.gesture.is_none()
+            && self.wire.is_none()
+    }
+}
+
 fn color(value: Option<&str>, fallback: u32) -> u32 {
     match value.unwrap_or_default() {
         "1" => 0xe75d63,
@@ -292,7 +362,10 @@ impl View {
                             );
                         }
                         target.images = ready.images;
+                        target.primary_images = ready.primary_images;
+                        target.code_queue.replace(ready.code_queue);
                         target.previews = ready.previews;
+                        target.restore_card_folds();
                         target.cards = ready.cards;
                     }
                     Err(error) => target.error = Some(error),
@@ -338,6 +411,8 @@ struct Prepared {
     path: String,
     data: Board,
     images: Arc<Vec<String>>,
+    primary_images: usize,
+    code_queue: Vec<vault::LiveCode>,
     previews: std::collections::HashMap<String, vault::board::CardPreview>,
     bounds: Bounds<Pixels>,
 }
@@ -362,6 +437,17 @@ impl Prepared {
             .unwrap_or_default();
         let cards = Arc::new(vault::board::CardWatch::capture(vault, &data));
         let previews = vault.board_card_layouts(&path, &data);
+        // Defer parsing until the view is displayed. The queue retains only
+        // shared block references, not extra copies of the Markdown.
+        let code_queue = data.nodes.iter()
+            .filter_map(|n| previews.get(&n.id))
+            .flat_map(|p| p.blocks.iter())
+            .filter_map(|b| match &b.style {
+                vault::board::CardStyle::Code(c) if syntax::grammar(&c.info).is_some() => Some(c.info.clone()),
+                _ => None,
+            })
+            .take(512)
+            .collect();
         let mut images = vault.board_images(&data);
         for n in &data.nodes {
             if images.len() >= 32 {
@@ -373,11 +459,15 @@ impl Prepared {
                 images.push(pic.path.clone());
             }
         }
+        let primary_images = images.len();
+        markdown::append_card_images(&data, &previews, &mut images);
         Ok(Self {
             cards,
             previews,
             path,
             images: Arc::new(images),
+            primary_images,
+            code_queue,
             data,
             bounds,
         })
@@ -388,6 +478,8 @@ impl Prepared {
             path,
             data,
             images,
+            primary_images,
+            code_queue,
             previews,
             bounds,
         } = self;
@@ -398,13 +490,19 @@ impl Prepared {
             path,
             data,
             images,
+            primary_images,
             previews,
+            card_folds: Default::default(),
+            unwrapped: Default::default(),
+            code_queue: std::cell::RefCell::new(code_queue),
+            figure_sources: Default::default(),
             bounds: Default::default(),
             marked: None,
             excerpt: None,
             find: None,
             generation: Arc::default(),
             checking: false,
+            refresh_cards: false,
             external: None,
             history: None,
             steps: Default::default(),
@@ -425,6 +523,8 @@ impl Prepared {
             selected_node: None,
             multi: Default::default(),
             toolbar_scroll: ScrollHandle::default(),
+            card_scroll: Default::default(),
+            scroll_drag: None,
             pending_selection: Vec::new(),
             pending_edge: None,
             marquee: None,
@@ -662,6 +762,46 @@ impl Desk {
         }
         self.open_card_match(path, hit, source, true, w, cx)
     }
+    pub(super) fn reveal_graph_card(
+        &mut self, path: String, id: String, revision: String,
+        location: Option<(u32, u32, std::ops::Range<usize>)>,
+        w: &Window, cx: &mut Context<Self>,
+    ) {
+        let vault = self.v.clone();
+        let lang = self.appearance.language;
+        let task = cx.background_executor().spawn(async move {
+            let data = vault.board(&path)?;
+            if data.file_revision() != revision || !data.index.contains_key(&id) {
+                return Err(lang.text("Карточка изменилась. Обновите граф", "Card changed. Refresh the graph.").to_owned());
+            }
+            let excerpt = if let Some((row, column, span)) = location {
+                let Kind::Text { text } = &data.nodes[data.index[&id]].kind else {
+                    return Err(lang.text("Тип карточки изменился", "Card type changed").to_owned());
+                };
+                Some(search::Excerpt::graph_link(text, row, column, span)
+                    .ok_or_else(|| lang.text("Обновите граф", "Refresh the graph").to_owned())?)
+            } else {
+                None
+            };
+            Prepared::new(path, data, &vault).map(|prepared| (prepared, id, excerpt))
+        });
+        self.defer_hit(task, w, cx, move |result, desk, w, cx| {
+            if !desk.workspace.canvas || desk.mcp_dialog_open() { return; }
+            match result {
+                Ok((prepared, id, excerpt)) => {
+                    let mut view = prepared.into_view();
+                    view.excerpt = excerpt;
+                    view.marked = Some(vault::CanvasMatch::Node(id));
+                    desk.reveal_canvas_match(view, w, cx);
+                }
+                Err(message) => {
+                    desk.status = message;
+                    cx.notify();
+                }
+            }
+        });
+    }
+
     pub(super) fn open_card_match(
         &mut self,
         path: String,
@@ -704,8 +844,16 @@ impl Desk {
         let vault = self.v.clone();
         let hit = hit.clone();
         let task = cx.background_executor().spawn(async move {
-            let data = vault.board_for_hit(&path, &hit)?;
-            Prepared::new(path, data, &vault).map(|p| (p, hit))
+            let (data, range) = vault.board_for_hit_with_range(&path, &hit)?;
+            let target = hit.canvas.clone();
+            let mut excerpt = search::Excerpt::from(hit);
+            if let (Some(mark), Some(span)) = (&target, range)
+                && let Some((_, text)) = mark.editable_field(&data)
+            {
+                let (line, column) = search::CardCursor::default().advance(text, span.start);
+                excerpt.location = Some((line, column, span));
+            }
+            Prepared::new(path, data, &vault).map(|p| (p, target, excerpt))
         });
         self.defer_hit(task, w, cx, move |result, s, w, cx| {
             if (search && !s.workspace.search_enabled)
@@ -717,7 +865,7 @@ impl Desk {
             {
                 return;
             }
-            let (prepared, hit) = match result {
+            let (prepared, target, excerpt) = match result {
                 Ok(pair) => pair,
                 Err(error) => {
                     s.status = error;
@@ -731,8 +879,8 @@ impl Desk {
                 return;
             }
             let mut view = prepared.into_view();
-            view.marked = hit.canvas.clone();
-            view.excerpt = Some(hit.into());
+            view.marked = target;
+            view.excerpt = Some(excerpt);
             s.reveal_canvas_match(view, w, cx);
         });
     }
@@ -829,7 +977,7 @@ impl Desk {
             target.activate(self, Default::default(), w, cx);
         }
     }
-    fn card_text(
+    fn card_text_run(
         &self,
         view: &View,
         node: &Node,
@@ -925,7 +1073,9 @@ impl Desk {
                     v.gesture = None;
                     cx.stop_propagation();
                     if hit(start).is_some_and(|(i, _)| i == index) {
-                        if let Some(target) = open::Destination::inline(&action) {
+                        if let Some(node) = v.data.index.get(&id).and_then(|i| v.data.nodes.get(*i))
+                            && let Some(target) = open::Destination::inline(v, node, &s.v, &action)
+                        {
                             target.click(s, e.modifiers, w, cx);
                         }
                     }
@@ -947,11 +1097,16 @@ impl Desk {
             .bg(rgb(bg))
             .on_scroll(cx.listener(|s, e: &ScrollEvent, _, cx| {
                 if let Some(v) = &mut s.board {
-                    if v.drag.is_some() || v.wire.is_some() {
+                    if v.drag.is_some() || v.wire.is_some() || v.scroll_drag.is_some() {
                         return;
                     }
                     let delta = e.delta.pixel_delta(px(24.));
                     let modify = e.modifiers.control || e.modifiers.platform;
+                    if !modify && !e.modifiers.shift && !e.modifiers.alt && v.wheel_card(e.position, delta) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if s.workspace.canvas_options.vertical_wheel != modify {
                         v.marked = None;
                         v.pan += if e.modifiers.shift && delta.x == px(0.) {
@@ -971,6 +1126,25 @@ impl Desk {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
+                    if !e.modifiers.alt && !e.modifiers.control && !e.modifiers.platform && !e.modifiers.shift
+                        && s.board.as_mut().is_some_and(|v|v.start_card_scroll(e.position)) {
+                        s.view_focus.focus(w,cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if !e.modifiers.alt
+                        && !e.modifiers.shift
+                        && !e.modifiers.control
+                        && e.click_count == 2
+                        && let Some(v)=&s.board
+                        && v.viewport_ready()
+                        && v.markdown_at(e.position-v.bounds.get().origin)
+                    {
+                        s.board_hit(e.position,w,cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if !e.modifiers.alt
                         && !e.modifiers.shift
                         && !e.modifiers.control
@@ -983,17 +1157,7 @@ impl Desk {
                     s.view_focus.focus(w, cx);
                     if let Some(v) = &mut s.board {
                         v.arrange = None;
-                        if let Some(index) = v.marked_label_at(e.position - v.bounds.get().origin) {
-                            // A label can overlap a port or the body of a card.
-                            v.options_open = false;
-                            v.multi.clear();
-                            v.selected_node = None;
-                            v.selected_edge = Some(index);
-                            if e.modifiers.alt {
-                                v.selected_edge =
-                                    v.edge_at(e.position - v.bounds.get().origin, true, true);
-                                v.marked = None;
-                            }
+                        if v.pick_marked_label(e.position - v.bounds.get().origin, e.modifiers.alt) {
                             cx.stop_propagation();
                             cx.notify();
                             return;
@@ -1010,6 +1174,12 @@ impl Desk {
             )
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if let Some(v) = &mut s.board {
+                    if !e.dragging() {
+                        v.scroll_drag=None;
+                    } else if v.drag_card_scroll(e.position.y) {
+                        cx.notify();
+                        return;
+                    }
                     if v.wire.is_some() {
                         v.follow_wire(e.position);
                         cx.notify();
@@ -1042,6 +1212,11 @@ impl Desk {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, w, cx| {
                     let Some(v) = s.board.as_mut() else { return };
+                    if v.scroll_drag.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if v.wire.is_some() {
                         match v.end_wire(e.position, s.workspace.canvas_options) {
                             Some(Ok(wire::WireDrop::Connection(connection))) => {
@@ -1072,24 +1247,14 @@ impl Desk {
                             s.review_geometry(draft, next, duplicate, w, cx);
                         } else if d.x.abs() + d.y.abs() < px(5.) {
                             let p = e.position - v.bounds.get().origin;
-                            let empty = !v.data.nodes.iter().any(|n| v.screen(n).contains(&p));
-                            if e.modifiers.shift
-                                && let Some(i) =
-                                    v.data.nodes.iter().rposition(|n| v.screen(n).contains(&p))
+                            if open::window_chord(e.modifiers)
+                                && let Some(n) = v.data.nodes.iter().rev().find(|n| v.screen(n).contains(&p))
+                                && let Some(target) = v.card_destination(n, &s.v)
+                                && target.modes().contains(&"window")
                             {
-                                v.toggle_node(i);
-                                cx.notify();
-                                return;
-                            }
-                            v.multi.clear();
-                            v.selected_edge = v.edge_at(p, empty, e.modifiers.alt);
-                            v.marked = None;
-                            v.selected_node = if v.selected_edge.is_none() {
-                                v.layer_at(p, e.modifiers.alt)
-                            } else {
-                                None
-                            };
-                            if v.selected_edge.is_none() && !e.modifiers.alt {
+                                target.activate(s, open::OpenMode::Window, w, cx);
+                            } else if v.pick_at(p, e.modifiers.shift, e.modifiers.alt)
+                                && (e.modifiers.control || e.modifiers.platform || !v.markdown_at(p)) {
                                 s.board_hit(e.position, w, cx)
                             }
                         }
@@ -1102,7 +1267,7 @@ impl Desk {
                 cx.listener(move |s, _, _, cx| {
                     if let Some(v) = &mut s.board
                         && std::rc::Rc::ptr_eq(&v.bounds, &drag_viewport)
-                        && (v.drag.take().is_some() || v.wire.is_some())
+                        && (v.scroll_drag.take().is_some() || v.drag.take().is_some() || v.wire.is_some())
                     {
                         v.gesture = None;
                         v.marquee = None;
@@ -1130,7 +1295,6 @@ impl Desk {
             let a = rects[view.data.index[&edge.from_node]];
             let b = rects[view.data.index[&edge.to_node]];
             let curve = edge_curve(a, b, edge);
-            let delta = curve[3] - curve[0];
             if !curve_visible(&curve, viewport_size) {
                 continue;
             }
@@ -1152,10 +1316,8 @@ impl Desk {
             } else {
                 lines.push(line)
             }
-            if edge.label.as_ref().is_some_and(|label| !label.is_empty())
-                && show_label(k, delta, marked)
-            {
-                let item = (cubic(curve, 0.5), edge_index, tint);
+            if let Some(bounds) = view.label_bounds(edge_index, curve) {
+                let item = (bounds, edge_index, tint);
                 if on_top {
                     marked_label = Some(item)
                 } else {
@@ -1396,7 +1558,7 @@ impl Desk {
                     title = format!("{title} · {error} · {path}");
                 }
             }
-            if clickable {
+            if clickable && !view.markdown_node(n) {
                 node = node
                     .cursor_pointer()
                     .hover(|d| d.border_color(rgb(0xaa86ef)))
@@ -1424,7 +1586,11 @@ impl Desk {
                 if let Some(line) = preview {
                     content = content.child(self.card_markdown(view, n, line, cx));
                 }
-                node = node.child(content);
+                if let Some(line) = preview && view.selected_node == Some(idx) && view.multi.is_empty() {
+                    node = view.scrollable_card(node, content, n, line, cx);
+                } else {
+                    node = node.child(content);
+                }
             }
             if !view.read_only && r.size.width >= px(32.) && r.size.height >= px(32.) {
                 node = node.child(
@@ -1466,18 +1632,17 @@ impl Desk {
                 }
             }
         }
-        for (p, index, tint) in labels {
+        for (bounds, index, tint) in labels {
             let edge = &view.data.edges[index];
-            let width = view.label_width(&edge.id);
             let hit = view.excerpt.as_ref().filter(
                 |_| matches!(&view.marked, Some(vault::CanvasMatch::Edge(id)) if id == &edge.id),
             );
             let label = div()
                 .absolute()
-                .left(p.x - width * 0.5)
-                .top(p.y - px(11.))
-                .w(width)
-                .h(px(22.))
+                .left(bounds.left())
+                .top(bounds.top())
+                .w(bounds.size.width)
+                .h(bounds.size.height)
                 .text_center()
                 .bg(rgb(bg))
                 .text_color(rgb(tint))
@@ -1490,15 +1655,19 @@ impl Desk {
                     .border_color(rgb(tint))
                     .bg(rgb(card))
                     .text_color(rgb(ink))
-                    .child(search::excerpt(hit, width, light))
+                    .child(search::excerpt(hit, bounds.size.width, light))
             } else {
                 label.child(edge.label.clone().unwrap_or_default())
             });
         }
-        if let Some(vault::CanvasMatch::Node(_)) = &view.marked
+        if let Some(mark) = &view.marked
             && let Some(hit) = &view.excerpt
+            && (matches!(mark, vault::CanvasMatch::Node(_)) || hit.location.is_some())
             && view.external.is_none()
         {
+            let editable = hit.location.is_some() && self.workspace.canvas && !view.read_only
+                && view.mcp_idle() && view.edit.is_none() && self.review.is_none() && self.move_progress.is_none();
+            let reserved = if editable { 232. } else if hit.location.is_some() { 136. } else { 36. };
             stage = stage.child(
                 div()
                     .absolute()
@@ -1514,10 +1683,40 @@ impl Desk {
                     .border_color(rgb(0xa779ff))
                     .text_sm()
                     .truncate()
-                    .child(search::excerpt(hit, viewport_size.width - px(36.), light)),
+                    .flex().items_center().gap_2()
+                    .when_some(hit.location.as_ref(), |d, (line, column, _)| {
+                        d.child(div().flex_none().text_xs().text_color(self.accent())
+                            .child(format!("{line}:{column}")))
+                    })
+                    .when(editable, |d| {
+                        let generation = view.generation.clone();
+                        let source = view.marked_source().map(|(mark, span)| (mark.clone(), span));
+                        let lang = self.appearance.language;
+                        let hint = match (view.find.is_some(), cfg!(target_os = "macos")) {
+                            (true, true) => lang.text("Изменить совпадение · ⌘+Enter", "Edit match · ⌘+Enter"),
+                            (true, false) => lang.text("Изменить совпадение · Ctrl+Enter", "Edit match · Ctrl+Enter"),
+                            _ => lang.text("Изменить выделенный фрагмент", "Edit highlighted text"),
+                        };
+                        d.child(div().id("edit-canvas-source").flex_none().cursor_pointer()
+                            .role(Role::Button).aria_label(hint)
+                            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint).build(w, cx))
+                            .text_color(self.accent()).hover(|d| d.underline())
+                            .child(self.appearance.language.text("Изменить", "Edit"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |s, _, w, cx| {
+                                if let Some(v) = &s.board
+                                    && Arc::ptr_eq(&generation, &v.generation)
+                                    && let Some((mark, span)) = &source
+                                    && v.marked_source() == Some((mark, span.clone()))
+                                {
+                                    s.edit_marked_source(w, cx);
+                                }
+                            })))
+                    })
+                    .child(search::excerpt(hit, viewport_size.width - px(reserved), light)),
             );
         }
-        stage = view.paint_selection(view.paint_ports(view.paint_guides(stage)));
+        stage = view.paint_selection(view.paint_ports(view.paint_guides(stage), self.workspace.canvas_options));
         if view.data.nodes.is_empty() {
             stage = stage
                 .flex()

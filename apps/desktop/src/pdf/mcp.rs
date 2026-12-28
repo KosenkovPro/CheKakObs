@@ -3,6 +3,49 @@ use crate::mcp_session::check_parameters;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 
+impl Pdf {
+    pub(crate) fn view_summary(&self, path: &str, pane: Option<&vault::PdfState>) -> Option<Value> {
+        if pane.is_none()
+            && let Some(t) = self.active.as_ref().filter(|t| t.path == path)
+        {
+            return Some(
+                json!({"page":t.page,"zoomLevel":self.zoom,"scroll":self.position(),
+                "hasRegion":self.region.as_ref().and_then(|r|r.selected()).is_some(),
+                "textSelectionPage":self.find.as_ref().and_then(|f| f.manual.as_ref()).map(|s|s.page()),
+                "linkSelectionPage":t.selection.map(|s|s.0),"activeViewer":true}),
+            );
+        }
+        let tab = pane.or_else(|| self.tabs.iter().find(|t| t.path == path))?;
+        let cache = self.cache.get(&(path.to_owned(), tab.page, false));
+        let stamp = cache.and_then(|c| c.stamp);
+        let saved = tab
+            .text_selection
+            .as_ref()
+            .filter(|s| cache.is_none() || s.matches(stamp));
+        let preview = if let Some(selection) = saved.filter(|s| s.page() == tab.page) {
+            cache.map(|c| {
+                c.result
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.preview_text.as_ref())
+                    .is_some_and(|layer| {
+                        !layer
+                            .highlight(Highlight::Manual(selection.clone()), tab.page, stamp)
+                            .is_empty()
+                    })
+            })
+        } else {
+            None
+        };
+        Some(
+            json!({"page":tab.page,"zoomLevel":tab.zoom,"scroll":tab.scroll,
+            "hasRegion":tab.region.as_ref().is_some_and(|r|cache.is_none()||r.restore(stamp).is_some()),
+            "textSelectionPage":saved.map(|s|s.page()),"selectionPreviewAvailable":preview,
+            "linkSelectionPage":tab.target(stamp).selection.map(|s|s.0),"activeViewer":false}),
+        )
+    }
+}
+
 impl Desk {
     fn mcp_pdf_state(&self, cx: &App) -> Reply {
         let pdf = &self.pdf;
@@ -15,6 +58,8 @@ impl Desk {
             "message":pdf.message,"zoomLevel":pdf.zoom,"scroll":pdf.position(),
             "sidebar":pdf.sidebar.is_some(),"annotations":pdf.browse_annotations,
             "annotationCount":page.map(|p|p.annotations.len()),"annotation":t.annotation(),
+            "linkTarget":{"area":t.area,"selection":t.selection,"annotation":t.annotation,
+                "color":t.color,"width":t.width,"height":t.height},
             "region":pdf.region.is_some(),"rectangle":pdf.region.as_ref().and_then(|r|r.selected()),
             "search":pdf.find.as_ref().map(|f|f.mcp_state(t.page,cx))}),
         )
@@ -48,11 +93,21 @@ impl Desk {
             if a["page"] != page || stale || stamp.is_none() {
                 return Err("PDF page or document changed");
             }
-            let text = self
-                .pdf_copy(a["format"].as_str().ok_or("Missing format")?)
-                .map_err(|_| "Selection or link unavailable")?;
+            let format = a["format"].as_str().ok_or("Missing format")?;
+            let copied;
+            let (text, token) = if format == "page-text" {
+                self.pdf
+                    .find
+                    .as_ref()
+                    .ok_or("Open textLayer first")?
+                    .page_text(&t.path, page)?
+            } else {
+                copied = self
+                    .pdf_copy(format)
+                    .map_err(|_| "Selection or link unavailable")?;
+                (copied.as_str(), crate::mcp_session::digest_hex(&copied))
+            };
             let start = a["offset"].as_u64().unwrap_or(0) as usize;
-            let token = crate::mcp_session::digest_hex(&text);
             if (start > 0 || a.get("token").is_some()) && a["token"] != token {
                 return Err("Selection changed or token missing. Read from offset zero.");
             }
@@ -67,8 +122,9 @@ impl Desk {
         check_parameters(
             a,
             match op {
-                "page" => &["page"],
+                "page" | "revealSelection" | "clearSelection" => &["page"],
                 "selectRegion" => &["page", "left", "top", "right", "bottom"],
+                "selectText" => &["page", "start", "end"],
                 "search" => &[
                     "query",
                     "caseSensitive",
@@ -129,6 +185,34 @@ impl Desk {
                 }
             }
             "region" => "region",
+            "textLayer" => {
+                self.find_pdf(w, cx);
+                cx.notify();
+                return self.mcp_pdf_state(cx);
+            }
+            "selectText" => {
+                if a["page"] != page {
+                    return Err("PDF page changed");
+                }
+                let index = |name: &str| {
+                    a[name]
+                        .as_u64()
+                        .and_then(|v| usize::try_from(v).ok())
+                        .ok_or("Specify start and end")
+                };
+                let f = self.pdf.find.as_mut().ok_or("Open textLayer first")?;
+                f.select_text(
+                    &t.path,
+                    page,
+                    a["token"].as_str().ok_or("Missing page token")?,
+                    index("start")?,
+                    index("end")?,
+                )?;
+                self.pdf.message.clear();
+                self.view_focus.focus(w, cx);
+                cx.notify();
+                return self.mcp_pdf_state(cx);
+            }
             "selectRegion" => {
                 let coord = |k: &str| {
                     a[k].as_u64()
@@ -170,6 +254,17 @@ impl Desk {
                     "next-hit"
                 } else {
                     "prev-hit"
+                }
+            }
+            "revealSelection" | "clearSelection" => {
+                let selected = self.pdf.find.as_ref().and_then(|f| f.selection_page());
+                if selected.is_none() || a["page"] != page {
+                    return Err("Refresh desktop_pdf and check search.selectionPage");
+                }
+                if op == "revealSelection" {
+                    "reveal-selection"
+                } else {
+                    "clear-selection"
                 }
             }
             "closeSearch" => "close-find",

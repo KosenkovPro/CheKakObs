@@ -7,12 +7,15 @@ use vault::{Split, View};
 // Hidden views have no EditorState. Keep their last text as a shared rope,
 // never in the layout file, so their byte offsets can follow local edits.
 pub(super) fn track_ranges(view: &mut View, before: &Rope, after: &Rope) {
-    if (view.selections.is_empty() && view.scroll_anchor.is_none() && view.reading_anchor.is_none())
+    if (view.selections.is_empty() && view.scroll_anchor.is_none() && view.reading_anchor.is_none()
+        && view.editor_folds.is_none() && view.reading_folds.is_none())
         || ropes_are_instances(before, after)
         || before == after
     {
         return;
     }
+    view.editor_folds = None;
+    view.reading_folds = None;
     view.reading_anchor = reading::remap(view.reading_anchor, before, after);
     let old = before.to_string();
     let mut ranges = view
@@ -32,6 +35,9 @@ pub(super) fn track_ranges(view: &mut View, before: &Rope, after: &Rope) {
 pub(super) struct Pane {
     pub file: Option<pane_file::Preview>,
     pub page: Vec<vault::ReadingLine>,
+    pub selection: reading::selection::Selection,
+    pub selection_focus: FocusHandle,
+    pub reader_find: Option<reading::find::Find>,
     pub embeds: reading::Embeds,
     pub scroll: reading::Viewport,
     pub state: Split,
@@ -51,6 +57,11 @@ pub(super) fn ratio_at(position: f32, span: f32, down: bool) -> u16 {
 }
 
 impl Pane {
+    pub(super) fn restore_find(&mut self, find:Option<reading::find::Find>) {
+        if self.state.reading {
+            self.reader_find=find.map(|f|f.rebind(self.mirror.entity_id(),self.scroll.clone(),self.selection_focus.clone()));
+        }
+    }
     pub(super) fn track_hidden(&mut self, id: EntityId, tabs: &[Tab], text: &Rope) {
         let Some(old) = self.hidden.get_mut(&id) else {
             return;
@@ -94,6 +105,9 @@ impl Tab {
         let e = editor.read(cx);
         let scroll = e.requested_scroll_offset();
         View {
+            detached_reading: None,
+            reading_folds: self.reading_scroll.saved_folds(),
+            editor_folds: if editor == &self.e { self.live.saved_folds(e) } else { None },
             outline: None,
             window: None,
             detached: false,
@@ -128,6 +142,7 @@ impl Tab {
                 view.selections = mapped.selections;
                 view.scroll = mapped.scroll;
                 view.scroll_anchor = mapped.scroll_anchor;
+                view.editor_folds = mapped.editor_folds;
             }
             view.reading = Some(true);
         }
@@ -169,6 +184,7 @@ impl Tab {
     }
     fn restore_position(&mut self, view: &View, cx: &mut Context<Desk>) {
         self.reading_scroll.restore(view, self.e.read(cx).text());
+        self.live.queue_folds(view, self.e.read(cx));
         restore_editor(&self.e, view, cx);
     }
 }
@@ -178,16 +194,28 @@ pub(super) fn reveal_selection(
     range: &std::ops::Range<usize>,
     cx: &mut Context<EditorState>,
 ) {
+    reveal_selections(editor, std::iter::once(range), cx);
+}
+
+pub(super) fn reveal_selections<'a>(
+    editor: &mut EditorState,
+    ranges: impl Iterator<Item = &'a std::ops::Range<usize>>,
+    cx: &mut Context<EditorState>,
+) {
     let folds = editor.display_map().folded_ranges();
     if folds.is_empty() {
         return;
     }
     let line = |at| editor.text().byte_to_line_idx(at, ropey::LineType::LF);
-    let first = line(range.start);
-    let last = line(range.end);
+    let mut rows: Vec<_> = ranges.map(|r| (line(r.start), line(r.end))).collect();
+    // Selections are disjoint, so sorting by start also orders their ends.
+    rows.sort_unstable();
     let open: Vec<_> = folds
         .iter()
-        .filter(|r| first < r.end_line && last > r.start_line)
+        .filter(|r| {
+            let i = rows.partition_point(|&(_, end)| end <= r.start_line);
+            rows.get(i).is_some_and(|&(start, _)| start < r.end_line)
+        })
         .map(|r| r.start_line)
         .collect();
     for row in open {
@@ -248,16 +276,22 @@ impl Desk {
         }
         let tab = self.tabs.iter().find(|t| t.n.path == state.selected)?;
         let view = state.other.iter_mut().find(|t| t.path == state.selected)?;
-        let y = f32::from(pane.scroll.offset().y).round() as i32;
-        let pinned = view.pinned;
-        *view = tab.capture(&pane.mirror, cx);
-        view.pinned = pinned;
-        track_ranges(view, pane.mirror.read(cx).text(), tab.e.read(cx).text());
-        view.reading_anchor = pane.scroll.capture(tab.e.read(cx).text());
-        view.reading_y = y;
-        view.reading = Some(state.reading);
+        *view = Self::capture_pane_note(tab, pane, view.pinned, cx);
         Some(state)
     }
+    pub(super) fn capture_pane_note(tab: &Tab, pane: &Pane, pinned: bool, cx: &App) -> View {
+        let y = f32::from(pane.scroll.offset().y).round() as i32;
+        let mut view = tab.capture(&pane.mirror, cx);
+        view.editor_folds = pane.live.saved_folds(pane.mirror.read(cx));
+        view.pinned = pinned;
+        track_ranges(&mut view, pane.mirror.read(cx).text(), tab.e.read(cx).text());
+        view.reading_folds = pane.scroll.saved_folds();
+        view.reading_anchor = pane.scroll.capture(tab.e.read(cx).text());
+        view.reading_y = y;
+        view.reading = Some(pane.state.reading);
+        view
+    }
+
     pub(super) fn restore_split(
         &mut self,
         mut state: Split,
@@ -274,12 +308,15 @@ impl Desk {
         state
             .shared
             .retain(|v| state.file_slots.iter().any(|(path, _)| path == v.path()));
+        if state.other.is_empty() && state.empty_tabs.is_empty() && state.file_slots.is_empty() {
+            self.resume_peer_page();
+        }
         if state.other.is_empty()
             && state.empty_tabs.is_empty()
             && state.file_slots.is_empty()
-            && self.row_web(&self.main_links[1]).is_some()
+            && (self.row_web(&self.main_links[1]).is_some() || self.row_graph(&self.main_links[1]).is_some())
         {
-            // Saved layouts need a local fallback for a session-only page.
+            // Keep a valid fallback for a pane showing only a graph or web page.
             state.empty_tabs.push(true);
         }
         if state.other.is_empty() && state.empty_tabs.is_empty() && state.file_slots.is_empty() {
@@ -299,7 +336,14 @@ impl Desk {
         {
             return;
         }
-        self.split = Some(self.make_pane(state, w, cx));
+        let mut next = self.make_pane(state, w, cx);
+        if let Some(old) = &mut self.split
+            && old.state.selected == next.state.selected
+            && old.state.second_active == next.state.second_active
+        {
+            next.restore_find(old.reader_find.take());
+        }
+        self.split = Some(next);
         self.reload_other_page(cx);
     }
     pub(super) fn make_pane(
@@ -343,6 +387,7 @@ impl Desk {
         if let Some((view, tab)) = source
             && view.revision == tab.n.rev
         {
+            live.queue_folds(view, mirror.read(cx));
             restore_editor(&mirror, view, cx);
             scroll.restore(view, tab.e.read(cx).text());
         }
@@ -385,6 +430,9 @@ impl Desk {
             hidden,
             file,
             page: vec![],
+            selection: Default::default(),
+            selection_focus: cx.focus_handle(),
+            reader_find: None,
             embeds: Default::default(),
             scroll,
             state,
@@ -394,47 +442,12 @@ impl Desk {
             resizing: None,
         }
     }
-    pub(super) fn open_beside(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.guard_file_edit(cx) {
-            return;
-        }
-        if !self.sync(w, cx) {
-            return;
-        }
-        let Some(t) = self.tabs.iter().find(|t| t.n.path == path) else {
-            return;
-        };
-        let view = t.capture_main(cx);
-        if let Some(p) = &mut self.split {
-            if !p.state.other.iter().any(|v| v.path == path) {
-                p.hidden
-                    .insert(t.e.entity_id(), t.e.read(cx).text().clone());
-                p.state.other.push(view);
-            }
-        } else {
-            let state = Split {
-                shared: vec![],
-                selected_file: None,
-                file_slots: vec![],
-                empty_tabs: vec![],
-                empty_slots: Default::default(),
-                current: self.tabs.iter().map(|t| t.n.path.clone()).collect(),
-                selected: path.clone(),
-                reading: t.reading,
-                other: vec![view],
-                ratio: 500,
-                stacked: false,
-                down: false,
-                second_active: false,
-                back: vec![],
-                ahead: vec![],
-            };
-            self.restore_split(state, w, cx);
-        }
-        self.switch_group(Some(path), w, cx);
-    }
     pub(super) fn split_group(&mut self, down: bool, w: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_file_edit(cx) {
+            return;
+        }
+        if let Some(graph) = &self.graph {
+            self.split_graph_tab(graph.query.entity_id(), down, w, cx);
             return;
         }
         if self.split.is_some() {
@@ -502,7 +515,7 @@ impl Desk {
                 .map(|(p, _)| p)
         });
         let blank =
-            self.web.active.is_some() || self.empty_index().is_some() || active_file.is_some();
+            self.graph.is_some() || self.web.active.is_some() || self.empty_index().is_some() || active_file.is_some();
         let t = self.tabs.get(self.active).filter(|_| !blank);
         if !blank && t.is_none() {
             return;
@@ -528,6 +541,7 @@ impl Desk {
             back: vec![],
             ahead: vec![],
         };
+        if let Some(path)=&next { self.move_file_pin(path,false); }
         self.file_slots.retain(|(p, _)| Some(p) != next.as_ref());
         self.restore_split(state, w, cx);
         self.focus_document(w, cx);
@@ -631,10 +645,29 @@ impl Desk {
                 self.empty_tabs.push(true);
             }
         }
+        // The graph is leaving the foreground. An outgoing pane with no
+        // notes still needs a selected local view for rendering and restore.
+        if state.other.is_empty() && state.selected_file.is_none()
+            && !self.empty_tabs.contains(&true)
+        {
+            if let Some(first) = self.empty_tabs.first_mut() {
+                *first = true;
+            } else if let Some((path, _)) = state.file_slots.first() {
+                state.selected_file = Some(path.clone());
+            } else if self.graph.is_some() {
+                self.empty_tabs.push(true);
+            }
+        }
+        self.poll_graph(cx);
+        let outgoing_graph = self.park_group_graph();
         let previous = self.split.take().unwrap();
+        let outgoing_find = self.reader_find.take().filter(|f| self.tabs.get(self.active)
+            .is_some_and(|t|t.e.entity_id()==f.owner && t.n.path==state.selected));
         self.main_links.swap(0, 1);
         self.main_links[0].web = None;
         self.main_links[1].web = outgoing_web;
+        self.main_links[0].graph = None;
+        self.main_links[1].graph = outgoing_graph;
         std::mem::swap(&mut self.empty_tabs, &mut state.empty_tabs);
         std::mem::swap(&mut self.empty_slots, &mut state.empty_slots);
         let blank = self.empty_index().filter(|_| resume_empty);
@@ -663,9 +696,15 @@ impl Desk {
         }
         if same_target {
             reading::retain_folds(&previous.page, &mut self.page);
+            self.tabs[self.active].reading_scroll.remember_folds(&self.page);
+            if let Some(t)=self.tabs.get(self.active).filter(|t|t.reading && t.n.path==previous.state.selected) {
+                self.reader_find=previous.reader_find.map(|f|f.rebind(t.e.entity_id(),t.reading_scroll.clone(),self.view_focus.clone()));
+            }
         }
         if let Some(p) = &mut self.split {
+            p.restore_find(outgoing_find);
             reading::retain_folds(&active_page, &mut p.page);
+            p.scroll.remember_folds(&p.page);
             if same_target
                 && let Some(t) = self.tabs.get(self.active)
                 && t.n.path == p.state.selected
@@ -679,6 +718,7 @@ impl Desk {
     pub(super) fn settle_groups(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.split else { return };
         if p.state.other.is_empty()
+            && self.row_graph(&self.main_links[1]).is_none()
             && self.peer_web().is_none()
             && !p.state.empty_tabs.contains(&true)
             && self.other_file_path().is_none()
@@ -691,12 +731,17 @@ impl Desk {
             .split
             .as_ref()
             .is_some_and(|p| p.state.current.is_empty())
+            && self.graph.is_none()
             && !self.special_view()
         {
             if !self.empty_tabs.is_empty() {
                 self.show_empty(Some(0), w, cx);
             } else if let Some((path, _)) = self.group_file_slots(false).first() {
                 self.action(Cmd::Open(path.clone()), w, cx);
+            } else if let Some(&page) = self.group_pages(&self.main_links[0]).first() {
+                self.select_web(page, w, cx);
+            } else if self.switch_to_graph(w, cx) {
+                cx.notify();
             } else {
                 let survivor = self.other_file_path().map(str::to_owned);
                 let web = self.peer_web();
@@ -840,12 +885,14 @@ impl Desk {
             .overflow_hidden()
             .child(top)
             .child(area);
-        let Some(p) = self.split.as_ref().filter(|_| self.graph.is_none()) else {
+        let Some(p) = self.split.as_ref() else {
             return active;
         };
         let tabs = self.empty_strip(self.tab_strip(true, None, cx), true, cx);
+        let tabs = self.graph_strip(tabs, self.is_stack(true), &self.main_links[1].group, cx);
         let blank = p.state.empty_tabs.contains(&true);
         let peer = self.peer_web();
+        let graph = self.row_graph(&self.main_links[1]);
         let file = self.other_file_path().zip(p.file.as_ref());
         let other = div()
             .id("other-group")
@@ -858,23 +905,30 @@ impl Desk {
             .child(
                 div()
                     .flex()
-                    .bg(self.panel())
+                    .bg(rgba(self.labels.palette.strip))
                     .h(px(40.))
                     .px_1()
                     .items_center()
                     .flex_none()
+                    .map(|d| self.stack_edge(d, 1, false, cx))
                     .child(tabs)
+                    .map(|d| self.stack_edge(d, 1, true, cx))
+                    .child(self.stack_button(&self.main_links[1].group, p.state.stacked, cx))
                     .child(self.tool(90997, Icon::Add, Cmd::NewOtherTab, cx))
+                    .child(self.pane_tool(PaneTarget::Secondary, 90996, Icon::TabList, Cmd::FindTabs, cx))
                     .when(
-                        !self.workspace.header && peer.is_none() && !blank && file.is_none(),
+                        !self.workspace.header && graph.is_none() && peer.is_none() && !blank && file.is_none(),
                         |d| d.child(self.note_actions(PaneTarget::Secondary, p.state.reading, cx)),
                     )
-                    .when(peer.is_none() && !blank && file.is_none(), |d| {
+                    .when(graph.is_none() && peer.is_none() && !blank && file.is_none()
+                        && self.tabs.iter().any(|t| t.n.path == p.state.selected && t.popout.is_some()), |d| {
                         d.child(self.btn(90999, "×".into(), Cmd::CloseOtherTab, cx))
                     }),
             )
-            .child(if let Some(i) = peer {
-                self.peer_web_view(i, PaneTarget::Secondary, cx)
+            .child(if let Some(g) = graph {
+                self.stack_area(true, self.peer_graph_view(g, cx), cx)
+            } else if let Some(i) = peer {
+                self.stack_area(true, self.peer_web_view(i, PaneTarget::Secondary, cx), cx)
             } else if let Some((path, view)) = file {
                 self.stack_area(true, self.inactive_file(path, view, cx), cx)
             } else if blank {

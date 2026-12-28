@@ -217,6 +217,12 @@ impl InputBaseState<crate::input::EditorMode> {
         self
     }
 
+    /// Resolve normal and active guide colors at paint time.
+    pub fn guide_color(mut self, resolve: fn(bool) -> Option<Hsla>) -> Self {
+        self.guide_color = Some(resolve);
+        self
+    }
+
     /// Set indent guides at runtime.
     pub fn set_indent_guides(
         &mut self,

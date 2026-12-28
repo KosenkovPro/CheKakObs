@@ -1,8 +1,17 @@
 use super::*;
 pub(crate) mod find;
+pub(crate) mod selection;
+pub(crate) mod code;
+pub(crate) mod inline_code;
+pub(crate) mod colors;
+pub(crate) mod callout_icons;
 pub(crate) mod fold_control;
 pub(crate) mod lists;
+mod folds;
+pub(crate) mod metadata;
+pub(crate) mod tables;
 mod task_history;
+pub(crate) mod task_box;
 pub(crate) use task_history::TaskTrail;
 pub(super) mod source;
 pub(super) mod viewport;
@@ -12,8 +21,14 @@ pub(super) fn format_style(f: vault::Format, light: bool) -> HighlightStyle {
     use vault::Format;
     let mut style = HighlightStyle::default();
     match f {
-        Format::Strong => style.font_weight = Some(FontWeight::BOLD),
-        Format::Emphasis => style.font_style = Some(FontStyle::Italic),
+        Format::Strong => {
+            style.font_weight = Some(FontWeight::BOLD);
+            style.color = colors::get(light,"--bold-color").map(Into::into);
+        }
+        Format::Emphasis => {
+            style.font_style = Some(FontStyle::Italic);
+            style.color = colors::get(light,"--italic-color").map(Into::into);
+        }
         Format::Strike => {
             style.strikethrough = Some(StrikethroughStyle {
                 thickness: px(1.),
@@ -21,16 +36,24 @@ pub(super) fn format_style(f: vault::Format, light: bool) -> HighlightStyle {
             })
         }
         Format::Highlight => {
-            style.background_color = Some(rgb(if light { 0xffec94 } else { 0x65521b }).into())
+            style.background_color = Some(colors::color(light,"--text-highlight-bg",rgb(if light { 0xffec94 } else { 0x65521b })).into())
         }
         Format::Code => {
-            style.background_color = Some(rgb(if light { 0xddd4ef } else { 0x414044 }).into())
+            style.color = colors::get(light,"--code-normal").map(Into::into);
+            style.background_color = Some(colors::color(light,"--code-background",rgb(if light { 0xddd4ef } else { 0x414044 })).into())
         }
     }
     style
 }
 
-pub(super) fn callout_color(kind: &str, light: bool) -> Rgba {
+pub(super) fn rule_color(light: bool) -> Rgba {
+    colors::color(light,"--hr-color",rgb(if light { 0xd7d7de } else { 0x42424d }))
+}
+
+pub(super) fn callout_color(kind: &str, identifier: &str, light: bool) -> Rgba {
+    if let Some(color) = colors::callout(light, identifier) {
+        return color;
+    }
     let (dark, bright) = match kind {
         "abstract" => (0x58c9da, 0x007e90),
         "info" => (0x79baff, 0x2563bd),
@@ -51,13 +74,15 @@ pub(super) fn callout_color(kind: &str, light: bool) -> Rgba {
 
 #[derive(Default)]
 pub(super) struct Embeds {
+    tables: tables::Cache,
+    code: code::Blocks,
     pub(super) syntax_requested: std::cell::Cell<bool>,
     pub(super) blocks: query_blocks::Blocks,
     pub(super) bases: bases::InlineBases,
     draft_render: Option<Task<()>>,
     viewport: Option<std::rc::Rc<viewport::Page>>,
     pub(super) sources: Arc<vault::ReadingSources>,
-    root_revision: String,
+    pub(super) root_revision: String,
     tree: std::sync::Weak<Vault>,
     checking: bool,
 }
@@ -71,6 +96,12 @@ impl Embeds {
                 .is_some_and(|p| p.matches_source(t.e.read(cx).committed_text()))
     }
 
+    pub(crate) fn split_ready(&self, field: &EditorState) -> bool {
+        self.draft_render.is_none() && self.viewport.as_ref().is_some_and(|page| {
+            page.matches_source(field.committed_text()) || &page.source == field.committed_text()
+        })
+    }
+
     fn clear_reader(&mut self, path: &str, epoch: &Arc<()>) {
         let bases = std::mem::take(&mut self.bases);
         *self = Self::default();
@@ -80,7 +111,14 @@ impl Embeds {
     }
 }
 
+pub(crate) fn linked_picture_cmd(link:&Option<(String,String)>, m:Modifiers) -> Option<Cmd> {
+    let (from,target)=link.as_ref()?;
+    if m.alt && !m.control && !m.platform && !m.shift {return None}
+    Some(Cmd::clicked_link(from.clone(),target.clone(),m,false))
+}
+
 pub(super) fn retain_folds(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine]) {
+    code::prepare_folds(new);
     if lists::retain_reflow(old, new) {
         return;
     }
@@ -94,7 +132,7 @@ pub(super) fn retain_folds(old: &[vault::ReadingLine], new: &mut [vault::Reading
             && let Some(fold) = c.fold
         {
             choices
-                .entry((c.kind, a.text.clone()))
+                .entry((c.identifier.clone(), a.text.clone()))
                 .and_modify(|v| *v = None)
                 .or_insert(Some((fold, 0usize)));
         }
@@ -103,7 +141,7 @@ pub(super) fn retain_folds(old: &[vault::ReadingLine], new: &mut [vault::Reading
         if b.depth == 0
             && let Some(c) = &b.callout
             && c.fold.is_some()
-            && let Some(Some((_, count))) = choices.get_mut(&(c.kind, b.text.clone()))
+            && let Some(Some((_, count))) = choices.get_mut(&(c.identifier.clone(), b.text.clone()))
         {
             *count += 1;
         }
@@ -112,7 +150,7 @@ pub(super) fn retain_folds(old: &[vault::ReadingLine], new: &mut [vault::Reading
         if b.depth == 0
             && let Some(c) = &mut b.callout
             && c.fold.is_some()
-            && let Some(Some((fold, 1))) = choices.get(&(c.kind, b.text.clone()))
+            && let Some(Some((fold, 1))) = choices.get(&(c.identifier.clone(), b.text.clone()))
         {
             c.fold = Some(*fold);
             continue;
@@ -122,7 +160,7 @@ pub(super) fn retain_folds(old: &[vault::ReadingLine], new: &mut [vault::Reading
             && a.depth == b.depth
             && a.text == b.text
             && let (Some(first), Some(second)) = (&a.callout, &mut b.callout)
-            && first.kind == second.kind
+            && first.identifier == second.identifier
             && first.fold.is_some()
             && second.fold.is_some()
         {
@@ -167,13 +205,43 @@ impl Desk {
     }
     pub(super) fn reading_buffers(&self, root: &str, cx: &App) -> vault::ReadingBuffers {
         let mut buffers = vault::ReadingBuffers::default();
-        for t in self.tabs.iter().filter(|t| t.n.path != root) {
+        for t in self.tabs.iter().chain(self.linked_sources.values()).filter(|t| t.n.path != root) {
             let editor = t.e.read(cx);
             let snapshot = editor.committed_text().clone();
             buffers.insert(&t.n, move || snapshot.to_string());
         }
         buffers
     }
+    pub(crate) fn split_note(&self, target: PaneTarget, cx: &App) -> Result<(&Tab, &groups::Pane), &'static str> {
+        let pane = target.pane(self)
+            .filter(|p| p.file.is_none() && !p.state.empty_tabs.contains(&true))
+            .ok_or("Pane changed")?;
+        let tab = self.tabs.iter().find(|t| t.n.path == pane.state.selected).ok_or("Note changed")?;
+        let editor = pane.mirror.read(cx);
+        let writer = tab.e.read(cx);
+        if tab.opening || tab.conflict.is_some() || editor.is_composing() || writer.is_composing()
+            || editor.text() != writer.committed_text() {
+            return Err("Wait for pane refresh");
+        }
+        if pane.state.reading && !pane.embeds.split_ready(editor) {
+            return Err("Wait for reader refresh");
+        }
+        Ok((tab, pane))
+    }
+
+    pub(crate) fn reveal_note_row(&mut self, pane: PaneTarget, row: usize) -> Result<(), &'static str> {
+        let (page, scroll) = if pane == PaneTarget::Active {
+            (&mut self.page, &self.tabs[self.active].reading_scroll)
+        } else {
+            let p = pane.pane_mut(self).ok_or("Pane changed")?;
+            (&mut p.page, &p.scroll)
+        };
+        Self::reveal_reading_row(page, row);
+        scroll.remember_folds(page);
+        scroll.scroll_to_top_of_item(row);
+        Ok(())
+    }
+
     pub(crate) fn current_link_origin(
         &self,
         root: &str,
@@ -185,7 +253,7 @@ impl Desk {
             return true;
         }
         let mut buffers = vault::ReadingBuffers::default();
-        if let Some(t) = self.tabs.iter().find(|t| t.n.path == from) {
+        if let Some(t) = self.tabs.iter().chain(self.linked_sources.values()).find(|t| t.n.path == from) {
             let e = t.e.read(cx);
             if t.opening || t.conflict.is_some() || e.is_composing() {
                 return false;
@@ -283,14 +351,14 @@ impl Desk {
                     return;
                 }
                 if let Ok(mut page) = result {
-                    if page.sources.strict_line_breaks != s.workspace.strict_line_breaks { return; }
+                    if page.sources.strict_line_breaks != s.workspace.strict_line_breaks || page.sources.folding != s.workspace.folding() { return; }
                     if pane_target == PaneTarget::Active {
                         retain_folds(&s.page, &mut page.lines);
                     }
                     let update_index = refreshed || !page.changed_tags.is_empty();
                     s.set_page(page, pane_target, cx);
                     if update_index {
-                        s.build_graph(true, cx);
+                        s.refresh_visible_graphs(cx);
                         if !s.term.is_empty() {
                             s.refresh(cx);
                         }
@@ -309,7 +377,10 @@ impl Desk {
             };
             (&p.state.selected, &p.embeds.blocks)
         };
+        code::prepare_folds(&mut page.lines);
         let mut embeds = Embeds {
+            tables: Default::default(),
+            code: Default::default(),
             syntax_requested: Default::default(),
             bases: bases::InlineBases::new(&page.lines, owner, &self.window_epoch),
             viewport: self
@@ -330,15 +401,35 @@ impl Desk {
             tree: Arc::downgrade(&self.v),
             checking: false,
         };
+        let (selection, previous, old) = if let Some(p) = pane_target.pane(self) {
+            retain_folds(&p.page, &mut page.lines);
+            (&p.selection, &p.page, &p.embeds)
+        } else {
+            (&self.reader_selection, &self.page, &self.embeds)
+        };
+        let restored = if old.bases.belongs_to(owner, &self.window_epoch)
+            && old.tree.ptr_eq(&embeds.tree) && old.root_revision == embeds.root_revision
+        {
+            self.refreshed_selection(selection, &old.sources, previous, &embeds.sources, &page.lines)
+        } else {
+            None
+        };
         if pane_target != PaneTarget::Active {
             let Some(p) = pane_target.pane_mut(self) else {
                 return;
             };
-            retain_folds(&p.page, &mut page.lines);
+            if let Some(selection) = restored {
+                p.selection = selection;
+            }
+            p.scroll.install_folds(&embeds.sources, &embeds.root_revision, &mut page.lines);
             p.page = page.lines;
             embeds.bases.retain(&mut p.embeds.bases);
             p.embeds = embeds;
         } else {
+            if let Some(selection) = restored {
+                self.reader_selection = selection;
+            }
+            self.tabs[self.active].reading_scroll.install_folds(&embeds.sources, &embeds.root_revision, &mut page.lines);
             self.page = page.lines;
             embeds.bases.retain(&mut self.embeds.bases);
             self.embeds = embeds;
@@ -356,6 +447,7 @@ impl Desk {
     }
 
     pub(super) fn reflow_readers(&mut self, cx: &mut Context<Self>) {
+        self.poll_live_notes(false, cx);
         self.poll_window_readers(cx);
         let mut targets = self.inactive_readers();
         if self.preview() { targets.push(PaneTarget::Active); }
@@ -373,6 +465,7 @@ impl Desk {
 
     pub(crate) fn page_buffers(&self, path: &str, cx: &App) -> vault::ReadingBuffers {
         self.reading_buffers(path, cx).with_strict_line_breaks(self.workspace.strict_line_breaks)
+            .with_folding(self.workspace.folding())
     }
 
     pub(super) fn poll_readers(&mut self, cx: &mut Context<Self>) {
@@ -388,6 +481,7 @@ impl Desk {
     fn poll_page(&mut self, pane_target: PaneTarget, cx: &mut Context<Self>) {
         let vault = self.v.clone();
         let strict = self.workspace.strict_line_breaks;
+        let folding = self.workspace.folding();
         let (path, embeds) = if pane_target != PaneTarget::Active {
             let Some(p) = pane_target.pane_mut(self).filter(|p| p.state.reading) else {
                 return;
@@ -400,7 +494,7 @@ impl Desk {
             (&t.n.path, &mut self.embeds)
         };
         let tree_changed = !embeds.tree.ptr_eq(&Arc::downgrade(&vault))
-            || strict != embeds.sources.strict_line_breaks;
+            || strict != embeds.sources.strict_line_breaks || folding != embeds.sources.folding;
         if embeds.checking || (!tree_changed && embeds.sources.is_empty()) {
             return;
         }
@@ -520,6 +614,7 @@ impl Desk {
             self.reload_active_reader(cx);
             if self.tabs[self.active].n.path != copy {
                 retain_folds(&previous, &mut self.page);
+                self.remember_reader_folds(PaneTarget::Active);
             }
         }
         self.invalidate_live_source(original);
@@ -540,19 +635,66 @@ impl Desk {
             }
         }
     }
-    fn reload_active_reader(&mut self, cx: &App) {
+    pub(super) fn refresh_reading(&mut self, target: PaneTarget, cx: &mut Context<Self>) {
+        if self.review.is_some() || self.move_progress.is_some() {
+            return;
+        }
+        let path = if target == PaneTarget::Active {
+            let Some(t) = self.visible_note().filter(|t| t.reading || t.popout.is_some()) else {
+                return;
+            };
+            &t.n.path
+        } else {
+            let Some(p) = target.pane(self).filter(|p| p.state.reading && p.file.is_none()) else {
+                return;
+            };
+            &p.state.selected
+        };
+        if !self.tabs.iter().any(|t| t.n.path == *path && !t.opening && !t.e.read(cx).is_composing()) {
+            return;
+        }
+        match self.open_page(path, cx) {
+            Ok(mut page) => {
+                if target == PaneTarget::Active {
+                    retain_folds(&self.page, &mut page.lines);
+                }
+                self.set_page(page, target, cx);
+            }
+            Err(message) => self.status = message,
+        }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_note_readers(&mut self, cx: &App) {
+        self.reload_inactive_readers(cx);
+        self.load_active_reader(true, cx);
+    }
+
+    pub(super) fn reload_active_reader(&mut self, cx: &App) {
+        self.load_active_reader(false, cx);
+    }
+
+    fn load_active_reader(&mut self, refresh: bool, cx: &App) {
         // A task shortcut belongs to the mode where the user clicked the task.
         if self.preview() != self.live_task_origin.is_none() {
             self.task_trail = Default::default();
             self.live_task_origin = None;
         }
-        self.page.clear();
+        if !refresh || !self.preview() {
+            self.page.clear();
+        }
         if self.preview()
             && let Some(t) = self.tabs.get(self.active)
         {
             match self.open_page(&t.n.path, cx) {
-                Ok(page) => self.set_page(page, PaneTarget::Active, cx),
+                Ok(mut page) => {
+                    if refresh && self.embeds.bases.belongs_to(&t.n.path, &self.window_epoch) {
+                        retain_folds(&self.page, &mut page.lines);
+                    }
+                    self.set_page(page, PaneTarget::Active, cx);
+                }
                 Err(e) => {
+                    self.page.clear();
                     self.tabs[self.active].reading = false;
                     self.embeds = Embeds::default();
                     self.status = e
@@ -564,6 +706,14 @@ impl Desk {
             self.embeds = Embeds::default();
         }
     }
+    pub(crate) fn remember_reader_folds(&self, target: PaneTarget) {
+        if let Some(p) = target.pane(self) {
+            p.scroll.remember_folds(&p.page);
+        } else if target == PaneTarget::Active && let Some(t) = self.tabs.get(self.active) {
+            t.reading_scroll.remember_folds(&self.page);
+        }
+    }
+
     pub(super) fn fold_callout(
         &mut self,
         i: usize,
@@ -584,6 +734,7 @@ impl Desk {
             .and_then(|c| c.fold.as_mut())
         {
             *state = !*state;
+            self.remember_reader_folds(pane_target);
             cx.notify();
         }
     }
@@ -617,6 +768,16 @@ impl Desk {
         range: std::ops::Range<usize>,
         find: Option<&find::Find>,
     ) -> StyledText {
+        self.reader_range_selected(line,range,find,None)
+    }
+
+    pub(crate) fn reader_range_selected(
+        &self,
+        line: &vault::ReadingLine,
+        range: std::ops::Range<usize>,
+        find: Option<&find::Find>,
+        selected: Option<std::ops::Range<usize>>,
+    ) -> StyledText {
         let hover = self.selected();
         let style = HighlightStyle {
             color: Some(self.accent().into()),
@@ -649,8 +810,13 @@ impl Desk {
                 (
                     offset(r),
                     HighlightStyle {
+                        color: match a {
+                            vault::Inline::Link{target,..} => Some(colors::link(self.appearance.light,target,self.accent()).into()),
+                            vault::Inline::Tag(_) => Some(colors::color(self.appearance.light,"--tag-color",self.accent()).into()),
+                            _=>style.color,
+                        },
                         background_color: if matches!(a, vault::Inline::Tag(_)) {
-                            style.background_color
+                            Some(colors::color(self.appearance.light,"--tag-background",hover).into())
                         } else {
                             None
                         },
@@ -665,15 +831,21 @@ impl Desk {
             syntax::styles(line.code.as_ref().map(|c| &c.info), value, skip, self.appearance.light),
             base,
         );
-        if let Some(f) = find {
-            let marks = f.marks(value, text.layout());
+        let base = combine_highlights(base, selected.into_iter().map(|range| (range, HighlightStyle {
+            background_color: Some(colors::color(self.appearance.light,"--text-selection",self.accent().opacity(0.38)).into()),
+            ..Default::default()
+        })));
+        let text = if let Some(f) = find {
+            let marks = f.marks(line, range.clone(), text.layout());
             text.with_highlights(combine_highlights(base, marks))
         } else {
             text.with_highlights(base)
-        }
+        };
+        inline_code::styled(text, &line.formats, range)
     }
     fn inline_text(
         &self,
+        i:usize,
         line: &vault::ReadingLine,
         range: std::ops::Range<usize>,
         mixed: bool,
@@ -684,14 +856,29 @@ impl Desk {
         let visible = &line.spans[line.spans.partition_point(|(r, _)| r.end <= range.start)
             ..line.spans.partition_point(|(r, _)| r.start < range.end)];
         let offset = |r: &std::ops::Range<usize>| r.start - skip..r.end - skip;
-        let text = self.reader_range(
+        let (selection, sources) = self.page_selection(pane_target);
+        let selectable = selection::selectable(line);
+        let selected = selectable.then(|| selection.highlight(sources,i,range.clone())).flatten();
+        let text = self.reader_range_selected(
             line,
             range.clone(),
-            self.reader_find
-                .as_ref()
-                .filter(|_| pane_target == PaneTarget::Active),
+            self.pane_find(pane_target),
+            selected,
         );
         let layout = text.layout().clone();
+        let select_layout=layout.clone();
+        let label=if selectable {
+            selection.measured_label(sources,i,line,&range,&layout)
+        } else {div()};
+        if visible.is_empty() {
+            let label = label.id(("inline",range.start)).min_w_0().max_w_full()
+                .when(!mixed,|b|b.flex_1()).child(text);
+            return if selectable {
+                selection.bind(label,sources,i,range,select_layout,self.selection_focus(pane_target),move |d|d.selection_for(pane_target),cx).into_any_element()
+            } else {
+                label.into_any_element()
+            };
+        }
         #[cfg(test)]
         if line.table.is_some() && !visible.is_empty() && &line.text[range.clone()] == "сюда" {
             crate::smoke::TABLE_LAYOUT.with_borrow_mut(|slot| *slot = Some(layout.clone()));
@@ -724,7 +911,7 @@ impl Desk {
         .absolute()
         .inset_0();
         // Handle both halves of a fast click even when no frame separates them.
-        let label = div()
+        let label = label
             .id(("inline", range.start))
             .relative()
             .when(!mixed, |s| s.flex_1())
@@ -744,6 +931,7 @@ impl Desk {
                 }
             }))
             .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                if selectable && {let (selection,page)=s.page_selection(pane_target);selection.active(page)} {cx.stop_propagation();return;}
                 let Some(index) = hit(event.position()) else {
                     return;
                 };
@@ -802,7 +990,11 @@ impl Desk {
                 }
             }));
 
-        label.into_any_element()
+        if selectable {
+            selection.bind(label,sources,i,range,select_layout,self.selection_focus(pane_target),move |d|d.selection_for(pane_target),cx).into_any_element()
+        } else {
+            label.into_any_element()
+        }
     }
     fn note_picture(
         &self,
@@ -812,13 +1004,37 @@ impl Desk {
         cx: &Context<Self>,
     ) -> AnyElement {
         let path = pic.path.clone();
+        let link = pic.link.clone();
+        let displayed = self.generation(pane_target).map(Arc::downgrade);
+        let hover = displayed.clone();
         let image = div()
             .id(id)
             .max_w_full()
             .cursor_pointer()
-            .on_click(cx.listener(move |s, _, w, cx| {
+            .when_some(link.clone(), |el,(from,target)| {
+                let hint = self.appearance.language.text("Alt + щелчок · открыть изображение", "Alt + click to open image");
+                el.tooltip(move |w,cx|gpui_component::tooltip::Tooltip::new(hint).build(w,cx))
+                    .on_mouse_move(cx.listener(move |s,e:&MouseMoveEvent,_,cx|{
+                        if let Some(page)=&hover && let Some(editor)=s.reader_preview_editor(page) {
+                            s.reader_link_preview(editor,None,page.clone(),&from,&target,e,cx);
+                        }
+                    }))
+            })
+            .on_click(cx.listener(move |s, e:&ClickEvent, w, cx| {
                 cx.stop_propagation();
-                if s.focus_reader(pane_target, w, cx) {
+                let Some(page)=s.generation(pane_target).filter(|now|displayed.as_ref().is_some_and(|p|p.ptr_eq(&Arc::downgrade(now)))) else {return};
+                if let Some(cmd)=linked_picture_cmd(&link,e.modifiers()) {
+                    let root=match pane_target {
+                        PaneTarget::Active=>s.tabs.get(s.active).map(|t|&t.n.path),
+                        _=>pane_target.pane(s).map(|p|&p.state.selected),
+                    };
+                    if !root.zip(link.as_ref()).is_some_and(|(path,(from,_))|s.current_link_origin(path,from,page,cx)) {
+                        s.status=s.appearance.language.text("Обновите просмотр","Refresh reading view").into();
+                        cx.notify();
+                        return;
+                    }
+                    if s.focus_reader(pane_target,w,cx) {s.action(cmd,w,cx);}
+                } else if s.focus_reader(pane_target, w, cx) {
                     s.show_picture(Some(path.clone()), w, cx)
                 }
             }))
@@ -849,6 +1065,7 @@ impl Desk {
     }
     fn inline_flow(
         &self,
+        i:usize,
         line: &vault::ReadingLine,
         range: std::ops::Range<usize>,
         pane_target: PaneTarget,
@@ -858,50 +1075,48 @@ impl Desk {
         let end = range.end;
         let mut start = skip;
         let mut flow = div().flex().flex_wrap().items_center().min_w_0().flex_1();
+        let mut objects=Vec::new();
+        let mut child=0;
         for (range, action) in line
             .spans
             .iter()
             .skip(line.spans.partition_point(|(r, _)| r.end <= skip))
             .take_while(|(r, _)| r.start < end)
         {
-            if let vault::Inline::Formula(key) = action {
-                if start < range.start {
-                    flow = flow.child(self.inline_text(
-                        line,
-                        start..range.start,
-                        true,
-                        pane_target,
-                        cx,
-                    ));
-                }
-                flow = flow.child(self.figures.view(key).unwrap_or_else(|| {
-                    div()
-                        .child(line.text[range.clone()].to_owned())
-                        .into_any_element()
-                }));
-                start = range.end;
+            if range.start < start || range.end > end || range.is_empty() {
                 continue;
             }
-            let vault::Inline::Picture(pic) = action else {
-                continue;
+            let item = match action {
+                vault::Inline::Formula(key) => {
+                    let Some(view) = self.figures.view(key) else {
+                        // Leave the raw formula in the selectable text until rendered.
+                        continue;
+                    };
+                    view
+                }
+                vault::Inline::Picture(pic) => self.note_picture(
+                    pic, ("inline-picture", range.start), pane_target, cx,
+                ).into_any_element(),
+                _ => continue,
             };
             if start < range.start {
-                flow =
-                    flow.child(self.inline_text(line, start..range.start, true, pane_target, cx));
+                flow = flow.child(self.inline_text(i, line, start..range.start, true, pane_target, cx));
+                child += 1;
             }
-            flow = flow.child(self.note_picture(
-                pic,
-                ("inline-picture", range.start),
-                pane_target,
-                cx,
-            ));
+            objects.push((child, range.clone()));
+            child += 1;
+            flow = flow.child(item);
             start = range.end;
         }
         if start == skip {
-            self.inline_text(line, skip..end, false, pane_target, cx)
+            self.inline_text(i,line, skip..end, false, pane_target, cx)
         } else {
             if start < end {
-                flow = flow.child(self.inline_text(line, start..end, true, pane_target, cx));
+                flow = flow.child(self.inline_text(i,line, start..end, true, pane_target, cx));
+            }
+            if selection::selectable(line){
+                let (selection, sources) = self.page_selection(pane_target);
+                flow=selection.measured_flow(flow,sources,i,line,objects,self.accent().opacity(0.32));
             }
             flow.into_any_element()
         }
@@ -910,40 +1125,63 @@ impl Desk {
     pub(crate) fn table_row(
         &self,
         table: &vault::ReadingRow,
+        columns: tables::Columns,
         i: usize,
         render: impl Fn(std::ops::Range<usize>) -> AnyElement,
         select: impl Fn(source::Action, &mut Window, &mut App) + Clone + 'static,
+        bind: impl Fn(usize,Stateful<Div>)->Stateful<Div>,
     ) -> impl IntoElement {
+        self.table_grid(table, columns, i, render, |j, cell| {
+            let target = table.original.cells[j].clone();
+            let select = select.clone();
+            bind(j,cell).on_click(move |event: &ClickEvent, w, cx| {
+                if matches!(event,ClickEvent::Mouse(m) if !m.down.modifiers.alt && m.down.click_count == 2 && m.down.button == MouseButton::Left) {
+                    cx.stop_propagation();
+                    select(source::Action::Cell(target.start, target.end), w, cx);
+                }
+            })
+        })
+    }
+
+    pub(crate) fn table_grid(
+        &self,
+        table: &vault::ReadingRow,
+        columns: tables::Columns,
+        i: usize,
+        render: impl Fn(std::ops::Range<usize>) -> AnyElement,
+        decorate: impl Fn(usize, Stateful<Div>) -> Stateful<Div>,
+    ) -> Stateful<Div> {
         use vault::ColumnAlignment;
         let row = &table.original;
         let heading = row.row == row.header;
-        let stroke = rgb(if self.appearance.light {
-            0xd6d2df
-        } else {
-            0x47454f
-        });
+        let palette = colors::TablePalette::row(self.appearance.light, row);
+        let stroke = palette.border.unwrap_or_else(|| rgb(if self.appearance.light {0xd6d2df} else {0x47454f}));
+        let widths = columns.widths();
         let mut grid = div()
-            .id(("markdown-table", i))
             .flex()
+            .flex_col()
             .w_full()
             .min_w_0()
             .border_l_1()
             .border_b_1()
             .border_color(stroke)
-            .when(heading, |d| {
-                d.border_t_1()
-                    .bg(rgb(if self.appearance.light {
-                        0xf0edf6
-                    } else {
-                        0x2d2b34
-                    }))
-                    .font_weight(FontWeight::SEMIBOLD)
-            });
+            .group("reading-table-row")
+            .when_some(palette.text, |d, color| d.text_color(color))
+            .when(heading, |d| d.border_t_1().font_weight(FontWeight::SEMIBOLD));
+        let mut band = div().flex().w_full().min_w_0();
         for (j, range) in table.cells.iter().enumerate() {
+            if j > 0 && j % widths.len() == 0 {
+                grid = grid.child(band.border_b_1().border_color(stroke));
+                band = div().flex().w_full().min_w_0();
+            }
             let align = row.align[j];
             let mut cell = div()
                 .id(("cell", j))
-                .flex_1()
+                .when_some(palette.cell(j).or_else(|| heading.then(|| rgb(if self.appearance.light {0xf0edf6} else {0x2d2b34}))),
+                    |d, background| d.bg(background))
+                .when_some(palette.hover, |d, hover| d.group_hover("reading-table-row", move |s| s.bg(hover)))
+                .flex_none()
+                .w(relative(widths[j % widths.len()]))
                 .min_w_0()
                 .px_2()
                 .py_1()
@@ -958,17 +1196,12 @@ impl Desk {
             } else {
                 cell = cell.child(" ");
             }
-            let target = row.cells[j].clone();
-            let select = select.clone();
-            cell = cell.on_click(move |event: &ClickEvent, w, cx| {
-                if matches!(event,ClickEvent::Mouse(m) if m.down.click_count == 2 && m.down.button == MouseButton::Left) {
-                    cx.stop_propagation();
-                    select(source::Action::Cell(target.start, target.end), w, cx);
-                }
-            });
-            grid = grid.child(cell);
+            band = band.child(decorate(j, cell));
         }
-        grid
+        div().id(("markdown-table", i))
+            .w_full()
+            .min_w_0()
+            .child(columns.observe(grid.child(band)))
     }
 
     pub(super) fn reading_view(
@@ -986,9 +1219,8 @@ impl Desk {
                 &self.embeds.viewport,
             )
         };
-        let hover = self.selected();
-        let mut page = scroll
-            .attach(div(), map)
+        let page = scroll
+            .attach(div(), map, &self.page_selection(pane_target).0.layouts, &self.appearance)
             .id(if pane_target != PaneTarget::Active {
                 "other-page"
             } else {
@@ -998,22 +1230,36 @@ impl Desk {
             .overflow_y_scroll()
             .track_scroll(scroll)
             .when(pane_target != PaneTarget::Active, |d| {
-                d.on_click(cx.listener(move |s, _, w, cx| {
+                d.track_focus(&self.selection_focus(pane_target)).on_click(cx.listener(move |s, _, w, cx| {
+                    let (selection, page) = s.page_selection(pane_target);
+                    if selection.active(page) { return; }
                     s.focus_reader(pane_target, w, cx);
                 }))
             });
-        let find = self
-            .reader_find
-            .as_ref()
-            .filter(|_| pane_target == PaneTarget::Active);
+        let blocks = &pane_target.pane(self).map_or(&self.embeds,|p| &p.embeds).code;
+        let find = self.pane_find(pane_target);
         if let Some(f) = find {
             f.begin();
         }
+        let from = match pane_target {
+            PaneTarget::Active => &self.tabs[self.active].n.path,
+            _ => &pane_target.pane(self).unwrap().state.selected,
+        };
+        let owner = cx.weak_entity();
+        let run: metadata::Handler = std::rc::Rc::new(move |click,m,w,cx| {
+            let _ = owner.update(cx, |d,cx| {
+                let _ = d.activate_reader_property(pane_target,click,m,w,cx);
+            });
+        });
+        let writable=self.tabs.iter().find(|t|t.n.path==*from)
+            .is_some_and(|t|!t.opening && t.conflict.is_none() && t.e.read(cx).is_editable());
+        let mut page = metadata::Content::new(page, self, scroll, map.as_deref(), find,from,writable,run);
         let mut folded_until = 0;
         let mut query_tail = false;
         let mut hidden = vec![false; rows.len()];
         let mut levels = vec![0usize; rows.len()];
         for (i, line) in rows.iter().enumerate() {
+            if let Some(f)=find {f.track_row(i, line);}
             if let Some(code) = &line.code {
                 if let Some(header) = &code.header {
                     query_tail = (self.workspace.bases && line.base.is_some()
@@ -1071,15 +1317,18 @@ impl Desk {
             let quoted = layout
                 .quotes
                 .saturating_sub(levels[i] + usize::from(header.is_some()));
-            let list_indent = layout.list_depth.saturating_sub(1).min(16) as f32 * 23.;
+            let list_indent = lists::indent(layout.list_depth);
             let indent = px(14. * line.depth as f32
                 + 18. * level.min(10) as f32
-                + list_indent
+                + list_indent + lists::plain_indent(layout, self.appearance.font)
                 + 14. * quoted.saturating_sub(1).min(10) as f32);
-            let color = callout_color(block.map_or("", |c| c.kind), self.appearance.light);
+            let color = block.map_or_else(|| self.accent(), |c| callout_color(c.kind, &c.identifier, self.appearance.light));
             let decorate = |row| self.reader_actions(row, line, i, pane_target, cx);
             let base = div()
                 .ml(indent)
+                .when((list_indent > 0. || layout.plain_guides != 0) && self.workspace.show_indent_guides(), |s| {
+                    s.relative().child(lists::guides(layout, self.appearance.font, self.appearance.light))
+                })
                 .when(line.depth > 0, |s| {
                     s.border_l_2().border_color(rgb(0x67547b))
                 })
@@ -1090,16 +1339,11 @@ impl Desk {
                         .bg(rgba(0x8888880a))
                 })
                 .when(block.is_some(), |s| {
-                    s.bg(Rgba { a: 0.10, ..color })
-                        .border_l_2()
-                        .border_color(color)
+                    colors::frame(s.bg(Rgba { a: 0.10, ..color }), rows, i, color,
+                        self.appearance.light, self.appearance.font as f32)
                 });
             if layout.rule && line.code.is_none() && line.table.is_none() {
-                let rule = div().h(px(1.)).w_full().bg(if self.appearance.light {
-                    rgb(0xd7d7de)
-                } else {
-                    rgb(0x42424d)
-                });
+                let rule = div().h(px(1.)).w_full().bg(rule_color(self.appearance.light));
                 page = page.child(decorate(
                     base.id(("markdown-rule", i)).px_2().py_3().child(rule),
                 ));
@@ -1218,55 +1462,34 @@ impl Desk {
                 let mut row = base
                     .id(("code", i))
                     .px_3()
-                    .bg(self.panel())
-                    .when(code.last, |s| s.pb_2().rounded_b_md());
+                    .bg(colors::color(self.appearance.light,"--code-background",self.panel()))
+                    .when_some(colors::get(self.appearance.light,"--code-normal"),|el,c|el.text_color(c))
+                    .when(code.last || line.layout.folded, |s| s.pb_2().rounded_b_md());
                 if let Some(header) = &code.header {
-                    let contents = header.contents.clone();
-                    let language = if self.workspace.search_enabled && header.language == "query" {
-                        format!(
-                            "Поиск · {}",
-                            header
-                                .contents
-                                .trim()
-                                .chars()
-                                .take(100)
-                                .collect::<String>()
-                                .replace(['\n', '\r'], " ")
-                        )
-                    } else if header.language.is_empty() {
-                        "Код".to_owned()
-                    } else {
-                        header.language.clone()
-                    };
-                    row = row.rounded_t_md().child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .py_2()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(self.accent())
-                            .child(div().min_w_0().truncate().child(language))
-                            .child(
-                                div()
-                                    .id(("copy-code", i))
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .rounded_sm()
-                                    .px_2()
-                                    .hover(|s| s.bg(hover))
-                                    .child("Копировать")
-                                    .on_click(cx.listener(move |s, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            contents.to_string(),
-                                        ));
-                                        s.status = "Код скопирован".into();
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
+                    let displayed=self.generation(pane_target).map(Arc::downgrade);
+                    let generation = displayed.clone();
+                    let fold = code::fold_button(i,line,self.appearance.language,move |s,cx| {
+                        if !s.generation(pane_target).is_some_and(|page|generation.as_ref().is_some_and(|old|old.ptr_eq(&Arc::downgrade(page)))) {
+                            return;
+                        }
+                        let rows = if pane_target == PaneTarget::Active {
+                            &mut s.page
+                        } else if let Some(p) = pane_target.pane_mut(s) {
+                            &mut p.page
+                        } else { return };
+                        lists::toggle_block(rows,i,false);
+                        s.remember_reader_folds(pane_target);
+                        if let Some(find) = s.pane_find(pane_target) { find.invalidate_layout(); }
+                        cx.notify();
+                    },cx);
+                    row = row.rounded_t_md().child(self.reading_code_header(i,header,blocks.at(rows,i).filter(|_| !(self.workspace.search_enabled && header.language=="query" || header.diagram.as_ref().is_some_and(|f|self.figures.ready(f)))),fold,move|s,cx|{
+                        if !s.generation(pane_target).is_some_and(|page|displayed.as_ref().is_some_and(|old|old.ptr_eq(&Arc::downgrade(page)))) {
+                            return false;
+                        }
+                        s.status=s.appearance.language.text("Код скопирован","Code copied").into();
+                        cx.notify();
+                        true
+                    },cx));
                     if let Some(view) = header.diagram.as_ref().and_then(|f| self.figures.view(f)) {
                         page = page.child(decorate(row.rounded_b_md().pb_2().child(view)));
                         continue;
@@ -1282,12 +1505,7 @@ impl Desk {
                 }
                 page = page.child(decorate(
                     row.child(
-                        div()
-                            .font_family(crate::fonts::mono())
-                            .text_size(px(15.))
-                            .line_height(px(22.))
-                            .min_h(px(22.))
-                            .child(self.reader_range(line, 0..line.text.len(), find)),
+                        blocks.body(rows,i,self.appearance.font,self.inline_text(i,line,0..line.text.len(),false,pane_target,cx),cx),
                     ),
                 ));
                 continue;
@@ -1296,7 +1514,7 @@ impl Desk {
                 .id(("paragraph", i))
                 .px_2()
                 .py_1()
-                .when(layout.list_depth > 0 || line.heading, |s| {
+                .when(layout.list_depth > 0 || layout.indent_columns.is_some() || line.heading, |s| {
                     s.flex().items_start().py(px(2.)).child(self.block_gutter(
                         line,
                         i,
@@ -1305,11 +1523,8 @@ impl Desk {
                     ))
                 })
                 .when(line.task.as_ref().is_some_and(|t| t.done), |s| {
-                    s.text_color(if self.appearance.light {
-                        rgb(0x6a6a73)
-                    } else {
-                        rgb(0x9b9ba6)
-                    })
+                    s.text_color(colors::completed_task(self.appearance.light))
+                        .when(colors::tasks(self.appearance.light).strike == Some(true), |d| d.line_through())
                 })
                 .when_some(header, |s, h| {
                     s.flex()
@@ -1318,12 +1533,7 @@ impl Desk {
                         .py_2()
                         .text_color(color)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(
-                            div()
-                                .w(px(18.))
-                                .text_center()
-                                .child(vault::callout_icon(h.kind).to_string()),
-                        )
+                        .child(callout_icons::element(h, self.appearance.light, color, self.appearance.font as f32))
                         .when_some(h.fold, |s, closed| {
                             s.cursor_pointer()
                                 .child(if closed { "▸" } else { "▾" })
@@ -1334,10 +1544,10 @@ impl Desk {
                         })
                 })
                 .when(line.heading, |s| {
-                    let size = lists::heading_size(line.heading_level);
+                    let size = lists::heading_size(line.heading_level, self.appearance.font);
                     s.text_size(px(size))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(self.accent())
+                        .text_color(colors::heading(self.appearance.light,line.heading_level,self.accent()))
                 });
             if !line.spans.is_empty() || line.task.is_some() || !line.formats.is_empty() {
                 let skip = if line.task.is_some() {
@@ -1345,15 +1555,11 @@ impl Desk {
                 } else {
                     layout.prefix_bytes
                 };
-                let label = self.inline_flow(line, skip..line.text.len(), pane_target, cx);
+                let label = self.inline_flow(i,line, skip..line.text.len(), pane_target, cx);
                 let row = row.when_some(line.task.clone(), |r, task| {
                     r.flex().items_start().child(
-                        div()
-                            .id(("task", i))
-                            .w(px(23.))
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .child(if task.done { "☑" } else { "☐" })
+                        task_box::control(("task", i), &line.text, task.done, self.appearance.light,
+                            self.appearance.font, self.appearance.language)
                             .on_click(cx.listener(move |s, _, w, cx| {
                                 cx.stop_propagation();
                                 if !s.focus_reader(pane_target, w, cx) {
@@ -1366,9 +1572,11 @@ impl Desk {
                 page = page.child(decorate(row.child(label)));
                 continue;
             }
-            let body = self.reader_range(line, layout.prefix_bytes..line.text.len(), find);
-            page = page.child(decorate(row.child(div().min_w_0().flex_1().child(body))));
+            let body = self.inline_text(i,line,layout.prefix_bytes..line.text.len(),false,pane_target,cx);
+            page = page.child(decorate(row.child(body)));
         }
+        let (selection,sources) = self.page_selection(pane_target);
+        let mut page = selection.track_page(page.finish(),sources,scroll,blocks,move |s|s.selection_for(pane_target),cx);
         let path = if pane_target == PaneTarget::Active {
             &self.tabs[self.active].n.path
         } else {
@@ -1380,12 +1588,13 @@ impl Desk {
             page = page.child(panel);
         }
         if let Some(f) = find {
-            f.wrap(page, &self.embeds.sources, cx)
+            f.wrap(page, sources, blocks, self, map.is_some(), cx)
         } else {
             page.into_any_element()
         }
     }
     pub(super) fn search_view(&self, cx: &Context<Self>) -> impl IntoElement {
+        let lang = self.appearance.language;
         let hover = self.selected();
         let mut view = div()
             .min_h_0()
@@ -1402,14 +1611,14 @@ impl Desk {
             let prefix = if self.results.is_some() {
                 ""
             } else {
-                "Поиск… · "
+                lang.text("Поиск… · ", "Searching… · ")
             };
-            view = view.child(div().py_2().text_color(self.accent()).child(format!(
-                "{prefix}Совпадений {} · Файлов {}",
-                results.total, results.files
-            )));
+            view = view.child(self.main_search_info(format!(
+                "{prefix}{} {} · {} {}",
+                lang.text("Совпадений", "Matches"), results.total, lang.text("Файлов", "Files"), results.files
+            ),cx));
             if self.workspace.search.explain {
-                view = view.child(div().py_1().child(results.explanation.clone()))
+                view = view.child(div().py_1().child(results.explanation_in(lang).to_owned()))
             }
             let id = self.query_id;
             let mut list = div()
@@ -1433,9 +1642,9 @@ impl Desk {
                             .id(("search-fold", i))
                             .role(Role::Button)
                             .aria_label(if closed {
-                                "Раскрыть совпадения"
+                                lang.text("Раскрыть совпадения", "Expand matches")
                             } else {
-                                "Свернуть совпадения"
+                                lang.text("Свернуть совпадения", "Collapse matches")
                             })
                             .cursor_pointer()
                             .px_1()
@@ -1494,7 +1703,7 @@ impl Desk {
                                         first,
                                         &path,
                                         None,
-                                        e.modifiers().control || e.modifiers().platform,
+                                        crate::search_panel::SearchOpen::from_modifiers(e.modifiers()),
                                         w,
                                         cx,
                                     )
@@ -1507,6 +1716,7 @@ impl Desk {
                             |header| {
                                 let offset = g.line_offset;
                                 header.child(search_panel::excerpt_controls(
+                                    lang,
                                     g,
                                     i,
                                     self.turning_excerpts(i),
@@ -1584,7 +1794,7 @@ impl Desk {
                                     current,
                                     &path,
                                     Some(&hit),
-                                    event.modifiers().control || event.modifiers().platform,
+                                    crate::search_panel::SearchOpen::from_modifiers(event.modifiers()),
                                     w,
                                     cx,
                                 );
@@ -1594,7 +1804,7 @@ impl Desk {
             }
             view = view.child(list);
         } else {
-            view = view.child("Поиск…")
+            view = view.child(lang.text("Поиск…", "Searching…"))
         }
         view
     }

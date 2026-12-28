@@ -2,10 +2,11 @@ use crate::{FormatEdit, Result, cell_content, markdown_rows};
 use std::ops::Range;
 mod area;
 mod tsv;
+pub(crate) use tsv::parse_properties;
 pub(crate) use area::escape_pipes;
 pub use area::{
-    CellSelection, TableCopy, copy_cells, copy_table_part, in_cell, is_cell_rectangle,
-    rectangle_origin, replace_cells, selected_cells, table_selection,
+    CellSelection, TableCopy, append_tsv_cell, copy_cells, copy_table_part, in_cell, is_cell_rectangle,
+    rectangle_origin, replace_cells, selected_cells, table_selection, table_selection_bounds,
 };
 pub use tsv::table_from_tsv;
 
@@ -16,7 +17,9 @@ pub fn paste_cell_text(
     selections: &[(Range<usize>, bool)],
     text: &str,
 ) -> Option<FormatEdit> {
-    if !text.contains('|')
+    if text.is_empty()
+        || selections.is_empty()
+        || text.len().saturating_mul(selections.len()) > 16 * 1024 * 1024
         || text.contains(['\n', '\r', '\t', '\0'])
         || text.len() > 8192
         || !src.contains('|')
@@ -65,6 +68,8 @@ pub fn paste_cell_text(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableAction {
     InsertTable,
+    /// Visible rows including the heading, then columns.
+    InsertSized(usize, usize),
     RowAbove,
     RowBelow,
     /// Zero-based data row, excluding heading and delimiter.
@@ -89,6 +94,8 @@ pub enum TableAction {
     SortAscending,
     SortDescending,
     AppendRow,
+    ExtendRows(usize),
+    ExtendColumns(usize),
     NextCellDown,
     CellBreak,
 }
@@ -131,7 +138,14 @@ pub fn edit_table(
         return Err("Положение курсора изменилось".into());
     }
     let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
-    if action == InsertTable {
+    if matches!(action, InsertTable | InsertSized(..)) {
+        let (height, width) = match action {
+            InsertSized(h, w) => (h, w),
+            _ => (2, 2),
+        };
+        if !(1..=64).contains(&height) || !(1..=64).contains(&width) {
+            return Err("Выберите от 1 до 64 строк и столбцов".into());
+        }
         let start = src[..sel.start].rfind('\n').map_or(0, |i| i + 1);
         let end = src[start..]
             .find(['\r', '\n'])
@@ -149,11 +163,23 @@ pub fn edit_table(
             text.push_str(newline)
         }
         let header = start + text.len();
-        text.push_str(&["|  |  |", "| --- | --- |", "|  |  |"].join(newline));
+        for i in 0..=height {
+            if i > 0 {
+                text.push_str(newline);
+            }
+            text.push('|');
+            for _ in 0..width {
+                text.push_str(if i == 1 { " --- |" } else { "  |" });
+            }
+        }
         if end < src.len() {
             text.push_str(newline)
         }
-        return checked(src, start..end, text, header, 3, 2, (0, 0));
+        let edit = checked(src, start..end, text, header, height + 1, width, (0, 0))?;
+        if !edit.body_only(src) {
+            return Err("Таблица не может менять свойства заметки".into());
+        }
+        return Ok(edit);
     }
     let all = markdown_rows(src);
     let at = all.partition_point(|r| r.source.end < sel.start);
@@ -162,17 +188,29 @@ pub fn edit_table(
     if row.divider() {
         return Err(msg.into());
     }
-    let mut col = row
+    let single = row
         .cells
         .iter()
-        .position(|r| r.start <= sel.start && sel.end <= r.end)
-        .ok_or(msg)?;
+        .position(|r| r.start <= sel.start && sel.end <= r.end);
     let first = all.partition_point(|r| r.header < row.header);
     let rows = &all[first..all.partition_point(|r| r.header <= row.header)];
     if rows[0].incomplete {
         return Err("Проверьте число ячеек и длину строк во всей таблице".into());
     }
-    let mut index = at - first;
+    let (vertical, horizontal) = if let Some(col) = single {
+        let i = at - first;
+        (i..i + 1, col..col + 1)
+    } else {
+        let bounds = area::structural_range(src, &all, sel)?;
+        if matches!(action, CellBreak | NextCellDown | AppendRow) {
+            return Err("Для этой команды выберите одну ячейку".into());
+        }
+        bounds
+    };
+    let (mut index, mut col) = (vertical.start, horizontal.start);
+    // Physical height includes the separator only for selections starting
+    // at the header. Row mutations below reject those selections.
+    let (mut height, mut width) = (vertical.len(), horizontal.len());
     let n = row.cells.len();
     if action == CellBreak {
         // A cell selected by navigation keeps its contents. An explicit caret
@@ -202,6 +240,74 @@ pub fn edit_table(
             });
         }
     }
+    if let ExtendRows(count) | ExtendColumns(count) = action {
+        if !(1..=64).contains(&count) {
+            return Err("За один раз можно добавить от 1 до 64 строк или столбцов".into());
+        }
+        let start = rows[0].source.start;
+        let end = rows.last().unwrap().source.end;
+        if matches!(action, ExtendRows(_)) {
+            // Append without serializing existing lines. A header-only table
+            // has no body row to inherit outer pipes and indentation from.
+            let template = if rows.len() == 2 {
+                &rows[0]
+            } else {
+                rows.last().unwrap()
+            };
+            let blank = Line {
+                original: usize::MAX,
+                prefix: &src[template.source.start..template.cells[0].start],
+                cells: vec!["  "; n],
+                suffix: &src[template.cells[n - 1].end..template.source.end],
+            };
+            let mut inserted = String::new();
+            for _ in 0..count {
+                inserted.push_str(newline);
+                blank.write(&mut inserted);
+            }
+            return checked(
+                src,
+                end..end,
+                inserted,
+                start,
+                rows.len() + count,
+                n,
+                (rows.len(), 0),
+            );
+        }
+        if n + count > 64 {
+            return Err("В таблице не может быть больше 64 столбцов".into());
+        }
+        // Bound the expansion before materializing a very tall table.
+        let growth = rows.iter().try_fold(0usize, |total, r| {
+            let at = r.cells[n - 1].end;
+            let extra = count * if r.divider() { 6 } else { 3 } + usize::from(at == r.source.end);
+            if r.source.len() + extra > 8192 {
+                return Err("После добавления столбцов строка превысит 8192 байта");
+            }
+            if total + extra > 16 * 1024 * 1024 {
+                return Err("Объём новых ячеек превышает 16 МиБ");
+            }
+            Ok(total + extra)
+        })?;
+        // Keep existing cell text and line endings byte-for-byte, including
+        // escaped pipes, indentation and a missing leading pipe.
+        let mut text = String::with_capacity(end - start + growth);
+        let mut cursor = start;
+        for r in rows {
+            let at = r.cells[n - 1].end;
+            text.push_str(&src[cursor..at]);
+            for _ in 0..count {
+                text.push_str(if r.divider() { "| --- " } else { "|  " });
+            }
+            if at == r.source.end {
+                text.push('|');
+            }
+            cursor = at;
+        }
+        text.push_str(&src[cursor..end]);
+        return checked(src, start..end, text, start, rows.len(), n + count, (0, n));
+    }
     let mut lines = rows
         .iter()
         .map(|r| Line {
@@ -222,11 +328,10 @@ pub fn edit_table(
                 }
                 col = 0;
             }
-            index = if index == 0 {
-                2
-            } else {
-                index + usize::from(action != RowAbove)
-            };
+            if action != RowAbove {
+                index = vertical.end.max(2);
+            }
+            height = 1;
             lines.insert(
                 index,
                 Line {
@@ -243,28 +348,30 @@ pub fn edit_table(
                 RowUp => index.saturating_sub(1),
                 _ => index + 1,
             };
-            if index < 2 || next < 2 || next >= lines.len() {
+            if index < 2 || next < 2 || next > lines.len() - height {
                 return Err("Достигнута граница строк данных".into());
             }
-            let moved = lines.remove(index);
-            lines.insert(next, moved);
+            let moved = lines.drain(vertical).collect::<Vec<_>>();
+            lines.splice(next..next, moved);
             index = next;
         }
         DuplicateRow => {
             if index < 2 {
                 return Err("Выберите строку данных".into());
             }
-            lines.insert(index + 1, lines[index].clone());
-            index += 1;
+            index = vertical.end;
+            let copies = lines[vertical].to_vec();
+            lines.splice(index..index, copies);
         }
         DuplicateColumn => {
-            if n == 64 {
-                return Err("В таблице уже 64 столбца".into());
+            if n + width > 64 {
+                return Err("После дублирования будет больше 64 столбцов".into());
             }
+            col = horizontal.end;
             for line in &mut lines {
-                line.cells.insert(col + 1, line.cells[col]);
+                let copies = line.cells[horizontal.clone()].to_vec();
+                line.cells.splice(col..col, copies);
             }
-            col += 1;
         }
         SortAscending | SortDescending => {
             let selected = lines[index].original;
@@ -276,42 +383,51 @@ pub fn edit_table(
                     .ok()
                     .filter(|n| n.is_finite())
             };
-            let keys = data
-                .iter()
-                .map(|line| {
-                    let s = line.cells[col].trim();
-                    (s.to_lowercase(), number(s))
-                })
-                .collect::<Vec<_>>();
-            let numeric = keys.iter().all(|(s, n)| s.is_empty() || n.is_some());
             let first = rows[0].row + 2;
-            data.sort_by(|a, b| {
-                let (x, m) = &keys[a.original - first];
-                let (y, n) = &keys[b.original - first];
-                if x.is_empty() || y.is_empty() {
-                    return x.is_empty().cmp(&y.is_empty());
-                }
-                let order = if numeric {
-                    m.unwrap().total_cmp(&n.unwrap())
-                } else {
-                    x.cmp(y)
-                };
-                if action == SortDescending {
-                    order.reverse()
-                } else {
-                    order
-                }
-            });
-            index = lines
-                .iter()
-                .position(|line| line.original == selected)
-                .unwrap();
+            // Stable passes from the least significant key keep memory bounded
+            // to one column. Index keys by source row, independent of prior passes.
+            for key in horizontal.rev() {
+                let keys = rows[2..]
+                    .iter()
+                    .map(|row| {
+                        let s = src[row.cells[key].clone()].trim();
+                        (s.to_lowercase(), number(s))
+                    })
+                    .collect::<Vec<_>>();
+                let numeric = keys.iter().all(|(s, n)| s.is_empty() || n.is_some());
+                data.sort_by(|a, b| {
+                    let (x, m) = &keys[a.original - first];
+                    let (y, n) = &keys[b.original - first];
+                    if x.is_empty() || y.is_empty() {
+                        return x.is_empty().cmp(&y.is_empty());
+                    }
+                    let order = if numeric {
+                        m.unwrap().total_cmp(&n.unwrap())
+                    } else {
+                        x.cmp(y)
+                    };
+                    if action == SortDescending {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                });
+            }
+            // A single row follows its content. Multiple rows may separate,
+            // so keep the selected rectangle at its original coordinates.
+            if height == 1 {
+                index = lines
+                    .iter()
+                    .position(|line| line.original == selected)
+                    .unwrap();
+            }
         }
         RemoveRow => {
             if index < 2 {
                 return Err("Заголовок таблицы должен остаться".into());
             }
-            lines.remove(index);
+            lines.drain(vertical);
+            height = 1;
             index = if lines.len() == 2 {
                 0
             } else {
@@ -322,19 +438,23 @@ pub fn edit_table(
             if n == 64 {
                 return Err("В таблице уже 64 столбца".into());
             }
-            col += usize::from(action == ColumnAfter);
+            if action == ColumnAfter {
+                col = horizontal.end;
+            }
+            width = 1;
             for (i, line) in lines.iter_mut().enumerate() {
                 line.cells.insert(col, if i == 1 { " --- " } else { "  " })
             }
         }
         RemoveColumn => {
-            if n == 1 {
+            if n == width {
                 return Err("Последний столбец должен остаться".into());
             }
             for line in &mut lines {
-                line.cells.remove(col);
+                line.cells.drain(horizontal.clone());
             }
-            col = col.min(n - 2);
+            col = col.min(n - width - 1);
+            width = 1;
         }
         ColumnLeft | ColumnRight | ColumnTo(_) => {
             let next = match action {
@@ -342,11 +462,11 @@ pub fn edit_table(
                 ColumnLeft => col.checked_sub(1),
                 _ => Some(col + 1),
             }
-            .filter(|&i| i < n)
+            .filter(|&i| i <= n - width)
             .ok_or("Достигнута граница столбцов")?;
             for line in &mut lines {
-                let moved = line.cells.remove(col);
-                line.cells.insert(next, moved);
+                let moved = line.cells.drain(horizontal.clone()).collect::<Vec<_>>();
+                line.cells.splice(next..next, moved);
             }
             col = next;
         }
@@ -354,42 +474,48 @@ pub fn edit_table(
             if index < 2 {
                 return Err("Выберите строку данных".into());
             }
-            lines[index].cells.fill("  ");
+            for line in &mut lines[vertical] {
+                line.cells.fill("  ");
+            }
         }
         ClearColumn => {
             if lines.len() == 2 {
                 return Err("В таблице нет строк данных".into());
             }
             for line in &mut lines[2..] {
-                line.cells[col] = "  ";
+                line.cells[horizontal.clone()].fill("  ");
             }
         }
         AlignDefault | AlignLeft | AlignCenter | AlignRight => {
-            lines[1].cells[col] = match action {
+            lines[1].cells[horizontal].fill(match action {
                 AlignDefault => " --- ",
                 AlignLeft => " :--- ",
                 AlignRight => " ---: ",
                 _ => " :---: ",
-            };
+            });
         }
-        CellBreak | InsertTable => unreachable!(),
+        CellBreak | InsertTable | InsertSized(..) | ExtendRows(_) | ExtendColumns(_) => {
+            unreachable!()
+        }
     }
     let mut text = String::new();
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
-            text.push_str(newline)
+            // Preserve each existing line boundary, including mixed LF and CRLF.
+            let boundary = i.min(rows.len() - 1);
+            text.push_str(&src[rows[boundary - 1].source.end..rows[boundary].source.start]);
         }
         line.write(&mut text);
     }
     let start = rows[0].source.start;
-    checked(
+    checked_range(
         src,
         start..rows.last().unwrap().source.end,
         text,
         start,
         lines.len(),
         lines[0].cells.len(),
-        (index, col),
+        (index..index + height, col..col + width),
     )
 }
 
@@ -403,6 +529,19 @@ fn checked(
     width: usize,
     target: (usize, usize),
 ) -> Result<FormatEdit> {
+    let (y, x) = target;
+    checked_range(src, range, text, start, height, width, (y..y + 1, x..x + 1))
+}
+
+fn checked_range(
+    src: &str,
+    range: Range<usize>,
+    text: String,
+    start: usize,
+    height: usize,
+    width: usize,
+    (ys, xs): (Range<usize>, Range<usize>),
+) -> Result<FormatEdit> {
     let mut after = src.to_owned();
     after.replace_range(range.clone(), &text);
     let parsed = markdown_rows(&after);
@@ -415,7 +554,11 @@ fn checked(
     if table.len() != height || table[0].cells.len() != width || table[0].incomplete {
         return Err(msg.into());
     }
-    let selected = cell_content(&after, table[target.0].cells[target.1].clone()).ok_or(msg)?;
+    let cell = |y: usize, x: usize| {
+        let row = table.get(y).filter(|r| !r.divider()).ok_or(msg)?;
+        cell_content(&after, row.cells.get(x).ok_or(msg)?.clone()).ok_or(msg)
+    };
+    let selected = cell(ys.start, xs.start)?.start..cell(ys.end - 1, xs.end - 1)?.end;
     // Strip identical edges so appending a row is an insertion and unchanged
     // lines keep their editor decorations. Never cut inside a UTF-8 scalar.
     let old = &src[range.clone()];
@@ -513,6 +656,23 @@ mod tests {
         }
     }
     #[test]
+    fn table_size_limits_and_header() {
+        let src = "---\r\ntitle: Ёж\r\n---\r\n\r\n";
+        for (h, w) in [(1, 1), (2, 2), (7, 10), (64, 64)] {
+            let (out, sel) = apply(src, src.len(), InsertSized(h, w));
+            assert!(out.starts_with(src));
+            assert_eq!(out.matches("\r\n").count(), src.matches("\r\n").count() + h);
+            let rows = markdown_rows(&out);
+            assert_eq!(rows.len(), h + 1);
+            assert!(rows.iter().all(|r| r.cells.len() == w));
+            assert_eq!(cell_content(&out, rows[0].cells[0].clone()), Some(sel));
+        }
+        for (h, w) in [(0, 1), (1, 0), (65, 1), (1, usize::MAX)] {
+            assert!(edit_table("", &[(0..0, false)], InsertSized(h, w)).is_err());
+        }
+    }
+
+    #[test]
     fn table_edit_insert_and_append() {
         let (out, sel) = apply("Заголовок\n\nТекст", "Заголовок\n".len(), InsertTable);
         assert_eq!(out, "Заголовок\n\n|  |  |\n| --- | --- |\n|  |  |\n\nТекст");
@@ -538,6 +698,23 @@ mod tests {
         assert_eq!(out, "a|b\n-|-\na|2\nZ|1");
         assert_eq!(&out[sel], "Z");
     }
+    #[test]
+    fn table_sort_block_uses_stable_keys_and_preserves_line_boundaries() {
+        let src = "# Title\r\n\n|A|B|C|\n|---|---|---|\r\n|b|1|x|\n|a|10|y|\r\n|A|2|z|\n|a|2|w|\n|a||q|";
+        let span = src.find("b|1").unwrap()..src.find("10").unwrap() + 2;
+        for (action, expected) in [
+            (SortAscending, "|A|2|z|\n|a|2|w|\r\n|a|10|y|\n|a||q|\n|b|1|x|"),
+            (SortDescending, "|b|1|x|\n|a|10|y|\r\n|A|2|z|\n|a|2|w|\n|a||q|"),
+        ] {
+            let edit = edit_table(src, &[(span.clone(), false)], action).unwrap();
+            let mut out = src.to_owned();
+            out.replace_range(edit.range, &edit.text);
+            assert_eq!(out, format!("# Title\r\n\n|A|B|C|\n|---|---|---|\r\n{expected}"));
+            let block = selected_cells(&markdown_rows(&out), &edit.selections[0].0).unwrap();
+            assert_eq!((block.height, block.width), (2, 2));
+        }
+    }
+
     #[test]
     fn table_edit_crlf_keeps_yaml_and_eof() {
         let src = "---\r\nx: |\r\n  a|b\r\n  -|-\r\n---\r\n\r\na|b\r\n-|-\r\nx|y";
@@ -575,6 +752,67 @@ mod tests {
         let header = src.find('A').unwrap();
         assert!(edit_table(src, &[(header..header, false)], RowTo(1)).is_err());
     }
+    #[test]
+    fn table_block_move_duplicate_and_remove_preserve_context() {
+        let src = "---\r\nkey: ё\r\n---\r\n\r\n|A|B|C|\r\n|:---|---:|:---:|\r\n|а|б|в|\r\n|г|д|е|\r\n|ж|з|и|\r\n\r\n# End";
+        let span = src.find('а').unwrap()..src.find('д').unwrap() + 'д'.len_utf8();
+        let change = |src: &str, span: Range<usize>, action| {
+            let edit = edit_table(src, &[(span, false)], action).unwrap();
+            let mut out = src.to_owned();
+            out.replace_range(edit.range, &edit.text);
+            (out, edit.selections[0].0.clone())
+        };
+        for (forward, back) in [
+            (RowTo(1), RowUp),
+            (ColumnTo(1), ColumnLeft),
+            (DuplicateRow, RemoveRow),
+            (DuplicateColumn, RemoveColumn),
+        ] {
+            let (out, selected) = change(src, span.clone(), forward);
+            assert_ne!(out, src);
+            let block = selected_cells(&markdown_rows(&out), &selected).unwrap();
+            assert_eq!((block.height, block.width), (2, 2));
+            assert_eq!(change(&out, selected, back).0, src);
+        }
+        let (aligned, _) = change(src, span.clone(), AlignLeft);
+        assert!(aligned.contains("| :--- | :--- |:---:|"));
+        let all_data = span.start..src.find('и').unwrap() + 'и'.len_utf8();
+        let (header, _) = change(src, all_data.clone(), RemoveRow);
+        assert_eq!(markdown_rows(&header).len(), 2);
+        for (sel, action) in [
+            (span.clone(), RowTo(2)),
+            (span.clone(), ColumnTo(2)),
+            (all_data, RemoveColumn),
+            (src.find('A').unwrap()..span.end, RemoveRow),
+        ] {
+            assert!(edit_table(src, &[(sel, false)], action).is_err());
+        }
+    }
+
+    #[test]
+    fn table_extend_header_only_and_preserve_endings() {
+        let src = "---\r\ntitle: Ёж\r\n---\r\n\r\nИмя|№\r\n:---|---:";
+        let at = src.find("Имя").unwrap();
+        let (more, caret) = apply(src, at, ExtendRows(2));
+        assert_eq!(more, format!("{src}\r\n|  |  |\r\n|  |  |"));
+        assert!(caret.is_empty());
+        assert_eq!(caret.start, src.len() + 4);
+        let (wide, target) = apply(&more, caret.start, ExtendColumns(2));
+        assert!(wide.contains("Имя|№|  |  |\r\n:---|---:| --- | --- |"));
+        assert!(wide.ends_with("|  |  |  |  |"));
+        let rows = markdown_rows(&wide);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(cell_content(&wide, rows[0].cells[2].clone()), Some(target));
+        for action in [
+            ExtendRows(0),
+            ExtendRows(65),
+            ExtendColumns(0),
+            ExtendColumns(63),
+        ] {
+            assert!(edit_table(src, &[(at..at, false)], action).is_err());
+        }
+    }
+
     #[test]
     fn table_edit_refuses_unsafe_targets() {
         for (raw, at, op) in [

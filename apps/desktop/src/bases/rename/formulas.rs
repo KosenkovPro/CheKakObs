@@ -151,6 +151,36 @@ impl Editor {
     }
 }
 impl Desk {
+    pub(in crate::bases) fn focus_base_formula(
+        &mut self,
+        key: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.rename_step(Step::Formula, w, cx);
+        let Some(f) = self
+            .base
+            .as_mut()
+            .and_then(|v| v.edit.as_mut())
+            .and_then(|e| e.formula.as_mut())
+        else {
+            return;
+        };
+        let Some(index) = f.matches.iter().position(|k| k == key) else {
+            return;
+        };
+        f.start = index / PAGE_LEN * PAGE_LEN;
+        f.report = f.report(key);
+        f.selected = Some(key.to_owned());
+        f.show = false;
+        let expression = f.catalog.entries[key].expression.clone();
+        f.expression.update(cx, |field, cx| {
+            field.set_value(expression, w, cx);
+            field.focus(w, cx);
+        });
+        cx.notify();
+    }
+
     pub(super) fn formula_form(
         &self,
         edit: &Edit,

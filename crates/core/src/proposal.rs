@@ -87,6 +87,62 @@ pub fn replace_hits(
     Ok((first.start..last.end, output))
 }
 
+/// Replace every selection as a single undoable body edit. The editor lists
+/// the primary selection first, which may be anywhere in the document.
+pub fn replace_selections(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    before: &[&str],
+    after: &[&str],
+) -> super::Result<crate::FormatEdit> {
+    let count = selections.len();
+    if count == 0 || before.len() != count || after.len() != count {
+        return Err("Для каждой позиции нужны исходный и новый фрагменты".into());
+    }
+    let mut order: Vec<_> = (0..count).collect();
+    order.sort_unstable_by_key(|&i| selections[i].0.start);
+    let start = selections[order[0]].0.start;
+    let mut end = start;
+    let mut previous = None;
+    let mut size = 0usize;
+    for &i in &order {
+        let range = &selections[i].0;
+        if range.start < end
+            || previous == Some(range.start)
+            || src.get(range.clone()) != Some(before[i])
+            || !valid_fragment(before[i])
+            || !valid_fragment(after[i])
+        {
+            return Err("Проверьте выделения и точное содержимое фрагментов".into());
+        }
+        size = size
+            .saturating_add(range.start - end)
+            .saturating_add(after[i].len());
+        if size > 16 * 1024 * 1024 {
+            return Err("Область замены превышает 16 МиБ".into());
+        }
+        previous = Some(range.start);
+        end = range.end;
+    }
+    let edits = order
+        .into_iter()
+        .map(|i| {
+            let at = after[i].len();
+            (selections[i].0.clone(), after[i].to_owned(), at..at, i)
+        })
+        .collect();
+    let mut edit = crate::formatting::combine(src, selections, edits)?;
+    // Two individually harmless changes can form a YAML delimiter together.
+    validate_body_edit(src, start, end, &edit.text)?;
+    if edit.text == src[start..end] {
+        return Err("Текст не изменился".into());
+    }
+    for (_, reversed) in &mut edit.selections {
+        *reversed = false;
+    }
+    Ok(edit)
+}
+
 fn valid_fragment(s: &str) -> bool {
     !(s.chars().count() > 4096
         || s.chars().any(|c| {

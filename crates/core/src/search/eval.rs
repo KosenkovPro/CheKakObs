@@ -75,6 +75,7 @@ impl Found {
                     line_offset: 0,
                     span: r.clone(),
                     revision,
+                    canvas_raw_span: None,
                     canvas: None,
                     row: prefix.bytes().filter(|&b| b == b'\n').count() as u32,
                     before: line[start..].into(),
@@ -190,6 +191,15 @@ impl Expr {
     }
 
     /// Return None only when this query still needs the file contents.
+    pub(crate) fn graph_needs_tags(&self) -> bool {
+        match self {
+            Self::In(Scope::Tag, _) => true,
+            Self::Not(child) => child.graph_needs_tags(),
+            Self::All(items) | Self::Any(items) => items.iter().any(Self::graph_needs_tags),
+            _ => false,
+        }
+    }
+
     pub(crate) fn graph_match(&self, path: &str, tags: &[&str]) -> Option<bool> {
         match self {
             Self::In(Scope::Tag, e) => Some(

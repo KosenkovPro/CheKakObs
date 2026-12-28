@@ -3,6 +3,7 @@ use super::*;
 // Use the actual search excerpt: looking up the first equal substring in a
 // label would lose the selected occurrence, especially for a repeated word.
 pub(super) struct Excerpt {
+    pub(super) location: Option<(u32, usize, std::ops::Range<usize>)>,
     pub(super) before: String,
     pub(super) matched: String,
     pub(super) after: String,
@@ -10,10 +11,50 @@ pub(super) struct Excerpt {
 impl From<vault::SearchHit> for Excerpt {
     fn from(hit: vault::SearchHit) -> Self {
         Self {
+            location: None,
             before: hit.before,
             matched: hit.matched,
             after: hit.after,
         }
+    }
+}
+// Advance in source order so large cards with many matches are scanned once.
+#[derive(Default)]
+pub(super) struct CardCursor {
+    offset: usize,
+    line: u32,
+    column: usize,
+}
+impl CardCursor {
+    pub(super) fn advance(&mut self, text: &str, start: usize) -> (u32, usize) {
+        let gap = &text[self.offset..start];
+        self.line += gap.bytes().filter(|&b| b == b'\n').count() as u32;
+        self.column = match gap.rsplit_once('\n') {
+            Some((_, tail)) => tail.encode_utf16().count(),
+            None => self.column + gap.encode_utf16().count(),
+        };
+        self.offset = start;
+        (self.line + 1, self.column + 1)
+    }
+}
+
+impl Excerpt {
+    pub(super) fn graph_link(
+        text: &str,
+        row: u32,
+        column: u32,
+        span: std::ops::Range<usize>,
+    ) -> Option<Self> {
+        let matched = text.get(span.clone()).filter(|s| !s.is_empty())?;
+        let column = column as usize + 1;
+        let start = text.ceil_char_boundary(span.start.saturating_sub(180));
+        let end = text.floor_char_boundary((span.end + 180).min(text.len()));
+        Some(Self {
+            before: text[start..span.start].to_owned(),
+            matched: matched.chars().take(180).collect(),
+            after: text[span.end..end].to_owned(),
+            location: Some((row + 1, column, span)),
+        })
     }
 }
 pub(super) fn excerpt(hit: &Excerpt, width: Pixels, light: bool) -> StyledText {
@@ -21,6 +62,11 @@ pub(super) fn excerpt(hit: &Excerpt, width: Pixels, light: bool) -> StyledText {
     let prefix = hit.before.rsplit('\n').next().unwrap_or("");
     let suffix = hit.after.split('\n').next().unwrap_or("");
     let matched = hit.matched.split('\n').next().unwrap_or("");
+    let continued = hit
+        .location
+        .as_ref()
+        .is_some_and(|(_, _, span)| matched.len() < span.len());
+    let suffix = if continued { "" } else { suffix };
     let matched_len = matched.chars().take(count).count();
     let budget = count.saturating_sub(matched_len + 2);
     let left = (budget / 2).min(10);
@@ -47,7 +93,7 @@ pub(super) fn excerpt(hit: &Excerpt, width: Pixels, light: bool) -> StyledText {
         tail.by_ref()
             .take(budget.saturating_sub(prefix[start..].chars().count())),
     );
-    if tail.next().is_some() || matched.chars().nth(count).is_some() {
+    if continued || tail.next().is_some() || matched.chars().nth(count).is_some() {
         text.push('…');
     }
     let text = StyledText::new(text.replace(['\t', '\r'], " "));
@@ -65,6 +111,12 @@ pub(super) fn excerpt(hit: &Excerpt, width: Pixels, light: bool) -> StyledText {
 }
 
 impl View {
+    pub(super) fn marked_source(&self) -> Option<(&vault::CanvasMatch, std::ops::Range<usize>)> {
+        let target = self.marked.as_ref()?;
+        let (_, _, span) = self.excerpt.as_ref()?.location.as_ref()?;
+        self.external.is_none().then(|| (target, span.clone()))
+    }
+
     pub(super) fn label_width(&self, id: &str) -> Pixels {
         if matches!(&self.marked, Some(vault::CanvasMatch::Edge(key)) if key == id)
             && self.excerpt.is_some()
@@ -75,6 +127,26 @@ impl View {
         }
     }
 
+    pub(super) fn label_bounds(
+        &self,
+        index: usize,
+        curve: [Point<Pixels>; 4],
+    ) -> Option<Bounds<Pixels>> {
+        let edge = &self.data.edges[index];
+        let marked = self.selected_edge == Some(index)
+            || matches!(&self.marked,Some(vault::CanvasMatch::Edge(id)) if id==&edge.id);
+        if edge.label.as_ref().is_none_or(|s| s.is_empty())
+            || !show_label(self.scale(), curve[3] - curve[0], marked)
+        {
+            return None;
+        }
+        let width = self.label_width(&edge.id);
+        Some(Bounds::new(
+            cubic(curve, 0.5) - point(width * 0.5, px(11.)),
+            size(width, px(22.)),
+        ))
+    }
+
     pub(super) fn marked_label_at(&self, p: Point<Pixels>) -> Option<usize> {
         let vault::CanvasMatch::Edge(id) = self.marked.as_ref()? else {
             return None;
@@ -83,8 +155,30 @@ impl View {
         let edge = &self.data.edges[index];
         let from = self.screen(&self.data.nodes[self.data.index[&edge.from_node]]);
         let to = self.screen(&self.data.nodes[self.data.index[&edge.to_node]]);
-        let offset = p - cubic(edge_curve(from, to, edge), 0.5);
-        (offset.x.abs() <= self.label_width(id) * 0.5 && offset.y.abs() <= px(11.)).then_some(index)
+        let curve = edge_curve(from, to, edge);
+        if !curve_visible(&curve, self.bounds.get().size)
+            || !self
+                .label_bounds(index, curve)
+                .is_some_and(|r| r.contains(&p))
+        {
+            return None;
+        }
+        Some(index)
+    }
+
+    pub(super) fn pick_marked_label(&mut self, p: Point<Pixels>, cycle: bool) -> bool {
+        let Some(index) = self.marked_label_at(p) else {
+            return false;
+        };
+        self.options_open = false;
+        self.multi.clear();
+        self.selected_node = None;
+        self.selected_edge = Some(index);
+        if cycle {
+            self.selected_edge = self.edge_at(p, true, true);
+            self.marked = None;
+        }
+        true
     }
 
     fn can_reveal_match(&self) -> bool {

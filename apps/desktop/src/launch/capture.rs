@@ -1,0 +1,380 @@
+use super::*;
+use crate::proposal::Review;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicU64, Ordering};
+use vault::launch::{Capture, CapturePlan};
+
+pub(crate) struct UriReview {
+    req: Capture,
+    plan: CapturePlan,
+    token: String,
+    focus: FocusHandle,
+}
+
+pub(super) fn details(p: &CapturePlan) -> Value {
+    let pane = match p.pane {
+        Pane::Default => "default",
+        Pane::Tab => "tab",
+        Pane::Split => "split",
+        Pane::Window => "window",
+    };
+    json!({"action":p.action,"templateRevision":p.template_revision,"operation":p.operation,"path":p.path,"revision":p.revision,
+        "spacing":p.spacing,"yamlBefore":p.header_change().map(|h|h.0),"yamlAfter":p.header_change().map(|h|h.1),
+        "insert":p.insert,"line":p.line,"byteOffset":p.offset,"heading":p.heading,
+        "contextBefore":p.before,"contextAfter":p.after,"silent":p.silent,"paneType":pane})
+}
+
+impl Desk {
+    pub(super) fn capture_plan(&self, req: &Capture, cx: &App) -> vault::Result<CapturePlan> {
+        let plan = self.v.prepare_capture(
+            req,
+            &self.workspace.journal,
+            &self.workspace.new_note_folder,
+            self.note_origin().as_deref(),
+        )?;
+        if plan.operation == "open" {
+            return Ok(plan);
+        }
+        if self.linked_sources.values().any(|t| t.n.path == plan.path) {
+            return Err("Верните заметку в редактор перед вставкой".into());
+        }
+        if let Some(t) = self.tabs.iter().find(|t| t.n.path == plan.path) {
+            let state = t.e.read(cx);
+            if t.opening
+                || t.conflict.is_some()
+                || t.draft.is_some()
+                || state.is_composing()
+                || !state.is_editable()
+                || t.popout.is_some()
+                || state.value().as_ref() != t.n.text
+                || plan.revision.as_ref() != Some(&t.n.rev)
+                || self
+                    .pending_save
+                    .as_ref()
+                    .is_some_and(|p| p.contains(t.e.entity_id()))
+            {
+                return Err("Сохраните заметку и верните её в главное окно перед вставкой".into());
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn prepare_property_daily(
+        &mut self,
+        date: &str,
+        expected: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let req = Capture::property_daily(date)?;
+        let plan = self.capture_plan(&req, cx)?;
+        if plan.path != expected || plan.operation != "create" {
+            return Err(self
+                .appearance
+                .language
+                .text(
+                    "Путь изменился. Обновите свойства",
+                    "Path changed. Refresh properties",
+                )
+                .into());
+        }
+        self.show_uri_review(req, plan, w, cx)
+    }
+
+    pub(super) fn show_uri_review(
+        &mut self,
+        req: Capture,
+        plan: CapturePlan,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        if self.mcp_dialog_open() || self.jump_busy(cx) || self.recovery_in_progress() {
+            return Err("Завершите текущее действие перед открытием ссылки".into());
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let token = crate::mcp_session::digest_hex(
+            &json!([
+                format!("{:p}", Arc::as_ptr(&self.vault_session)),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+                details(&plan)
+            ])
+            .to_string(),
+        );
+        let focus = cx.focus_handle();
+        focus.focus(w, cx);
+        self.proposal = Some(Review::Uri(Box::new(UriReview {
+            req,
+            plan,
+            token,
+            focus,
+        })));
+        cx.notify();
+        Ok(())
+    }
+
+    fn finish_uri_review(
+        &mut self,
+        token: &str,
+        apply: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let Some(Review::Uri(p)) = &self.proposal else {
+            return Err("Проверка закрыта".into());
+        };
+        if p.token != token {
+            return Err("Проверка изменилась".into());
+        }
+        let Some(Review::Uri(review)) = self.proposal.take() else {
+            unreachable!()
+        };
+        self.focus_document(w, cx);
+        cx.notify();
+        if !apply {
+            return Ok(());
+        }
+        if self.mcp_dialog_open() || self.jump_busy(cx) || self.recovery_in_progress() {
+            return Err("Завершите текущее действие и откройте ссылку повторно".into());
+        }
+        let plan = self.capture_plan(&review.req, cx)?;
+        if details(&plan) != details(&review.plan) {
+            return Err("Путь или заметка изменились. Откройте ссылку повторно".into());
+        }
+        if let Some(tab) = self.tabs.iter().find(|t| t.n.path == plan.path) {
+            let edit = plan.edit(&tab.n.text)?;
+            let editor = tab.e.clone();
+            if !editor.update(cx, |field, cx| {
+                field.replace_exact_edit(edit.range, edit.text, w, cx)
+            }) {
+                return Err("Редактор отклонил вставку".into());
+            }
+            if !self.sync(w, cx) {
+                return Err(
+                    "Текст вставлен в редактор. Проверьте сохранение, не повторяйте вставку".into(),
+                );
+            }
+        } else {
+            Arc::make_mut(&mut self.v).save_capture(&plan)?;
+            self.after_notes_changed(cx);
+        }
+        self.status = format!(
+            "{} · {}",
+            self.appearance
+                .language
+                .text("Заметка сохранена", "Note saved"),
+            plan.path
+        );
+        if !plan.silent {
+            let action = Action::Open {
+                file: plan.path,
+                exact: true,
+                absolute: false,
+                pane: plan.pane,
+            };
+            if let Err(message) = self.apply_request(
+                Request {
+                    vault: None,
+                    action,
+                },
+                w,
+                cx,
+            ) {
+                self.status = format!("{} · {message}", self.status);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mcp_uri_review(
+        &mut self,
+        name: &str,
+        a: &Value,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        let Some(Review::Uri(review)) = &self.proposal else {
+            return Err("No URI review open");
+        };
+        if name == "desktop_uri_review" {
+            let mut item = details(&review.plan);
+            item["token"] = json!(review.token);
+            if let Some(date) = review.req.property_date() {
+                item["propertyDate"] = json!(date);
+            }
+            return Ok(item);
+        }
+        if a["token"] != review.token || a["path"] != review.plan.path {
+            return Err("Refresh desktop_uri_review");
+        }
+        let confirm = match a["operation"].as_str() {
+            Some("confirm") => true,
+            Some("cancel") => false,
+            _ => return Err("Unknown operation"),
+        };
+        let token = review.token.clone();
+        if let Err(message) = self.finish_uri_review(&token, confirm, w, cx) {
+            self.status = message;
+            return Err("URI review closed. Inspect desktop_state and buffer before retrying.");
+        }
+        Ok(json!({"saved":confirm,"closed":true}))
+    }
+
+    pub(crate) fn uri_review_view(
+        &self,
+        review: &UriReview,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.appearance.language;
+        let p = &review.plan;
+        let title = match p.operation {
+            "append" => lang.text("Добавить в конец", "Append"),
+            "prepend" => lang.text("Вставить в начало", "Prepend"),
+            _ => lang.text("Создать заметку", "Create note"),
+        };
+        let button = |apply: bool, label: &'static str| {
+            let token = review.token.clone();
+            div()
+                .id(if apply { "uri-confirm" } else { "uri-dismiss" })
+                .role(Role::Button)
+                .aria_label(label)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(if apply {
+                    self.accent()
+                } else {
+                    self.selected()
+                })
+                .when(apply, |b| b.text_color(rgb(0xffffff)))
+                .child(label)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    if let Err(message) = s.finish_uri_review(&token, apply, w, cx) {
+                        s.status = message;
+                        cx.notify();
+                    }
+                }))
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .track_focus(&review.focus)
+            .bg(rgba(0x00000077))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .rounded_lg()
+                    .shadow_lg()
+                    .bg(self.panel())
+                    .w_full()
+                    .h_full()
+                    .max_w(px(680.))
+                    .max_h(px(540.))
+                    .child(div().text_xl().child(match review.req.property_date() {
+                        Some(date) => {
+                            format!("{} · {date}", lang.text("Ежедневная заметка", "Daily note"))
+                        }
+                        None => lang.text("Заметка из ссылки", "Note from URI").to_owned(),
+                    }))
+                    .child(div().text_sm().child(lang.text(
+                        "Проверьте путь и текст перед сохранением.",
+                        "Review the path and text before saving.",
+                    )))
+                    .child(
+                        div()
+                            .id("uri-content")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(div().text_color(self.accent()).child(p.path.clone()))
+                            .when_some(p.heading.clone(), |d, h| d.child(format!("# {h}")))
+                            .child(div().text_sm().py_2().child(format!(
+                                "{title} · {} {} · {} {}",
+                                lang.text("Строка", "Line"),
+                                p.line,
+                                p.insert.chars().count(),
+                                lang.text("симв.", "characters")
+                            )))
+                            .when_some(p.header_change(), |d, (old, new)| {
+                                d.child(div().text_sm().child(
+                                    lang.text("Свойства до изменения", "Previous properties"),
+                                ))
+                                .child(
+                                    div()
+                                        .py_2()
+                                        .text_color(self.muted_text())
+                                        .child(old.to_owned()),
+                                )
+                                .child(div().text_sm().child(
+                                    lang.text("Свойства после изменения", "Updated properties"),
+                                ))
+                                .child(
+                                    div()
+                                        .p_3()
+                                        .bg(self.selected())
+                                        .rounded_md()
+                                        .child(new.to_owned()),
+                                )
+                            })
+                            .when(!p.before.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .py_2()
+                                        .text_sm()
+                                        .text_color(self.muted_text())
+                                        .child(p.before.clone()),
+                                )
+                            })
+                            .child(div().p_3().bg(self.selected()).rounded_md().child(
+                                if p.insert.is_empty() && p.header_change().is_some() {
+                                    lang.text("Только свойства", "Properties only").to_owned()
+                                } else if p.insert.is_empty() {
+                                    lang.text("Пустая заметка", "Empty note").to_owned()
+                                } else {
+                                    p.insert.replace('\t', "⇥   ").replace('\n', "↵\n")
+                                },
+                            ))
+                            .when(!p.after.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .py_2()
+                                        .text_sm()
+                                        .text_color(self.muted_text())
+                                        .child(p.after.clone()),
+                                )
+                            }),
+                    )
+                    .child(div().text_sm().child(if p.silent {
+                        lang.text("Сохранить без открытия", "Save without opening")
+                    } else {
+                        match p.pane {
+                            Pane::Default => {
+                                lang.text("Открыть после сохранения", "Open after saving")
+                            }
+                            Pane::Tab => lang.text("Открыть в новой вкладке", "Open in new tab"),
+                            Pane::Split => lang.text("Открыть справа", "Open to the right"),
+                            Pane::Window => {
+                                lang.text("Открыть в отдельном окне", "Open in new window")
+                            }
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(button(false, lang.text("Отмена", "Cancel")))
+                            .child(button(true, title)),
+                    ),
+            )
+    }
+}

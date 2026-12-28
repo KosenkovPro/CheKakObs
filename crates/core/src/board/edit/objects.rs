@@ -43,6 +43,11 @@ impl ObjectDraft {
     pub fn files(&self) -> bool {
         matches!(self.op, Operation::Files(..))
     }
+    pub fn connected_geometry(&self) -> Option<(Geometry, Side, Side)> {
+        let Operation::Insert(geometry) = self.op else {return None;};
+        let incoming = self.incoming.as_ref()?;
+        Some((geometry, incoming.from, incoming.to))
+    }
     pub fn connected(&self) -> bool {
         self.incoming.is_some()
     }

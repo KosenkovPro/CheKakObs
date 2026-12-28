@@ -1,5 +1,7 @@
 //! Read-only line comparison. Saving is always a separate user action.
 mod three_way;
+mod regions;
+pub use regions::{ChangeRegion, change_regions};
 use similar::{ChangeTag, TextDiff};
 use std::{sync::Arc, time::Duration};
 pub use three_way::three_way;
@@ -26,6 +28,24 @@ struct Block {
     pending: bool,
 }
 impl Comparison {
+    /// Capture before the first manual choice. The same inputs may produce
+    /// different block boundaries if the diff algorithm hits its time limit.
+    pub fn selection_identity(&self, base: &str, disk: &str, local: &str) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for field in [base, disk, local] {
+            h.update(&field.len().to_le_bytes());
+            h.update(field.as_bytes());
+        }
+        for b in self.blocks.iter() {
+            h.update(&b.local.start.to_le_bytes());
+            h.update(&b.local.end.to_le_bytes());
+            h.update(&b.disk.len().to_le_bytes());
+            h.update(b.disk.as_bytes());
+            h.update(&[b.chosen as u8, b.pending as u8]);
+        }
+        *h.finalize().as_bytes()
+    }
+
     pub fn from_disk(&self, index: usize) -> bool {
         self.blocks.get(index).is_some_and(|b| b.chosen)
     }
@@ -63,6 +83,15 @@ impl Comparison {
 pub struct PreviewPlan(Arc<Vec<Block>>);
 impl PreviewPlan {
     pub fn render(&self, local: &str, cancelled: impl Fn() -> bool) -> Option<String> {
+        self.render_tracked(local, cancelled, |_| {})
+    }
+
+    pub(crate) fn render_tracked(
+        &self,
+        local: &str,
+        cancelled: impl Fn() -> bool,
+        mut from_disk: impl FnMut(std::ops::Range<usize>),
+    ) -> Option<String> {
         let mut out = String::new();
         let mut append = |mut text: &str| {
             while !text.is_empty() {
@@ -76,13 +105,18 @@ impl PreviewPlan {
             Some(())
         };
         let mut cursor = 0;
+        let mut written = 0;
         for block in self.0.iter() {
             if cancelled() || block.pending {
                 return None;
             }
             if block.chosen {
-                append(local.get(cursor..block.local.start)?)?;
+                let prefix = local.get(cursor..block.local.start)?;
+                append(prefix)?;
+                written += prefix.len();
                 append(&block.disk)?;
+                from_disk(written..written + block.disk.len());
+                written += block.disk.len();
                 cursor = block.local.end;
             }
         }

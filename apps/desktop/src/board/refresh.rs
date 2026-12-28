@@ -6,6 +6,7 @@ struct Probe {
     path: String,
     revision: String,
     cards: Arc<vault::board::CardWatch>,
+    force: bool,
 }
 
 impl Desk {
@@ -22,6 +23,10 @@ impl Desk {
     }
 
     pub(crate) fn poll_boards(&mut self, cx: &mut Context<Self>) {
+        self.poll_board_sources(None, cx)
+    }
+
+    pub(super) fn poll_board_sources(&mut self, changed: Option<&str>, cx: &mut Context<Self>) {
         if !self.workspace.canvas || self.move_progress.is_some() {
             return;
         }
@@ -31,15 +36,30 @@ impl Desk {
                 continue;
             }
             let current = vault.clone();
+            let note = changed.map(str::to_owned);
             let view = link.view.downgrade();
             cx.defer(move |cx| {
                 let _ = view.update(cx, |s, cx| {
                     if s.file_host.is_some() {
                         s.v = current;
-                        s.poll_boards(cx);
+                        s.poll_board_sources(note.as_deref(), cx);
                     }
                 });
             });
+        }
+        // A checkbox edit keeps the file length and may also keep the
+        // timestamp on coarse filesystems. Invalidate older in-flight reads.
+        if let Some(path) = changed {
+            for v in self.watched_boards() {
+                if v.pending.is_some()
+                    || v.data
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(&n.kind, Kind::File{file,..} if file==path))
+                {
+                    v.refresh_cards = true;
+                }
+            }
         }
         let probes = self
             .watched_boards()
@@ -51,6 +71,7 @@ impl Desk {
                     path: v.path.clone(),
                     revision: v.data.file_revision().to_owned(),
                     cards: v.cards.clone(),
+                    force: std::mem::take(&mut v.refresh_cards),
                 }
             })
             .collect::<Vec<_>>();
@@ -102,7 +123,7 @@ impl Desk {
             return;
         };
         v.checking = false;
-        if !valid {
+        if !valid || v.refresh_cards {
             return;
         }
         let notice = match update {
@@ -121,6 +142,9 @@ impl Desk {
                 v.cards = ready.cards;
                 v.previews = ready.previews;
                 v.images = ready.images;
+                v.primary_images = ready.primary_images;
+                v.code_queue.replace(ready.code_queue);
+                v.restore_card_folds();
                 if v.find.is_some() {
                     Self::scan_view(v, true, cx);
                 }
@@ -145,6 +169,11 @@ impl Desk {
                 next.zoom = v.zoom;
                 next.pan = v.pan;
                 next.retain_camera(v);
+                next.card_folds = std::mem::take(&mut v.card_folds);
+                next.card_scroll = std::mem::take(&mut v.card_scroll);
+                next.figure_sources = std::mem::take(&mut v.figure_sources);
+                next.unwrapped = std::mem::take(&mut v.unwrapped);
+                next.restore_card_folds();
                 next.restore_camera();
                 next.selected_node = v
                     .selected_node
@@ -195,7 +224,7 @@ impl Probe {
     fn run(&self, vault: &Vault) -> vault::Result<Option<Prepared>> {
         let data = match vault.board_if_changed(&self.path, &self.revision)? {
             Some(data) => data,
-            None if self.cards.changed(vault) => vault.board(&self.path)?,
+            None if self.force || self.cards.changed(vault) => vault.board(&self.path)?,
             None => return Ok(None),
         };
         Prepared::new(self.path.clone(), data, vault).map(Some)

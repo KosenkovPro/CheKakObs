@@ -117,7 +117,7 @@ impl Desk {
             || self.manager.is_some()
             || self.mark_edit.is_some()
             || self.trash.is_some()
-            || self.history.is_some()
+            || self.history_blocks_dialogs()
             || self.drafts.is_some()
             || self.deleting.is_some();
         if !write {

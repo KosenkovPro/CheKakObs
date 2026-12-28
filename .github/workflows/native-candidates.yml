@@ -1,0 +1,107 @@
+name: Prepare CheKakObs 1.0.0 candidates
+run-name: Native candidates for ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  CARGO_INCREMENTAL: '0'
+  CARGO_BUILD_JOBS: '2'
+  RUSTUP_TOOLCHAIN: '1.100.0'
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2025
+            suffix: zip
+          - target: linux-x64
+            runner: ubuntu-24.04
+            suffix: tar.gz
+          - target: macos-x64
+            runner: macos-15-intel
+            suffix: tar.gz
+          - target: macos-arm64
+            runner: macos-15
+            suffix: tar.gz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - name: Support long paths on the Windows runner
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Require desktop 1.0.0 before building
+        shell: python {0}
+        run: |
+          from pathlib import Path
+          import tomllib
+          version = tomllib.loads(Path("apps/desktop/Cargo.toml").read_text("utf-8"))["package"]["version"]
+          if version != "1.0.0":
+              raise SystemExit(f"Expected 1.0.0, found {version}")
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake clang libclang-dev \
+            pkg-config libasound2-dev libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libvulkan-dev
+      - name: Ensure Metal compiler is available
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          fi
+      - name: Install native Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Package native desktop, CLI and MCP
+        run: python scripts/package-desktop.py --release-target ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: target/candidates/CheKakObs-v1.0.0-${{ matrix.target }}.${{ matrix.suffix }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+
+  stage:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: incoming
+      - name: Match all four archives against the dispatched revision
+        run: python scripts/release_set.py 1.0.0 incoming --expected-commit "$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CheKakObs-1.0.0-${{ github.sha }}
+          path: target/release-sets/1.0.0/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0

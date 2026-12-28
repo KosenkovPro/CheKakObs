@@ -138,20 +138,13 @@ pub(super) fn marked_roots(text: &str) -> Vec<(Range<usize>, bool)> {
         .collect()
 }
 
-pub(super) fn candidates(
-    text: &str,
-    needle: &str,
-    skip: Option<&Range<usize>>,
-) -> Vec<(Anchor, String)> {
-    candidates_at(text, needle, skip, None)
-}
-fn candidates_at(
+pub(super) fn visit_candidates(
     text: &str,
     needle: &str,
     skip: Option<&Range<usize>>,
     target: Option<usize>,
-) -> Vec<(Anchor, String)> {
-    let mut result = Vec::new();
+    mut visit: impl FnMut(Anchor, String) -> bool,
+) {
     let digest = hash(text.as_bytes());
     let mut ids = text
         .lines()
@@ -199,7 +192,7 @@ fn candidates_at(
             .chars()
             .take(130)
             .collect::<String>();
-        result.push((
+        if !visit(
             Anchor {
                 at,
                 separate: root.separate,
@@ -208,12 +201,10 @@ fn candidates_at(
                 digest: digest.clone(),
             },
             label,
-        ));
-        if result.len() == 100 {
+        ) {
             break;
         }
     }
-    result
 }
 
 pub(crate) fn fresh_id(digest: &str, at: usize, ids: &mut BTreeSet<String>) -> String {
@@ -392,11 +383,12 @@ fn anchor_for_row(text: &str, row: usize, at: usize, line: &str) -> Result<Ancho
         }
         break;
     }
-    candidates_at(text, "", None, Some(row))
-        .into_iter()
-        .next()
-        .map(|(anchor, _)| anchor)
-        .ok_or_else(|| message.into())
+    let mut found = None;
+    visit_candidates(text, "", None, Some(row), |anchor, _| {
+        found = Some(anchor);
+        false
+    });
+    found.ok_or_else(|| message.into())
 }
 impl Anchor {
     pub(super) fn fragment(&self) -> &str {
@@ -405,6 +397,10 @@ impl Anchor {
     pub(super) fn matches(&self, text: &str) -> bool {
         hash(text.as_bytes()) == self.digest
     }
+    pub(super) fn preview(&self, text: &str) -> Result<(usize, String)> {
+        Ok((self.at, self.insertion(text)?))
+    }
+
     fn insertion(&self, text: &str) -> Result<String> {
         if !self.matches(text) {
             return Err("Блок изменился · выберите его заново".into());
@@ -567,6 +563,15 @@ impl Pair {
         n.path == self.source.path
             && n.encoded(text)
                 .is_ok_and(|bytes| v.revision(&n.path, bytes.as_bytes()) == self.source.rev(after))
+    }
+    /// Preflight before saving a source draft or dispatching a history action.
+    /// toggle still checks both revisions at write time.
+    pub fn check_destination(&self, v: &Vault) -> Result<()> {
+        access::writable(&v.checked(&self.target.path)?)?;
+        if v.changed(&self.target.path, self.target.rev(self.applied)) {
+            return Err(format!("Конфликт · {}", self.target.path));
+        }
+        Ok(())
     }
     pub fn toggle(&mut self, v: &Vault) -> Result<(Note, Note)> {
         let apply = !self.applied;

@@ -352,7 +352,7 @@ impl Vault {
         }
         Ok(())
     }
-    pub(super) fn apply_tree(&mut self, plan: RenamePlan, policy: LinkPolicy) -> Result<()> {
+    pub(super) fn apply_tree(&mut self, plan: RenamePlan, policy: LinkPolicy, prior_paths: history_paths::Hints) -> Result<()> {
         let mut claims = Claims::new();
         let initial = BTreeSet::new();
         self.claim_tree(&plan, &initial, &mut claims)?;
@@ -376,6 +376,7 @@ impl Vault {
             targets.push((from, source, dest));
         }
         let mut j = Journal {
+            prior_paths,
             plan,
             phase: Phase::Prepared,
             skipped: policy == LinkPolicy::Skip,
@@ -425,9 +426,6 @@ impl Vault {
                 Ok(_) => Err(format!("{e} · изменения отменены")),
                 Err(reason) => Err(format!("{e} · откат остановлен · {reason}")),
             };
-        }
-        if policy == LinkPolicy::Always {
-            self.set_auto_links(true)?
         }
         Ok(())
     }

@@ -3,7 +3,7 @@ use vault::board::Connection;
 
 const SIDES: [Side; 4] = [Side::Top, Side::Right, Side::Bottom, Side::Left];
 #[derive(Clone, Copy)]
-enum Source {
+pub(super) enum Source {
     New(usize, Side),
     Existing(usize, bool),
 }
@@ -13,8 +13,8 @@ pub(super) enum WireDrop {
     Remove(vault::board::ObjectDraft),
 }
 pub(super) struct Wire {
-    from_body: bool,
-    source: Source,
+    pub(super) from_body: bool,
+    pub(super) source: Source,
     start: Point<Pixels>,
     fixed: Point<Pixels>,
     cursor: Point<Pixels>,
@@ -48,7 +48,7 @@ impl View {
         );
         [curve[0], curve[3]]
     }
-    fn ports(&self, node: Option<usize>) -> Vec<(Point<Pixels>, Source)> {
+    pub(super) fn ports(&self, node: Option<usize>) -> Vec<(Point<Pixels>, Source)> {
         let mut points = Vec::with_capacity(6);
         if let Some(i) = self.selected_edge {
             let [a, b] = self.terminals(i);
@@ -71,6 +71,19 @@ impl View {
             return false;
         }
         let p = e.position - self.bounds.get().origin;
+        let Some(wire) = self.wire_at(
+            p,
+            ctrl_drag && (e.modifiers.control || e.modifiers.platform),
+        ) else {
+            return false;
+        };
+        self.wire = Some(wire);
+        self.drag = None;
+        self.gesture = None;
+        true
+    }
+
+    pub(super) fn wire_at(&self, p: Point<Pixels>, allow_body: bool) -> Option<Wire> {
         let node = self.hover_node(p);
         let hit = self
             .ports(node)
@@ -79,49 +92,48 @@ impl View {
         let from_body = hit.is_none();
         let (start, source) = if let Some(port) = hit {
             port
-        } else if ctrl_drag
-            && (e.modifiers.control || e.modifiers.platform)
-            && let Some((i, side, port)) = self.destination(p)
-        {
+        } else if allow_body && let Some((i, side, port)) = self.destination(p) {
             (port, Source::New(i, side))
         } else {
-            return false;
+            return None;
         };
         let fixed = match source {
             Source::New(..) => start,
             Source::Existing(i, source) => self.terminals(i)[usize::from(source)],
         };
-        self.wire = Some(Wire {
+        Some(Wire {
             source,
             from_body,
             start: p,
             fixed,
             cursor: p,
-        });
-        self.drag = None;
-        self.gesture = None;
-        true
+        })
     }
     pub(super) fn follow_wire(&mut self, p: Point<Pixels>) {
         let local = p - self.bounds.get().origin;
-        let origin = self.wire.as_ref().and_then(|w| match w.source {
-            Source::New(i, _) if w.from_body => Some((i, self.screen(&self.data.nodes[i]))),
-            _ => None,
-        });
-        if let Some(w) = &mut self.wire {
-            w.cursor = local;
-            if let Some((i, r)) = origin
-                && let Some((side, pt)) = SIDES
-                    .into_iter()
-                    .map(|side| (side, anchor(r, r.center(), Some(side))))
-                    .min_by(|a, b| distance(a.1, local).total_cmp(&distance(b.1, local)))
+        if let Some(mut wire) = self.wire.take() {
+            self.track_wire(&mut wire, local);
+            self.wire = Some(wire);
+        }
+    }
+
+    pub(super) fn track_wire(&self, w: &mut Wire, local: Point<Pixels>) {
+        w.cursor = local;
+        if let Source::New(i, _) = w.source
+            && w.from_body
+        {
+            let r = self.screen(&self.data.nodes[i]);
+            if let Some((side, pt)) = SIDES
+                .into_iter()
+                .map(|side| (side, anchor(r, r.center(), Some(side))))
+                .min_by(|a, b| distance(a.1, local).total_cmp(&distance(b.1, local)))
             {
                 w.source = Source::New(i, side);
                 w.fixed = pt;
             }
         }
     }
-    fn destination(&self, p: Point<Pixels>) -> Option<(usize, Side, Point<Pixels>)> {
+    pub(super) fn destination(&self, p: Point<Pixels>) -> Option<(usize, Side, Point<Pixels>)> {
         let i = self.hover_node(p).or_else(|| {
             self.data
                 .nodes
@@ -141,8 +153,69 @@ impl View {
     ) -> Option<vault::Result<WireDrop>> {
         self.follow_wire(position);
         let wire = self.wire.take()?;
-        let p = position - self.bounds.get().origin;
-        if !self.bounds.get().contains(&position) || p.y < px(48.) || distance(p, wire.start) < 5. {
+        if !self.bounds.get().contains(&position) {
+            return None;
+        }
+        self.wire_drop(&wire, options)
+    }
+
+    fn wire_card(&self, wire: &Wire, options: Options) -> (vault::board::Geometry, Side) {
+        let p = wire.cursor;
+        let delta = p - wire.fixed;
+        let to = if delta.x.abs() >= delta.y.abs() {
+            if delta.x >= px(0.) {
+                Side::Left
+            } else {
+                Side::Right
+            }
+        } else if delta.y >= px(0.) {
+            Side::Top
+        } else {
+            Side::Bottom
+        };
+        let world = self.center + (p - middle(self) - self.pan) * (1. / self.scale());
+        let (dx, dy) = match to {
+            Side::Left => (0., 70.),
+            Side::Right => (260., 70.),
+            Side::Top => (130., 0.),
+            Side::Bottom => (130., 140.),
+        };
+        let geometry = vault::board::Geometry {
+            x: options.align((f32::from(world.x) - dx).round() as i32),
+            y: options.align((f32::from(world.y) - dy).round() as i32),
+            width: 260,
+            height: 140,
+        };
+        (geometry, to)
+    }
+
+    pub(super) fn projected_card(&self, g: vault::board::Geometry) -> Bounds<Pixels> {
+        let scale = self.scale();
+        let origin =
+            middle(self) + self.pan + (point(px(g.x as f32), px(g.y as f32)) - self.center) * scale;
+        Bounds::new(
+            origin,
+            size(px(g.width as f32 * scale), px(g.height as f32 * scale)),
+        )
+    }
+
+    fn active_drop(&self, w: &Wire) -> bool {
+        let p = w.cursor;
+        let size = self.bounds.get().size;
+        p.x >= px(0.)
+            && p.x < size.width
+            && p.y >= px(48.)
+            && p.y < size.height
+            && distance(p, w.start) >= 5.
+    }
+
+    pub(super) fn wire_drop(
+        &self,
+        wire: &Wire,
+        options: Options,
+    ) -> Option<vault::Result<WireDrop>> {
+        let p = wire.cursor;
+        if !self.active_drop(wire) {
             return None;
         }
         let Some((target, side, _)) = self.destination(p) else {
@@ -152,31 +225,7 @@ impl View {
                     .remove_object(&self.path, &self.data.edges[i].id, true)
                     .map(|draft| Ok(WireDrop::Remove(draft))),
                 Source::New(i, from) => {
-                    let delta = p - wire.fixed;
-                    let to = if delta.x.abs() >= delta.y.abs() {
-                        if delta.x >= px(0.) {
-                            Side::Left
-                        } else {
-                            Side::Right
-                        }
-                    } else if delta.y >= px(0.) {
-                        Side::Top
-                    } else {
-                        Side::Bottom
-                    };
-                    let world = self.center + (p - middle(self) - self.pan) * (1. / self.scale());
-                    let (dx, dy) = match to {
-                        Side::Left => (0., 70.),
-                        Side::Right => (260., 70.),
-                        Side::Top => (130., 0.),
-                        Side::Bottom => (130., 140.),
-                    };
-                    let geometry = vault::board::Geometry {
-                        x: options.align((f32::from(world.x) - dx).round() as i32),
-                        y: options.align((f32::from(world.y) - dy).round() as i32),
-                        width: 260,
-                        height: 140,
-                    };
+                    let (geometry, to) = self.wire_card(wire, options);
                     Some(
                         self.data
                             .connected_card(&self.path, geometry, &self.data.nodes[i].id, from, to)
@@ -207,7 +256,10 @@ impl View {
         )
     }
     pub(super) fn wire_preview(&self) -> Option<([Point<Pixels>; 4], End, End, u32)> {
-        let w = self.wire.as_ref()?;
+        self.wire_curve(self.wire.as_ref()?)
+    }
+
+    pub(super) fn wire_curve(&self, w: &Wire) -> Option<([Point<Pixels>; 4], End, End, u32)> {
         if let Some((target, side, _)) = self.destination(w.cursor) {
             let bounds = |i: usize| self.screen(&self.data.nodes[i]);
             let (a, b, from, to, start, end) = match w.source {
@@ -255,10 +307,84 @@ impl View {
             [a, a + (b - a) * 0.33, a + (b - a) * 0.67, b],
             from,
             to,
-            0xa779ff,
+            if self.active_drop(w) && matches!(w.source, Source::Existing(..)) {
+                0xe35762
+            } else {
+                0xa779ff
+            },
         ))
     }
-    pub(super) fn paint_ports(&self, mut stage: Div) -> Div {
+
+    fn paint_empty_drop(&self, mut stage: Div, w: &Wire, options: Options) -> Div {
+        let (text, tint) = match w.source {
+            Source::Existing(..) => ("Проверить удаление связи", 0xb13240),
+            Source::New(..) => {
+                let (g, side) = self.wire_card(w, options);
+                if self.data.nodes.len() >= 3000
+                    || self.data.edges.len() >= 6000
+                    || g.x.unsigned_abs() > 8_000_000
+                    || g.y.unsigned_abs() > 8_000_000
+                {
+                    ("Нельзя добавить карточку", 0xb13240)
+                } else {
+                    let r = self.projected_card(g);
+                    let port = anchor(r, r.center(), Some(side));
+                    stage = stage
+                        .child(
+                            div()
+                                .absolute()
+                                .left(r.left())
+                                .top(r.top())
+                                .w(r.size.width)
+                                .h(r.size.height)
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgb(0xa779ff))
+                                .bg(rgba(0xa779ff1a)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(port.x - px(4.))
+                                .top(port.y - px(4.))
+                                .size(px(8.))
+                                .rounded_full()
+                                .bg(rgb(0xa779ff)),
+                        );
+                    ("Создать связанную карточку", 0x6340ac)
+                }
+            }
+        };
+        let size = self.bounds.get().size;
+        let width = (size.width - px(12.)).clamp(px(0.), px(230.));
+        let x = (w.cursor.x + px(14.))
+            .min(size.width - width - px(6.))
+            .max(px(6.));
+        let y = if w.cursor.y > px(90.) {
+            w.cursor.y - px(36.)
+        } else {
+            w.cursor.y + px(14.)
+        };
+        stage.child(
+            div()
+                .absolute()
+                .left(x)
+                .top(y)
+                .w(width)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .shadow_sm()
+                .bg(rgb(tint))
+                .text_color(rgb(0xffffff))
+                .text_sm()
+                .text_center()
+                .truncate()
+                .child(text),
+        )
+    }
+
+    pub(super) fn paint_ports(&self, mut stage: Div, options: Options) -> Div {
         if self.read_only {
             return stage;
         }
@@ -277,6 +403,8 @@ impl View {
         if let Some(w) = &self.wire {
             if let Some((_, _, p)) = self.destination(w.cursor) {
                 stage = stage.child(dot(p, 0x52bb91))
+            } else if self.active_drop(w) {
+                stage = self.paint_empty_drop(stage, w, options);
             }
         } else if self.drag.is_none() {
             for (p, source) in self.ports(self.hot_node) {

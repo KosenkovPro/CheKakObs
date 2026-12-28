@@ -125,23 +125,44 @@ pub(super) struct NoteOrigin {
     pub popout: WeakEntity<popout::Popout>,
 }
 impl NoteOrigin {
+    fn source<'a>(&self, d: &'a Desk) -> Option<&'a Tab> {
+        if let Some(row) = d.window_rows.get(&self.window.window_id()) {
+            for link in row.links.values() {
+                if link.editor().is_some_and(|e| e.entity_id() == self.editor) {
+                    return d.link_source(link.source);
+                }
+            }
+        }
+        d.tabs.iter().find(|t| t.e.entity_id() == self.editor && t.in_window(self.window))
+    }
+
     fn current(&self, d: &Desk, cx: &App) -> bool {
+        let window = self.window.window_id();
+        if d.window_slides.contains_key(&window) || self.popout.upgrade().is_none() {
+            return false;
+        }
+        if let Some(index) = d.window_blanks.get(&window).and_then(|b| b.iter().position(|&a| a)) {
+            let Some(link) = d.linked_tab(self.window, index) else { return false };
+            return link.editor().is_some_and(|e| {
+                e.entity_id() == self.editor && !e.read(cx).is_composing()
+            }) && d.link_source(link.source).is_some_and(|t| !t.opening && !t.e.read(cx).is_composing());
+        }
         d.window_tab(self.window).is_some_and(|t| {
             t.e.entity_id() == self.editor && !t.opening && !t.e.read(cx).is_composing()
-        }) && !d
-            .window_blanks
-            .get(&self.window.window_id())
-            .is_some_and(|b| b.contains(&true))
-            && !d.window_slides.contains_key(&self.window.window_id())
-            && self.popout.upgrade().is_some()
+        })
     }
+}
+mod base;
+enum Origin {
+    Note(NoteOrigin),
+    Base(base::BaseOrigin),
 }
 struct Transfer {
     viewport: std::rc::Weak<Viewport>,
-    note: Option<NoteOrigin>,
+    origin: Option<Origin>,
 }
 pub(super) struct Slot {
-    origin: Option<NoteOrigin>,
+    origin: Option<Origin>,
     viewport: Rc<Viewport>,
     path: PathToken,
     pub(super) window: Option<AnyWindowHandle>,
@@ -252,9 +273,12 @@ impl Desk {
         {
             return false;
         }
+        if self.file_host.is_some() {
+            return self.detach_from_base(path, w, cx);
+        }
         let origin = Transfer {
             viewport: Rc::downgrade(&self.pictures.viewport),
-            note: None,
+            origin: None,
         };
         self.start_media_window(path.clone(), LocalMedia::Picture, None, Some(origin), w, cx);
         self.media_out.contains_key(&path)
@@ -279,7 +303,7 @@ impl Desk {
         }
         let transfer = Transfer {
             viewport: Rc::downgrade(view),
-            note: Some(note),
+            origin: Some(Origin::Note(note)),
         };
         self.start_media_window(
             path.to_owned(),
@@ -312,9 +336,12 @@ impl Desk {
         else {
             return false;
         };
-        let Some(note) = slot.origin.as_ref().filter(|n| n.current(self, cx)) else {
+        let Some(Origin::Note(note)) = slot.origin.as_ref() else {
             return false;
         };
+        if !note.current(self, cx) {
+            return false;
+        }
         if self
             .hover
             .as_ref()
@@ -374,7 +401,7 @@ impl Desk {
         true
     }
 
-    fn finish_media_transfer(
+    pub(super) fn finish_media_transfer(
         &mut self,
         path: &str,
         source: AnyWindowHandle,
@@ -386,6 +413,48 @@ impl Desk {
             let _ = source.update(cx, |_, win, _| win.remove_window());
         });
         cx.notify();
+    }
+
+    fn finish_picture_transfer(
+        &mut self,
+        path: &str,
+        transfer: Transfer,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = transfer.viewport.upgrade() else {
+            return !matches!(transfer.origin, Some(Origin::Base(_)));
+        };
+        match &transfer.origin {
+            Some(Origin::Base(base)) => {
+                if !base.finish_detach(self, path, &view, cx) {
+                    return false;
+                }
+            }
+            Some(Origin::Note(note)) => {
+                if !note.current(self, cx)
+                    || !note
+                        .popout
+                        .update(cx, |p, cx| {
+                            p.finish_picture_move(note.editor, path, &view, cx)
+                        })
+                        .unwrap_or(false)
+                {
+                    return true;
+                }
+            }
+            None => {
+                if !Rc::ptr_eq(&view, &self.pictures.viewport) || self.zoom.as_deref() != Some(path)
+                {
+                    return true;
+                }
+                self.pictures.viewport = Default::default();
+                self.zoom = None;
+            }
+        }
+        let slot = self.media_out.get_mut(path).expect("pending media window");
+        slot.viewport.copy_from(&view);
+        slot.origin = transfer.origin;
+        true
     }
 
     fn start_media_window(
@@ -411,9 +480,13 @@ impl Desk {
         } else {
             [900., 660.]
         };
+        let preferred = match origin.as_ref().and_then(|t| t.origin.as_ref()) {
+            Some(Origin::Base(base)) => base.display,
+            _ => None,
+        };
         let Some((display_id, bounds)) = placement::restore(
             saved.map(|s| &s.window),
-            w.display(cx).map(|d| d.id()),
+            preferred.or_else(|| w.display(cx).map(|d| d.id())),
             size,
             cx,
         ) else {
@@ -422,6 +495,7 @@ impl Desk {
             return;
         };
         let options = WindowOptions {
+            app_id: Some(crate::APP_ID.into()),
             display_id,
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
@@ -517,36 +591,19 @@ impl Desk {
                     && s.v.local_media(&path) == Some(kind)
                 {
                     let h: AnyWindowHandle = (*handle).into();
+                    if let Some(transfer) = origin
+                        && !s.finish_picture_transfer(&path, transfer, cx)
+                    {
+                        s.media_out.remove(&path);
+                        cx.notify();
+                        return;
+                    }
                     s.media_out.get_mut(&path).unwrap().window = Some(h);
                     if remember {
                         s.visit_document(&path);
                     }
                     if kind == LocalMedia::Picture {
                         s.pictures.window_zoom.insert(h.window_id(), path.clone());
-                        if let Some(transfer) = origin
-                            && let Some(view) = transfer.viewport.upgrade()
-                        {
-                            if let Some(note) = transfer.note {
-                                if note.current(s, cx)
-                                    && note
-                                        .popout
-                                        .update(cx, |p, cx| {
-                                            p.finish_picture_move(note.editor, &path, &view, cx)
-                                        })
-                                        .unwrap_or(false)
-                                {
-                                    let slot = s.media_out.get_mut(&path).unwrap();
-                                    slot.viewport.copy_from(&view);
-                                    slot.origin = Some(note);
-                                }
-                            } else if Rc::ptr_eq(&view, &s.pictures.viewport)
-                                && s.zoom.as_ref() == Some(&path)
-                            {
-                                s.media_out[&path].viewport.copy_from(&view);
-                                s.pictures.viewport = Default::default();
-                                s.zoom = None;
-                            }
-                        }
                     }
                     let _ = h.update(cx, |_, w, _| {
                         w.set_window_title(&format!("{path} — CheKakObs"))
@@ -629,6 +686,7 @@ impl Render for Viewer {
             return div();
         };
         let d = parent.read(cx);
+        let lang = d.appearance.language;
         if !d
             .media_out
             .get(&path)
@@ -694,7 +752,7 @@ impl Render for Viewer {
             .justify_center();
         let mut fit = 1.;
         if d.v.local_media(&path) != Some(self.kind) {
-            body = body.child("Файл больше недоступен")
+            body = body.child(lang.text("Файл больше недоступен", "File no longer available"))
         } else if self.kind == LocalMedia::Picture {
             if let Some((image, [width, height])) = d.pictures.board_image(&path) {
                 self.viewport.set_size([width, height]);
@@ -707,7 +765,7 @@ impl Render for Viewer {
                     ("minus", "−", -2),
                     ("plus", "+", 2),
                     ("native", "100%", 1),
-                    ("fit", "Вписать", 0),
+                    ("fit", lang.text("Вписать", "Fit"), 0),
                 ] {
                     bar = bar.child(
                         button(id, label)
@@ -778,7 +836,7 @@ impl Render for Viewer {
                 body = body.child(
                     d.pictures
                         .board_error(&path)
-                        .unwrap_or("Загрузка…")
+                        .unwrap_or(lang.text("Загрузка…", "Loading…"))
                         .to_owned(),
                 );
             }
@@ -810,16 +868,42 @@ impl Render for Viewer {
         if let Some(error) = &self.error {
             body = body.child(error.clone());
         }
-        if d.media_out.get(&path).is_some_and(|s| s.origin.is_some()) {
+        if let Some(Origin::Base(base)) = d.media_out.get(&path).and_then(|s| s.origin.as_ref())
+            && base.current(d).is_some()
+        {
             bar = bar.child(
-                button("return-note", "В окно заметки").on_click(cx.listener(|v, _, w, cx| {
+                button("return-base", lang.text("В окно базы", "Return to base")).on_click(
+                    cx.listener(move |v, _, w, cx| {
+                        let source = w.window_handle();
+                        v.with_owner(cx, move |s, _, cx, path| {
+                            if s.return_to_base(&path, source, cx) {
+                                Ok(())
+                            } else {
+                                Err(lang
+                                    .text(
+                                        "Завершите действие в исходном окне базы",
+                                        "Finish the current action in the original base window",
+                                    )
+                                    .into())
+                            }
+                        });
+                    }),
+                ),
+            );
+        }
+        if matches!(
+            d.media_out.get(&path).and_then(|s| s.origin.as_ref()),
+            Some(Origin::Note(_))
+        ) {
+            bar = bar.child(
+                button("return-note", lang.text("В окно заметки","Return to note")).on_click(cx.listener(move |v, _, w, cx| {
                     let source = w.window_handle();
                     v.with_owner(cx, move |s, _, cx, path| {
                         if s.return_to_note(&path, source, cx) {
                             Ok(())
                         } else {
                             Err(
-                                "Откройте исходную вкладку и завершите действие в окне заметки"
+                                lang.text("Откройте исходную вкладку и завершите действие в окне заметки","Open the original tab and finish the current action in the note window")
                                     .into(),
                             )
                         }
@@ -827,19 +911,28 @@ impl Render for Viewer {
                 })),
             );
         }
-        bar = bar.child(button("dock-media", "В главное окно").on_click(cx.listener(
-            |v, _, w, cx| {
-                let source = w.window_handle();
-                v.with_owner(cx, move |s, w, cx, path| {
-                    if s.dock_media(&path, source, w, cx) {
-                        Ok(())
-                    } else {
-                        Err("Завершите действие в главном окне".into())
-                    }
-                });
-            },
-        )));
-        bar = bar.child(button("close", "Закрыть").on_click(|_, w, _| w.remove_window()));
+        bar = bar.child(
+            button("dock-media", lang.text("В главное окно", "Main window")).on_click(cx.listener(
+                move |v, _, w, cx| {
+                    let source = w.window_handle();
+                    v.with_owner(cx, move |s, w, cx, path| {
+                        if s.dock_media(&path, source, w, cx) {
+                            Ok(())
+                        } else {
+                            Err(lang
+                                .text(
+                                    "Завершите действие в главном окне",
+                                    "Finish the current action in the main window",
+                                )
+                                .into())
+                        }
+                    });
+                },
+            )),
+        );
+        bar = bar.child(
+            button("close", lang.text("Закрыть", "Close")).on_click(|_, w, _| w.remove_window()),
+        );
         area = area.child(bar).child(body);
         area.on_key_down(cx.listener(move |v, e: &KeyDownEvent, w, cx| {
             let k = &e.keystroke;
@@ -925,6 +1018,22 @@ impl Desk {
         cx: &mut Context<Desk>,
     ) -> chekakobs_mcp::Reply {
         let path = a["path"].as_str().ok_or("Missing path")?;
+        if let Some(base) = a.get("basePath") {
+            if !self
+                .file_host
+                .as_ref()
+                .is_some_and(|host| *base == host.path)
+                || !self.base.as_ref().is_some_and(|v| *base == v.path)
+                || a.get("view").is_some()
+                || a.get("detached").is_some()
+                || matches!(
+                    a["operation"].as_str(),
+                    Some("dock" | "returnToNote" | "returnToBase")
+                )
+            {
+                return Err("Use basePath only for an image overlay in a separate Base window");
+            }
+        }
         let close = a["operation"] == "close";
         if a["operation"] == "detach" {
             if a["detached"] == true
@@ -934,7 +1043,9 @@ impl Desk {
                 || self.zoom.as_deref() != Some(path)
                 || !self.detach_picture(w, cx)
             {
-                return Err("Expected an open main image with no existing separate window");
+                return Err(
+                    "Expected an open image in an idle window with no existing separate viewer",
+                );
             }
             return Ok(serde_json::json!({"pending":true}));
         }
@@ -944,6 +1055,15 @@ impl Desk {
             }
             let slot = self.media_out.get(path).ok_or("Image window unavailable")?;
             let window = slot.window.ok_or("Window opening")?;
+            if a["operation"] == "returnToBase" {
+                if a.get("x").is_some()
+                    || a.get("y").is_some()
+                    || !self.return_to_base(path, window, cx)
+                {
+                    return Err("The original Base window must still be open and idle");
+                }
+                return Ok(serde_json::json!({"detached":false,"returnedToBase":true}));
+            }
             if a["operation"] == "returnToNote" {
                 if a.get("x").is_some()
                     || a.get("y").is_some()
@@ -971,19 +1091,24 @@ impl Desk {
                         return Ok(serde_json::json!({"closed":true}));
                     }
                     let mut state = slot.viewport.mcp(name, a, &self.pictures, path)?;
-                    state["originWindow"] = serde_json::json!(
-                        slot.origin
-                            .as_ref()
-                            .map(|note| format!("{:?}", note.window.window_id()))
-                    );
+                    state["originWindow"] =
+                        serde_json::json!(slot.origin.as_ref().map(|origin| match origin {
+                            Origin::Note(note) => format!("{:?}", note.window.window_id()),
+                            Origin::Base(base) => format!("{:?}", base.window.window_id()),
+                        }));
+                    state["originBase"] =
+                        serde_json::json!(slot.origin.as_ref().and_then(|origin| {
+                            let Origin::Base(base) = origin else {
+                                return None;
+                            };
+                            base.current(self).map(|(path, _)| path)
+                        }));
                     state["originNote"] =
-                        serde_json::json!(slot.origin.as_ref().and_then(|note| {
-                            self.tabs
-                                .iter()
-                                .find(|t| {
-                                    t.e.entity_id() == note.editor && t.in_window(note.window)
-                                })
-                                .map(|t| &t.n.path)
+                        serde_json::json!(slot.origin.as_ref().and_then(|origin| {
+                            let Origin::Note(note) = origin else {
+                                return None;
+                            };
+                            note.source(self).map(|t| &t.n.path)
                         }));
                     if name == "desktop_picture_control" {
                         win.refresh();

@@ -18,6 +18,7 @@ impl Desk {
         }
         self.sidebar.links.stamp = Arc::new(());
         self.sidebar.details = None;
+        self.sidebar.links.cursor.select(None);
         let Some(offset) = offset else { return };
         let Some(source) = self.link_tab() else {
             return;
@@ -31,11 +32,11 @@ impl Desk {
         }
         let target = &row.target;
         let status = if let Some(path) = self.v.missing_note_path(&source.n.path, target) {
-            format!("Создать при переходе · {path}")
+            format!("{} · {path}", self.appearance.language.text("Создать при переходе", "Create on open"))
         } else {
             let paths = self.v.link_targets(&source.n.path, target);
             if paths.len() > 1 {
-                format!("Выбор из {} · {target}", paths.len())
+                format!("{} {} · {target}", self.appearance.language.text("Выбор из", "Choose from"), paths.len())
             } else {
                 target.clone()
             }
@@ -44,6 +45,7 @@ impl Desk {
     }
 
     pub(super) fn outgoing_view(&self, cx: &Context<Self>) -> (Div, Div, ScrollHandle) {
+        let lang = self.appearance.language;
         let links = &self.sidebar.links;
         let mut header = div().flex().flex_col().px_2().gap_1();
         let mut right = div().flex().flex_col().gap_1();
@@ -51,13 +53,13 @@ impl Desk {
             header = header.child(Input::new(q));
         }
         if !self.valid_outgoing(cx) {
-            return (header, right.child("Обновление…"), links.scroll.clone());
+            return (header, right.child(lang.text("Обновление…", "Updating…")), links.scroll.clone());
         }
         header = header.child(
             div()
                 .text_xs()
                 .py_1()
-                .child(format!("ИСХОДЯЩИЕ ССЫЛКИ · {}", links.filtered.len())),
+                .child(format!("{} · {}", lang.text("ИСХОДЯЩИЕ ССЫЛКИ", "OUTGOING LINKS"), links.filtered.len())),
         );
         if links.query.is_empty() {
             if links.saved {
@@ -66,7 +68,7 @@ impl Desk {
                 right = right.child(
                     div()
                         .text_xs()
-                        .child("Сохраните заметку для поиска упоминаний без ссылок"),
+                        .child(lang.text("Сохраните заметку для поиска упоминаний без ссылок", "Save the note to find unlinked mentions")),
                 );
             }
         }
@@ -75,16 +77,16 @@ impl Desk {
         {
             if links.filtered.is_empty() {
                 right = right.child(if links.query.is_empty() {
-                    "Нет ссылок"
+                    lang.text("Нет ссылок", "No links")
                 } else {
-                    "Нет совпадений"
+                    lang.text("Нет совпадений", "No matches")
                 });
             }
             let start = self.sidebar.page;
             if start > 0 {
                 right = right.child(self.outgoing_btn(
                     9999,
-                    "← Назад".into(),
+                    lang.text("← Назад", "← Previous").into(),
                     Cmd::LinkPage(start - PAGE),
                     cx,
                 ));
@@ -102,24 +104,29 @@ impl Desk {
                     .as_ref()
                     .filter(|(index, ..)| *index == group);
                 right = right.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(self.outgoing_btn(
-                            161000 + i,
-                            if expanded.is_some() { "▾" } else { "▸" }.into(),
-                            Cmd::LinkDetails(group, expanded.is_none().then_some(0)),
-                            cx,
-                        ))
-                        .child(div().flex_1().min_w_0().child(self.outgoing_btn(
-                            10000 + i,
-                            label,
-                            Cmd::Link(source.n.path.clone(), row.target.clone()),
-                            cx,
-                        ))),
+                    links.cursor.row(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(self.outgoing_btn(
+                                161000 + i,
+                                if expanded.is_some() { "▾" } else { "▸" }.into(),
+                                Cmd::LinkDetails(group, expanded.is_none().then_some(0)),
+                                cx,
+                            ))
+                            .child(div().flex_1().min_w_0().child(self.outgoing_btn(
+                                10000 + i,
+                                label,
+                                Cmd::Link(source.n.path.clone(), row.target.clone()),
+                                cx,
+                            ))),
+                        (group, None),
+                        &links.scroll,
+                        self,
+                    ),
                 );
                 if let Some((_, offset, status)) = expanded {
-                    const LIMIT: usize = 12;
+                    const LIMIT: usize = link_cursor::EXCERPTS;
                     let offset = *offset;
                     let end = (offset + LIMIT).min(row.count);
                     right = right
@@ -131,15 +138,17 @@ impl Desk {
                                 .child(status.clone()),
                         )
                         .child(div().px_3().text_xs().child(format!(
-                            "В тексте · {}–{} из {}",
+                            "{} · {}–{} {} {}",
+                            lang.text("В тексте", "In text"),
                             offset + 1,
                             end,
+                            lang.text("из", "of"),
                             row.count
                         )));
                     if offset > 0 {
                         right = right.child(self.outgoing_btn(
                             161110,
-                            "↑ Ранее".into(),
+                            lang.text("↑ Ранее", "↑ Earlier").into(),
                             Cmd::LinkDetails(group, Some(offset.saturating_sub(LIMIT))),
                             cx,
                         ));
@@ -153,18 +162,23 @@ impl Desk {
                                 hit.matched.replace('\n', " "),
                                 hit.after.trim_end()
                             );
-                            right = right.child(div().text_xs().pl_2().child(self.outgoing_btn(
-                                161120 + j - offset,
-                                snippet,
-                                Cmd::LinkSource(source.n.path.clone(), Arc::new(hit)),
-                                cx,
-                            )));
+                            right = right.child(links.cursor.row(
+                                div().text_xs().pl_2().child(self.outgoing_btn(
+                                    161120 + j - offset,
+                                    snippet,
+                                    Cmd::LinkSource(source.n.path.clone(), Arc::new(hit)),
+                                    cx,
+                                )),
+                                (group, Some(j)),
+                                &links.scroll,
+                                self,
+                            ));
                         }
                     }
                     if end < row.count {
                         right = right.child(self.outgoing_btn(
                             161111,
-                            "↓ Ещё".into(),
+                            lang.text("↓ Ещё", "↓ More").into(),
                             Cmd::LinkDetails(group, Some(end)),
                             cx,
                         ));
@@ -174,7 +188,7 @@ impl Desk {
             if links.filtered.len() > start + PAGE {
                 right = right.child(self.outgoing_btn(
                     10100,
-                    "Далее →".into(),
+                    lang.text("Далее →", "Next →").into(),
                     Cmd::LinkPage(start + PAGE),
                     cx,
                 ));
@@ -195,6 +209,7 @@ pub(super) struct Panel {
     saved: bool,
     query: String,
     filtered: Vec<usize>,
+    cursor: link_cursor::Cursor,
     scroll: ScrollHandle,
 }
 
@@ -231,6 +246,7 @@ impl State {
         self.details = None;
         self.links.stamp = Arc::new(());
         self.links.scroll = ScrollHandle::new();
+        self.links.cursor.select(None);
     }
     fn filter_outgoing(&mut self, query: String) {
         self.reset_outgoing();
@@ -255,7 +271,7 @@ impl Desk {
     fn outgoing_source(&self) -> Option<(&Tab, Entity<EditorState>)> {
         if !self.workspace.outgoing
             || !self.sidebar_visible()
-            || self.right_tab() != RightTab::Outgoing
+            || !self.inspector_shows(RightTab::Outgoing)
         {
             return None;
         }
@@ -381,7 +397,7 @@ impl Desk {
             panel.query = query.trim().to_lowercase();
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder("Найти ссылку или подпись")
+                    .placeholder(self.appearance.language.text("Найти ссылку или подпись", "Find a link or label"))
                     .default_value(query)
             });
             cx.subscribe(
@@ -538,15 +554,51 @@ impl Desk {
             return;
         }
 
-        if let Some(&group) = self.sidebar.links.filtered.get(self.sidebar.page)
-            && let Some((_, rows)) = &self.sidebar.cache
+        let links = &self.sidebar.links;
+        let choice = links
+            .cursor
+            .selected
+            .or_else(|| links.filtered.get(self.sidebar.page).map(|&id| (id, None)));
+        if let Some((group, occurrence)) = choice
+            && let Some((text, rows)) = &self.sidebar.cache
             && let Some(row) = rows.get(group)
             && let Some(t) = self.link_tab()
         {
+            if let Some(j) = occurrence {
+                let Some(hit) = row.location(text, j) else {
+                    return;
+                };
+                let guard = Guard {
+                    stamp: links.stamp.clone(),
+                    suggestions: self.sidebar.suggestions.as_ref().map(|p| p.stamp()),
+                };
+                return self.outgoing_click(
+                    &guard,
+                    Cmd::LinkSource(t.n.path.clone(), Arc::new(hit)),
+                    modifiers,
+                    w,
+                    cx,
+                );
+            }
             let cmd = Cmd::clicked_link(t.n.path.clone(), row.target.clone(), modifiers, false);
             self.action(cmd, w, cx);
         }
     }
+    fn apply_link_step(&mut self, step: link_cursor::Step, cx: &mut Context<Self>) {
+        if self.sidebar.page != step.start {
+            self.outgoing_page(step.start, cx);
+        }
+        if self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)) != step.expanded {
+            if let Some((i, offset)) = step.expanded {
+                self.link_details(i, Some(offset), cx);
+            } else if let Some((i, ..)) = self.sidebar.details {
+                self.link_details(i, None, cx);
+            }
+        }
+        self.sidebar.links.cursor.select(step.selected);
+        cx.notify();
+    }
+
     pub(crate) fn outgoing_key(
         &mut self,
         e: &KeyDownEvent,
@@ -568,12 +620,36 @@ impl Desk {
         if input.read(cx).is_composing() {
             return true;
         }
+        if let Some(direction) = link_cursor::direction(e, input.read(cx).value().is_empty()) {
+            w.prevent_default();
+            cx.stop_propagation();
+            let links = &self.sidebar.links;
+            if self.outgoing_ready(cx)
+                && !cx.has_active_drag()
+                && let Some((_, rows)) = &self.sidebar.cache
+                && let Some(step) = links.cursor.step(
+                    rows,
+                    &links.filtered,
+                    self.sidebar.page,
+                    PAGE,
+                    self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
+                    &links.scroll,
+                    direction,
+                )
+            {
+                self.apply_link_step(step, cx);
+            }
+            return true;
+        }
         match e.keystroke.key.as_str() {
             "escape" if !e.is_held => {
+                self.sidebar.links.cursor.select(None);
                 if input.read(cx).value().is_empty() {
                     self.focus_document(w, cx);
                 } else {
                     input.update(cx, |q, cx| q.set_value("", w, cx));
+                    self.sidebar.filter_outgoing(String::new());
+                    cx.notify();
                 }
             }
             "enter" if !e.is_held => {
@@ -646,10 +722,18 @@ impl Desk {
             limit: PAGE,
             paged: true,
             expanded: self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
+            cursor: Some(&links.cursor),
             data: Data::Links(text, rows, &links.filtered),
         };
-        match session.dispatch(panel, name, a, w, cx)? {
-            Effect::Done(reply) => return Ok(reply),
+        match session.dispatch(panel, self.appearance.language, name, a, w, cx)? {
+            Effect::Done(reply) => {
+                if a["operation"] == "filter" {
+                    self.sidebar
+                        .filter_outgoing(a["query"].as_str().unwrap_or("").trim().to_lowercase());
+                }
+                return Ok(reply);
+            }
+            Effect::Navigate(step) => self.apply_link_step(step, cx),
             Effect::Pin(_) => self.toggle_panel_pin(RightTab::Outgoing),
             Effect::Page(start) => self.outgoing_page(start, cx),
             Effect::Details(i, start) => self.link_details(i, start, cx),

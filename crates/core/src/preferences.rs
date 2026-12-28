@@ -4,26 +4,156 @@ use serde::{Deserialize, de::DeserializeOwned};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
+    #[serde(skip_serializing_if = "UiLanguage::is_default")]
+    pub language: UiLanguage,
     pub light: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub system_theme: bool,
+    #[serde(skip_serializing_if = "crate::theme_colors::Colors::is_empty")]
+    pub theme_colors: crate::theme_colors::Colors,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub accent: String,
     pub font: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub font_wheel: bool,
     pub mono: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub interface_font: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text_font: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub code_font: String,
+    /// Imported preference order for interface, note text and code respectively.
+    #[serde(skip_serializing_if = "empty_font_orders")]
+    pub font_orders: [Vec<String>; 3],
     pub ribbon: bool,
     pub status: bool,
 }
+fn empty_font_orders(orders: &[Vec<String>; 3]) -> bool {
+    orders.iter().all(Vec::is_empty)
+}
+
+impl Appearance {
+    pub fn valid_font_order(order: &[String]) -> bool {
+        order.len() <= 32 && order.iter().map(String::len).sum::<usize>() <= 4096
+            && order.iter().all(|name| !name.trim().is_empty() && name.len() <= 256
+                && !name.chars().any(|c| c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')))
+    }
+
+    fn validate_fonts(&self) -> Result<()> {
+        if !(10..=32).contains(&self.font) {
+            return Err("Размер текста вне диапазона".into());
+        }
+        if !self.font_orders.iter().all(|order| Self::valid_font_order(order)) {
+            return Err("Недопустимый список шрифтов".into());
+        }
+        Ok(())
+    }
+
+    /// The OS can change the displayed tone without changing any saved preference.
+    pub fn persisted(&self) -> Self {
+        let mut saved = self.clone();
+        if saved.system_theme {
+            saved.light = false;
+        }
+        saved
+    }
+}
+/// Application chrome only. Journal formats and vault content have their own locale.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLanguage {
+    #[default]
+    Ru,
+    En,
+}
+
+impl UiLanguage {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn key(self) -> &'static str {
+        self.text("ru", "en")
+    }
+
+    pub fn text<'a>(self, ru: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Ru => ru,
+            Self::En => en,
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Ru => Self::En,
+            Self::En => Self::Ru,
+        }
+    }
+}
+
 impl Default for Appearance {
     fn default() -> Self {
         Self {
+            language: UiLanguage::default(),
             light: false,
+            system_theme: false,
+            theme_colors: Default::default(),
             accent: String::new(),
             font: 16,
+            font_wheel: false,
             mono: false,
+            interface_font: String::new(),
+            text_font: String::new(),
+            code_font: String::new(),
+            font_orders: Default::default(),
             ribbon: true,
             status: true,
         }
     }
 }
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PropertyDisplay {
+    #[default]
+    Visible,
+    Hidden,
+    Source,
+}
+impl PropertyDisplay {
+    fn is_visible(&self) -> bool {
+        *self == Self::Visible
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Visible => "visible",
+            Self::Hidden => "hidden",
+            Self::Source => "source",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultView {
+    #[default]
+    Inherit,
+    Edit,
+    Read,
+}
+
+impl DefaultView {
+    pub fn key(self) -> &'static str {
+        match self { Self::Inherit => "inherit", Self::Edit => "edit", Self::Read => "read" }
+    }
+
+    pub fn reading(self, inherited: bool) -> bool {
+        match self { Self::Inherit => inherited, Self::Edit => false, Self::Read => true }
+    }
+
+    fn inherited(&self) -> bool { *self == Self::Inherit }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Workspace {
@@ -72,12 +202,18 @@ pub struct Workspace {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub right_tab_order: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub swapped_sidebars: bool,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub navigation_inspectors: BTreeSet<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sync_scroll: bool,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub ribbon_hidden: BTreeSet<String>,
     pub pinned_commands: Vec<String>,
     pub recent_commands: Vec<String>,
     pub hotkeys: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "DefaultView::inherited")]
+    pub default_view: DefaultView,
     pub live: bool,
     pub numbers: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -94,6 +230,20 @@ pub struct Workspace {
     pub indent: u8,
     pub hard_tabs: bool,
     pub auto_close: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_pair_markdown: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_convert_html: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smart_lists: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold_heading: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spellcheck: bool,
+    #[serde(skip_serializing_if = "crate::SpellingLanguages::is_default")]
+    pub spelling_languages: crate::SpellingLanguages,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold_indent: Option<bool>,
     pub auto_surround: bool,
     pub readable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -115,6 +265,8 @@ pub struct Workspace {
     pub preview_ctrl: bool,
     pub footnotes: bool,
     pub properties: bool,
+    #[serde(skip_serializing_if = "PropertyDisplay::is_visible")]
+    pub property_display: PropertyDisplay,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub property_types: std::collections::BTreeMap<String, (String, crate::properties::Format)>,
     pub bookmarks: BTreeSet<String>,
@@ -157,12 +309,15 @@ impl Default for Workspace {
             palette: true,
             ribbon_order: vec![],
             left_tab_order: vec![],
+            swapped_sidebars: false,
+            navigation_inspectors: Default::default(),
             right_tab_order: vec![],
             sync_scroll: false,
             ribbon_hidden: BTreeSet::new(),
             pinned_commands: vec![],
             recent_commands: vec![],
             hotkeys: Default::default(),
+            default_view: DefaultView::Inherit,
             live: true,
             numbers: false,
             indent_guides: None,
@@ -174,6 +329,13 @@ impl Default for Workspace {
             indent: 4,
             hard_tabs: false,
             auto_close: true,
+            auto_pair_markdown: None,
+            auto_convert_html: None,
+            smart_lists: None,
+            fold_heading: None,
+            spellcheck: false,
+            spelling_languages: Default::default(),
+            fold_indent: None,
             auto_surround: true,
             readable: true,
             line_width: None,
@@ -195,6 +357,7 @@ impl Default for Workspace {
             preview_ctrl: false,
             footnotes: true,
             properties: true,
+            property_display: PropertyDisplay::Visible,
             property_types: Default::default(),
             bookmarks: Default::default(),
             targets: Default::default(),
@@ -304,6 +467,26 @@ impl Destination {
 }
 
 impl Workspace {
+    pub fn folding(&self) -> Folding {
+        Folding {
+            headings: self.fold_heading.unwrap_or(true),
+            indents: self.fold_indent.unwrap_or(true),
+            tab_size: self.indent,
+        }
+    }
+
+    pub fn smart_lists_enabled(&self) -> bool {
+        self.smart_lists.unwrap_or(true)
+    }
+
+    pub fn convert_html(&self) -> bool {
+        self.auto_convert_html.unwrap_or(true)
+    }
+
+    pub fn pair_markdown(&self) -> bool {
+        self.auto_pair_markdown.unwrap_or(true)
+    }
+
     pub fn destination_changes(&self, plan: &RenamePlan) -> Vec<(Destination, &str, String)> {
         Destination::ALL
             .into_iter()
@@ -327,6 +510,25 @@ impl Workspace {
             }
         }
         changed
+    }
+
+    pub fn live_property_display(&self) -> PropertyDisplay {
+        if self.properties || self.property_display == PropertyDisplay::Hidden {
+            self.property_display
+        } else {
+            PropertyDisplay::Source
+        }
+    }
+
+    /// Defaults for newly created fields only. Existing YAML and the catalog
+    /// retain their own types until the user explicitly changes them.
+    pub fn new_property_type(&self, key: &str) -> Option<crate::properties::Format> {
+        self.property_type(key).or_else(|| {
+            (crate::tags::tag_key(key)
+                || key.eq_ignore_ascii_case("aliases")
+                || key.eq_ignore_ascii_case("cssclasses"))
+                .then_some(crate::properties::Format::List)
+        })
     }
 
     pub fn property_type(&self, key: &str) -> Option<crate::properties::Format> {
@@ -433,16 +635,12 @@ impl Vault {
     }
     pub fn appearance(&self) -> Result<Appearance> {
         let a: Appearance = read(&self.appearance_dir()?)?;
-        if !(10..=32).contains(&a.font) {
-            return Err("Размер текста вне диапазона".into());
-        }
+        a.validate_fonts()?;
         Ok(a)
     }
     pub fn save_appearance(&self, old: &Appearance, next: &Appearance) -> Result<()> {
-        if !(10..=32).contains(&next.font) {
-            return Err("Размер текста вне диапазона".into());
-        }
-        store(&self.appearance_dir()?, old, next)
+        next.validate_fonts()?;
+        store(&self.appearance_dir()?, &old.persisted(), &next.persisted())
     }
     // Read the current policy even for a writer opened before a settings change
     // (MCP, a detached client or a second Vault). Ignore unrelated fields and
@@ -609,5 +807,18 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Folding {
+    pub headings: bool,
+    pub indents: bool,
+    pub tab_size: u8,
+}
+
+impl Default for Folding {
+    fn default() -> Self {
+        Self { headings: true, indents: true, tab_size: 4 }
     }
 }

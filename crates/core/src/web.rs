@@ -1,4 +1,7 @@
 use super::{Result, Vault};
+pub mod reader;
+mod paste;
+pub use paste::{HtmlPaste, html_to_markdown};
 
 /// Validate again on navigation, including redirects from an allowed page.
 pub fn address(raw: &str) -> Result<String> {

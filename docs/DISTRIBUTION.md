@@ -2,6 +2,8 @@
 
 Сценарий scripts/package-desktop.py готовит локальный кандидат на машине целевой платформы. Он не устанавливает приложение, не регистрирует схемы URI, не запускает тесты и не публикует архив. Сборку и испытания выполняем на этапе релизного кандидата. Готовые пакеты Linux и macOS пока не подтверждены.
 
+Системную обработку ссылок настраивают отдельно по [инструкции для своей ОС](AUTOMATION.md). При сведении четырёх кандидатов release_set.py проверяет URL-схему и исполняемый файл обеих сборок macOS, команду и MIME-тип Linux и совпадение сценария Windows с исходником из той же ревизии.
+
 ## Подготовка
 
 Требуются Python 3.11 или новее, нативный Rust с Cargo и зависимости целевой платформы. Для Windows используется MSVC. Для Linux GNU включены X11 и Wayland в gpui_platform 0.3.0. Для сборочной среды Linux подготовить компилятор C/C++, pkg-config, заголовки ALSA, Fontconfig, FreeType, Wayland и xkbcommon с X11, GTK 3 и WebKitGTK с интерфейсом webkit2gtk-4.1. Графический клиент Linux динамически связан с GTK и WebKitGTK. Для запуска нужны соответствующие системные библиотеки. Для графического окружения нужны работающий графический драйвер и файловые диалоги XDG Desktop Portal. Для macOS подготовить Xcode, инструменты Metal и codesign. Печать локального HTML из WKWebView требует macOS 11 или новее. Для Intel и Apple Silicon обработчик --edition-stdio входит в тот же исполняемый файл. Состав системных пакетов ещё требует сверки на нативных машинах.
@@ -16,7 +18,7 @@ python3 scripts/package-desktop.py
 
 | ОС | Содержимое распакованной папки |
 | --- | --- |
-| Windows | CheKakObs.exe, ckobs.exe и chekakobs-mcp.exe в корне ZIP |
+| Windows | CheKakObs.exe, ckobs.exe, chekakobs-mcp.exe и сценарий chekakobs-uri.ps1 в корне ZIP |
 | Linux | bin/CheKakObs, bin/ckobs и bin/chekakobs-mcp в tar.gz. Файл share/applications/pro.kosenkov.chekakobs.desktop рассчитан на наличие bin в PATH |
 | macOS | CheKakObs.app и утилиты в CheKakObs.app/Contents/MacOS в tar.gz |
 
@@ -25,6 +27,37 @@ python3 scripts/package-desktop.py
 Для новых сборок откройте START.md в корне распакованной папки. В нём указаны пути команд для целевой системы, версии CLI и сервера, примеры вызова и [подключение MCP](MCP.md#подключение-из-терминала).
 
 В комплект входят примеры пакетов команд, исходники Web Clipper, документация, LICENSE, Cargo.lock, BUILD.txt и SHA256SUMS. Порядок файлов и временные метки внутри архивов нормализованы. Для имени архива используется начало SHA-256, полный хеш выводится в консоли. Это не гарантирует идентичность бинарных файлов при повторной сборке. Подпись издателя и проверка происхождения обновлений требуют отдельной реализации.
+
+## Ручная сборка кандидатов через GitHub Actions
+
+После включения [native-candidates.yml](../.github/workflows/native-candidates.yml) в основную ветку вручную запустите Prepare CheKakObs 1.0.0 candidates на ревизии кандидата. Сценарий требует версию 1.0.0 в манифесте desktop. Обычные коммиты и теги сборку не запускают. Для сборки нужны разрешённые GitHub Actions и доступные минуты на всех четырёх типах машин.
+
+В матрице используются windows-2025, ubuntu-24.04, macos-15-intel и macos-15 по [перечню сред GitHub](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Используются Python 3.12 и Rust 1.100.0. Каждая машина получает один и тот же SHA. На macOS перед архивированием codesign проверяет локальные подписи трёх программ и пакета .app.
+
+Для регрессии берите итоговый артефакт CheKakObs-1.0.0-SHA из задания stage. Артефакты native-* предназначены для сведения комплекта. При запуске release_set.py с --expected-commit и полным SHA сравниваются HEAD, версии desktop и MCP и хеш Cargo.lock из рабочей копии с данными всех четырёх архивов. При сбое отдельной сборки повторите только неуспешные задания для той же ревизии. Если требуется изменение исходников, подготовьте новый комплект.
+
+Сценарий не выдаёт разрешений на запись в репозиторий, не создаёт тег или GitHub Release, не запускает UI и регрессию. Нативная сборка и доступность системных зависимостей потребуют подтверждения на этапе кандидата. При недоступности облачной машины остаётся локальный способ ниже.
+
+## Единый комплект к 1.0.0
+
+Выполнять на этапе кандидата. Для каждого варианта используйте одну и ту же зафиксированную ревизию с версией 1.0.0 в apps/desktop/Cargo.toml. На каждой машине выполните только строку для её системы.
+
+~~~sh
+python scripts/package-desktop.py --release-target windows-x64
+python3 scripts/package-desktop.py --release-target linux-x64
+python3 scripts/package-desktop.py --release-target macos-x64
+python3 scripts/package-desktop.py --release-target macos-arm64
+~~~
+
+В режиме --release-target перед сборкой и после упаковки содержимого проверяются ревизия Git и отсутствие локальных изменений исходников и файлов поставки. Кандидат получает CANDIDATE.json с ревизией, целевой платформой и версиями клиента и MCP. Для Mac Intel используется x86_64, для Apple Silicon используется arm64. Процесс под Rosetta отклоняется. Заголовки исполняемых файлов сверяются с платформой. Обычный локальный режим по-прежнему допускает рабочие изменения и использует имя с хешем.
+
+Соберите четыре файла CheKakObs-v1.0.0-* из target/candidates в одной папке. Сохраните исходные SHA-256 в журнале соответствующей машины. Для локальной подготовки общего комплекта выполните
+
+~~~sh
+python3 scripts/release_set.py 1.0.0 /absolute/path/to/candidates
+~~~
+
+Сценарий копирует архивы без переупаковки и запуска программ. Он проверяет содержимое, архитектуру всех трёх программ, права запуска в tar.gz, внутренние суммы, платформу отчёта лицензий, общую ревизию, Cargo.lock и версию MCP. При успехе в target/release-sets/1.0.0 будут четыре архива и SHA256SUMS.txt. Сверьте его с журналами исходных машин. Существующий комплект не заменяется. Используйте именно эти архивы для итоговой регрессии на соответствующих машинах. Собранный комплект сам по себе не подтверждает прохождение регрессии, проверку лицензий, подпись издателя или нотариализацию. Публикация выполняется отдельно.
 
 ## Профиль
 
@@ -37,10 +70,15 @@ python3 scripts/package-desktop.py
 
 ## Комплект лицензий
 
+Клиенты обновлений и чтения веб-страниц используют ureq 3.6.0 с функцией rustls. Cargo.lock фиксирует aws-lc-rs 1.19.0 и aws-lc-sys 0.47.0. Перед подготовкой машины сверить [требования Windows](https://aws.github.io/aws-lc-rs/requirements/windows.html), [Linux](https://aws.github.io/aws-lc-rs/requirements/linux.html) и [macOS](https://aws.github.io/aws-lc-rs/requirements/apple.html) с выбранной архитектурой.
+
+При сборе уведомлений и сведении архивов проверяется наличие всех файлов из licenses/dependencies.json. Для AWS-LC отдельно сверяются контрольные суммы четырёх текстов из исходных пакетов Cargo. Помимо двух корневых LICENSE это aws-lc/LICENSE и aws-lc/third_party/fiat/LICENSE внутри aws-lc-sys. При обновлении этих зависимостей нужно сверить тексты и обновить TLS_NOTICES в scripts/release_set.py. Такая проверка не заменяет проверку остальных лицензий.
+
 Для отдельного сбора уведомлений без компиляции используйте одну из команд
 
 ~~~sh
 python3 scripts/package-desktop.py --notices-only x86_64-unknown-linux-gnu
+python3 scripts/package-desktop.py --notices-only x86_64-apple-darwin
 python3 scripts/package-desktop.py --notices-only aarch64-apple-darwin
 python3 scripts/package-desktop.py --notices-only x86_64-pc-windows-msvc
 ~~~
@@ -86,3 +124,5 @@ python3 scripts/package-desktop.py --notices-only x86_64-pc-windows-msvc
 Пояснения без текста лицензии сохраняются с upstream.license равным null. Эти пакеты остаются в manual_review. Для актуальных привязок objc2 отдельно сверить условия Apple SDK. Наличие текста не завершает проверку условий распространения.
 
 После alpha.5 · Подключён набор tree-sitter-languages из gpui-component. В docs/upstream/index.json добавлены 17 текстов MIT из точных ревизий грамматик с SHA-256. У tree-sitter-graphql в архиве есть LICENSE с MIT, но в Cargo отсутствует идентификатор лицензии. Для tree-sitter-diff 0.1.0 и tree-sitter-proto 0.2.0 взяты указания авторства и MIT из манифестов, отдельные тексты лицензий в архивах отсутствуют. Уведомления находятся в MARKDOWN-LICENSES.md. При выпуске проверить эти три позиции ручного отчёта, включение текстов, размер бинарных файлов и нативную сборку грамматик на всех платформах.
+
+После alpha.6 · GPUI использует pro.kosenkov.chekakobs для приложения и каждого окна. Этот же идентификатор указан в CFBundleIdentifier на macOS и в имени файла .desktop и StartupWMClass на Linux. Проверка комплекта 1.0.0 отклоняет ярлык Linux с другим StartupWMClass.

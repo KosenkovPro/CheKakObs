@@ -161,7 +161,7 @@ impl Desk {
                 if let Ok((_, note)) = &mut result {
                     if Arc::ptr_eq(&base, &d.v) {
                         d.v = Arc::new(next);
-                        d.build_graph(true, cx);
+                        d.refresh_visible_graphs(cx);
                         d.refresh(cx);
                     } else {
                         // Let the watcher merge the copy into the newer index.

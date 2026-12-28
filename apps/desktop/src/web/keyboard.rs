@@ -37,7 +37,7 @@ impl Bindings {
         for entry in hotkeys::COMMANDS {
             let cmd = entry.action();
             if !navigation(&cmd)
-                && history_op(&cmd).is_none()
+                && page_shortcut(&cmd).is_none()
                 && !matches!(cmd, Cmd::Close | Cmd::CloseWindow)
             {
                 continue;
@@ -45,7 +45,7 @@ impl Bindings {
             for key in entry.keys(workspace) {
                 match hotkeys::resolve(workspace, key) {
                     Some(
-                        Cmd::GoBack | Cmd::GoForward | Cmd::Quick | Cmd::FindTabs | Cmd::RecentTabs,
+                        Cmd::Pin | Cmd::GoBack | Cmd::GoForward | Cmd::Quick | Cmd::FindTabs | Cmd::RecentTabs,
                     ) => {
                         keys.insert(key.to_owned());
                         dock.insert(key.to_owned());
@@ -156,7 +156,7 @@ impl Desk {
                                             d.finish_web_window(i, false, w, cx);
                                         } else if matches!(cmd, Cmd::Close) {
                                             d.dock_web(i, w, cx);
-                                        } else if let Some(op) = history_op(&cmd) {
+                                        } else if let Some(op) = page_shortcut(&cmd) {
                                             d.page_op(i, op, w, cx);
                                         }
                                     }
@@ -181,7 +181,7 @@ impl Desk {
                                 {
                                     return;
                                 }
-                                if let Some(op) = history_op(&cmd) {
+                                if let Some(op) = page_shortcut(&cmd) {
                                     d.page_op(i, op, w, cx);
                                     return;
                                 }

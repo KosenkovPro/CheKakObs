@@ -24,7 +24,7 @@ enum Operation {
 struct Edit {
     source: String,
     before: Layout,
-    changes: Vec<(bool, String)>,
+    changes: Vec<preview::Change>,
     op: Operation,
     draft: String,
 }
@@ -58,12 +58,20 @@ fn summary(data: &Layout) -> String {
         .len()
         + data.blank_windows.len()
         + data.file_windows.len()
-        + data.media_windows.len();
+        + data.media_windows.len()
+        + data.graph_windows.len();
     let mut line = format!(
         "Заметок {} · Групп {} · Отдельных окон {windows}",
         data.tabs.len(),
         groups
     );
+    if !data.pages.is_empty() {
+        line.push_str(&format!(" · Веб и видео {}", data.pages.len()));
+    }
+    let searches = data.group_reading_searches.len() + data.window_reading_searches.len();
+    if searches > 0 {
+        line.push_str(&format!(" · Панелей поиска в заметках {searches}"));
+    }
     let linked = data.window_mirrors.values().map(|m| m.len()).sum::<usize>()
         + data
             .blank_windows
@@ -347,7 +355,7 @@ impl Desk {
             && edit.changes != preview::changes(&edit.before, &snapshot)
         {
             return Err(
-                "Состав документов изменился. Отмените замену и проверьте раскладку заново".into(),
+                "Документы или графы изменились. Отмените замену и проверьте раскладку заново".into(),
             );
         }
         next.named.insert(key, snapshot);
@@ -475,7 +483,18 @@ impl Desk {
             details = details.child(self.layout_map(&panes));
         }
         let docs = self.layout_documents(data);
-        let missing = docs.iter().filter(|doc| !doc.indexed).count();
+        if !data.pages.is_empty() {
+            let actions = docs.iter().filter_map(|d| d.page.map(|(_, action)| action));
+            let reuse = actions.clone().filter(|a| matches!(a, web::RestorePage::Reuse(_))).count();
+            let suspend = actions.filter(|a| *a == web::RestorePage::Suspend).count();
+            let skip = data.pages.len() - reuse - suspend;
+            let lang = self.appearance.language;
+            details = details.child(format!("{} {reuse} · {} {suspend} · {} {skip}",
+                lang.text("Открыты", "Open"), lang.text("Без загрузки", "Suspended"),
+                lang.text("Будут пропущены", "Skipped")));
+        }
+        let missing = docs.iter().filter(|doc| !doc.indexed).count()
+            + preview::graphs(data).filter(|g| !self.graph_indexed(g)).count();
         if missing > 0 {
             details = details.child(
                 div()
@@ -501,7 +520,8 @@ impl Desk {
                 let names = doc
                     .groups
                     .iter()
-                    .map(usize::to_string)
+                    .map(|&group| panes.iter().find(|p| p.group == group)
+                        .map_or(group, |p| p.visual_group).to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
                 label.push_str(&format!(
@@ -515,8 +535,15 @@ impl Desk {
             }
             paths.push(format!("{label} · {}", doc.path));
         }
-        if data.graph.is_some() {
-            paths.push("Граф".into());
+        for graph in preview::graphs(data) {
+            let mut line = graph.detail();
+            if !self.graph_indexed(&graph) {
+                line.insert_str(0, "Нет в индексе · ");
+            }
+            if !self.workspace.graph {
+                line.insert_str(0, "Модуль графа отключён · ");
+            }
+            paths.push(line);
         }
         if !data.query.is_empty() {
             paths.push(format!("Поиск · {}", data.query));
@@ -749,12 +776,12 @@ impl Desk {
             let mut review = div().flex().flex_col().gap_1();
             if edit.op == Operation::Replace {
                 review = review.child(div().text_sm().child(if edit.changes.is_empty() {
-                    "Набор документов не изменится"
+                    "Документы и графы не изменятся"
                 } else {
                     "Изменения в раскладке · файлы останутся на диске"
                 }));
-                for (i, (added, path)) in edit.changes.iter().enumerate() {
-                    let caption = format!("{} {path}", if *added { "+" } else { "−" });
+                for (i, change) in edit.changes.iter().enumerate() {
+                    let caption = change.caption();
                     review = review.child(
                         div()
                             .id(("layout-diff", i))

@@ -97,6 +97,8 @@ pub struct CardPlan {
     removed_fields: usize,
     token: String,
 }
+mod tasks;
+pub use tasks::{CardTask, CardTasks};
 impl CardPlan {
     pub fn cut_fragment(&self) -> Option<&str> {
         self.cut.as_deref()

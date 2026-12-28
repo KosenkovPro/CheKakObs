@@ -1,28 +1,37 @@
 use super::*;
 use vault::PreviewTarget;
 mod agent;
+mod controls;
+mod history;
+mod placement;
+mod base;
+mod pages;
 mod cards;
 mod card;
 mod links;
 mod markers;
 pub(crate) use markers::NoteAction;
 
+enum CopyPreview {
+    Cell(usize),
+    Formula(usize),
+    Code,
+}
+
 pub(super) struct Content {
+    pub(super) base: Option<base::Snapshot>,
     pub path: String,
     pub text: String,
     pub lines: Vec<vault::ReadingLine>,
+    pub pages: pages::Pages,
     pub picture: Option<(Arc<RenderImage>, [u32; 2])>,
 }
 
 fn visible_lines(
     lines: &[vault::ReadingLine],
 ) -> impl Iterator<Item = (usize, &vault::ReadingLine)> {
-    lines.iter().enumerate().filter(|(_, l)| {
-        !l.parent_callout
-            .and_then(|i| lines.get(i))
-            .and_then(|p| p.callout.as_ref())
-            .is_some_and(|c| c.fold == Some(true))
-    })
+    let hidden = reading::lists::hidden_rows(lines);
+    lines.iter().enumerate().filter(move |(i, _)| !hidden[*i])
 }
 
 impl Content {
@@ -40,14 +49,22 @@ impl Content {
             let bytes = v.image_bytes(&path)?;
             let (image, [width, height]) = pictures::hover_image(&path, &bytes)?;
             return Ok(Self {
+                base: None,
                 path,
                 lines: vec![],
+                pages: Default::default(),
                 text: format!("{width} × {height}"),
                 picture: Some((image, [width, height])),
             });
         }
-        let (note, lines) = v.excerpt_page(target, buffers)?;
+        let (note, lines, truncated) = v.preview_document(target, buffers)?;
+        if cancel() {
+            return Err("Предпросмотр закрыт".into());
+        }
+        syntax::prepare(syntax::blocks(&lines));
         Ok(Self {
+            base: None,
+            pages: pages::Pages::new(&lines, note.row, truncated),
             path: note.path,
             text: note.text,
             lines,
@@ -112,34 +129,57 @@ impl SearchSource {
     }
 }
 
+fn next_serial() -> u64 {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(super) struct Hover {
     desk: WeakEntity<Desk>,
     bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     entered: std::cell::Cell<bool>,
     scroll: ScrollHandle,
+    tables: reading::tables::Cache,
     snapshots: Vec<Snapshot>,
     source: Option<Source>,
     search: Option<SearchSource>,
     vault: std::sync::Weak<Vault>,
     pub(super) generation: Arc<()>,
     serial: u64,
+    strict_line_breaks: bool,
+    folding: vault::Folding,
     pub position: Point<Pixels>,
     pub(super) target: PreviewTarget,
     pub result: Option<vault::Result<Content>>,
     _task: Task<()>,
     pub(super) ctrl: bool,
+    pub(super) pinned: bool,
+    expanded: bool,
+    placement: placement::Placement,
+    history: history::History,
+    visit_window: Option<AnyWindowHandle>,
 }
 impl Hover {
+    fn release_content(&mut self, cx: &mut Context<Desk>) {
+        if let Some(Ok(mut content)) = self.result.take() {
+            if let Some(base) = &mut content.base {base.clear_covers(cx);}
+            if let Some((image,_))=content.picture {cx.drop_image(image,None);}
+        }
+    }
     pub(super) fn in_window(&self, window: Option<AnyWindowHandle>) -> bool {
         self.source
             .as_ref()
             .and_then(|s| s.window)
             .or_else(|| self.search.as_ref().and_then(SearchSource::window))
+            .or(self.visit_window)
             .map(|w| w.window_id())
             == window.map(|w| w.window_id())
     }
     fn valid(&self, s: &Desk, cx: &App) -> bool {
-        if !self.vault.ptr_eq(&Arc::downgrade(&s.v))
+        if self.visit_window.is_some_and(|h| !s.has_window(h))
+            || self.strict_line_breaks != s.workspace.strict_line_breaks
+            || self.folding != s.workspace.folding()
+            || !self.vault.ptr_eq(&Arc::downgrade(&s.v))
             || self
                 .search
                 .as_ref()
@@ -151,6 +191,7 @@ impl Hover {
         if let Some(Ok(data)) = &self.result
             && data.picture.is_none()
         {
+            if data.base.is_some() && !s.workspace.bases { return false; }
             let old = self.snapshots.iter().rev().find(|t| t.path == data.path);
             let current = s
                 .tabs
@@ -173,14 +214,14 @@ impl Hover {
             return true;
         };
         let id = origin.editor.entity_id();
-        if let Some(anchor)=&origin.card
-            && !s.current_card_anchor(id,origin.window,anchor,cx) {
-            return false;
-        }
         let e = origin.editor.read(cx);
         if e.is_composing() || !ropey::extra::esoterica::ropes_are_instances(e.text(), &origin.text)
         {
             return false;
+        }
+        if let Some(anchor) = &origin.card {
+            if s.mirror_card_anchor(id, origin.window, anchor, cx) { return true; }
+            if !s.current_card_anchor(id, origin.window, anchor, cx) { return false; }
         }
         if origin
             .reader
@@ -188,6 +229,11 @@ impl Hover {
             .is_some_and(|page| page.strong_count() == 0)
         {
             return false;
+        }
+        if origin.reader.is_none() && origin.card.is_none()
+            && let Some(link) = s.visible_link_editor(id, origin.window)
+        {
+            return s.linked_input(link, cx).is_ok();
         }
         match origin.window {
             None => match &origin.reader {
@@ -212,6 +258,14 @@ impl Desk {
             self.dismiss_hover(cx)
         }
     }
+    pub(crate) fn mirror_agent_preview(&mut self, target: PreviewTarget, anchor: CardAnchor,
+        editor: Entity<EditorState>, window: Option<AnyWindowHandle>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let text = editor.read(cx).text().clone();
+        self.begin_hover(target, position, Some(Source { editor, text, window,
+            reader: None, card: Some(anchor) }), None, false, cx);
+        cx.notify();
+    }
+
     pub(super) fn editor_preview(
         &mut self,
         (target,card): (PreviewTarget,Option<CardAnchor>),
@@ -246,15 +300,9 @@ impl Desk {
                 std::panic::Location::caller()
             );
         }
-        if let Some(result) = self.hover.take().and_then(|h| h.result) {
-            if let Ok(Content {
-                picture: Some((image, _)),
-                ..
-            }) = result
-            {
-                cx.drop_image(image, None)
-            }
-            cx.notify()
+        if let Some(mut h) = self.hover.take() {
+            h.release_content(cx);
+            cx.notify();
         }
     }
     pub(super) fn hover_target(
@@ -273,7 +321,7 @@ impl Desk {
         e: &MouseMoveEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.page_preview && origin.current(self, cx) && self.v.can_preview(path) {
+        if self.workspace.page_preview && origin.current(self, cx) && self.previewable_file(path) {
             self.request_hover(
                 PreviewTarget::File(path.to_owned(), row),
                 e,
@@ -295,6 +343,9 @@ impl Desk {
             .as_ref()
             .and_then(|s| s.window)
             .or_else(|| search.as_ref().and_then(SearchSource::window));
+        if self.hover.as_ref().is_some_and(|h| h.in_window(window) && h.pinned && h.valid(self, cx)) {
+            return;
+        }
         if !e.dragging()
             && self.hover.as_ref().is_some_and(|h| {
                 h.bounds.get().is_some()
@@ -337,32 +388,21 @@ impl Desk {
         }
         self.begin_hover(target, e.position, source, search, ctrl, cx)
     }
-    fn begin_hover(
-        &mut self,
-        target: PreviewTarget,
-        position: Point<Pixels>,
-        source: Option<Source>,
-        search: Option<SearchSource>,
-        ctrl: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.dismiss_hover(cx);
-        let vault = self.v.clone();
-        let request = target.clone();
-        let weak = Arc::downgrade(&vault);
-        let generation = Arc::new(());
-        let token = Arc::downgrade(&generation);
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
+    fn preview_task(vault: Arc<Vault>, request: PreviewTarget, generation: &Arc<()>, delay: bool, cx: &mut Context<Self>) -> Task<()> {
+        let token = Arc::downgrade(generation);
+        cx.spawn(async move |this, cx| {
+            if delay { cx.background_executor()
                 .timer(std::time::Duration::from_millis(330))
-                .await;
-            let Ok(Some(buffers)) = this.update(cx, |s, cx| {
+                .await; }
+            let Ok(Some((buffers,base))) = this.update(cx, |s, cx| {
                 s.validate_hover(cx);
                 let h = s.hover.as_mut()?;
                 if !token.ptr_eq(&Arc::downgrade(&h.generation)) {
                     return None;
                 }
-                let mut buffers = vault::ReadingBuffers::default();
+                let mut buffers = vault::ReadingBuffers::default()
+                    .with_strict_line_breaks(s.workspace.strict_line_breaks)
+                    .with_folding(s.workspace.folding());
                 h.snapshots = s
                     .tabs
                     .iter()
@@ -378,7 +418,7 @@ impl Desk {
                         }
                     })
                     .collect();
-                Some(buffers)
+                Some((buffers,s.base_request(&request)))
             }) else {
                 return;
             };
@@ -386,24 +426,51 @@ impl Desk {
             let data = cx
                 .background_executor()
                 .spawn(async move {
-                    Content::load(&vault, &request, &buffers, || weak.strong_count() == 0)
+                    if let Some(base) = base {
+                        Content::load_base(&vault,base?,||weak.strong_count()==0)
+                    } else {
+                        Content::load(&vault, &request, &buffers, || weak.strong_count() == 0)
+                    }
                 })
                 .await;
             if let Some(token) = token.upgrade() {
                 let _ = this.update(cx, |s, cx| s.finish_hover(&token, data, cx));
             }
-        });
+        })
+    }
+    fn begin_hover(
+        &mut self,
+        target: PreviewTarget,
+        position: Point<Pixels>,
+        source: Option<Source>,
+        search: Option<SearchSource>,
+        ctrl: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_hover(cx);
+        let vault = self.v.clone();
+        let request = target.clone();
+        let weak = Arc::downgrade(&vault);
+        let generation = Arc::new(());
+        let task = Self::preview_task(vault, request, &generation, true, cx);
         #[cfg(test)]
         eprintln!("Request preview {target:?}");
         #[cfg(all(test, windows))]
         smoke::group_preview::clear_interruption();
-        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.hover = Some(Hover {
-            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            strict_line_breaks: self.workspace.strict_line_breaks,
+            folding: self.workspace.folding(),
+            serial: next_serial(),
+            pinned: false,
+            expanded: false,
+            placement: Default::default(),
+            history: Default::default(),
+            visit_window: None,
             desk: cx.weak_entity(),
             bounds: Default::default(),
             entered: Default::default(),
             scroll: ScrollHandle::new(),
+            tables: Default::default(),
             snapshots: Vec::new(),
             vault: weak,
             source,
@@ -432,22 +499,130 @@ impl Desk {
             } else {
                 h.snapshots.clear();
             }
+            let mut data = data;
+            h.restore_preview(&mut data);
+            if h.pinned { h.serial = next_serial(); }
             h.result = Some(data);
             self.validate_hover(cx);
+            self.load_preview_covers(cx);
             cx.notify()
         }
     }
-    fn markdown_card(&self, lines: &[vault::ReadingLine], nav: &card::Navigation) -> Div {
+    fn set_preview_fold(
+        &mut self, row: usize, kind: &str, collapsed: bool, nested: bool, cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag()
+            || self.zoom.is_some() || !self.workspace.page_preview
+            || !self.hover.as_ref().is_some_and(|h| h.valid(self, cx)) {
+            return Err("Preview unavailable");
+        }
+        let h = self.hover.as_mut().ok_or("Preview closed")?;
+        let data = h.result.as_mut().and_then(|r| r.as_mut().ok()).ok_or("Wait for a successful preview")?;
+        if !data.page_lines().any(|(i, _)| i == row) {
+            return Err("Hidden or missing preview row");
+        }
+        match kind {
+            "block" if data.lines[row].layout.fold_end.is_some() => {
+                reading::lists::set_block(&mut data.lines, row, nested, collapsed);
+            }
+            "callout" if !nested => {
+                let state = data.lines[row].callout.as_mut().and_then(|c| c.fold.as_mut())
+                    .ok_or("This callout cannot be folded")?;
+                *state = collapsed;
+            }
+            _ => return Err("Invalid fold target"),
+        }
+        data.pages.refresh(&data.lines);
+        h.serial = next_serial();
+        h.generation = Arc::new(());
+        cx.notify();
+        Ok(())
+    }
+
+    fn copy_preview_text(&mut self, row: usize, target: CopyPreview, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        if self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag()
+            || self.zoom.is_some() || !self.workspace.page_preview {
+            return Err("Preview unavailable");
+        }
+        let data = self.hover.as_ref().filter(|h| h.valid(self, cx))
+            .and_then(|h| h.result.as_ref()?.as_ref().ok())
+            .ok_or("Refresh the preview")?;
+        if let Some(base) = &data.base {
+            let CopyPreview::Cell(column) = target else {return Err("Choose a base cell")};
+            if !data.pages.indices().any(|i| i==row) || self.v.base_changed(&data.path,&base.revision) {
+                return Err("Base changed or row unavailable. Refresh the preview");
+            }
+            let text = base.rows.get(row).and_then(|item| item.cells.get(column))
+                .filter(|value| !value.trim().is_empty() && column<base.headers.len())
+                .ok_or("Missing or empty base cell")?;
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            self.status = self.appearance.language.text("Текст ячейки скопирован","Cell text copied").into();
+            cx.notify();
+            return Ok(());
+        }
+        let (_, line) = data.page_lines().find(|(i, _)| *i == row)
+            .ok_or("Hidden or missing preview row")?;
+        let (text, status) = if let CopyPreview::Formula(i) = target {
+            let formula = reading::source::formulas(line).nth(i).ok_or("Unknown formula")?;
+            (formula.source.as_ref(), "Формула LaTeX скопирована")
+        } else if let CopyPreview::Cell(column) = target {
+            let text = line.table.as_ref().and_then(|t| t.cells.get(column))
+                .and_then(|range| line.text.get(range.clone()))
+                .filter(|text| !text.trim().is_empty())
+                .ok_or("Missing or empty preview cell")?;
+            (text, "Текст ячейки скопирован")
+        } else {
+            let code = line.code.as_ref().filter(|c| c.info.first || data.pages.is_first(row))
+                .filter(|c| !c.info.contents.is_empty()).ok_or("Choose a code header on this page")?;
+            (code.info.contents.as_ref(), "Код из предпросмотра скопирован")
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.status = status.into();
+        cx.notify();
+        Ok(())
+    }
+
+    fn markdown_card(&self, data: &Content, nav: &card::Navigation, tables: &reading::tables::Cache, cx: &App) -> Div {
+        let lines = &data.lines;
         let body = div().text_sm().line_height(px(20.));
         if lines.is_empty() {
             return body.child("Пустая заметка");
         }
-        body.children(visible_lines(lines).map(|(i, line)| {
+        body.children(data.page_lines().map(|(i, line)| {
             let parent = line
                 .parent_callout
                 .and_then(|i| lines.get(i))
                 .and_then(|l| l.callout.as_ref());
             let mut row = div().min_h(px(if line.text.is_empty() { 8. } else { 20. }));
+            let layout = line.layout;
+            let block = line.callout.as_ref().or(parent);
+            let quoted = layout.quotes.saturating_sub(usize::from(block.is_some()));
+            let indent = (layout.list_depth.saturating_sub(1) * 14 + quoted.saturating_sub(1) * 10).min(70);
+            let plain = reading::lists::plain_indent(layout, 14);
+            row = row.ml(px((indent as f32 + plain).min(88.)));
+            if layout.plain_guides != 0 && plain <= 88. && self.workspace.show_indent_guides() {
+                row = row.relative().child(reading::lists::guides(layout, 14, self.appearance.light));
+            }
+            if quoted > 0 && block.is_none() {
+                row = row.border_l_2().border_color(self.accent()).pl_2().bg(rgba(0x8888880a));
+            }
+            if layout.rule && line.table.is_none() && line.code.is_none() {
+                return row.py_2().child(div().h(px(1.)).w_full().bg(self.chrome_line()));
+            }
+            if let Some(end) = layout.fold_end.filter(|end| *end > i + 1) {
+                row = row.flex().items_start().child(nav.fold_button(i, "block", layout.folded, end > i + 2));
+            } else if layout.indent_columns.is_some() {
+                row = row.flex().items_start().child(div().w(px(17.)).flex_none());
+            }
+            if let Some(closed) = line.callout.as_ref().and_then(|c| c.fold) {
+                row = row.flex().items_start().child(nav.fold_button(i, "callout", closed, false));
+            }
+            if layout.list_depth > 0 && layout.prefix_bytes > 0 {
+                row = row.flex().items_start().child(
+                    div().flex_none().min_w(px(18.)).pr_1().text_right()
+                        .text_color(reading::colors::list_marker(self.appearance.light, layout.folded)).child(reading::lists::marker_label(layout))
+                );
+            }
             if line.heading {
                 let size = match line.heading_level {
                     1 => 21.,
@@ -458,29 +633,86 @@ impl Desk {
                 row = row
                     .text_size(px(size))
                     .line_height(px(size + 6.))
-                    .text_color(self.accent())
+                    .text_color(reading::colors::heading(self.appearance.light,line.heading_level,self.accent()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .mb_1();
             }
             if let Some(c) = line.callout.as_ref().or(parent) {
-                let color = reading::callout_color(c.kind, self.appearance.light);
-                row = row.border_l_2().border_color(color).pl_2();
+                let color = reading::callout_color(c.kind, &c.identifier, self.appearance.light);
+                row = reading::colors::frame(row.bg(Rgba { a: 0.1, ..color }).pl_2(), lines, i,
+                    color, self.appearance.light, 14.);
                 if line.callout.is_some() {
                     row = row
                         .flex()
                         .gap_1()
                         .text_color(color)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(vault::callout_icon(c.kind).to_string());
+                        .child(reading::callout_icons::element(c, self.appearance.light, color, 14.));
                 }
             }
-            if line.code.is_some() {
+            if let Some(code) = &line.code {
+                if code.info.first || data.pages.is_first(i) {
+                    row = row.child(nav.code_header(i, &code.info, self.muted_text()));
+                }
                 row = row
                     .font_family(crate::fonts::mono())
-                    .bg(self.selected())
+                    .when_some(reading::colors::get(self.appearance.light,"--code-normal"),|el,c|el.text_color(c))
+                    .bg(reading::colors::color(self.appearance.light,"--code-background",self.selected()))
                     .px_2();
             }
-            row.child(nav.inline(i, line, self.styled_range(line, 0..line.text.len())))
+            let inline = |range: std::ops::Range<usize>| {
+                let text = |part: std::ops::Range<usize>| {
+                    nav.inline(i, line, part.clone(), self.styled_range(line, part))
+                };
+                let mut start = range.start;
+                let mut flow = div().min_w_0().flex().flex_wrap().items_center();
+                for (span, action) in &line.spans {
+                    let vault::Inline::Formula(f) = action else { continue };
+                    if span.start < start || span.end > range.end || span.is_empty() {
+                        continue;
+                    }
+                    let Some(view) = self.figures.view(f) else { continue };
+                    if start < span.start {
+                        flow = flow.child(text(start..span.start));
+                    }
+                    flow = flow.child(view);
+                    start = span.end;
+                }
+                if start == range.start {
+                    return text(range);
+                }
+                if start < range.end {
+                    flow = flow.child(text(start..range.end));
+                }
+                flow.into_any_element()
+            };
+            let row = if let Some(table) = &line.table {
+                let font = px(self.appearance.font as f32);
+                row.font_family(crate::fonts::note(self.appearance.mono))
+                    .text_size(font)
+                    .line_height(font * 1.4)
+                    .child(self.table_grid(
+                        table, tables.columns(self, lines, i, table, cx).on_page(data.pages.is_first(i)), i, inline,
+                        |j, cell| {
+                            if table.cells[j].is_empty() {
+                                cell
+                            } else {
+                                nav.copy_button(i, j, cell, self.muted_text(), self.appearance.language)
+                            }
+                        },
+                    ))
+            } else {
+                row.child(inline(layout.prefix_bytes..line.text.len()))
+            };
+            let mut formulas = reading::source::formulas(line).peekable();
+            if formulas.peek().is_none() {
+                return row;
+            }
+            div().child(row).child(
+                div().id(("preview-formulas", i)).flex().flex_wrap().gap_1()
+                    .text_xs().text_color(self.muted_text())
+                    .children(formulas.enumerate().map(|(index, f)| nav.formula_button(i, index, f)))
+            )
         }))
     }
 
@@ -503,15 +735,20 @@ impl Desk {
             .hover
             .as_ref()
             .filter(|h| h.in_window(window) && h.valid(self, cx))?;
-        let card_size = preview_size(w.viewport_size())?;
+        let card_size = controls::card_size(w.viewport_size(), h.expanded)?;
         let nav = card::Navigation::new(h, host);
-        let (title, body) = match h.result.as_ref()? {
-            Ok(Content {
+        let (title, body) = match h.result.as_ref() {
+            None if h.pinned => (
+                self.appearance.language.text("Предпросмотр","Preview").into(),
+                div().text_sm().child(self.appearance.language.text("Загрузка…", "Loading…")).into_any_element(),
+            ),
+            None => return None,
+            Some(Ok(Content {
                 path,
                 text,
                 picture: Some((image, [width, height])),
                 ..
-            }) => {
+            })) => {
                 let fit = picture_size(card_size, [*width, *height]);
                 let panel = div().flex().justify_center().child(
                     img(image.clone())
@@ -521,17 +758,26 @@ impl Desk {
                 );
                 (format!("{text} · {path}"), panel.into_any_element())
             }
-            Ok(data) => (
+            Some(Ok(data)) if data.base.is_some() => {
+                let base = data.base.as_ref().unwrap();
+                (format!("{} · {}",base.name,data.path),self.base_card(base,&data.pages,&nav).into_any_element())
+            }
+            Some(Ok(data)) => (
                 data.path.clone(),
-                self.markdown_card(&data.lines, &nav).into_any_element(),
+                self.markdown_card(data, &nav, &h.tables, cx).into_any_element(),
             ),
-            Err(msg) => (
-                "Предпросмотр".into(),
+            Some(Err(msg)) => (
+                self.appearance.language.text("Предпросмотр","Preview").into(),
                 div().text_sm().child(msg.clone()).into_any_element(),
             ),
         };
         let bounds = h.bounds.clone();
         let target = h.target.clone();
+        let hint = self.appearance.language.text(
+            "Открыть файл · Alt+щелчок по ссылке внутри карточки открывает её здесь",
+            "Open file · Alt-click a link inside this preview to stay here",
+        );
+        let controls = h.result.as_ref().and_then(|r| r.as_ref().ok()).and_then(|data| nav.pages(data, self.appearance.language));
         let card = div()
             .id("page-preview")
             .relative()
@@ -548,15 +794,18 @@ impl Desk {
             .shadow_lg()
             .p_3()
             .child(
-                div()
+                div().flex().flex_none().items_center().mb_2()
+                    .when(h.moving() || card_size.width >= px(132.), |d| d.child(h.grip(self.appearance.language)))
+                    .child(div()
                     .id("preview-title")
-                    .flex_none()
+                    .flex_1().min_w_0()
                     .truncate()
                     .text_color(self.accent())
                     .font_weight(FontWeight::SEMIBOLD)
-                    .mb_2()
-                    .when(h.result.as_ref()?.is_ok(), |d| {
-                        d.cursor_pointer().hover(|d| d.underline()).on_click(
+                    .when(h.result.as_ref().is_some_and(Result::is_ok), |d| {
+                        d.cursor_pointer().hover(|d| d.underline())
+                            .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(hint).build(w,cx))
+                            .on_click(
                             move |e: &ClickEvent, w, cx| {
                                 cx.stop_propagation();
                                 nav.visit(
@@ -568,13 +817,17 @@ impl Desk {
                             },
                         )
                     })
-                    .child(title),
+                    .child(title))
+                    .child(self.preview_buttons(h, card_size.width)),
             )
+            .children(controls)
             .child(
                 div()
                     .id("preview-body")
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scroll().when(h.result.as_ref().and_then(|r| r.as_ref().ok()).is_some_and(|d| d.base.as_ref()
+                        .is_some_and(|b| matches!(b.style,vault::bases::Presentation::Table))),
+                        |v| v.overflow_scroll())
                     .track_scroll(&h.scroll)
                     .child(body),
             )
@@ -590,14 +843,14 @@ impl Desk {
                 .absolute()
                 .inset_0(),
             );
+        let placement = match h.placement.origin {
+            Some(at) => anchored().position(at),
+            None => anchored().attach(Bounds::new(h.position, Size::default()), Anchor::BottomRight)
+                .offset(point(px(12.), px(16.))),
+        };
         Some(
             deferred(
-                anchored()
-                    .attach(
-                        Bounds::new(h.position, Size::default()),
-                        Anchor::BottomRight,
-                    )
-                    .offset(point(px(12.), px(16.)))
+                placement
                     .snap_to_window_with_margin(px(8.))
                     .child(card),
             )
@@ -614,7 +867,7 @@ impl Desk {
         if self
             .hover
             .as_ref()
-            .is_some_and(|h| h.in_window(None) && h.over_card(w.mouse_position()))
+            .is_some_and(|h| h.in_window(None) && (h.pinned || h.over_card(w.mouse_position())))
         {
             return;
         }
@@ -650,7 +903,13 @@ mod tests {
     fn preview_fits_logical_viewports_at_common_scales() {
         for scale in [1., 1.25, 1.5, 1.75, 2.] {
             for (x, y) in [(640., 400.), (1920., 1080.)] {
-                let card = preview_size(size(px(x / scale), px(y / scale))).unwrap();
+                let viewport = size(px(x / scale), px(y / scale));
+                let card = preview_size(viewport).unwrap();
+                assert_eq!(super::controls::card_size(viewport, false), Some(card));
+                let expanded = super::controls::card_size(viewport, true).unwrap();
+                assert!(expanded.width >= card.width && expanded.height >= card.height);
+                assert!(expanded.width + px(16.) <= viewport.width);
+                assert!(expanded.height + px(16.) <= viewport.height);
                 assert!(f32::from(card.width + px(16.)) * scale <= x + 0.01);
                 assert!(f32::from(card.height + px(16.)) * scale <= y + 0.01);
                 for dims in [[2400, 800], [500, 1000], [1, 8192], [8192, 1]] {

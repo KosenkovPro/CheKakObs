@@ -203,12 +203,17 @@ impl OverviewRulerDecoration {
 pub struct TextDecoration {
     pub range: Range<usize>,
     pub style: HighlightStyle,
+    /// Optional family used for both wrapping and painting this text.
+    pub font_family: Option<gpui::SharedString>,
+    /// Percentage for the entire logical line, including soft continuations.
+    /// The caller must allow sufficient vertical space in the row.
+    pub line_scale: Option<u8>,
 }
 
 impl TextDecoration {
     /// Create a text decoration from a UTF-8 byte range and a GPUI style.
     pub fn new(range: Range<usize>, style: HighlightStyle) -> Self {
-        Self { range, style }
+        Self { range, style, font_family: None, line_scale: None }
     }
 }
 

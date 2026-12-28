@@ -18,8 +18,17 @@ pub(crate) struct Snapshot {
     pub actions: Vec<&'static str>,
 }
 
-pub(crate) fn row(d: &Desk, path: &str, label: &str, recent: bool) -> Value {
-    json!({"path":path,"label":label,"recent":recent,"note":d.v.contains_note(path)})
+pub(crate) fn row(d: &Desk, path: &str, recent: bool, hit: Option<&vault::quick::Hit>) -> Value {
+    let alias = hit.and_then(|h| h.alias.as_deref());
+    let matched = hit.and_then(|h| h.matched.as_ref());
+    let parts = QuickLabel::new(path, alias, matched, recent, d.appearance.language);
+    let highlight = matched.map(|m| json!({
+        "field":m.field,"kind":m.kind,"source":if m.field=="alias" {"alias"} else {"path"},
+        "ranges":m.spans.iter().map(|r| [r.start, r.end]).collect::<Vec<_>>()
+    }));
+    json!({"path":path,"label":parts.label(),"title":parts.title,"details":parts.details,
+        "alias":alias,"match":highlight,"recent":recent,"note":d.v.contains_note(path),
+        "documentType":vault::quick::switcher_type(path)})
 }
 
 impl Snapshot {
@@ -32,6 +41,10 @@ impl Snapshot {
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
         let write = name == "desktop_quick_control";
+        let filters=if self.mode=="mainStart" {Vec::new()}else{
+            let path=self.selected.and_then(|i|self.rows.get(i)).and_then(|row|row["path"].as_str());
+            super::quick::scope_choices(d,&self.query,path)
+        };
         let token = digest_hex(
             &json!([
                 self.mode,
@@ -45,6 +58,7 @@ impl Snapshot {
                 self.rows,
                 self.selected,
                 self.selected_page,
+                filters,
                 self.destination,
                 self.actions,
                 self.busy,
@@ -59,19 +73,33 @@ impl Snapshot {
             return Err("Quick results changed. Refresh desktop_quick.");
         }
         if !write {
+            if a["list"]=="filters" {
+                let total=filters.len();
+                if offset>total{return Err("Invalid filter offset")}
+                let (items,next)=record_page(a,offset,total,filters.into_iter().skip(offset).take(limit)
+                    .map(|(label,active,query)|json!({"label":label,"active":active,"query":query})))?;
+                return Ok(Some(json!({"mode":self.mode,"list":"filters","token":token,"pending":self.busy,
+                    "total":total,"items":items,"nextOffset":next,"actions":self.actions})));
+            }
             let total = self.rows.len();
             if offset > total {
                 return Err("Invalid offset");
             }
+            let scope = vault::quick::SwitcherQuery::parse(&self.query);
             let (items, next) = record_page(
                 a,
                 offset,
                 total,
-                self.rows.iter().skip(offset).take(limit).cloned(),
+                self.rows.iter().skip(offset).take(limit).cloned().map(|mut row| {
+                    if self.mode != "mainStart" && let Some(path) = row["path"].as_str() {
+                        row["folderQuery"] = json!(scope.folder_query(path));
+                    }
+                    row
+                }),
             )?;
             return Ok(Some(
-                json!({"mode":self.mode,"query":self.query,"page":self.page,"more":self.more,
-                "pending":self.busy,"error":self.error,"noteDestination":self.destination,"token":token,
+                json!({"mode":self.mode,"query":self.query,"folder":scope.folder,"types":scope.types,"text":scope.text,"page":self.page,"more":self.more,
+                "filterCount":filters.len(),"pending":self.busy,"error":self.error,"noteDestination":self.destination,"token":token,
                 "selectedIndex":self.selected,"selectedPageAction":self.selected_page,
                 "actions":self.actions,"items":items,"total":total,"nextOffset":next}),
             ));
@@ -86,7 +114,7 @@ impl Snapshot {
         }
         if matches!(
             op,
-            "select" | "open" | "tab" | "right" | "forget" | "create"
+            "select" | "open" | "tab" | "right" | "down" | "window" | "forget" | "create"
         ) != a.get("path").is_some()
             || (op == "filter") != a.get("query").is_some()
         {
@@ -109,7 +137,7 @@ impl Snapshot {
                 .iter()
                 .find(|r| r["path"] == *path)
                 .ok_or("Path is not a displayed result")?;
-            if (op == "forget" && hit["recent"] != true) || (op == "right" && hit["note"] != true) {
+            if (op == "forget" && hit["recent"] != true) || (matches!(op, "right" | "down") && hit["note"] != true) {
                 return Err("Action unavailable for this row");
             }
         }
@@ -121,6 +149,8 @@ pub(crate) fn target(op: &str) -> QuickTarget {
     match op {
         "tab" => QuickTarget::Tab,
         "right" => QuickTarget::Right,
+        "down" => QuickTarget::Down,
+        "window" => QuickTarget::Window,
         _ => QuickTarget::Current,
     }
 }
@@ -151,12 +181,12 @@ impl Desk {
             let rows = p
                 .rows
                 .iter()
-                .filter_map(|(label, cmd)| match cmd {
-                    Cmd::Open(path) => Some(row(self, path, label, p.recent.contains(path))),
+                .filter_map(|(_, cmd)| match cmd {
+                    Cmd::Open(path) => Some(row(self, path, p.recent.contains(path), p.quick_hits.get(path))),
                     _ => None,
                 })
                 .collect();
-            let destination = (!self.workspace.quick_existing_only)
+            let destination = (!self.workspace.quick_existing_only && !vault::quick::SwitcherQuery::parse(&query).filtered())
                 .then(|| {
                     self.v
                         .new_note_path(
@@ -189,7 +219,7 @@ impl Desk {
                     _ => None,
                 }),
                 rows,
-                actions: vec!["filter", "dismiss", "open", "tab", "right"],
+                actions: vec!["filter", "dismiss", "open", "tab", "right", "down"],
             }
         } else {
             if self.mcp_dialog_open()
@@ -200,7 +230,7 @@ impl Desk {
             {
                 return Err("Select a blank tab or open Quick Switcher");
             }
-            let mut actions = vec!["open", "tab", "right", "new"];
+            let mut actions = vec!["open", "tab", "right", "down", "new"];
             if self.module_available(&Cmd::Quick) {
                 actions.push("quick");
             }
@@ -212,7 +242,7 @@ impl Desk {
                 .iter()
                 .filter(|p| self.v.contains_note(p))
                 .take(5)
-                .map(|p| row(self, p, &quick_label(p, None, true), true))
+                .map(|p| row(self, p, true, None))
                 .collect();
             Snapshot {
                 mode: "mainStart",
@@ -242,8 +272,8 @@ impl Desk {
             "quick" => self.action(Cmd::Quick, w, cx),
             "search" => self.action(Cmd::SearchPane, w, cx),
             "new" => self.action(Cmd::New, w, cx),
-            "open" | "tab" | "right" if home => self.open_start_recent(path, target(op), w, cx),
-            "select" | "open" | "tab" | "right" => {
+            "open" | "tab" | "right" | "down" | "window" if home => self.open_start_recent(path, target(op), w, cx),
+            "select" | "open" | "tab" | "right" | "down" | "window" => {
                 let i = self
                     .picker
                     .as_ref()
@@ -302,11 +332,12 @@ impl Snapshot {
         }
         let has_notes = self.rows.iter().any(|r| r["note"] == true);
         let has_rows = !self.rows.is_empty();
+        if has_rows { self.actions.push("window"); }
         if has_rows && self.mode != "mainStart" {
             self.actions.push("select");
         }
         self.actions.retain(|op| match *op {
-            "right" => has_notes,
+            "right" | "down" => has_notes,
             "open" | "tab" => has_rows,
             _ => true,
         });

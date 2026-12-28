@@ -15,7 +15,7 @@ pub(super) fn new_index(index: usize, from: usize, to: usize) -> usize {
 
 // Locate complete top-level flow mappings without serializing their contents.
 // Quoted braces, nested filter objects and arrays belong to their parent.
-fn flow_items(raw: &str, begin: usize, end: usize) -> Result<Vec<Range<usize>>> {
+pub(super) fn flow_items(raw: &str, begin: usize, end: usize) -> Result<Vec<Range<usize>>> {
     let bad = "Не удалось разделить представления в строке views";
     let mut items = Vec::new();
     let mut quote = None;
@@ -85,6 +85,54 @@ impl Vault {
         {
             return Err("Обновите базу и откройте поддерживаемое представление".into());
         }
+        Self::update_sequence(path, doc, from, target, rev)
+    }
+
+    pub fn plan_embedded_view(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        change: ViewChange<'_>,
+        route: &[(String, String)],
+    ) -> Result<(EmbeddedEdit, usize)> {
+        if doc.table.is_err()
+            || doc.revision != super::super::position_revision(&doc.source, index)
+            || index >= doc.views.len()
+            || doc.origin.as_ref().is_some_and(|(_, i)| *i != index)
+        {
+            return Err("Обновите представление базы".into());
+        }
+        let selected = match change {
+            ViewChange::Add { name, kind } => {
+                return self
+                    .plan_embedded_add_view(path, doc, index, name, kind, route)
+                    .map(|p| (p, doc.views.len()));
+            }
+            ViewChange::Rename(_) => index,
+            ViewChange::Move(to) => to,
+            ViewChange::Remove => index.min(doc.views.len().saturating_sub(2)),
+        };
+        let patch =
+            self.plan_embedded_definition(path, doc, route, |target, rev| match change {
+                ViewChange::Rename(name) => {
+                    Self::named_view_update(target, &doc.source, rev, index, name, None)
+                }
+                ViewChange::Move(to) => Self::update_sequence(target, doc, index, Some(to), rev),
+                ViewChange::Remove => Self::update_sequence(target, doc, index, None, rev),
+                ViewChange::Add { .. } => unreachable!(),
+            })?;
+        Ok((patch, selected))
+    }
+
+    fn update_sequence(
+        path: &str,
+        doc: &Document,
+        from: usize,
+        target: Option<usize>,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
@@ -128,7 +176,7 @@ impl Vault {
             let name = removed["name"]
                 .as_str()
                 .filter(|v| !v.trim().is_empty())
-                .ok_or("Для удаления нужно именованное представление")?;
+                .ok_or("Сначала задайте имя представления")?;
             if name != doc.views[from] {
                 return Err("Обновите представление".into());
             }
@@ -170,6 +218,7 @@ impl Vault {
             let extra = original_fields;
             return Ok(RenamePlan {
                 remap: Some(PositionChange::Remove {
+                    name: name.to_owned(),
                     index: from,
                     fallback,
                     bytes,

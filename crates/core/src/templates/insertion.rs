@@ -236,6 +236,87 @@ fn merge(old: &Header<'_>, incoming: &Header<'_>) -> Result<String> {
     Ok(merged)
 }
 
+type Selection = (Range<usize>, bool);
+
+// The editor returns the primary selection first. Only the splice order is
+// positional. Keep original indices for primary selection and undo/redo.
+fn ordered(src: &str, selections: &[Selection]) -> Result<Vec<usize>> {
+    if selections.is_empty() {
+        return Err("Нет позиции для вставки".into());
+    }
+    let mut order: Vec<_> = (0..selections.len()).collect();
+    order.sort_unstable_by_key(|&i| (selections[i].0.start, selections[i].0.end));
+    let mut previous: Option<&Range<usize>> = None;
+    for &i in &order {
+        let range = &selections[i].0;
+        src.get(range.clone()).ok_or("Выделение изменилось")?;
+        if previous.is_some_and(|p| p.end > range.start || p.start == range.start) {
+            return Err("Выделения пересекаются. Разделите их перед вставкой".into());
+        }
+        previous = Some(range);
+    }
+    Ok(order)
+}
+
+fn splice(
+    src: &str,
+    selections: &[Selection],
+    order: &[usize],
+    prefix: Option<(usize, &str)>,
+    body: &str,
+) -> Result<FormatEdit> {
+    let first = selections[order[0]].0.start;
+    let last = selections[*order.last().unwrap()].0.end;
+    let (mut pos, header) = prefix.unwrap_or((first, ""));
+    let start = if prefix.is_some() { 0 } else { first };
+    let removed: usize = selections.iter().map(|(r, _)| r.len()).sum();
+    let size = body
+        .len()
+        .checked_mul(order.len())
+        .and_then(|n| n.checked_add(last - pos - removed))
+        .and_then(|n| n.checked_add(header.len()))
+        .ok_or("Слишком большой результат вставки")?;
+    // Avoid allocating an unbounded product of a large template and many
+    // cursors. This limit only applies to the extra copies.
+    if body.len() * (order.len() - 1) > 64 * 1024 * 1024 {
+        return Err(
+            "Дополнительные копии шаблона превышают 64 МиБ. Сократите число курсоров".into(),
+        );
+    }
+    let mut text = String::new();
+    text.try_reserve_exact(size)
+        .map_err(|_| "Недостаточно памяти для вставки")?;
+    text.push_str(header);
+    let mut next = selections.to_vec();
+    for &i in order {
+        let range = &selections[i].0;
+        text.push_str(&src[pos..range.start]);
+        text.push_str(body);
+        let at = start + text.len();
+        next[i] = (at..at, false);
+        pos = range.end;
+    }
+    Ok(FormatEdit {
+        range: start..last,
+        text,
+        selections: next,
+    })
+}
+
+impl Journal {
+    pub fn plan_clock(
+        &self,
+        time: bool,
+        src: &str,
+        selections: &[Selection],
+    ) -> Result<FormatEdit> {
+        let order = ordered(src, selections)?;
+        let text = self.clock_text(time)?;
+        check_insertion(src, selections[order[0]].0.start, &text)?;
+        splice(src, selections, &order, None, &text)
+    }
+}
+
 impl Vault {
     pub fn plan_template(
         &self,
@@ -243,10 +324,21 @@ impl Vault {
         path: &str,
         target: &str,
         src: &str,
-        selection: (Range<usize>, bool),
+        selection: Selection,
     ) -> Result<TemplateInsertion> {
-        let (range, reversed) = selection;
-        src.get(range.clone()).ok_or("Выделение изменилось")?;
+        self.plan_template_many(journal, path, target, src, &[selection])
+    }
+
+    pub fn plan_template_many(
+        &self,
+        journal: &Journal,
+        path: &str,
+        target: &str,
+        src: &str,
+        selections: &[Selection],
+    ) -> Result<TemplateInsertion> {
+        let order = ordered(src, selections)?;
+        let first = selections[order[0]].0.start;
         let template = self.template_note(journal, path, target)?;
         let text = journal.expand(&template.text, target, super::now()?)?;
         let mut plan = TemplateInsertion {
@@ -255,23 +347,22 @@ impl Vault {
             preview: None,
             body: String::new(),
             edit: FormatEdit {
-                range: range.clone(),
+                range: 0..0,
                 text: String::new(),
                 selections: vec![],
             },
         };
+        // All other selections start at or after the earliest one.
         if src.is_empty() || !text.lines().next().is_some_and(|s| s.trim_end() == "---") {
-            check_insertion(src, range.start, &text)?;
-            let caret = range.start + text.len();
-            plan.edit.text = text;
-            plan.edit.selections.push((caret..caret, false));
+            check_insertion(src, first, &text)?;
+            plan.edit = splice(src, selections, &order, None, &text)?;
             return Ok(plan);
         }
         let incoming = header(&text)?.ok_or("Проверьте YAML шаблона")?;
         let body = &text[incoming.raw.len()..];
         let (start, mut merged) = if let Some(old) = header(src)? {
-            if range.start < old.raw.len() {
-                return Err("Поместите курсор ниже свойств".into());
+            if first < old.raw.len() {
+                return Err("Поместите все курсоры ниже свойств".into());
             }
             (old.raw.len(), merge(&old, &incoming)?)
         } else {
@@ -284,28 +375,28 @@ impl Vault {
         if merged == src[..start] && keep {
             return Err("Все свойства шаблона уже есть в заметке".into());
         }
-        let shift = merged.len() - start;
         if merged != src[..start] {
             plan.preview = Some(merged.clone());
         }
         if keep {
-            plan.edit
-                .selections
-                .push((range.start + shift..range.end + shift, reversed));
+            plan.edit.selections = selections
+                .iter()
+                .map(|(r, rev)| {
+                    let shift = |at: usize| merged.len() + (at - start);
+                    (shift(r.start)..shift(r.end), *rev)
+                })
+                .collect();
             plan.edit.range = 0..start;
             plan.edit.text = merged;
         } else {
             plan.body = body.to_owned();
-            let caret = range.start + shift + body.len();
-            plan.edit.selections.push((caret..caret, false));
-            if plan.preview.is_some() {
-                merged.push_str(&src[start..range.start]);
-                merged.push_str(body);
-                plan.edit.range = 0..range.end;
-                plan.edit.text = merged;
-            } else {
-                plan.edit.text = body.to_owned();
-            }
+            plan.edit = splice(
+                src,
+                selections,
+                &order,
+                plan.preview.as_deref().map(|header| (start, header)),
+                body,
+            )?;
         }
         Ok(plan)
     }

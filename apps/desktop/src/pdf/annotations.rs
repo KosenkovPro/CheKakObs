@@ -126,6 +126,9 @@ impl Desk {
             let mut target = PdfTarget::new(t.path.clone());
             target.page = t.page;
             target.annotation = Some((t.page, marks[next].id.clone()));
+            if let Some(tab) = self.pdf.tabs.iter_mut().find(|tab| tab.path == target.path) {
+                tab.link = vault::PdfLink::capture(&target, entry.stamp);
+            }
             self.pdf.active = Some(target);
             self.pdf.find = None;
             self.pdf.region = None;

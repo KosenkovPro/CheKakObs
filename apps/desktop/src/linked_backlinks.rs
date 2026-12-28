@@ -1,5 +1,8 @@
 use super::*;
 use backlinks::Panel;
+mod agent;
+mod resize;
+pub(super) use resize::Dock;
 
 #[derive(Clone)]
 struct DragLinked {
@@ -24,6 +27,7 @@ pub(super) struct Linked {
     pub slot: Option<usize>,
     pub anchor: Option<EntityId>,
     pub panel: Panel,
+    pub sizes: vault::LinkedSizes,
 }
 impl Linked {
     // Separate identity for callbacks and filters even when the same note
@@ -44,7 +48,8 @@ impl Desk {
                 note,
                 slot: None,
                 anchor: None,
-                panel: Panel::new(w, cx),
+                panel: Panel::new(w, cx, self.appearance.language),
+                sizes: Default::default(),
             }
         };
         self.linked_backlinks.push(tab);
@@ -85,9 +90,8 @@ impl Desk {
         }
     }
     fn linked_dock(&self, l: &Linked) -> Option<usize> {
-        l.slot.filter(|&s| {
-            s < self.linked_slot_count() && self.graph.is_none() && self.web.active.is_none()
-        })
+        l.slot
+            .filter(|&s| s < self.linked_slot_count() && self.web.active.is_none())
     }
     pub(super) fn linked_selected(&self, slot: Option<usize>) -> Option<&Linked> {
         self.linked_backlinks
@@ -137,24 +141,25 @@ impl Desk {
         width: f32,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let lang = self.appearance.language;
         let selected = self.linked_selected(slot)?;
         let mut header = div()
             .flex()
             .flex_wrap()
             .items_center()
             .text_xs()
-            .child(div().text_color(self.accent()).child("Обратные ссылки"));
-        if self.linked_slot_count() > 0 && self.graph.is_none() && self.web.active.is_none() {
+            .child(div().text_color(self.accent()).child(lang.text("Обратные ссылки", "Backlinks")));
+        if self.linked_slot_count() > 0 && self.web.active.is_none() {
             if slot.is_some() {
                 header = header.child(self.btn(
                     197800,
-                    "Справа".into(),
+                    lang.text("Справа", "Right sidebar").into(),
                     Cmd::DockLinked(selected.note, None),
                     cx,
                 ));
             }
-            for i in 0..self.linked_slot_count() {
-                let name = format!("Группа {}", i + 1);
+            for (position, i) in self.linked_group_order().into_iter().enumerate() {
+                let name = format!("{} {}", lang.text("Группа", "Group"), position + 1);
                 header = if slot == Some(i) {
                     header.child(div().px_2().text_color(self.accent()).child(name))
                 } else {
@@ -171,7 +176,7 @@ impl Desk {
             if let Some(t) = self.window_tab(h) {
                 header = header.child(self.btn(
                     198800 + i,
-                    format!("В окно · {}", t.n.path),
+                    format!("{} · {}", lang.text("В окно", "Move to window"), t.n.path),
                     Cmd::WindowLinked(selected.note, t.e.entity_id()),
                     cx,
                 ));
@@ -207,9 +212,7 @@ impl Desk {
                 div()
                     .id(("linked-tab", linked.id()))
                     .when(
-                        self.linked_slot_count() > 0
-                            && self.graph.is_none()
-                            && self.web.active.is_none(),
+                        self.linked_slot_count() > 0 && self.web.active.is_none(),
                         |d| d.on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone())),
                     )
                     .flex()
@@ -226,11 +229,17 @@ impl Desk {
                     .child(self.btn(196001 + 2 * i, "×".into(), Cmd::CloseLinked(id), cx)),
             );
         }
+        let dock = slot.map_or(Dock::Right, Dock::Group);
         Some(
             div()
                 .id(("linked-backlinks", selected.id()))
+                .relative()
                 .when(slot.is_some(), |d| {
-                    d.h(relative(0.42)).w_full().border_t_1()
+                    d.h(relative(
+                        selected.sizes.group_height.unwrap_or(420) as f32 / 1000.,
+                    ))
+                    .w_full()
+                    .border_t_1()
                 })
                 .when(slot.is_none(), |d| d.w(px(width)).border_l_1())
                 .min_h_0()
@@ -246,11 +255,13 @@ impl Desk {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .track_scroll(&selected.panel.scroll)
                         .pt_2()
                         .child(header)
                         .child(strip)
                         .child(self.mentions_view(Some(selected.id()), &selected.panel, cx)),
                 )
+                .child(self.linked_divider(selected, dock, cx))
                 .into_any_element(),
         )
     }

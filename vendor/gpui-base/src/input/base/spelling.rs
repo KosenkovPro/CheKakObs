@@ -54,6 +54,7 @@ pub struct Misspelling {
 /// An input's spell checker, and what it last found.
 pub(crate) struct Spelling {
     checker: Rc<dyn SpellChecker>,
+    precomputed: bool,
     /// The misspelled ranges, and the revision of the text they were found in.
     found: RefCell<Option<(u64, Rc<[Range<usize>]>)>>,
 }
@@ -62,6 +63,7 @@ impl Spelling {
     fn new(checker: Rc<dyn SpellChecker>) -> Self {
         Self {
             checker,
+            precomputed: false,
             found: RefCell::new(None),
         }
     }
@@ -84,6 +86,29 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Install a background result for the current text. The caller verifies
+    /// the source rope before installation. Edits invalidate the cached ranges.
+    pub fn install_spelling(&mut self, checker: Rc<dyn SpellChecker>, ranges: impl Into<Rc<[Range<usize>]>>, cx: &mut Context<Self>) {
+        self.spelling = Some(Spelling {
+            checker,
+            precomputed: true,
+            found: RefCell::new(Some((self.document_revision, ranges.into()))),
+        });
+        cx.notify();
+    }
+
+    /// A read-only view of the same text can reuse the checked ranges.
+    pub fn shared_spelling(&self) -> Option<(Rc<dyn SpellChecker>, Rc<[Range<usize>]>)> {
+        Some((self.spelling.as_ref()?.checker.clone(), self.checked_spelling()?))
+    }
+
+    pub fn checked_spelling(&self) -> Option<Rc<[Range<usize>]>> {
+        let spelling = self.spelling.as_ref().filter(|_| !self.masked)?;
+        let found = spelling.found.borrow();
+        let (revision, ranges) = found.as_ref()?;
+        (*revision == self.document_revision).then(|| ranges.clone())
+    }
+
     /// The UTF-8 byte ranges of the misspelled words, checked again only
     /// when the text has changed. None while the input is masked.
     pub(crate) fn misspelled_words(&self, cx: &App) -> Rc<[Range<usize>]> {
@@ -96,6 +121,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         {
             return ranges.clone();
         }
+        if spelling.precomputed { return Rc::new([]); }
         let ranges: Rc<[Range<usize>]> = spelling
             .checker
             .misspelled_words(&self.text.to_string(), cx)
@@ -106,18 +132,27 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// The misspelled words to underline: all but one the cursor is at the
     /// end of, which is still being typed.
+    #[cfg(test)]
     pub(crate) fn misspellings_shown(&self, cx: &App) -> Vec<Range<usize>> {
+        self.visible_misspellings(0..self.text.len(), cx)
+    }
+
+    pub(super) fn visible_misspellings(&self, visible: Range<usize>, cx: &App) -> Vec<Range<usize>> {
+        if self.masked || self.spelling.is_none() || visible.is_empty() || self.is_composing() {
+            return Vec::new();
+        }
         let cursor = self.cursor();
-        let typing = self.active_selection().is_empty();
-        self.misspelled_words(cx)
-            .iter()
+        let typing = self.is_editable() && self.active_selection().is_empty();
+        let words = self.misspelled_words(cx);
+        let first = words.partition_point(|r| r.end <= visible.start);
+        words[first..].iter().take_while(|r| r.start < visible.end)
             .filter(|range| !(typing && range.end == cursor))
             .cloned()
             .collect()
     }
 
     /// The misspelled word at the UTF-8 offset `offset`, if one is there.
-    pub(crate) fn misspelling_at(&self, offset: usize, cx: &App) -> Option<Misspelling> {
+    pub fn misspelling_at(&self, offset: usize, cx: &App) -> Option<Misspelling> {
         let spelling = self.spelling.as_ref()?;
         let range = self
             .misspelled_words(cx)
@@ -157,6 +192,9 @@ impl<M: InputModeKind> InputBaseState<M> {
         let Some(misspelling) = self.misspelling_acted_on(cx) else {
             return;
         };
+        if self.is_composing() || !misspelling.guesses.contains(&action.replacement) {
+            return;
+        }
         self.set_selection(misspelling.range.start, misspelling.range.end);
         self.replace(action.replacement.clone(), window, cx);
     }
@@ -173,6 +211,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         let Some(spelling) = self.spelling.as_ref() else {
             return;
         };
+        if self.is_composing() { return; }
         let checker = spelling.checker.clone();
         spelling.found.borrow_mut().take();
         checker.learn(&misspelling.word, cx);

@@ -1,4 +1,8 @@
 use super::*;
+mod code;
+mod pane;
+pub(crate) use pane::{PaneCommand, pane_menu};
+pub(crate) use code::{readonly_action, linked_menu, linked_groups, linked_action, heading_jump};
 use gpui_component::{
     input::{self, Rope},
     native_menu::NativeMenu,
@@ -8,6 +12,7 @@ use gpui_component::{
 struct Target {
     id: EntityId,
     source: Rope,
+    history: [Option<Arc<()>>; 2],
     selections: Vec<(std::ops::Range<usize>, bool)>,
 }
 
@@ -15,14 +20,52 @@ struct Target {
 #[action(no_json, no_register)]
 pub(super) struct Run(Option<(Arc<Target>, hotkeys::Command)>);
 
+pub(super) fn callouts(field: &EditorState) -> Option<vault::CalloutContext> {
+    let selections = field.selections();
+    let text = field.committed_text();
+    // Reject ordinary prose without materializing the document. For quoted
+    // lines use the same Markdown masks and caret ownership as the edit.
+    for (range, reversed) in &selections {
+        let at = if *reversed { range.start } else { range.end };
+        if at > text.len() {
+            return None;
+        }
+        let row = text.byte_to_line_idx(at, ropey::LineType::LF);
+        let mut start = text.line_to_byte_idx(row, ropey::LineType::LF);
+        if !*reversed && !range.is_empty() && at == start && row > 0 {
+            start = text.line_to_byte_idx(row - 1, ropey::LineType::LF);
+        }
+        if text.slice(start..).chars().take(4).find(|c| *c != ' ') != Some('>') {
+            return None;
+        }
+    }
+    vault::callout_context(&field.value(), &selections)
+}
+
 pub(super) fn groups(
+    lang: vault::UiLanguage,
     field: &EditorState,
     in_table: bool,
+    has_callouts: bool,
+    history: [bool; 2],
 ) -> impl Iterator<Item = (&'static str, &'static [&'static str])> {
-    const GROUPS: &[(&str, &[&str])] = &[
-        ("Вставка", &["paste-plain", "paste-image"]),
+    const GROUPS: &[(&str, &str, &[&str])] = &[
+        ("Вставка", "Paste", &["paste-plain", "paste-html", "paste-image"]),
         (
-            "Форматирование",
+            "Тип выноски", "Callout type",
+            &[
+                "callout-note", "callout-abstract", "callout-info", "callout-todo",
+                "callout-tip", "callout-success", "callout-question", "callout-warning",
+                "callout-failure", "callout-danger", "callout-bug", "callout-example",
+                "callout-quote", "callout-select",
+            ],
+        ),
+        (
+            "Сворачивание выноски", "Callout folding",
+            &["callout-expanded", "callout-collapsed", "callout-fixed"],
+        ),
+        (
+            "Форматирование", "Formatting",
             &[
                 "bold",
                 "italic",
@@ -30,12 +73,19 @@ pub(super) fn groups(
                 "highlight",
                 "inline-code",
                 "toggle-comment",
+                "insert-inline-math",
+                "insert-display-math",
+                "insert-mermaid",
+                "insert-query",
+                "insert-base-block",
                 "toggle-code-block",
                 "code-language",
+                "select-code-block",
+                "copy-code-block",
             ],
         ),
         (
-            "Парные символы",
+            "Парные символы", "Paired characters",
             &[
                 "surround-round",
                 "surround-square",
@@ -47,7 +97,7 @@ pub(super) fn groups(
             ],
         ),
         (
-            "Раздел",
+            "Раздел", "Section",
             &[
                 "heading-next",
                 "heading-previous",
@@ -55,13 +105,18 @@ pub(super) fn groups(
                 "section-next",
                 "section-previous",
                 "section-select",
+                "section-select-body",
+                "section-copy",
+                "section-move-up",
+                "section-move-down",
                 "section-promote",
                 "section-demote",
             ],
         ),
         (
-            "Абзац",
+            "Абзац", "Paragraph",
             &[
+                "heading-0",
                 "heading-1",
                 "heading-2",
                 "heading-3",
@@ -72,7 +127,7 @@ pub(super) fn groups(
             ],
         ),
         (
-            "Список",
+            "Список", "List",
             &[
                 "list-enter",
                 "list-continue",
@@ -86,7 +141,7 @@ pub(super) fn groups(
             ],
         ),
         (
-            "Ссылки",
+            "Ссылки", "Links",
             &[
                 "edit-link",
                 "edit-link-caption",
@@ -100,7 +155,7 @@ pub(super) fn groups(
             ],
         ),
         (
-            "Размер изображения",
+            "Размер изображения", "Image size",
             &[
                 "image-size",
                 "image-width-240",
@@ -110,28 +165,51 @@ pub(super) fn groups(
             ],
         ),
         (
-            "Вставить блок",
+            "Вставить блок", "Insert block",
             &[
+                "insert-horizontal-rule",
                 "insert-callout",
                 "table-insert",
+                "table-size",
                 "table-paste-new",
                 "table-convert-tsv",
             ],
         ),
         (
-            "Строки",
+            "Выделение", "Selection",
+            &[
+                "select-next-occurrence",
+                "select-prev-occurrence",
+                "skip-occurrence",
+                "select-all-occurrences",
+                "cursor-next",
+                "cursor-previous",
+                "cursor-above",
+                "cursor-below",
+                "keep-primary",
+            ],
+        ),
+        (
+            "Строки", "Lines",
             &[
                 "select-line",
+                "copy-line",
+                "cut-line",
+                "paste-lines",
                 "move-up",
                 "move-down",
                 "duplicate-line",
                 "insert-line-above",
                 "insert-line-below",
+                "join-lines",
+                "sort-lines-ascending",
+                "sort-lines-descending",
+                "unique-lines",
                 "delete-line",
             ],
         ),
         (
-            "Таблица",
+            "Таблица", "Table",
             &[
                 "table-select-row",
                 "table-select-column",
@@ -139,17 +217,43 @@ pub(super) fn groups(
                 "table-copy-cells",
                 "table-paste-cells",
                 "table-clear-cells",
+            ],
+        ),
+        (
+            "Строки таблицы", "Table rows",
+            &[
                 "table-row-above",
                 "table-row-below",
+                "table-append-row",
+                "table-row-up",
+                "table-row-down",
+                "table-duplicate-row",
+                "table-copy-row",
+                "table-clear-row",
+                "table-remove-row",
+            ],
+        ),
+        (
+            "Столбцы таблицы", "Table columns",
+            &[
                 "table-column-before",
                 "table-column-after",
-                "table-remove-row",
+                "table-append-column",
+                "table-column-left",
+                "table-column-right",
+                "table-duplicate-column",
+                "table-copy-column",
+                "table-align-default",
+                "table-align-left",
+                "table-align-center",
+                "table-align-right",
+                "table-clear-column",
                 "table-remove-column",
             ],
         ),
     ];
-    // Only the final group requires a table cell at the current position.
-    let count = GROUPS.len() - usize::from(!in_table);
+    // The final three groups require a table cell at the current position.
+    let count = if in_table { GROUPS.len() } else { GROUPS.len() - 3 };
     // Avoid parsing the whole note when opening the menu. The core validates
     // the precise embed, file extension and all selections on dispatch.
     let text = field.text();
@@ -165,10 +269,19 @@ pub(super) fn groups(
             bang = c == '!';
             found
         });
+    let local: &'static [&'static str] = match history {
+        [true, true] => &["undo-link-only", "redo-link-only"],
+        [true, false] => &["undo-link-only"],
+        [false, true] => &["redo-link-only"],
+        _ => &[],
+    };
     GROUPS[..count]
         .iter()
         .copied()
+        .map(move |(ru, en, ids)| (lang.text(ru, en), ids))
+        .filter(move |(_, ids)| has_callouts || !ids[0].starts_with("callout-"))
         .filter(move |(_, ids)| has_embed || ids.first() != Some(&"image-size"))
+        .chain((!local.is_empty()).then_some((lang.text("История ссылок", "Link history"), local)))
 }
 
 pub(super) fn builder(
@@ -180,6 +293,7 @@ pub(super) fn builder(
             return menu;
         };
         let d = parent.read(cx);
+        let lang = d.appearance.language;
         let Some(t) = d.tabs.iter().find(|t| t.e.entity_id() == id) else {
             return menu;
         };
@@ -193,57 +307,87 @@ pub(super) fn builder(
             menu
         };
         if caps.has_definition() {
-            menu = menu.menu("Перейти к определению", Box::new(input::GoToDefinition));
+            menu = menu.menu(lang.text("Перейти к определению", "Go to definition"), Box::new(input::GoToDefinition));
         }
         if editable && caps.has_code_actions() {
-            menu = menu.menu("Действия с кодом", Box::new(input::ToggleCodeActions));
+            menu = menu.menu(lang.text("Действия с кодом", "Code actions"), Box::new(input::ToggleCodeActions));
         }
+        let lines = !caps.has_selection() && !caps.is_masked() && !t.opening
+            && t.conflict.is_none() && !field.is_composing();
+        let copyable = caps.is_copyable() || lines;
         menu = menu
             .menu_with_disabled(
-                "Вырезать",
-                !editable || !caps.is_copyable(),
+                if lines { lang.text("Вырезать строку", "Cut line") } else { lang.text("Вырезать", "Cut") },
+                !editable || !copyable,
                 Box::new(input::Cut),
             )
-            .menu_with_disabled("Копировать", !caps.is_copyable(), Box::new(input::Copy))
-            .menu_with_disabled("Вставить", !editable, Box::new(input::Paste));
+            .menu_with_disabled(
+                if lines { lang.text("Копировать строку", "Copy line") } else { lang.text("Копировать", "Copy") },
+                !copyable,
+                Box::new(input::Copy),
+            )
+            .menu_with_disabled(lang.text("Вставить", "Paste"), !editable, Box::new(input::Paste));
         if !editable {
             return menu
                 .separator()
-                .menu("Выделить всё", Box::new(input::SelectAll));
+                .menu(lang.text("Выделить всё", "Select all"), Box::new(input::SelectAll));
         }
-        let target = Arc::new(Target {
-            id,
-            source: field.committed_text().clone(),
-            selections: field.selections(),
-        });
-        for (index, (title, ids)) in groups(field, t.live.in_cell(field)).enumerate() {
-            let mut sub = NativeMenu::new();
-            for id in ids {
-                if let Some(&command) = hotkeys::COMMANDS.iter().find(|c| c.id == *id) {
-                    let label = command.label(&d.workspace);
-                    let label = label
-                        .strip_prefix("Таблица · ")
-                        .unwrap_or(&label)
-                        .to_owned();
-                    let action = Box::new(Run(Some((target.clone(), command))));
-                    if index == 0 {
-                        menu = menu.menu(label, action);
-                    } else {
-                        sub = sub.menu(label, action);
-                    }
+        let target = snapshot(d, t, field, cx);
+        markdown_menu(menu, d, t, field, &target, true, |command| {
+            Box::new(Run(Some((target.clone(), command))))
+        })
+    }
+}
+
+fn snapshot(d: &Desk, t: &Tab, field: &EditorState, cx: &App) -> Arc<Target> {
+    Arc::new(Target {
+        id: t.e.entity_id(),
+        source: field.committed_text().clone(),
+        history: [true, false].map(|undo| d.paired_step(t, undo, cx).and_then(|(key, _)| key.upgrade())),
+        selections: field.selections(),
+    })
+}
+
+fn markdown_menu(
+    mut menu: NativeMenu, d: &Desk, t: &Tab, field: &EditorState, target: &Target,
+    select_all: bool, action: impl Fn(hotkeys::Command) -> Box<dyn gpui::Action>,
+) -> NativeMenu {
+    let lang = d.appearance.language;
+    let context = callouts(field);
+    for (index, (title, ids)) in groups(lang, field, t.live.in_cell(field), context.is_some(), target.history.each_ref().map(Option::is_some)).enumerate() {
+        let mut sub = NativeMenu::new();
+        for id in ids {
+            if let Some(&command) = hotkeys::COMMANDS.iter().find(|c| c.id == *id) {
+                let label = command.label(&d.workspace, d.appearance.language);
+                let label = label
+                    .strip_prefix(lang.text("Таблица · ", "Table · "))
+                    .or_else(|| label.strip_prefix(lang.text("Выноска · ", "Callout · ")))
+                    .unwrap_or(&label);
+                let label = match (context, command.action()) {
+                    (Some(info), Cmd::Callout(mode)) if info.flag == Some(mode) =>
+                        format!("✓ {label}"),
+                    (Some(_), Cmd::Callout(kind)) if !matches!(kind, "select" | "+" | "-" | "") =>
+                        format!("{}  {label}", vault::callout_icon(kind)),
+                    _ => label.to_owned(),
+                };
+                let action = action(command);
+                if index == 0 {
+                    menu = menu.menu(label, action);
+                } else {
+                    sub = sub.menu(label, action);
                 }
             }
-            if index == 0 {
-                menu = menu
-                    .separator()
-                    .menu("Выделить всё", Box::new(input::SelectAll))
-                    .separator();
-            } else {
-                menu = menu.submenu(title, sub);
-            }
         }
-        menu
+        if index == 0 {
+            if select_all {
+                menu = menu.separator().menu(lang.text("Выделить всё", "Select all"), Box::new(input::SelectAll));
+            }
+            menu = menu.separator();
+        } else {
+            menu = menu.submenu(title, sub);
+        }
     }
+    menu
 }
 
 impl Desk {
@@ -274,6 +418,13 @@ impl Desk {
             || self.move_progress.is_some()
         {
             return Err("Текст или выделение изменилось. Откройте меню заново".into());
+        }
+        if let Cmd::LocalLinkHistory(undo) = command.action() {
+            let expected = target.history[usize::from(!undo)].as_ref();
+            if !expected.is_some_and(|key| self.paired_step(t, undo, cx)
+                .is_some_and(|(next, _)| next.as_ptr() == Arc::as_ptr(key))) {
+                return Err("История редактора изменилась. Откройте меню заново".into());
+            }
         }
         self.format_note(id, &command.action(), w, cx)
     }

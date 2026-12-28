@@ -45,6 +45,11 @@ impl Region {
     }
 }
 
+// Both the live grid and saved workspace previews follow the split tree.
+pub(crate) fn visual_slots<T>(branches: &[(usize, T)]) -> Vec<usize> {
+    vault::GroupGrid::visual_slots(branches)
+}
+
 impl Grid {
     fn id_at(&self, slot: usize) -> usize {
         if self.order.is_empty() {
@@ -57,12 +62,10 @@ impl Grid {
     // Visit the first child before the second for every split. A branch
     // inserted into the first pane can precede the original second pane.
     pub(crate) fn group_order(&self) -> Vec<usize> {
-        let mut slots = vec![0, 1];
-        for (i, (parent, _)) in self.branches.iter().enumerate() {
-            let at = slots.iter().position(|v| v == parent).unwrap();
-            slots.insert(at + 1, i + 2);
-        }
-        slots.into_iter().map(|slot| self.id_at(slot)).collect()
+        visual_slots(&self.branches)
+            .into_iter()
+            .map(|slot| self.id_at(slot))
+            .collect()
     }
 }
 

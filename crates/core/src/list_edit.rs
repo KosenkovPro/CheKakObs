@@ -111,14 +111,14 @@ impl<'a> Item<'a> {
         result
     }
 }
-fn width(indent: &str, tab: usize) -> usize {
+pub(crate) fn width(indent: &str, tab: usize) -> usize {
     indent
         .bytes()
         .fold(0, |n, b| if b == b'\t' { n + tab - n % tab } else { n + 1 })
 }
 
 mod reorder;
-pub use reorder::{LineAction, reorder_lines};
+pub use reorder::{LineAction, copy_lines, paste_lines, reorder_lines};
 
 struct Structure<'a> {
     items: BTreeMap<usize, Item<'a>>,
@@ -195,6 +195,18 @@ pub fn list_edit(
     tab: usize,
     hard: bool,
 ) -> Option<FormatEdit> {
+    list_key_edit(src, selections, key, tab, hard, true)
+}
+
+/// Keyboard handling keeps blockquote continuation independent of smart lists.
+pub fn list_key_edit(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    key: ListKey,
+    tab: usize,
+    hard: bool,
+    smart_lists: bool,
+) -> Option<FormatEdit> {
     if selections.is_empty() || !(1..=8).contains(&tab) {
         return None;
     }
@@ -236,6 +248,7 @@ pub fn list_edit(
         quotes,
         blocked,
     } = structure(src, base, &starts, line)?;
+    let items = if smart_lists { items } else { BTreeMap::new() };
     let mut changes = Vec::new();
     let mut cursors = selections.to_vec();
     let hidden = |pos: usize| {

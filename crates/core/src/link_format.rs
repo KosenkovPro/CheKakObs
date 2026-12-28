@@ -71,6 +71,11 @@ pub(super) fn encode_trail<'a>(parts: impl IntoIterator<Item = &'a str>, markdow
         .join("#")
 }
 
+pub(super) fn valid_view_name(name: &str) -> bool {
+    !name.is_empty() && name.trim() == name && !name.chars().any(char::is_control)
+        && !name.contains(['[', ']', '|', '\\']) && !name.contains("%%")
+}
+
 impl Vault {
     /// The destination of a paste is unknown. A document-relative fallback
     /// or a path shadowed by a nested note would silently change its target.
@@ -81,17 +86,30 @@ impl Vault {
     /// Check all possible vault-relative targets together. Each existing file
     /// contributes its component suffixes once, regardless of selection size.
     pub fn clipboard_links(&self, paths: &[&str], markdown: bool) -> Result<String> {
-        use std::collections::{HashMap, HashSet};
+        if let Some(path) = paths.iter().find(|p| !self.paths.contains(**p)) {
+            return Err(format!("Невозможно создать ссылку · {path}"));
+        }
+        self.clipboard_file_links(paths, markdown)
+    }
+
+    /// Keep attachment extensions. A raw or URL-decoded candidate may
+    /// coincide with the target itself, never with a second file.
+    pub fn clipboard_file_links(&self, paths: &[&str], markdown: bool) -> Result<String> {
+        use std::collections::HashMap;
         let ambiguous = "Путь неоднозначен. Скопируйте путь от корня хранилища";
         let mut notes = HashMap::new();
-        let mut attachments = HashSet::new();
+        let mut attachments = HashMap::new();
         let mut text = String::new();
         for &path in paths {
-            if !self.paths.contains(path) || path.contains(['#', '|', '[', ']', '\r', '\n']) {
+            let note = self.paths.contains(path);
+            if !(note || self.assets.contains(path) || self.canvases.contains(path))
+                || path.contains(['#', '|', '[', ']', '\r', '\n'])
+                || (!note && (path.contains([':', '\\', '?']) || path.chars().any(char::is_control)))
+            {
                 return Err(format!("Невозможно создать ссылку · {path}"));
             }
             let name = path.rsplit('/').next().unwrap();
-            let title = &name[..name.len() - 3];
+            let title = if note { &name[..name.len() - 3] } else { name };
             let short = path
                 .strip_suffix(".md")
                 .filter(|p| !p.to_ascii_lowercase().ends_with(".md") && !title.is_empty())
@@ -104,10 +122,16 @@ impl Vault {
             let (_, _, raw) = graph::inline_links(&link)
                 .find(|(r, _, _)| *r == (0..link.len()))
                 .ok_or_else(|| format!("Не удалось разобрать ссылку · {path}"))?;
-            if self.resolve(path, raw).as_deref() != Some(path) {
+            let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+            if note {
+                if self.resolve(path, raw).as_deref() != Some(path) {
+                    return Err(format!("{ambiguous} · {path}"));
+                }
+            } else if (raw != path && decoded != path) || !name.contains('.')
+                || (path.contains('/') && !self.attachment_target(path, raw).is_some_and(|r| r.as_deref() == Ok(path)))
+            {
                 return Err(format!("{ambiguous} · {path}"));
             }
-            let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
             for candidate in [raw, decoded.as_ref()] {
                 if candidate.split('/').any(|p| matches!(p, "." | ".."))
                     || candidate.starts_with('/')
@@ -122,8 +146,10 @@ impl Vault {
                 if notes.insert(key, path).is_some_and(|other| other != path) {
                     return Err(format!("{ambiguous} · {path}"));
                 }
-                if candidate.contains('.') {
-                    attachments.insert(candidate.to_owned());
+                if candidate.contains('.')
+                    && attachments.insert(candidate.to_owned(), path).is_some_and(|other| other != path)
+                {
+                    return Err(format!("{ambiguous} · {path}"));
                 }
             }
             if !text.is_empty() {
@@ -145,12 +171,56 @@ impl Vault {
         }
         if !attachments.is_empty() {
             for file in self.assets.iter().chain(&self.canvases) {
-                if suffixes(file).any(|i| attachments.contains(&file[i..])) {
+                if suffixes(file).any(|i| attachments.get(&file[i..]).is_some_and(|p| *p != file.as_str())) {
                     return Err(format!("{ambiguous} · {file}"));
                 }
             }
         }
         Ok(text)
+    }
+
+    /// Clipboard links may be pasted into a different folder. A shorter
+    /// suffix is safe only when every relative resolution points here.
+    pub fn clipboard_base_view(
+        &self,
+        path: &str,
+        doc: &crate::bases::Document,
+        markdown: bool,
+    ) -> Result<String> {
+        let name = doc.link_name().ok_or("Нужно уникальное имя представления")?;
+        let revision = doc.file_revision().ok_or("Нужен файл базы")?;
+        if self.base_changed(path, revision) || self.revision(path, doc.source.as_bytes()) != revision {
+            return Err("Обновите базу перед копированием".into());
+        }
+        let fragment = encode_trail(["", name], markdown);
+        for candidate in [path.rsplit('/').next().unwrap_or(path), path] {
+            let raw = if markdown || candidate.contains(['#', '[', ']', '|', '%']) {
+                encode_url(candidate).replace('#', "%23")
+            } else {
+                candidate.to_owned()
+            };
+            let shadowed = |file: &str| [candidate, raw.as_str()].iter().any(|suffix| {
+                file == *suffix || file.strip_suffix(*suffix).is_some_and(|s| s.ends_with('/'))
+            });
+            if self.assets.iter().chain(&self.canvases).any(|p| p != path && shadowed(p))
+                || self.paths.iter().any(|p| shadowed(&p[..p.len() - 3]))
+            {
+                continue;
+            }
+            let link = if markdown {
+                format!("[{name}]({raw}{fragment})")
+            } else {
+                format!("[[{raw}{fragment}]]")
+            };
+            if graph::inline_links(&link).any(|(span, _, target)| {
+                span == (0..link.len())
+                    && self.base_target("", target).is_some_and(|p| p.as_deref() == Ok(path))
+                    && crate::bases::view_fragment(target).ok().flatten().as_deref() == Some(name)
+            }) {
+                return Ok(link);
+            }
+        }
+        Err("Нельзя однозначно указать представление базы".into())
     }
 
     /// The paste destination is unknown, so reject paths shadowed in any subfolder.
@@ -265,7 +335,16 @@ impl Vault {
         caption: Option<&str>,
         format: LinkFormat,
     ) -> Result<String> {
-        let encoded = encode_trail(fragment.split('#'), format.markdown);
+        let encoded = if self.is_base(to) && !fragment.is_empty() {
+            let view = fragment.strip_prefix('#').filter(|name| valid_view_name(name))
+                .ok_or("Недопустимое имя представления")?;
+            if Self::named_views(&self.read_definition(to)?, view)?.len() != 1 {
+                return Err("Представление отсутствует или имя неоднозначно".into());
+            }
+            encode_trail(["", view], format.markdown)
+        } else {
+            encode_trail(fragment.split('#'), format.markdown)
+        };
         self.link_with_fragment(from, to, fragment, &encoded, caption, format)
     }
 
@@ -279,6 +358,7 @@ impl Vault {
         format: LinkFormat,
     ) -> Result<String> {
         let note = self.paths.contains(to);
+        let base_view = self.is_base(to) && !fragment.is_empty();
         let pdf = self.local_media(to) == Some(LocalMedia::Pdf);
         if pdf && !fragment.is_empty() {
             PdfTarget::new(to.to_owned()).fragment(fragment)?;
@@ -290,7 +370,7 @@ impl Vault {
         }
         if to.contains(['#', '|', '[', ']', '\r', '\n'])
             || !fragment.is_empty()
-                && ((!note && !pdf) || !fragment.starts_with('#') || fragment.len() == 1)
+                && ((!note && !pdf && !base_view) || !fragment.starts_with('#') || fragment.len() == 1)
             || fragment.contains(['|', '[', ']', '\r', '\n'])
             || caption.is_some_and(|s| s.contains(['[', ']', '\n', '\r']))
         {
@@ -316,6 +396,9 @@ impl Vault {
         };
         let local = from == to && !fragment.is_empty();
         let matches = |raw: &str| {
+            if base_view && crate::bases::view_fragment(raw).ok().flatten().as_deref() != fragment.strip_prefix('#') {
+                return false;
+            }
             if note {
                 self.resolve(from, raw).as_deref() == Some(to)
                     && self

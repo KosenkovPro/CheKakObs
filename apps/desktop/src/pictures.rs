@@ -13,6 +13,7 @@ pub(super) fn group_image(path: &str, bytes: &[u8]) -> vault::Result<(Arc<Render
     let d = decode(path, bytes, 16_000_000, false)?;
     Ok((d.image, [d.width, d.height]))
 }
+#[derive(Clone)]
 struct Decoded {
     image: Arc<RenderImage>,
     width: u32,
@@ -39,6 +40,8 @@ pub(super) struct Cache {
     pub(super) window_zoom: std::collections::HashMap<WindowId, String>,
     enlarged: BTreeSet<String>,
     request: u64,
+    batch: Arc<()>,
+    vault: Weak<vault::Vault>,
     next_check: usize,
     board: Weak<Vec<String>>,
     other_images: Weak<Vec<String>>,
@@ -215,6 +218,9 @@ impl Cache {
         Some((d.width, d.height))
     }
     pub(super) fn view(&self, p: &vault::Picture) -> AnyElement {
+        self.view_scaled(p, 1.)
+    }
+    pub(super) fn view_scaled(&self, p: &vault::Picture, scale: f32) -> AnyElement {
         let fallback = |msg: &str| {
             div()
                 .text_sm()
@@ -238,7 +244,7 @@ impl Cache {
             |h| h as f32,
         );
         div()
-            .w(px(width as f32))
+            .w(px(width as f32 * scale))
             .max_w_full()
             .aspect_ratio(width as f32 / height)
             .max_h(px(8192.))
@@ -325,12 +331,12 @@ impl Desk {
             div()
                 .id("detach-picture")
                 .role(Role::Button)
-                .aria_label("Открыть в отдельном окне")
+                .aria_label(self.appearance.language.text("Открыть в отдельном окне","Open in separate window"))
                 .cursor_pointer()
                 .rounded_md()
                 .px_2()
                 .hover(|d| d.bg(rgba(0xffffff25)))
-                .child("Отдельное окно ↗")
+                .child(self.appearance.language.text("Отдельное окно ↗","Separate window ↗"))
                 .on_click(cx.listener(move |s, _, w, cx| {
                     cx.stop_propagation();
                     detach(s, w, cx);
@@ -339,9 +345,11 @@ impl Desk {
         })
     }
     pub(super) fn picture_overlay(&self, path: &str, cx: &Context<Self>) -> impl IntoElement {
-        let detach = self.picture_detach_button(path, cx, |s, w, cx| {
-            s.detach_picture(w, cx);
-        });
+        let detach = if self.can_detach_cover(path,cx) {
+            self.picture_detach_button(path, cx, |s, w, cx| {
+                s.detach_picture(w, cx);
+            })
+        } else {None};
         self.picture_layer(path, &self.pictures.viewport, detach)
             .on_click(cx.listener(|s, _, w, cx| s.show_picture(None, w, cx)))
     }
@@ -391,10 +399,10 @@ impl Desk {
                 && !self.pictures.paths.iter().any(|p| p == path) =>
             {
                 div()
-                    .child("Достигнут лимит изображений. Закройте другой просмотр")
+                    .child(self.appearance.language.text("Достигнут лимит изображений. Закройте другой просмотр","Image limit reached. Close another viewer"))
                     .into_any_element()
             }
-            None => div().child("Загрузка…").into_any_element(),
+            None => div().child(self.appearance.language.text("Загрузка…","Loading…")).into_any_element(),
         };
         div()
             .id("picture-overlay")
@@ -414,7 +422,7 @@ impl Desk {
                     .items_center()
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .children(
-                        [("-", "−"), ("+", "+"), ("1", "100%"), ("0", "Вписать")].map(
+                        [("-", "−"), ("+", "+"), ("1", "100%"), ("0", self.appearance.language.text("Вписать","Fit"))].map(
                             |(key, title)| {
                                 let view = viewport.clone();
                                 div()
@@ -434,7 +442,7 @@ impl Desk {
                         ),
                     )
                     .children(detach)
-                    .child(div().cursor_pointer().child("Закрыть  ×  Esc")),
+                    .child(div().cursor_pointer().child(self.appearance.language.text("Закрыть  ×  Esc","Close  ×  Esc"))),
             )
             .child(
                 div()
@@ -470,12 +478,29 @@ impl Desk {
                 .filter(|(h, view)| {
                     !view.reading && (h.is_some() || (self.zoom.is_none() && self.slides.is_none()))
                 })
-                .map(|(_, view)| view.live_paths(&self.v))
+                .map(|(_, view)| view.live_paths(&self.v, true))
                 .collect()
         } else {
             vec![]
         };
+        if self.workspace.live {
+            for link in self.visible_mirrors() {
+                if let Some(cards) = link.cards() {
+                    let mut paths = self.link_source(link.source)
+                        .map(|t| t.surface().live_paths(&self.v, false)).unwrap_or_default();
+                    cards.assets(|asset| {
+                        if let vault::LiveAsset::Picture(p) = asset && paths.len() < 256 {
+                            paths.push(p.path.clone());
+                        }
+                    });
+                    live_paths.push(paths);
+                }
+            }
+        }
         live_paths.extend(self.pictures.window_paths.values().cloned());
+        if let Some(paths)=self.board.as_ref().and_then(|b|b.selected_card_images()){
+            live_paths.push(paths);
+        }
         let images = self
             .other_file_path()
             .and_then(|_| self.split.as_ref()?.file.as_ref()?.images());
@@ -513,7 +538,9 @@ impl Desk {
             .or_else(|| self.base.as_ref().map(|v| Arc::downgrade(&v.images)))
             .unwrap_or_default();
         let enlarged: BTreeSet<_> = cache.window_zoom.values().cloned().collect();
-        let new = enlarged != cache.enlarged
+        let source = Arc::downgrade(&self.v);
+        let vault_changed = !cache.vault.ptr_eq(&source);
+        let new = vault_changed || enlarged != cache.enlarged
             || preview != cache.preview
             || live_paths != cache.live_paths
             || !board.ptr_eq(&cache.board)
@@ -533,9 +560,13 @@ impl Desk {
             || cache.zoom != self.zoom;
         if new {
             cache.request = cache.request.wrapping_add(1);
+            cache.batch = Arc::new(());
+            cache.vault = source;
+            if vault_changed || cache.zoom != self.zoom || cache.enlarged != enlarged {
+                cache.clear(cx);
+            }
             cache.zoom = self.zoom.clone();
             cache.enlarged = enlarged;
-            cache.clear(cx);
             cache.board = board;
             cache.other_images = other_images;
             cache.nested_images = nested.iter().map(|a| Arc::downgrade(a)).collect();
@@ -598,16 +629,24 @@ impl Desk {
                 priority.truncate(32);
                 cache.paths = priority;
             }
+            // Scrolling a card grid changes only part of the window queue.
+            // Keep overlapping images painted until their revisions are checked.
+            cache.entries.retain(|path, (_, data)| {
+                if cache.paths.contains(path) && data.is_ok() {return true}
+                if let Ok(d) = data {cx.drop_image(d.image.clone(), None)}
+                false
+            });
         }
         if (!new && !refresh) || cache.checking || cache.paths.is_empty() {
             return;
         }
         cache.checking = true;
         let paths = cache.paths.clone();
+        let batch = Arc::downgrade(&cache.batch);
         let known = cache
             .entries
             .iter()
-            .map(|(p, (s, _))| (p.clone(), s.clone()))
+            .map(|(p, (s, d))| (p.clone(), (s.clone(), d.as_ref().ok().cloned())))
             .collect::<BTreeMap<_, _>>();
         let vault = self.v.clone();
         let mut zoom = cache.enlarged.clone();
@@ -626,13 +665,13 @@ impl Desk {
                 })
                 .collect::<Vec<_>>();
             let mut verified = None;
-            if stamps
+            if !new && stamps
                 .iter()
-                .all(|(p, meta)| known.get(p).is_some_and(|s| s.metadata == *meta))
+                .all(|(p, meta)| known.get(p).is_some_and(|(s,_)| s.metadata == *meta))
             {
                 let path = &stamps[check].0;
                 let image = read_image(&vault, path);
-                if known[path].revision == image.0 {
+                if known[path].0.revision == image.0 {
                     return None;
                 }
                 verified = Some(image);
@@ -640,13 +679,21 @@ impl Desk {
             let mut remaining = 24_000_000u64;
             let mut entries = Entries::new();
             for (i, (p, metadata)) in stamps.into_iter().enumerate() {
-                if page.strong_count() == 0 {
+                if page.strong_count() == 0 || batch.strong_count() == 0 {
                     return None;
                 }
                 let (revision, bytes) = if i == check { verified.take() } else { None }
                     .unwrap_or_else(|| read_image(&vault, &p));
                 let stamp = Stamp { metadata, revision };
-                let value = bytes.and_then(|b| decode(&p, &b, remaining, zoom.contains(&p)));
+                let value = bytes.and_then(|b| {
+                    if let Some((old, Some(data))) = known.get(&p)
+                        && old.revision == stamp.revision
+                        && u64::from(data.width) * u64::from(data.height) <= remaining
+                    {
+                        return Ok(data.clone());
+                    }
+                    decode(&p, &b, remaining, zoom.contains(&p))
+                });
                 if let Ok(d) = &value {
                     remaining -= u64::from(d.width) * u64::from(d.height)
                 }
@@ -663,8 +710,14 @@ impl Desk {
                 }
                 s.pictures.checking = false;
                 if let Some(entries) = entries {
-                    s.pictures.clear(cx);
-                    s.pictures.entries = entries;
+                    for (path, (_, old)) in std::mem::replace(&mut s.pictures.entries, entries) {
+                        if let Ok(data) = old
+                            && !s.pictures.entries.get(&path)
+                                .and_then(|(_, value)|value.as_ref().ok())
+                                .is_some_and(|next|Arc::ptr_eq(&data.image,&next.image)) {
+                            cx.drop_image(data.image, None);
+                        }
+                    }
                     cx.notify()
                 }
             });

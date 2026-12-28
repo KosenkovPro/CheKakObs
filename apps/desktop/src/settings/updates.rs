@@ -1,6 +1,7 @@
-use super::Preferences;
 use crate::updates::{self, RELEASES, Report};
 use gpui::Context;
+use serde_json::{Value, json};
+mod agent;
 
 impl updates::Asset {
     pub(super) fn platform_label(&self) -> &str {
@@ -18,46 +19,66 @@ pub(crate) enum Task {
     Visit,
     VisitPlatform,
     CopyName,
+    CopyDigest,
     Verify,
 }
 #[derive(Default)]
-pub(super) struct Panel {
+pub(crate) struct Panel {
+    revision: u64,
+    preview: Option<bool>,
+    phase: Phase,
+    verification: Option<Value>,
     pub report: Option<Report>,
     pub busy: bool,
     pub message: String,
 }
-impl Preferences {
+#[derive(Default, Clone, Copy)]
+enum Phase {
+    #[default]
+    Idle,
+    Checking,
+    Ready,
+    Failed,
+    Picking,
+    Verifying,
+    Verified,
+    Rejected,
+    Cancelled,
+}
+
+impl Panel {
     pub(super) fn update_task(&mut self, task: Task, cx: &mut Context<Self>) {
-        if self.updates.busy {
+        if self.busy {
             return;
         }
+        self.revision = self.revision.wrapping_add(1);
         match task {
-            Task::CopyName => {
+            Task::CopyName | Task::CopyDigest => {
                 if let Some(asset) = self
-                    .updates
                     .report
                     .as_ref()
                     .and_then(Report::platform_update)
                     .and_then(|r| r.recommended())
                 {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(asset.name.clone()));
-                    self.updates.message = format!("Имя файла скопировано · {}", asset.name);
+                    let digest = matches!(task, Task::CopyDigest);
+                    let value = if digest { &asset.digest } else { &asset.name };
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(value.clone()));
+                    let label = if digest {
+                        "Скопирован SHA-256"
+                    } else {
+                        "Имя файла скопировано"
+                    };
+                    self.message = format!("{label} · {}", asset.name);
                     cx.notify();
                 }
             }
             Task::VisitPlatform => {
-                if let Some(release) = self
-                    .updates
-                    .report
-                    .as_ref()
-                    .and_then(Report::platform_update)
-                {
+                if let Some(release) = self.report.as_ref().and_then(Report::platform_update) {
                     cx.open_url(&release.url());
                 }
             }
             Task::Visit => {
                 let url = self
-                    .updates
                     .report
                     .as_ref()
                     .map(Report::url)
@@ -65,22 +86,29 @@ impl Preferences {
                 cx.open_url(&url);
             }
             Task::Check(preview) => {
-                self.updates.report = None;
-                self.updates.busy = true;
-                self.updates.message = "Проверяем выпуски на GitHub…".into();
+                self.report = None;
+                self.preview = Some(preview);
+                self.verification = None;
+                self.phase = Phase::Checking;
+                self.busy = true;
+                self.message = "Проверяем выпуски на GitHub…".into();
                 let job = cx
                     .background_executor()
                     .spawn(async move { updates::check(preview) });
                 cx.spawn(async move |this, cx| {
                     let result = job.await;
                     let _ = this.update(cx, |s, cx| {
-                        s.updates.busy = false;
+                        s.busy = false;
                         match result {
                             Ok(report) => {
-                                s.updates.message = report.status();
-                                s.updates.report = Some(report);
+                                s.phase = Phase::Ready;
+                                s.message = report.status();
+                                s.report = Some(report);
                             }
-                            Err(e) => s.updates.message = e,
+                            Err(e) => {
+                                s.phase = Phase::Failed;
+                                s.message = e;
+                            }
                         }
                         cx.notify()
                     });
@@ -88,45 +116,74 @@ impl Preferences {
                 .detach();
             }
             Task::Verify => {
-                let Some(report) = self.updates.report.as_ref() else {
+                if self.report.is_none() {
                     return;
-                };
-                let Some(file) = rfd::FileDialog::new()
+                }
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_title("Сверить файл выпуска с SHA-256 GitHub")
-                    .pick_file()
-                else {
-                    return;
-                };
-                let (tag, asset) = match report.asset_for(&file) {
-                    Ok((release, asset)) => (release.tag.clone(), asset.clone()),
-                    Err(message) => {
-                        self.updates.message = message;
-                        cx.notify();
-                        return;
-                    }
-                };
-                self.updates.busy = true;
-                self.updates.message = format!("Вычисляем SHA-256 · {}", asset.name);
-                let job = cx.background_executor().spawn(async move {
-                    asset.verify(&file).map(|_| {
-                        format!(
-                            "Размер и SHA-256 совпадают с данными GitHub · {tag} · {} · {}",
-                            asset.platform_label(),
-                            asset.name
-                        )
-                    })
-                });
+                    .pick_file();
+                self.phase = Phase::Picking;
+                self.busy = true;
+                self.verification = None;
+                self.message = "Выберите файл выпуска…".into();
                 cx.spawn(async move |this, cx| {
-                    let result = job.await;
-                    let _ = this.update(cx, |s, cx| {
-                        s.updates.busy = false;
-                        s.updates.message = result.unwrap_or_else(|e| e);
-                        cx.notify()
+                    let file = dialog.await;
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.verify_selected(file.as_ref().map(|f| f.path()), cx);
                     });
                 })
                 .detach();
             }
         }
         cx.notify();
+    }
+
+    fn verify_selected(&mut self, file: Option<&std::path::Path>, cx: &mut Context<Self>) {
+        self.busy = false;
+        cx.notify();
+        let Some(file) = file else {
+            self.phase = Phase::Cancelled;
+            self.message = "Сверка отменена".into();
+            return;
+        };
+        let Some(report) = &self.report else { return };
+        let (tag, asset) = match report.asset_for(file) {
+            Ok((release, asset)) => (release.tag.clone(), asset.clone()),
+            Err(message) => {
+                self.phase = Phase::Rejected;
+                self.message = message;
+                return;
+            }
+        };
+        let file = file.to_owned();
+        self.busy = true;
+        self.phase = Phase::Verifying;
+        self.message = format!("Вычисляем SHA-256 · {}", asset.name);
+        let mut verification = json!({"tag":tag,"name":asset.name,"compatible":asset.compatible()});
+        let job = cx.background_executor().spawn(async move {
+            asset.verify(&file).map(|_| {
+                format!(
+                    "Размер и SHA-256 совпадают с данными GitHub · {tag} · {} · {}",
+                    asset.platform_label(),
+                    asset.name
+                )
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                s.phase = if result.is_ok() {
+                    Phase::Verified
+                } else {
+                    Phase::Rejected
+                };
+                verification["matches"] = json!(result.is_ok());
+                s.verification = Some(verification);
+                s.message = result.unwrap_or_else(|e| e);
+                cx.notify()
+            });
+        })
+        .detach();
     }
 }

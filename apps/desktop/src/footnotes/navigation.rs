@@ -206,7 +206,7 @@ impl Desk {
                         Ok(Destination::Body(at, body)) => {
                             d.follow_editor_marker(id, at, body, w, cx)
                         }
-                        Ok(Destination::Marker(marker)) => d.reveal_footnote(id, marker, w, cx),
+                        Ok(Destination::Marker(marker)) => d.reveal_editor_range(id, marker, w, cx),
                         Err(error) if detached => d.window_marker_error(error, w, cx),
                         Err(error) => d.status = error,
                     }

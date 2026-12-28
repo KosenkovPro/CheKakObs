@@ -60,6 +60,7 @@ pub(super) fn items(p: &vault::Workspace) -> Vec<Item> {
 
 #[derive(Clone)]
 struct Drag {
+    language: vault::UiLanguage,
     source: std::sync::Weak<Vault>,
     item: Item,
 }
@@ -73,7 +74,7 @@ impl Render for Drag {
             .text_color(rgb(0xffffff))
             .max_w(px(280.))
             .truncate()
-            .child(self.item.command.title)
+            .child(self.item.command.title_in(self.language))
     }
 }
 
@@ -81,7 +82,7 @@ impl Desk {
     fn ribbon_active(&self, action: &Cmd) -> bool {
         match action {
             Cmd::Bookmarks => self.left && self.bookmarks,
-            Cmd::Tags => self.right && self.graph.is_none() && self.main_tags().is_some(),
+            Cmd::Tags => self.sidebar_visible() && (self.main_tags().is_some() || self.companion_tags()),
             Cmd::Graph(false) => self
                 .graph
                 .as_ref()
@@ -241,6 +242,7 @@ impl Desk {
                 if s.v.name().is_none() || !source.ptr_eq(&Arc::downgrade(&s.v)) {
                     return menu;
                 }
+                let lang = s.appearance.language;
                 let token = s.ribbon_token();
                 menu = menu.min_w(px(238.)).max_h(px(420.)).scrollable(true);
                 let entry = |title: String, edit: Edit| {
@@ -265,7 +267,7 @@ impl Desk {
                     })
                 };
                 if let Some(id) = id {
-                    for (down, label) in [(false, "Переместить выше"), (true, "Переместить ниже")]
+                    for (down, label) in [(false, lang.text("Переместить выше", "Move up")), (true, lang.text("Переместить ниже", "Move down"))]
                     {
                         menu = menu.item(
                             entry(label.into(), Edit::VisibleStep(id, down))
@@ -273,22 +275,22 @@ impl Desk {
                         );
                     }
                     menu = menu
-                        .item(entry("Скрыть с ленты".into(), Edit::Show(id, false)))
+                        .item(entry(lang.text("Скрыть с ленты", "Hide from ribbon").into(), Edit::Show(id, false)))
                         .separator();
                 }
-                menu = menu.label("Кнопки ленты");
+                menu = menu.label(lang.text("Кнопки ленты", "Ribbon buttons"));
                 for item in items(&s.workspace) {
                     let c = item.command;
                     let visible = !s.workspace.ribbon_hidden.contains(c.id);
                     let title = if s.enabled(&c.action()) {
-                        c.title.to_owned()
+                        c.title_in(lang).to_owned()
                     } else {
-                        format!("{} · недоступно", c.title)
+                        format!("{} · {}", c.title_in(lang), lang.text("недоступно", "unavailable"))
                     };
                     menu = menu.item(entry(title, Edit::Show(c.id, !visible)).checked(visible));
                 }
                 menu.separator()
-                    .item(entry("Восстановить ленту".into(), Edit::Reset))
+                    .item(entry(lang.text("Восстановить ленту", "Reset ribbon").into(), Edit::Reset))
             }
         };
         for item in items(&self.workspace) {
@@ -298,6 +300,7 @@ impl Desk {
                 continue;
             }
             let drag = Drag {
+                language: self.appearance.language,
                 source: source.clone(),
                 item,
             };
@@ -349,7 +352,7 @@ impl Desk {
                     shown += 1;
                     i
                 });
-                json!({"id":command.id,"title":command.title,"keys":command.keys(&self.workspace),
+                json!({"id":command.id,"title":command.title_in(self.appearance.language),"keys":command.keys(&self.workspace),
                 "index":index,"enabled":enabled,"hidden":hidden,"visible":visible,
                 "visibleIndex":visible_index,"active":self.ribbon_active(&action)})
             })

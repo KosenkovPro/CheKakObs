@@ -23,6 +23,9 @@ pub struct CanvasSnapshot {
     bytes: u64,
 }
 impl CanvasSnapshot {
+    pub fn id(&self) -> &str {
+        &self.hash
+    }
     pub fn label(&self) -> String {
         let date = jiff::Timestamp::try_from(self.modified)
             .map(|t| {
@@ -40,6 +43,11 @@ pub struct CanvasStep {
     previous: std::sync::Arc<str>,
 }
 impl CanvasStep {
+    pub fn same_step(&self, other: &Self) -> bool {
+        self.key.path == other.key.path
+            && self.key.rev == other.key.rev
+            && std::sync::Arc::ptr_eq(&self.previous, &other.previous)
+    }
     pub fn matches(&self, path: &str, board: &Board) -> bool {
         self.key.path == path && self.key.rev == board.file_revision()
     }
@@ -70,6 +78,13 @@ impl Vault {
         self.state_dir("canvas-history", &self.checked_entry(&key.path)?)
     }
     pub fn canvas_history(&self, key: &CanvasHistory) -> Result<Vec<CanvasSnapshot>> {
+        self.canvas_history_until(key, || false)
+    }
+    pub fn canvas_history_until(
+        &self,
+        key: &CanvasHistory,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<CanvasSnapshot>> {
         let dir = self.canvas_archive(key)?;
         self.read_canvas_revision(&key.path, &key.rev)?;
         if !dir.try_exists().map_err(err)? {
@@ -77,6 +92,9 @@ impl Vault {
         }
         let mut entries = Vec::new();
         for entry in fs::read_dir(dir).map_err(err)? {
+            if cancelled() {
+                return Err("Загрузка отменена".into());
+            }
             let entry = entry.map_err(err)?;
             let file = entry.path();
             if file.extension().is_none_or(|s| s != "canvas")

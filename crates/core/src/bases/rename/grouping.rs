@@ -44,8 +44,14 @@ impl Grouping {
 impl Document {
     pub fn grouping(&self) -> Result<Grouping> {
         let (_, index) = self.origin.as_ref().ok_or("Откройте файл базы")?;
+        self.grouping_at(*index)
+    }
+    pub fn grouping_at(&self, index: usize) -> Result<Grouping> {
+        if self.revision != super::super::position_revision(&self.source, index) {
+            return Err("Обновите представление базы".into());
+        }
         let root: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
-        let selected = root.views.get(*index).ok_or("Нет представления")?;
+        let selected = root.views.get(index).ok_or("Нет представления")?;
         Ok(Grouping::from_view(
             serde_json::from_value(selected.clone()).map_err(err)?,
         ))
@@ -64,6 +70,34 @@ impl Vault {
         {
             return Err("Обновите базу и выберите поддерживаемое представление".into());
         }
+        Self::update_grouping(path, doc, index, next, rev)
+    }
+
+    pub fn plan_embedded_grouping(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        next: &Grouping,
+        route: &[(String, String)],
+    ) -> Result<EmbeddedEdit> {
+        if doc.table.is_err() || doc.origin.as_ref().is_some_and(|(_, i)| *i != index) {
+            return Err("Обновите представление базы".into());
+        }
+        doc.grouping_at(index)?;
+        self.plan_embedded_definition(path, doc, route, |target, rev| {
+            Self::update_grouping(target, doc, &index, next, rev)
+        })
+    }
+
+    fn update_grouping(
+        path: &str,
+        doc: &Document,
+        index: &usize,
+        next: &Grouping,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
         {

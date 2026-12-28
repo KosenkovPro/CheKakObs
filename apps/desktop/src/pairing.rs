@@ -386,7 +386,7 @@ impl Desk {
                     };
                     s.status = p.message.clone();
                     s.v = Arc::new((*s.v).clone());
-                    s.build_graph(true, cx);
+                    s.refresh_visible_graphs(cx);
 
                     s.refresh(cx);
                     cx.notify()

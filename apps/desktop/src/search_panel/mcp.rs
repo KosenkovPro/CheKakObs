@@ -8,7 +8,12 @@ const INVALID: &str = "Unavailable search action or arguments";
 
 pub(crate) struct Surface<'a> {
     pub query: &'a str,
+    pub editor: Option<Entity<EditorState>>,
+    pub selection: std::ops::Range<usize>,
     pub visible: bool,
+    pub menu: Option<Menu>,
+    pub menu_cursor: &'a MenuCursor,
+    pub suggestions: &'a Suggestions,
     pub generation: u64,
     pub case: bool,
     pub start: usize,
@@ -26,13 +31,19 @@ pub(crate) enum Step {
     Query(String, bool),
     Page(usize),
     Setting(Action),
+    Menu(Option<Menu>),
+    SelectText(std::ops::Range<usize>),
+    InsertOperator(Operator),
+    MenuSelect(usize, Action),
+    Suggest(Option<(usize, Suggestion)>),
+    RunSuggestion(Suggestion),
     Bookmark,
     Copy(String),
     Fold(String),
     Turn(usize, usize, bool),
     Select(usize),
     Preview(String, Option<u32>),
-    Open(usize, String, Option<vault::SearchHit>, bool),
+    Open(usize, String, Option<vault::SearchHit>, SearchOpen),
     Show,
     Hide,
 }
@@ -87,16 +98,59 @@ impl Surface<'_> {
                 .map(|g| (&g.path, g.line_offset, g.count, (self.closed)(&g.path)))
                 .collect::<Vec<_>>()
         });
+        let menu = match self.menu.filter(|_| self.visible) {
+            Some(Menu::Sort) => "sort",
+            Some(Menu::Operators) => "operators",
+            Some(Menu::Options) => "options",
+            Some(Menu::Copy) => "copy",
+            None => "closed",
+        };
+        let menu_items = self.menu.filter(|_| self.visible).map(|menu| {
+            let complete = data.is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
+            d.search_menu_items(self.query, self.case, menu, complete)
+        }).unwrap_or_default();
+        let menu_index = self.menu_cursor.index(&menu_items);
+        let entries = menu_items.iter().enumerate().map(|(index, (label, checked, action))| {
+            let control = match action {
+                Action::Operator(operator) => json!({"operation":"insertOperator","operator":operator.id}),
+                Action::Order(order) => json!({"operation":"order","order":order}),
+                Action::Toggle(Menu::Copy) => json!({"operation":"menu","menu":"copy"}),
+                Action::Bookmark => json!({"operation":"bookmark"}),
+                Action::Explain => json!({"operation":"explain","enabled":!*checked}),
+                Action::Collapse => json!({"operation":"foldAll","enabled":!*checked}),
+                Action::More => json!({"operation":"extended","enabled":!*checked}),
+                Action::History => json!({"operation":"history","enabled":!*checked}),
+                Action::Forget => json!({"operation":"forget","requiresReview":true}),
+                Action::Copy(format) => json!({"operation":"copy","format":format.id()}),
+                Action::CopyQuery => json!({"operation":"copyQuery"}),
+                Action::CopyUri(obsidian) => json!({"operation":if *obsidian {"copyObsidianUri"} else {"copyUri"}}),
+                _ => Value::Null,
+            };
+            json!({"index":index,"label":label,"checked":checked,"control":control})
+        }).collect::<Vec<_>>();
+        let suggestions = if self.visible && self.menu.is_none() && self.query.is_empty() {
+            d.search_suggestion_rows()
+        } else {
+            Vec::new()
+        };
+        let suggestion_index = self.suggestions.index(&suggestions);
+        let suggestion_keys = suggestions.iter().map(|s| (&s.term, s.case, &s.title)).collect::<Vec<_>>();
         let token = digest_hex(
             &json!([
                 format!("{:?}", self.identity),
                 a["view"],
                 self.generation,
                 self.query,
+                self.selection,
                 self.case,
                 self.start,
                 state,
                 self.selected,
+                menu,
+                menu_index,
+                suggestion_index,
+                suggestion_keys,
+                entries,
                 signature,
                 p
             ])
@@ -117,10 +171,42 @@ impl Surface<'_> {
             if (section == "hits") != a.get("path").is_some() {
                 return Err(INVALID);
             }
-            let mut out = json!({"state":state,"token":token,"caseSensitive":self.case,"query":(self.query.len()<=16384).then_some(self.query),
+            let mut out = json!({"state":state,"menu":menu,"menuIndex":menu_index,"menuItems":entries,"token":token,"caseSensitive":self.case,"query":(self.query.len()<=16384).then_some(self.query),
                 "page":self.start/self.page_size,"pageSize":self.page_size,"order":p.order,"extended":p.extended,"explain":p.explain,
                 "collapsed":p.collapsed,"historyEnabled":!p.history_off,"section":section});
-            let (total, (items, next)) = if section == "recent" {
+            out["selection"] = json!(self.selection);
+            out["suggestionIndex"] = json!(suggestion_index);
+            let (total, (items, next)) = if section == "editor" {
+                let item = self.editor.as_ref().and_then(|editor| {
+                    let selection = selected_query(editor,false,cx)?;
+                    let literal = selected_query(editor,true,cx).map(|s|s.query);
+                    Some(json!({"query":selection.query,"literalQuery":literal,
+                        "selectionToken":selection.token,"count":selection.count}))
+                });
+                let n = usize::from(item.is_some());
+                (n, record_page(a,offset,n,item.into_iter().skip(offset).take(limit))?)
+            } else if section == "suggestions" {
+                let n = suggestions.len();
+                let records = suggestions.iter().enumerate().skip(offset).take(limit).map(|(index, item)| {
+                    json!({"index":index,"query":item.term,"title":item.title,
+                        "source":if item.case.is_some() {"bookmark"} else {"recent"},
+                        "caseSensitive":item.case.unwrap_or(self.case)})
+                });
+                (n, record_page(a, offset, n, records)?)
+            } else if section == "uris" {
+                if !ready {
+                    return Err("Wait for a visible search");
+                }
+                let records = [false, true].into_iter().map(|obsidian| {
+                    let uri = d.v.search_uri(self.query, self.case, obsidian)
+                        .map_err(|_| "Expected a valid single-line search within 4096 bytes")?;
+                    Ok::<_, &'static str>(json!({
+                        "scheme":if obsidian { "obsidian" } else { "chekakobs" },
+                        "uri":uri
+                    }))
+                }).collect::<Result<Vec<_>, _>>()?;
+                (2, record_page(a, offset, 2, records.into_iter().skip(offset).take(limit))?)
+            } else if section == "recent" {
                 let n = if p.history_off { 0 } else { p.recent.len() };
                 let records = p
                     .recent
@@ -136,8 +222,8 @@ impl Surface<'_> {
                 out["matches"] = json!(r.total);
                 out["pages"] = json!(r.files.div_ceil(self.page_size));
                 out["error"] = json!(r.error);
-                out["explanation"] =
-                    json!((r.explanation.len() <= 16384).then_some(&r.explanation));
+                let explanation=r.explanation_in(d.appearance.language);
+                out["explanation"] = json!((explanation.len() <= 16384).then_some(explanation));
                 out["selected"] = json!(self.selected);
                 match section {
                     "groups" => {
@@ -147,7 +233,7 @@ impl Surface<'_> {
                             let closed=(self.closed)(&g.path);
                             let choice=first;
                             first+=group_rows(g,closed);
-                            json!({"path":g.path,"canPreview":d.workspace.page_preview && d.v.can_preview(&g.path),"count":g.count,"folded":closed,"firstChoice":choice,
+                            json!({"path":g.path,"canPreview":d.workspace.page_preview && d.previewable_file(&g.path),"count":g.count,"folded":closed,"firstChoice":choice,
                                 "pathMatches":g.path_matches,"hitStart":g.line_offset,"hitCount":g.lines.len(),"moreHits":g.more_lines})
                         }).skip(offset).take(limit);
                         (n, record_page(a, offset, n, records)?)
@@ -213,9 +299,15 @@ impl Surface<'_> {
             "explain" | "extended" | "history" | "foldAll" | "fold" => &["enabled"],
             "page" => &["page"],
             "excerpts" => &["forward"],
-            "open" | "duplicate" | "select" | "preview" => &["hit"],
-            "copy" => &["wiki"],
-            "bookmark" | "refresh" | "show" | "hide" => &[],
+            "open" | "duplicate" | "right" | "down" | "select" | "preview" => &["hit"],
+            "fromSelection" => &["selectionToken","literal"],
+            "selectText" => &["start","end"],
+            "insertOperator" => &["operator"],
+            "menu" => &["menu"],
+            "menuSelect" | "selectSuggestion" | "runSuggestion" => &["index"],
+            "clearSuggestion" => &[],
+            "copy" => &["wiki", "format"],
+            "copyQuery" | "copyUri" | "copyObsidianUri" | "bookmark" | "refresh" | "show" | "hide" => &[],
             _ => return Err(INVALID),
         };
         let mut allowed = vec!["view"];
@@ -224,7 +316,7 @@ impl Surface<'_> {
         if a.get("path").is_some()
             != matches!(
                 op,
-                "fold" | "open" | "duplicate" | "select" | "preview" | "excerpts"
+                "fold" | "open" | "duplicate" | "right" | "down" | "select" | "preview" | "excerpts"
             )
         {
             return Err(INVALID);
@@ -238,6 +330,52 @@ impl Surface<'_> {
             })
         };
         match op {
+            "selectSuggestion" | "runSuggestion" => {
+                let index = number(a,"index")?;
+                let item = suggestions.get(index).ok_or(INVALID)?.clone();
+                return Ok(if op == "runSuggestion" {
+                    Step::RunSuggestion(item)
+                } else {
+                    Step::Suggest(Some((index,item)))
+                });
+            }
+            "clearSuggestion" if suggestion_index.is_some() => return Ok(Step::Suggest(None)),
+            "fromSelection" => {
+                let editor = self.editor.as_ref().ok_or("No active editor")?;
+                let selection = selected_query(editor,false,cx).ok_or("No supported editor selection")?;
+                if a["selectionToken"] != selection.token {
+                    return Err("Selection changed. Read desktop_search section=editor again.");
+                }
+                let term = if a["literal"] == true {
+                    selected_query(editor,true,cx).ok_or("Selection too long for literal search")?.query
+                } else {
+                    selection.query
+                };
+                return Ok(Step::Query(term,self.case));
+            }
+            "selectText" if self.visible => {
+                return Ok(Step::SelectText(number(a,"start")?..number(a,"end")?));
+            }
+            "insertOperator" if self.visible => {
+                let op = Operator::ALL.iter().find(|op|a["operator"] == op.id).ok_or(INVALID)?;
+                return Ok(Step::InsertOperator(*op));
+            }
+            "menuSelect" if self.visible => {
+                let index = number(a, "index")?;
+                let (_, _, action) = menu_items.get(index).ok_or(INVALID)?;
+                return Ok(Step::MenuSelect(index, action.clone()));
+            }
+            "menu" if self.visible => {
+                let next = match a["menu"].as_str() {
+                    Some("closed") => None,
+                    Some("options") => Some(Menu::Options),
+                    Some("sort") => Some(Menu::Sort),
+                    Some("operators") => Some(Menu::Operators),
+                    Some("copy") if !self.query.trim().is_empty() => Some(Menu::Copy),
+                    _ => return Err(INVALID),
+                };
+                return Ok(Step::Menu(next));
+            }
             "search" => {
                 let q = a["query"]
                     .as_str()
@@ -270,6 +408,16 @@ impl Surface<'_> {
             "explain" => return toggle(p.explain, Action::Explain),
             "foldAll" => return Ok(Step::Setting(Action::FoldAll(enabled()?))),
             "history" => return toggle(!p.history_off, Action::History),
+            "copyUri" | "copyObsidianUri" if ready => {
+                let text = d.v.search_uri(self.query, self.case, op == "copyObsidianUri")
+                    .map_err(|_| "Expected a valid single-line search within 4096 bytes")?;
+                return Ok(Step::Copy(text));
+            }
+            "copyQuery" if ready => {
+                let text = vault::query_markdown(self.query, self.case)
+                    .map_err(|_| "Expected a valid nonempty search fitting a 4096-byte query block")?;
+                return Ok(Step::Copy(text));
+            }
             "show" => return Ok(Step::Show),
             "hide" if self.visible => return Ok(Step::Hide),
             "refresh" if self.visible && !self.waiting && self.turning.is_none() => {
@@ -293,10 +441,17 @@ impl Surface<'_> {
             return Ok(Step::Page(start));
         }
         if op == "copy" {
-            return Ok(Step::Copy(
-                r.copy_text(a["wiki"].as_bool().ok_or(INVALID)?)
-                    .ok_or(INVALID)?,
-            ));
+            let format = match (a.get("wiki"), a.get("format")) {
+                (Some(value),None) => if value.as_bool().ok_or(INVALID)? {
+                    vault::SearchCopy::Wiki
+                } else {
+                    vault::SearchCopy::Paths
+                },
+                (None,Some(value)) => vault::SearchCopy::ALL.into_iter()
+                    .find(|f|value == f.id()).ok_or(INVALID)?,
+                _ => return Err(INVALID),
+            };
+            return Ok(Step::Copy(r.copy_formatted(format).ok_or(INVALID)?));
         }
         let i = r
             .groups
@@ -323,8 +478,8 @@ impl Surface<'_> {
                 return Ok(Step::Turn(i, g.line_offset, forward));
             }
         }
-        if !matches!(op, "open" | "duplicate" | "select" | "preview")
-            || op == "duplicate" && !d.v.contains_note(&g.path)
+        if !matches!(op, "open" | "duplicate" | "right" | "down" | "select" | "preview")
+            || matches!(op, "duplicate" | "right" | "down") && !d.v.contains_note(&g.path)
         {
             return Err(INVALID);
         }
@@ -350,7 +505,11 @@ impl Surface<'_> {
         } else if op == "preview" {
             Step::Preview(g.path.clone(), hit.map(|h| h.row))
         } else {
-            Step::Open(choice, g.path.clone(), hit, op == "duplicate")
+            Step::Open(choice, g.path.clone(), hit, match op {
+                "duplicate" => SearchOpen::Duplicate,
+                "right" | "down" => SearchOpen::Split { down: op == "down" },
+                _ => SearchOpen::Current,
+            })
         })
     }
 }
@@ -385,6 +544,17 @@ impl Desk {
         let visible = self.left && !self.bookmarks && self.main_search_visible(w, cx);
         let step = Surface {
             identity: self.q.entity_id(),
+            editor: if let Some(link) = self.selected_link(false) {
+                link.editor()
+            } else if !self.preview() {
+                self.visible_note().filter(|t|!t.opening).map(|t|t.e.clone())
+            } else {
+                None
+            },
+            selection: self.q.read(cx).selected_range(),
+            menu: self.search_panel.menu,
+            menu_cursor: &self.search_panel.menu_cursor,
+            suggestions: &self.search_panel.suggestions,
             query: text.as_ref(),
             visible,
             generation: self.query_id,
@@ -425,10 +595,45 @@ impl Desk {
                 self.offset = start;
                 self.refresh(cx)
             }
-            Step::Setting(action) => return self.apply_search_setting(action, cx),
-            Step::Bookmark => self.mark_search(w, cx),
+            Step::Suggest(choice) => {
+                if let Some((index,item)) = choice {
+                    self.search_panel.suggestions.select(index,item);
+                } else {
+                    self.search_panel.suggestions = Default::default();
+                }
+            }
+            Step::RunSuggestion(item) => self.pick_search(Pick::Run(item),w,cx),
+            Step::SelectText(range) => {
+                select_text(&self.q, range,w,cx)?;
+                self.search_panel.cursor.cancel();
+            }
+            Step::InsertOperator(op) => {
+                op.insert(&self.q,w,cx)?;
+                self.search_panel.cursor.cancel();
+                self.search_panel.menu = None;
+            }
+            Step::Menu(menu) => {
+                self.search_panel.menu = menu;
+                self.search_panel.menu_cursor = Default::default();
+                if menu.is_some() {
+                    self.search_panel.cursor.cancel();
+                    self.q.update(cx, |q, cx| q.focus(w, cx));
+                }
+            }
+            Step::MenuSelect(index, action) => self.search_panel.menu_cursor.select(index, action),
+            Step::Setting(action) => {
+                self.search_panel.menu = None;
+                return self.apply_search_setting(action, cx);
+            }
+            Step::Bookmark => {
+                self.search_panel.menu = None;
+                self.mark_search(w, cx);
+                cx.notify();
+            }
             Step::Copy(text) => {
+                self.search_panel.menu = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.notify();
                 return Ok(json!({"state":"copied"}));
             }
             Step::Show => self.action(Cmd::SearchPane, w, cx),

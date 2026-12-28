@@ -34,13 +34,23 @@ use crate::input::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FontSpan {
     pub(crate) range: Range<usize>,
+    pub(crate) family: Option<gpui::SharedString>,
+    pub(crate) scale: u8,
     pub(crate) weight: Option<FontWeight>,
     pub(crate) style: Option<FontStyle>,
 }
 
 impl FontSpan {
+    pub(crate) fn line_size(spans: &[Self], start: usize, len: usize, base: Pixels) -> Pixels {
+        let first = spans.partition_point(|s| s.range.end <= start);
+        let percent = spans[first..].iter().take_while(|s| s.range.start < start + len)
+            .map(|s| s.scale).max().unwrap_or(100);
+        base * (f32::from(percent) / 100.)
+    }
+
     fn font(&self, base: &Font) -> Font {
         Font {
+            family: self.family.clone().unwrap_or_else(|| base.family.clone()),
             weight: self.weight.unwrap_or(base.weight),
             style: self.style.unwrap_or(base.style),
             ..base.clone()
@@ -939,7 +949,7 @@ impl TextWrapper {
         };
         let shaped = |text: &str| expanded_width(&layout(text), text, tab_stop);
         // `text` starts at buffer offset `start` and is drawn in `spans` where they cover it.
-        let styled = |text: &str, start: usize, spans: &[FontSpan]| {
+        let styled = |text: &str, start: usize, spans: &[FontSpan], size: Pixels| {
             let mut runs = Vec::with_capacity(spans.len() * 2 + 1);
             let mut offset = 0;
             let mut run = |len: usize, font: Font| {
@@ -965,7 +975,7 @@ impl TextWrapper {
                 offset = to;
             }
             run(text.len() - offset, font.clone());
-            let layout = text_system.layout_line(text, font_size, &runs, None);
+            let layout = text_system.layout_line(text, size, &runs, None);
             expanded_width(&layout, text, tab_stop)
         };
         let cached = |text: &str| measurements.borrow_mut().measure(text, || shaped(text));
@@ -1005,10 +1015,13 @@ impl TextWrapper {
         #[cfg(test)]
         let fast_non_ascii = self.fast_non_ascii;
         let mut wrap_line = |line_str: &str, wrap_width: Pixels, line_start: usize| {
+            let size = FontSpan::line_size(&spans, line_start, line_str.len(), font_size);
             let mut fragments = Vec::new();
             let mut offset = 0;
             let mut inlays = Vec::new();
             let mut has_elements = false;
+            let mut hidden = Vec::new();
+            let mut only_hidden = size != font_size;
             // An inlay, whose range is empty, may sit at either end of the line.
             let first = metrics.partition_point(|(r, _)| r.end < line_start);
             for (range, width) in &metrics[first..] {
@@ -1022,6 +1035,11 @@ impl TextWrapper {
                 if !line_str.is_char_boundary(range.start) || !line_str.is_char_boundary(range.end)
                 {
                     continue;
+                }
+                if only_hidden && !range.is_empty() && *width == px(0.) && offset <= range.start {
+                    hidden.push(range.clone());
+                } else {
+                    only_hidden = false;
                 }
                 if range.is_empty() {
                     inlays.push((range.start, *width));
@@ -1066,7 +1084,7 @@ impl TextWrapper {
                                     width += styled(
                                         &line_str[start..at],
                                         line_start + start,
-                                        line_spans,
+                                        line_spans, size,
                                     );
                                     start = at;
                                 }
@@ -1076,7 +1094,7 @@ impl TextWrapper {
                                 width += styled(
                                     &line_str[start..range.end],
                                     line_start + start,
-                                    line_spans,
+                                    line_spans, size,
                                 );
                             }
                             width
@@ -1146,6 +1164,57 @@ impl TextWrapper {
             }
             if offset < line_str.len() {
                 fragments.push(LineFragment::text(&line_str[offset..]));
+            }
+            if only_hidden && !hidden.is_empty() {
+                // Measure the visible title with the actual styles of nested
+                // code, emphasis and links. Map each wrap back to a source
+                // boundary, never to the middle of a hidden delimiter.
+                let mut title = String::with_capacity(line_str.len());
+                let mut cuts = Vec::with_capacity(hidden.len());
+                let mut from = 0;
+                for r in hidden {
+                    title.push_str(&line_str[from..r.start]);
+                    from = r.end;
+                    cuts.push((r, from - title.len()));
+                }
+                title.push_str(&line_str[from..]);
+                if !title.is_empty() {
+                    let visible = |at: usize| {
+                        let at = at.saturating_sub(line_start).min(line_str.len());
+                        let i = cuts.partition_point(|(r, _)| r.start < at);
+                        if i == 0 { return at; }
+                        let (r, removed) = &cuts[i - 1];
+                        at.max(r.end) - removed
+                    };
+                    let first = spans.partition_point(|s| s.range.end <= line_start);
+                    let runs: Vec<_> = spans[first..].iter()
+                        .take_while(|s| s.range.start < line_start + line_str.len())
+                        .filter_map(|s| {
+                            let range = visible(s.range.start)..visible(s.range.end);
+                            (!range.is_empty()).then(|| FontSpan {range, ..s.clone()})
+                        }).collect();
+                    let mut row = measured_wrap_ranges(
+                        &title, wrap_width, wrapping_indent, &mut scratch, None,
+                        |range, _| styled(&title[range.clone()], range.start, &runs, size),
+                    );
+                    for boundary in &mut row.boundaries {
+                        let i = cuts.partition_point(|(r, removed)| r.end - removed < boundary.ix);
+                        if i > 0 {
+                            boundary.ix += cuts[i - 1].1;
+                        }
+                    }
+                    return row;
+                }
+            }
+            if size != font_size {
+                // Non-text elements such as images retain their reserved widths.
+                let mut heading = font.clone();
+                heading.weight = FontWeight::BOLD;
+                let mut wrapper = cx.text_system().line_wrapper(heading, size);
+                return MeasuredWrap::uncached(
+                    wrapper.wrap_line(&fragments, wrap_width, gpui::IndentAdjustment::SameIndent)
+                        .collect(),
+                );
             }
             // Inline element widths retain the original wrapper; no safe interval is inferred.
             MeasuredWrap::uncached(
@@ -2626,6 +2695,8 @@ mod tests {
     fn font_spans_follow_edits_like_decorations() {
         let bold = |range: Range<usize>| FontSpan {
             range,
+            family: None,
+            scale: 100,
             weight: Some(FontWeight::BOLD),
             style: None,
         };

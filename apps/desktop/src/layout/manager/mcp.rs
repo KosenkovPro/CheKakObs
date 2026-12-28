@@ -35,7 +35,20 @@ impl Desk {
                 m.message
             ])
         });
+        // The layout itself can stay unchanged while the page restore plan
+        // changes (a tab was forgotten, a video disappeared or web was disabled).
+        let remembered = self.web.items.iter().enumerate()
+            .filter(|(_, page)| page.remembered())
+            .filter_map(|(i, page)| self.web.key(i).map(|key| (
+                format!("{:p}", key.as_ptr()), page.suspended, page.host.is_some(),
+            ))).collect::<Vec<_>>();
+        let videos = self.layouts.named.values().flat_map(|layout| &layout.pages)
+            .filter(|page| page.video_time.is_some())
+            .map(|page| matches!(self.v.local_media(&page.target), Some(vault::LocalMedia::Video)))
+            .collect::<Vec<_>>();
         let data = serde_json::to_string(&(
+            self.workspace.web, remembered, videos,
+            self.capture_pages(self.graph_groups().len()),
             &self.layouts.named,
             &self.layouts.shortcuts,
             &self.layouts.command_ids,
@@ -71,7 +84,11 @@ impl Desk {
         }
         let current = a["current"] == true;
         let name = a["name"].as_str();
-        if current && name.is_some() || a["changes"] == true && !current {
+        let graphs = a["graphs"] == true;
+        if current && name.is_some()
+            || a["changes"] == true && !current
+            || graphs && (a["changes"] == true || !current && name.is_none())
+        {
             return Err(INVALID);
         }
         let live = if current {
@@ -98,13 +115,24 @@ impl Desk {
             out["panes"] = Value::Array(
                 panes
                     .iter()
-                    .map(|p| json!({"group":p.group,"rect":p.rect,"selected":p.selected}))
+                    .map(|p| json!({"group":p.group,"visualGroup":p.visual_group,"rect":p.rect,"selected":p.selected}))
                     .collect(),
             );
             out["summary"] = json!(summary(data));
-            out["missingFromIndex"] = json!(docs.iter().filter(|d| !d.indexed).count());
+            let mut page_counts = std::collections::BTreeMap::new();
+            for (_, action) in docs.iter().filter_map(|d| d.page) {
+                *page_counts.entry(action.code()).or_insert(0usize) += 1;
+            }
+            out["pageRestore"] = json!(page_counts);
+            out["readingSearchCount"] = json!(data.group_reading_searches.len()+data.window_reading_searches.len());
+            out["missingFromIndex"] = json!(
+                docs.iter().filter(|d| !d.indexed).count()
+                    + preview::graphs(data)
+                        .filter(|g| !self.graph_indexed(g))
+                        .count()
+            );
             out["display"] = json!({"left":data.left,"right":data.right,"rightTab":data.right_tab,"bookmarks":data.bookmarks,
-                "stacked":data.stacked,"graph":data.graph.is_some(),"search":data.shows_search(),
+                "stacked":data.stacked,"stackedEditorWindows":data.window_stacked.len()+data.blank_windows.iter().filter(|w|w.stacked).count(),"graph":data.graph.is_some(),"backgroundGraphGroup":data.graph_group,"graphWindows":data.graph_windows.len(),"graphTabs":data.extra_graphs.len()+usize::from(data.graph.is_some()),"visibleGraphTabs":data.peer_graphs.len()+usize::from(data.graph.as_ref().is_some_and(|g|g.active)),"graphEnabled":self.workspace.graph,"search":data.shows_search(),
                 "query":(data.query.len()<=16384).then_some(&data.query),"caseSensitive":data.case_sensitive,
                 "groupCount":1+preview::groups(data).count()});
             let changes = self
@@ -118,15 +146,48 @@ impl Desk {
                     out["changeCount"] = json!(changes.len());
                     changes
                 });
-            if a["changes"] == true {
+            if graphs {
+                let count = preview::graphs(data).count();
+                let rows = preview::graphs(data).skip(offset).take(limit).map(|graph| {
+                    let mut row = graph.record();
+                    row["indexed"] = json!(self.graph_indexed(&graph));
+                    row["detail"] = json!(graph.detail());
+                    row
+                });
+                (count, record_page(a, offset, count, rows)?)
+            } else if a["changes"] == true {
                 let changes = changes.ok_or(INVALID)?;
                 let n = changes.len();
                 let rows = changes.iter().skip(offset).take(limit).map(
-                    |(added, path)| json!({"change":if *added{"added"}else{"removed"},"path":path}),
+                    |change| match change {
+                        preview::Change::Page{added,slot,state,..} => json!({"kind":"page","slot":slot,
+                            "change":if *added{"added"}else{"removed"},"page":state}),
+                        preview::Change::Path(added,path) => json!({"change":if *added{"added"}else{"removed"},"path":path}),
+                        preview::Change::Linked{added,path,detail} => json!({"kind":"linkedBacklinks","path":path,
+                            "change":if *added{"added"}else{"removed"},"detail":detail}),
+                        preview::Change::Graph{window,tab,added,detail,digest} => json!({"kind":"graph","windowIndex":window,"tabIndex":tab,
+                            "change":if *added{"added"}else{"removed"},"detail":detail,"digest":digest}),
+                    },
                 );
                 (n, record_page(a, offset, n, rows)?)
             } else {
-                let rows=docs.iter().skip(offset).take(limit).map(|d|json!({"kind":d.kind,"path":d.path,"groups":d.groups,"indexed":d.indexed,"detached":d.detached,"detail":d.detail}));
+                let linked = preview::linked_panels(data);
+                let rows=docs.iter().skip(offset).take(limit).map(|d| {
+                    let visual = d.groups.iter().map(|&group| panes.iter().find(|p| p.group == group)
+                        .map_or(group, |p| p.visual_group)).collect::<Vec<_>>();
+                    let mut row = json!({"kind":d.kind,"path":d.path,"linkedBacklinks":linked.get(d.path),"linkedSizes":data.linked_sizes.get(d.path),"groups":d.groups,"visualGroups":visual,"indexed":d.indexed,"detached":d.detached,"detail":d.detail});
+                    if let Some((index, action)) = d.page {
+                        let state = &data.pages[index];
+                        row["page"] = json!({"slot":index+1, "restore":action.code(), "group":state.group,
+                            "pinned":state.pinned,"selected":state.selected,"videoTime":state.video_time});
+                    }
+                    if d.kind == "pdf" && let Some(tab) = data.pdfs.iter().find(|tab| tab.path == d.path) {
+                        row["pdf"] = json!({"page":tab.page,"linkPage":tab.link.as_ref().map(|l| l.page()),
+                            "hasRegion":tab.region.is_some(),"textSelectionPage":tab.text_selection.as_ref().map(|s| s.page()),
+                            "zoomLevel":tab.zoom,"scroll":tab.scroll});
+                    }
+                    row
+                });
                 (n, record_page(a, offset, n, rows)?)
             }
         } else {
@@ -141,7 +202,7 @@ impl Desk {
                 .collect::<Vec<_>>();
             let n = matches.len();
             let rows=matches.into_iter().skip(offset).take(limit).map(|(name,data)|json!({
-                "name":name,"summary":summary(data),"shortcuts":self.layouts.shortcuts.get(name),
+                "name":name,"summary":summary(data),"readingSearchCount":data.group_reading_searches.len()+data.window_reading_searches.len(),"shortcuts":self.layouts.shortcuts.get(name),
                 "commandId":self.layouts.command_ids.get(name),"canLoad":self.can_switch_layout(name) && self.layout_ready().is_ok() && self.manager.as_ref().is_none_or(|m|m.editing.is_none())}));
             (n, record_page(a, offset, n, rows)?)
         };

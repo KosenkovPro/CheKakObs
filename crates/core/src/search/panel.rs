@@ -24,6 +24,20 @@ impl SearchOrder {
         Self::CreatedNewest,
         Self::CreatedOldest,
     ];
+    pub fn label_in(self, lang: crate::UiLanguage) -> &'static str {
+        lang.text(
+            self.label(),
+            match self {
+                Self::Name => "Name · A → Z",
+                Self::NameDescending => "Name · Z → A",
+                Self::ModifiedNewest => "Modified · Newest first",
+                Self::ModifiedOldest => "Modified · Oldest first",
+                Self::CreatedNewest => "Created · Newest first",
+                Self::CreatedOldest => "Created · Oldest first",
+            },
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Name => "Имя · А → Я",
@@ -157,66 +171,71 @@ impl<'a> SearchRequest<'a> {
 }
 
 impl Results {
-    pub fn copy_text(&self, wiki: bool) -> Option<String> {
-        if self.error.is_some() || self.paths.is_empty() || self.files != self.paths.len() {
-            return None;
-        }
-        let mut output = String::new();
-        for path in &self.paths {
-            if !output.is_empty() {
-                output.push('\n')
-            }
-            if wiki {
-                output.push_str("- [[");
-                output.push_str(path.strip_suffix(".md").unwrap_or(path));
-                output.push_str("]]")
-            } else {
-                output.push_str(path)
-            }
-        }
-        Some(output)
+    pub fn explanation_in(&self, lang: crate::UiLanguage) -> &str {
+        lang.text(&self.explanation, &self.explanation_en)
+    }
+
+    pub fn explain_block(query: &str) -> Result<(String, String), &'static str> {
+        let expr = Expr::parse(query.trim(), false)?;
+        Ok((
+            expr.describe(crate::UiLanguage::Ru),
+            expr.describe(crate::UiLanguage::En),
+        ))
     }
 }
 
 impl Expr {
-    pub(super) fn describe(&self) -> String {
+    pub(super) fn describe(&self, lang: crate::UiLanguage) -> String {
         match self {
             Self::All(terms) | Self::Any(terms) => {
                 let join = if matches!(self, Self::All(_)) {
-                    " и "
+                    lang.text(" и ", " and ")
                 } else {
-                    " или "
+                    lang.text(" или ", " or ")
                 };
                 format!(
                     "({})",
                     terms
                         .iter()
-                        .map(Self::describe)
+                        .map(|item| item.describe(lang))
                         .collect::<Vec<_>>()
                         .join(join)
                 )
             }
-            Self::Not(expr) => format!("исключить {}", expr.describe()),
+            Self::Not(expr) => format!(
+                "{} {}",
+                lang.text("исключить", "exclude"),
+                expr.describe(lang)
+            ),
             Self::In(scope, expr) => {
                 let label = match scope {
-                    Scope::Content => "в тексте",
-                    Scope::File => "в имени файла",
-                    Scope::Path => "в пути",
-                    Scope::Line => "в одной строке",
-                    Scope::Section => "в одном разделе",
-                    Scope::Block => "в одном блоке",
-                    Scope::Task(None) => "в задаче",
-                    Scope::Task(Some(true)) => "в выполненной задаче",
-                    Scope::Task(Some(false)) => "в открытой задаче",
-                    Scope::Tag => "метка",
+                    Scope::Content => lang.text("в тексте", "in content"),
+                    Scope::File => lang.text("в имени файла", "in filename"),
+                    Scope::Path => lang.text("в пути", "in path"),
+                    Scope::Line => lang.text("в одной строке", "on the same line"),
+                    Scope::Section => lang.text("в одном разделе", "in the same section"),
+                    Scope::Block => lang.text("в одном блоке", "in the same block"),
+                    Scope::Task(None) => lang.text("в задаче", "in a task"),
+                    Scope::Task(Some(true)) => {
+                        lang.text("в выполненной задаче", "in a completed task")
+                    }
+                    Scope::Task(Some(false)) => {
+                        lang.text("в открытой задаче", "in an incomplete task")
+                    }
+                    Scope::Tag => lang.text("метка", "tag"),
                 };
-                format!("{label} {}", expr.describe())
+                format!("{label} {}", expr.describe(lang))
             }
             Self::Field(key, value) => {
-                let key = key.describe();
+                let key = key.describe(lang);
                 match value {
-                    Some(v) => format!("свойство {key} со значением {}", v.describe()),
-                    None => format!("есть свойство {key}"),
+                    Some(v) => format!(
+                        "{} {key} {} {}",
+                        lang.text("свойство", "property"),
+                        lang.text("со значением", "with value"),
+                        v.describe(lang)
+                    ),
+                    None => format!("{} {key}", lang.text("есть свойство", "has property")),
                 }
             }
             Self::Wiki {
@@ -225,12 +244,12 @@ impl Expr {
                 case,
             } => {
                 let kind = if *embed {
-                    "вложение"
+                    lang.text("вложение", "embed")
                 } else {
-                    "ссылка"
+                    lang.text("ссылка", "link")
                 };
                 let suffix = if *case {
-                    " с учётом регистра"
+                    lang.text(" с учётом регистра", " (case sensitive)")
                 } else {
                     ""
                 };
@@ -238,17 +257,20 @@ impl Expr {
             }
             Self::Pattern { literal, re, case } => {
                 let text = literal.as_ref().map_or_else(
-                    || format!("выражение /{}/", re.as_str()),
+                    || format!("{} /{}/", lang.text("выражение", "expression"), re.as_str()),
                     |s| format!("«{s}»"),
                 );
                 if *case {
-                    format!("{text} с учётом регистра")
+                    format!(
+                        "{text}{}",
+                        lang.text(" с учётом регистра", " (case sensitive)")
+                    )
                 } else {
                     text
                 }
             }
-            Self::Exists => "любое содержимое".into(),
-            Self::Null => "без значения".into(),
+            Self::Exists => lang.text("любое содержимое", "any content").into(),
+            Self::Null => lang.text("без значения", "no value").into(),
             Self::Compare(op, n) => format!("{op} {n}"),
         }
     }

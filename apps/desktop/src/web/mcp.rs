@@ -7,10 +7,12 @@ use std::sync::mpsc::SyncSender;
 #[derive(Clone, Copy)]
 pub(super) enum Action {
     Inspect,
+    CopyTime,
     Play,
     Pause,
     Restart,
     Seek(u64),
+    Jump { forward: bool },
     Volume(u32),
     Speed(u32),
     Mute(bool),
@@ -33,9 +35,12 @@ impl Action {
             }
         }
         Ok(match operation {
+            "copyTime" => Self::CopyTime,
             "play" => Self::Play,
             "pause" => Self::Pause,
             "restart" => Self::Restart,
+            "back10" => Self::Jump { forward: false },
+            "forward10" => Self::Jump { forward: true },
             "seek" => {
                 let at = a["positionMs"].as_u64().ok_or("Missing positionMs")?;
                 let (start, end) = time.milliseconds();
@@ -120,6 +125,7 @@ impl Desk {
         name: &str,
         a: &Value,
         reply: SyncSender<Reply>,
+        expired: impl Fn() -> bool + 'static,
         cx: &mut Context<Desk>,
     ) -> Result<(), &'static str> {
         let path = a["path"].as_str().ok_or("Missing video path")?;
@@ -134,6 +140,9 @@ impl Desk {
             return Err("Reveal this video before controlling playback");
         }
         let id = page.player_id;
+        if matches!(action, Action::CopyTime) {
+            return self.copy_video_timestamp(id, Some(reply), expired, cx);
+        }
         let page = self
             .web
             .items
@@ -153,7 +162,9 @@ impl Desk {
         #[cfg(windows)]
         if let Some(browser) = &page.browser {
             browser
-                .local_video(action, page.time, reply)
+                .local_video(action, page.time, move |result| {
+                    let _ = reply.try_send(result);
+                })
                 .map_err(|_| "Local playback unavailable")?;
             return Ok(());
         }
@@ -229,5 +240,137 @@ impl Desk {
             }
         }
         Ok(json!({"dispatched":true}))
+    }
+}
+
+impl Desk {
+    fn write_video_timestamp(
+        &self,
+        id: u64,
+        at: u64,
+        expired: &dyn Fn() -> bool,
+        cx: &mut App,
+    ) -> Reply {
+        let (page, _, _) = self
+            .video_sources()
+            .find(|(p, _, shown)| p.player_id == id && *shown)
+            .ok_or("Video closed or hidden")?;
+        let path = page.video.as_deref().ok_or("Video closed")?;
+        let (start, end) = page.time.milliseconds();
+        if at < start || end.is_some_and(|stop| at >= stop) {
+            return Err("Outside video segment");
+        }
+        let link = self
+            .v
+            .clipboard_video_time(path, at, self.workspace.links.markdown)
+            .map_err(|_| "Timestamp link unavailable")?;
+        if expired() {
+            return Err("Video request expired");
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+        Ok(json!({"copied":true, "link":link, "positionMs":at}))
+    }
+
+    fn copy_video_timestamp(
+        &self,
+        id: u64,
+        reply: Option<SyncSender<Reply>>,
+        expired: impl Fn() -> bool + 'static,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let (page, _, _) = self
+            .video_sources()
+            .find(|(p, _, shown)| p.player_id == id && *shown)
+            .ok_or("Video closed or hidden")?;
+        if let Some(player) = &page.portable {
+            let at = player.timestamp().ok_or("Wait for the requested frame")?;
+            let result = self.write_video_timestamp(id, at, &expired, cx)?;
+            if let Some(reply) = reply {
+                let _ = reply.try_send(Ok(result));
+            }
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if let Some(browser) = &page.browser {
+            let (tx, rx) = async_channel::bounded(1);
+            browser
+                .local_video(Action::CopyTime, page.time, move |state| {
+                    let _ = tx.try_send(state);
+                })
+                .map_err(|_| "Local playback unavailable")?;
+            let vault = Arc::downgrade(&self.v);
+            cx.spawn(async move |desk, cx| {
+                let state = rx.recv().await.unwrap_or(Err("Video closed"));
+                let result = desk
+                    .update(cx, |desk, cx| {
+                        let result = state.and_then(|s| {
+                            if expired() || !vault.ptr_eq(&Arc::downgrade(&desk.v)) {
+                                return Err("Video request expired");
+                            }
+                            let at = s["timestampMs"]
+                                .as_u64()
+                                .ok_or("Wait for the requested frame")?;
+                            desk.write_video_timestamp(id, at, &expired, cx)
+                        });
+                        if reply.is_none() {
+                            desk.status = if result.is_ok() {
+                                "Ссылка на текущий кадр скопирована"
+                            } else {
+                                "Не удалось скопировать ссылку на кадр"
+                            }
+                            .into();
+                            cx.notify();
+                        }
+                        result
+                    })
+                    .unwrap_or(Err("Workspace closed"));
+                if let Some(reply) = reply {
+                    let _ = reply.try_send(result);
+                }
+            })
+            .detach();
+            return Ok(());
+        }
+        Err("Video not ready")
+    }
+}
+
+impl Page {
+    pub(super) fn timestamp_button(
+        &self,
+        desk: WeakEntity<Desk>,
+    ) -> Option<impl IntoElement + use<>> {
+        if self.video.is_none() || self.browser.is_none() {
+            return None;
+        }
+        let player = self.player_id;
+        Some(
+            div()
+                .id(("copy-video-time", player as usize))
+                .flex_none()
+                .cursor_pointer()
+                .rounded_md()
+                .px_2()
+                .py_1()
+                .hover(|d| d.bg(rgba(0x88888835)))
+                .child("Ссылка на время")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let _ = desk.update(cx, |s, cx| {
+                        let start = std::time::Instant::now();
+                        if s.copy_video_timestamp(
+                            player,
+                            None,
+                            move || start.elapsed().as_secs() >= 5,
+                            cx,
+                        )
+                        .is_err()
+                        {
+                            s.status = "Дождитесь загрузки кадра".into();
+                            cx.notify();
+                        }
+                    });
+                }),
+        )
     }
 }

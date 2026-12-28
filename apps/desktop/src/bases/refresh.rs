@@ -22,6 +22,24 @@ struct Update {
     position: Option<Position>,
 }
 impl Probe {
+    fn capture(v: &View, embed: Option<&Embed>, tree_changed: bool) -> Self {
+        let doc = v.data.as_ref().and_then(|d| d.as_ref().ok());
+        let position = doc.and_then(|d| d.position(v.sort, v.offset, [0, 0]));
+        Self {
+            token: Arc::downgrade(&v.generation),
+            path: v.path.clone(),
+            index: v.index,
+            embed: embed.cloned(),
+            definition: doc.and_then(|d| d.file_revision()).map(str::to_owned),
+            rows: doc.map(|d| d.rows_watch.clone()),
+            tree_changed,
+            editing: v.edit.is_some() || v.cell.is_some(),
+            view_name: doc.and_then(Document::saved_view_name).map(str::to_owned),
+            position,
+            sort: v.sort,
+        }
+    }
+
     fn run(&self, vault: &Vault) -> Option<Update> {
         let cancelled = || self.token.strong_count() == 0;
         if cancelled() {
@@ -82,7 +100,7 @@ impl Probe {
     }
 }
 impl Desk {
-    fn watched_bases(
+    pub(super) fn watched_bases(
         &mut self,
         visible_only: bool,
     ) -> impl Iterator<Item = (&mut View, Option<&Embed>)> {
@@ -109,6 +127,57 @@ impl Desk {
                     }),
             )
     }
+    // Refresh only the requested view. Keep the last good document and its
+    // scroll position visible until the background read has been accepted.
+    pub(super) fn refresh_base_view(
+        &mut self,
+        token: &Weak<()>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if !self.workspace.bases
+            || self.jump_busy(cx)
+            || self.mcp_dialog_open()
+            || cx.has_active_drag()
+        {
+            return Err("Workspace busy");
+        }
+        let vault = self.v.clone();
+        let (v, _) = self
+            .watched_bases(false)
+            .find(|(v, embed)| embed.is_none() && token.ptr_eq(&Arc::downgrade(&v.generation)))
+            .ok_or("Base view changed")?;
+        if v.checking
+            || v.data.is_none()
+            || v.cell.is_some()
+            || v.paste.is_some()
+            || v.edit.is_some()
+            || v.empty.is_some()
+            || v.cell_load.is_some()
+            || v.resize.is_some()
+        {
+            return Err("Finish editing or wait for the base refresh");
+        }
+        let probe = Probe::capture(v, None, true);
+        v.checking = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let current = vault.clone();
+            let (probe, update) = cx
+                .background_executor()
+                .spawn(async move {
+                    let update = probe.run(&current);
+                    (probe, update)
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.finish_base_probe(&vault, probe, update, false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
     pub(crate) fn poll_bases(&mut self, cx: &mut Context<Self>) {
         if !self.workspace.bases || self.move_progress.is_some() {
             return;
@@ -132,31 +201,19 @@ impl Desk {
         }
         let mut probes = Vec::new();
         for (v, embed) in self.watched_bases(true) {
-            if v.checking {
+            if v.checking || v.paste.is_some() {
                 continue;
             }
-            let Some(data) = v.data.as_ref() else {
+            let Some(_) = v.data.as_ref() else {
                 continue;
             };
-            let doc = data.as_ref().ok();
-            let position = doc.and_then(|d| d.position(v.sort, v.offset, [0, 0]));
-            probes.push(Probe {
-                token: Arc::downgrade(&v.generation),
-                path: v.path.clone(),
-                index: v.index,
-                embed: embed.cloned(),
-                definition: doc.and_then(|d| d.file_revision()).map(str::to_owned),
-                rows: doc.map(|d| d.rows_watch.clone()),
-                tree_changed: !v.tree.ptr_eq(&tree),
-                editing: v.edit.is_some() || v.cell.is_some(),
-                view_name: doc.and_then(|d| {
-                    let name = d.views.get(v.index)?;
-                    (name != "Без названия" && d.views.iter().filter(|n| *n == name).count() == 1)
-                        .then(|| name.clone())
-                }),
-                position,
-                sort: v.sort,
-            });
+            // Fenced definitions are owned by the Markdown renderer. Replacing
+            // the block drops the search. Keep the loaded rows stable until
+            // search closes, without checking a nonexistent .base revision.
+            if v.inline_search_id().is_some() && matches!(embed, Some(Embed::Block { .. })) {
+                continue;
+            }
+            probes.push(Probe::capture(v, embed, !v.tree.ptr_eq(&tree)));
             v.checking = true;
         }
         if probes.is_empty() {
@@ -175,7 +232,13 @@ impl Desk {
                                 .definition
                                 .as_ref()
                                 .is_none_or(|rev| current.base_changed(&probe.path, rev));
-                            (probe, None, conflict)
+                            let redirected = match &probe.embed {
+                                Some(Embed::File { from, link }) if probe.tree_changed => !current
+                                    .base_target(from, link)
+                                    .is_some_and(|p| p.as_deref() == Ok(probe.path.as_str())),
+                                _ => false,
+                            };
+                            (probe, None, conflict || redirected)
                         } else {
                             let update = probe.run(&current);
                             (probe, update, false)
@@ -212,7 +275,7 @@ impl Desk {
             return;
         };
         v.checking = false;
-        if !valid || (v.edit.is_some() || v.cell.is_some()) != probe.editing {
+        if !valid || v.paste.is_some() || (v.edit.is_some() || v.cell.is_some()) != probe.editing {
             return;
         }
         if let Some(cell) = &mut v.cell {
@@ -282,11 +345,22 @@ impl Desk {
         }
         v.offset = offset;
         v.sort = update.position.and_then(|p| p.sort);
+        // Use the live fold selection, including clicks made after the probe started.
+        // Never reuse numeric offsets from the previous result set.
+        v.folds = match (&v.data, &update.data) {
+            (Some(Ok(old)), Ok(new)) if update.index == v.index
+                && update.path.as_ref().is_none_or(|path| path == &v.path)
+                && old.views.get(v.index) == new.views.get(update.index) => {
+                    folds::Folds::restore(new, v.folds.capture(old).as_ref())
+                }
+            _ => Default::default(),
+        };
         v.index = update.index;
         if let Some(path) = update.path {
             v.path = path
         }
         v.tree = Arc::downgrade(vault);
+        v.found = None;
         v.data = Some(update.data);
         v.generation = Arc::new(());
         v.refresh_images();

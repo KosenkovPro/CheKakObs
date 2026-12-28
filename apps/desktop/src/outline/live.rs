@@ -29,10 +29,18 @@ impl Live {
 }
 
 impl Desk {
+    pub(crate) fn outline_input(&self) -> Option<&Entity<InputState>> {
+        if self.companion_kind() == Some(RightTab::Outline) {
+            self.panel_note(RightTab::Outline)?.outline.input.as_ref()
+        } else {
+            self.outline_panel.as_ref()
+        }
+    }
+
     fn outline_source(&self) -> Option<(&Tab, Entity<EditorState>)> {
         if !self.workspace.outline
             || !self.sidebar_visible()
-            || self.right_tab() != RightTab::Outline
+            || !self.inspector_shows(RightTab::Outline)
         {
             return None;
         }
@@ -61,8 +69,7 @@ impl Desk {
                 .outline_source()
                 .is_some_and(|(_, e)| !e.read(cx).is_composing())
             && self
-                .outline_panel
-                .as_ref()
+                .outline_input()
                 .is_some_and(|q| !q.read(cx).is_composing())
     }
     pub(crate) fn can_mark_heading(&self, owner: EntityId, token: &Arc<()>, cx: &App) -> bool {
@@ -77,6 +84,7 @@ impl Desk {
             })
     }
     pub(crate) fn sync_outline(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.appearance.language;
         if self.outline_source().is_none() {
             self.sidebar.outline = None;
             return;
@@ -85,9 +93,11 @@ impl Desk {
         if t.outline.pending.is_some() {
             t.outline.update(&t.n);
         }
-        let input = t.outline.bind_filter(w, cx);
+        let input = t.outline.bind_filter(lang, w, cx);
         t.outline.extend_drag(t.e.entity_id(), w, cx);
-        self.outline_panel = Some(input);
+        if self.right_tab() == RightTab::Outline {
+            self.outline_panel = Some(input);
+        }
         let Some((t, e)) = self.outline_source() else {
             return;
         };
@@ -123,7 +133,8 @@ impl Desk {
             self.sidebar.outline = Some(live);
             let text = text.to_string();
             let rows = vault::outline(&text);
-            self.finish_outline(text, rows, cx);
+            let digest = vault::outline_digest(&text);
+            self.finish_outline(text, rows, digest, cx);
             return;
         }
         let token = Arc::downgrade(&live.token);
@@ -134,12 +145,13 @@ impl Desk {
             if token.strong_count() == 0 {
                 return;
             }
-            let (text, rows) = cx
+            let (text, rows, digest) = cx
                 .background_executor()
                 .spawn(async move {
                     let text = text.to_string();
                     let rows = vault::outline(&text);
-                    (text, rows)
+                    let digest = vault::outline_digest(&text);
+                    (text, rows, digest)
                 })
                 .await;
             let _ = this.update(cx, |d, cx| {
@@ -155,10 +167,10 @@ impl Desk {
                     task.detach();
                 }
                 let enter = live.enter.take();
-                d.finish_outline(text, rows, cx);
+                d.finish_outline(text, rows, digest, cx);
                 if let Some(enter) = enter {
                     enter.dispatch(cx, move |d, input, duplicate, w, cx| {
-                        if d.outline_panel.as_ref() == Some(input)
+                        if d.outline_input() == Some(input)
                             && d.sidebar
                                 .outline
                                 .as_ref()
@@ -173,7 +185,13 @@ impl Desk {
         }));
         self.sidebar.outline = Some(live);
     }
-    fn finish_outline(&mut self, text: String, rows: Vec<vault::Heading>, cx: &mut Context<Self>) {
+    fn finish_outline(
+        &mut self,
+        text: String,
+        rows: Vec<vault::Heading>,
+        digest: history::Digest,
+        cx: &mut Context<Self>,
+    ) {
         if !self.outline_source().is_some_and(|(t, e)| {
             self.sidebar
                 .outline
@@ -185,9 +203,9 @@ impl Desk {
         }
         let t = self.panel_note_mut(RightTab::Outline).unwrap();
         if t.n.text == text {
-            t.outline.install(&t.n, rows);
+            t.outline.install_snapshot(&t.n, rows, digest);
         } else {
-            t.outline.install_buffer(rows);
+            t.outline.install_buffer(rows, digest);
         }
         let epoch = t.outline.epoch.clone();
         self.sidebar.outline.as_mut().unwrap().epoch = epoch;

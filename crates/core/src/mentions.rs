@@ -85,6 +85,7 @@ impl Mention {
             span: self.span.clone(),
             revision: self.revision,
             row: self.row,
+            canvas_raw_span: self.canvas.as_ref().map(|_| self.span.clone()),
             canvas: self.canvas.as_ref().map(|(target, ..)| target.clone()),
             before: self.before.clone(),
             matched: self.text.clone(),

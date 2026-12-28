@@ -12,8 +12,8 @@ pub(super) struct Row {
     pub raise: Option<Setting>,
     pub lower: Option<Setting>,
     pub forget: Option<Setting>,
-    kind: &'static str,
-    id: String,
+    pub(super) kind: &'static str,
+    pub(super) id: String,
     key: Option<String>,
     action: Cmd,
 }
@@ -26,7 +26,7 @@ impl Row {
 impl Desk {
     pub(super) fn palette_settings(&self) -> Vec<Row> {
         let p = &self.workspace;
-        let mut rows = hotkeys::shortcut_rows(&self.layouts, p)
+        let mut rows = hotkeys::shortcut_rows(&self.layouts, p, self.appearance.language)
             .map(|(binding, title, _, _)| {
                 let (kind, id, key, action, toggle, raise) = match binding {
                     Binding::Command(c) => (

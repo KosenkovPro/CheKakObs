@@ -863,9 +863,9 @@ fn restart_window(desk: Entity<Desk>, dir: PathBuf, w: &mut Window, stage: Strin
     })
 }
 
-#[test]
-#[ignore = "Requires a second display and a native Windows desktop"]
-fn native_editor() {
+#[cfg_attr(windows, test)]
+#[cfg_attr(windows, ignore = "Requires a second display and a native Windows desktop")]
+pub(super) fn native_editor() {
     assert_eq!(std::env::var("CK_SECOND").as_deref(), Ok("1"));
     #[cfg(windows)]
     if module_clicks::child() {
@@ -892,7 +892,7 @@ fn native_editor() {
                 | "expiry"
         ));
         let dir = std::env::current_dir().unwrap();
-        assert!(dir.starts_with(std::env::temp_dir()));
+        assert!(dir.canonicalize().unwrap().starts_with(std::env::temp_dir().canonicalize().unwrap()));
         assert_eq!(
             fs::read(dir.join("Доска.canvas")).unwrap(),
             RESTART_BOARD.as_bytes()
@@ -2768,6 +2768,12 @@ pub(super) fn exercise(desk: Entity<Desk>, dir: PathBuf, w: &mut Window) {
                                             assert!(!map.is_buffer_line_hidden(4));
                                             let title=state.range_to_bounds(&(1..3)).unwrap();
                                             assert!(title.size.width>gpui::px(45.),"properties label {title:?}");
+                                            if properties_step==0 {
+                                                if s.tabs[s.active].live.1.property_rows.get()==0{return false}
+                                                properties_step=1;
+                                                cx.notify();
+                                                return false
+                                            }
                                             assert_eq!(s.tabs[s.active].live.1.property_rows.get()>0,properties_step==1);
                                             let point=if properties_step==1{state.range_to_bounds(&(0..1)).unwrap().center()}else{title.center()};
                                             TREE_POINTS.with_borrow_mut(|p|p.remove(&80108));
@@ -6910,11 +6916,11 @@ A[Вход] --> B[Выход]
                                             .unwrap();
                                         assert_eq!(screen, w.display(cx).unwrap().id());
                                         match super::settings::GENERAL_ROWS.get() {
-                                            3 => {
+                                            7 => {
                                                 settings.update(cx, |_, other, _| other.resize(gpui::size(gpui::px(570.), gpui::px(520.)))).unwrap();
                                                 return false;
                                             }
-                                            15 => eprintln!("Settings Store and MCP fit normal and compact windows OK"),
+                                            63 => eprintln!("Settings language, Store and MCP fit normal and compact windows OK"),
                                             _ => return false,
                                         }
                                         let original =

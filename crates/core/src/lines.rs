@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, ops::Range, sync::LazyLock};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LineStyle {
+    ClearHeading,
     H1,
     H2,
     H3,
@@ -71,6 +72,130 @@ impl LineStyle {
     }
 }
 
+/// Keep the underline for levels 1 and 2. Level zero removes the
+/// heading. Preserve row numbers and the original final newline.
+pub(super) fn setext_changes(
+    src: &str,
+    offsets: &[usize],
+    heading: &crate::Heading,
+    level: usize,
+    changes: &mut Vec<(Range<usize>, String)>,
+) -> Result<()> {
+    let row = heading.underline.ok_or("Нет подчёркивания заголовка")?;
+    let start = offsets[row];
+    let end = offsets.get(row + 1).copied().unwrap_or(src.len());
+    let raw = src[start..end].trim_end_matches(['\r', '\n']);
+    let trimmed = raw.trim_start_matches(' ');
+    let marker = trimmed.trim_end_matches([' ', '\t']);
+    let expected = if heading.level == 1 { '=' } else { '-' };
+    if marker.is_empty() || !marker.chars().all(|c| c == expected) {
+        return Err("Не удалось однозначно определить подчёркивание".into());
+    }
+    if matches!(level, 1 | 2) {
+        let at = start + raw.len() - trimmed.len();
+        let symbol = if level == 1 { "=" } else { "-" };
+        changes.push((at..at + marker.len(), symbol.repeat(marker.len())));
+        return Ok(());
+    }
+    let title = offsets[heading.row];
+    let line = &src[title..start];
+    if level > 2 {
+        if row != heading.row + 1 {
+            return Err("Для уровня 3–6 сначала объедините строки заголовка".into());
+        }
+        let insert = title + line.len() - line.trim_start_matches(' ').len();
+        changes.push((insert..insert, format!("{} ", "#".repeat(level))));
+    }
+    let remove_from = if start + raw.len() == src.len() {
+        title + line.trim_end_matches(['\r', '\n']).len()
+    } else {
+        start
+    };
+    changes.push((remove_from..start + raw.len(), String::new()));
+    Ok(())
+}
+
+/// Remove only Markdown delimiters. A trailing hash in C# or an escaped
+/// hash belongs to the title. Keep edits separate so cursors inside it
+/// retain their original UTF-8 positions and selection direction.
+fn strip_atx(
+    line: &str,
+    start: usize,
+    level: usize,
+    replacement: String,
+    changes: &mut Vec<(Range<usize>, String)>,
+) -> Result<()> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (actual, _) = crate::references::heading(line).ok_or("Не найден маркер заголовка")?;
+    if level != actual {
+        return Err("Уровень заголовка изменился".into());
+    }
+    let rest = line[level..].trim_start_matches([' ', '\t']);
+    let title_start = start + line.len() - rest.len();
+    changes.push((start..title_start, replacement));
+    let title = rest.trim_end_matches([' ', '\t']);
+    let content = crate::references::atx_title(title);
+    if content.len() < title.len() {
+        changes.push((
+            title_start + content.len()..title_start + title.len(),
+            String::new(),
+        ));
+    }
+    Ok(())
+}
+
+fn clear_headings(
+    src: &str,
+    offsets: &[usize],
+    selected: &BTreeSet<usize>,
+    selections: &[(Range<usize>, bool)],
+) -> Result<FormatEdit> {
+    let headings = crate::outline(src);
+    let mut changes = Vec::new();
+    let mut retained = Vec::new();
+    for h in &headings {
+        let last = h.underline.unwrap_or(h.row);
+        if selected.range(h.row..=last).next().is_none() {
+            retained.push(h);
+            continue;
+        }
+        if h.underline.is_some() {
+            setext_changes(src, offsets, h, 0, &mut changes)?;
+        } else {
+            let from = offsets[h.row];
+            let end = offsets.get(h.row + 1).copied().unwrap_or(src.len());
+            let line = src[from..end].trim_start_matches(' ');
+            strip_atx(line, end - line.len(), h.level, String::new(), &mut changes)?;
+        }
+    }
+    if changes.is_empty() {
+        return Err("В выделении нет заголовков оглавления".into());
+    }
+    let edit = apply_prefixes(src, selections, changes, true)?;
+    if !edit.body_only(src) {
+        return Err("Правка затрагивает свойства заметки".into());
+    }
+    // A former heading can join an adjacent Setext title, become a new
+    // heading, or open a fence that absorbs later sections.
+    let mut next = src.to_owned();
+    next.replace_range(edit.range.clone(), &edit.text);
+    let after = crate::outline(&next);
+    if retained.len() != after.len()
+        || retained.iter().zip(&after).any(|(old, new)| {
+            old.row != new.row
+                || old.underline != new.underline
+                || old.level != new.level
+                || old.title != new.title
+                || old.source_title != new.source_title
+        })
+    {
+        return Err(
+            "Снятие оформления изменит другие заголовки. Проверьте разделители абзацев".into(),
+        );
+    }
+    Ok(edit)
+}
+
 pub fn format_lines(
     src: &str,
     selections: &[(Range<usize>, bool)],
@@ -88,24 +213,62 @@ pub fn format_lines(
     }
     let first = *selected.first().ok_or("Нет курсора")?;
     templates::check_body_position(src, offsets[first])?;
+    if style == LineStyle::ClearHeading {
+        return clear_headings(src, &offsets, &selected, selections);
+    }
     let body = properties::body(src);
     let base = src.len() - body.len();
     let mut blocked = BTreeSet::new();
+    // Comments are masked by outline(), so the unmasked scan can miss a
+    // heading in their presence. Otherwise avoid an extra outline pass
+    // when the selection contains only ordinary lines.
+    let mut possible_setext = body.contains("%%");
     for (event, span) in Parser::new(body).into_offset_iter() {
         let lo = line_at(base + span.start);
         let hi = line_at(base + span.end.saturating_sub(1));
         match event {
+            Event::Start(Tag::Heading { .. }) if lo < hi => {
+                possible_setext |= selected.range(lo..=hi).next().is_some();
+            }
             Event::Start(Tag::CodeBlock(_)) => blocked.extend(lo..=hi),
             Event::Code(_) if lo < hi => blocked.extend(lo..=hi),
             _ => {}
+        }
+    }
+    let multiple = selected.len() > 1;
+    let mut setext = Vec::new();
+    if matches!(
+        style,
+        LineStyle::H1
+            | LineStyle::H2
+            | LineStyle::H3
+            | LineStyle::H4
+            | LineStyle::H5
+            | LineStyle::H6
+    ) && possible_setext
+    {
+        for h in crate::outline(src) {
+            let Some(end) = h.underline else { continue };
+            if selected.range(h.row..=end).next().is_none() {
+                continue;
+            }
+            if blocked.range(h.row..=end).next().is_some() {
+                return Err("Выделение затрагивает блок кода".into());
+            }
+            for row in h.row..=end {
+                selected.remove(&row);
+            }
+            setext.push(h);
         }
     }
     let mut rows = Vec::new();
     for &i in &selected {
         let start = offsets[i];
         let end = offsets.get(i + 1).map_or(src.len(), |p| p - 1);
-        let text = &src[start..end];
-        if selected.len() > 1 && text.trim().is_empty() {
+        let text = src[start..end]
+            .strip_suffix('\r')
+            .unwrap_or(&src[start..end]);
+        if multiple && text.trim().is_empty() {
             continue;
         }
         if blocked.contains(&i) {
@@ -113,11 +276,16 @@ pub fn format_lines(
         }
         rows.push(Row::parse(i, start, text));
     }
-    if rows.is_empty() {
+    if rows.is_empty() && setext.is_empty() {
         return Err("Нет строк для оформления".into());
     }
-    let remove = rows.iter().all(|r| r.matches(style));
+    let remove = rows.iter().all(|r| r.matches(style))
+        && (setext.is_empty() || setext.iter().all(|h| h.level == style.heading().len()));
     let mut changes = Vec::new();
+    for heading in &setext {
+        let level = if remove { 0 } else { style.heading().len() };
+        setext_changes(src, &offsets, heading, level, &mut changes)?;
+    }
     let mut last = None;
     let mut count = 0;
     for row in rows {
@@ -178,9 +346,50 @@ pub fn format_lines(
                 _ => format!("{} ", style.heading()),
             }
         };
-        changes.push((pos..marker_end, prefix));
+        if row.marker.starts_with('#') {
+            let level = row.marker.trim_end().len();
+            if remove || matches!(style, LineStyle::Bullet | LineStyle::Numbered) {
+                let end = offsets.get(row.number + 1).copied().unwrap_or(src.len());
+                strip_atx(&src[pos..end], pos, level, prefix, &mut changes)?;
+            } else {
+                // A level change should only replace the opening hash run.
+                // Keep tabs, extra spaces, empty titles and closing hashes.
+                changes.push((pos..pos + level, style.heading().to_owned()));
+            }
+        } else {
+            changes.push((pos..marker_end, prefix));
+        }
     }
-    apply_prefixes(src, selections, changes, first == 0 && remove)
+    if setext.is_empty() {
+        return apply_prefixes(src, selections, changes, first == 0 && remove);
+    }
+    changes.sort_by_key(|(r, _)| r.start);
+    let edit = apply_prefixes(src, selections, changes, first == 0 && remove)?;
+    if !edit.body_only(src) {
+        return Err("Правка затрагивает свойства заметки".into());
+    }
+    let mut updated = src.to_owned();
+    updated.replace_range(edit.range.clone(), &edit.text);
+    let parsed = crate::outline(&updated);
+    let level = style.heading().len();
+    for old in setext {
+        let index = parsed.partition_point(|h| h.row < old.row);
+        let next = parsed.get(index).filter(|h| h.row == old.row);
+        let valid = if remove {
+            next.is_none()
+        } else {
+            next.is_some_and(|h| {
+                h.level == level
+                    && h.title == old.title
+                    && h.source_title == old.source_title
+                    && h.underline == old.underline.filter(|_| level <= 2)
+            })
+        };
+        if !valid {
+            return Err("После изменения нарушается разметка заголовка".into());
+        }
+    }
+    Ok(edit)
 }
 
 /// Apply ordered, disjoint Markdown marker edits as one undoable change.

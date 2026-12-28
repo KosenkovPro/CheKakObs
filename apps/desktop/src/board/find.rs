@@ -1,10 +1,51 @@
 use super::*;
 use gpui_component::input::{Input, InputEvent, InputState};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 const LIMIT: usize = 10_000;
+const PAGE: usize = 6;
+mod list;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Scope {
+    #[default]
+    All,
+    Text,
+    Files,
+    Preview,
+    Url,
+    Groups,
+    Edges,
+}
+
+impl Scope {
+    const ITEMS: [(Self, &'static str, &'static str); 7] = [
+        (Self::All, "all", "Везде"),
+        (Self::Text, "text", "Текст"),
+        (Self::Files, "files", "Пути"),
+        (Self::Preview, "preview", "Просмотр"),
+        (Self::Url, "url", "URL"),
+        (Self::Groups, "groups", "Группы"),
+        (Self::Edges, "edges", "Связи"),
+    ];
+    fn index(self) -> usize {
+        Self::ITEMS.iter().position(|item| item.0 == self).unwrap()
+    }
+    fn matches(self, field: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Text => field == "text",
+            Self::Files => matches!(field, "file" | "subpath"),
+            Self::Preview => field == "preview",
+            Self::Url => field == "url",
+            Self::Groups => matches!(field, "group" | "background"),
+            Self::Edges => field == "label",
+        }
+    }
+}
+
 struct Field {
     edge: bool,
     index: usize,
@@ -17,6 +58,7 @@ impl Field {
         let start = range.start.saturating_sub(180);
         let end = (range.end + 180).min(self.text.len());
         search::Excerpt {
+            location: None,
             before: self.text[self.text.ceil_char_boundary(start)..range.start].to_owned(),
             matched: self.text[range.clone()].to_owned(),
             after: self.text[range.end..self.text.floor_char_boundary(end)].to_owned(),
@@ -24,10 +66,19 @@ impl Field {
     }
 }
 
+struct Match {
+    field: usize,
+    span: Range<usize>,
+    position: Option<(u32, usize)>,
+}
+
 #[derive(Default)]
 struct Results {
-    hits: Vec<(usize, Range<usize>)>,
-    objects: HashSet<(bool, usize)>,
+    hits: Vec<Match>,
+    edges: BTreeSet<usize>,
+    nodes: BTreeSet<usize>,
+    endpoints: BTreeSet<usize>,
+    matched_preview: bool,
     truncated: bool,
     invalid: bool,
 }
@@ -37,6 +88,7 @@ fn scan(
     query: &str,
     sensitive: bool,
     whole: bool,
+    scope: Scope,
     alive: std::sync::Weak<()>,
 ) -> Results {
     let mut result = Results::default();
@@ -52,7 +104,20 @@ fn scan(
         if alive.strong_count() == 0 {
             break;
         }
+        if !scope.matches(source.name) {
+            continue;
+        }
+        // Keep finding distinct objects beyond the excerpt limit.
+        let indices = if source.edge {
+            &mut result.edges
+        } else {
+            &mut result.nodes
+        };
+        if result.truncated && indices.contains(&source.index) {
+            continue;
+        }
         let text = &source.text;
+        let mut cursor = search::CardCursor::default();
         let mut at = 0;
         while let Some(m) = regex.find_at(text, at) {
             if alive.strong_count() == 0 {
@@ -65,12 +130,19 @@ fn scan(
                 at = m.start() + text[m.start()..].chars().next().unwrap().len_utf8();
                 continue;
             }
+            result.matched_preview |= source.name == "preview";
+            indices.insert(source.index);
             if result.hits.len() == LIMIT {
                 result.truncated = true;
-                return result;
+                break;
             }
-            result.hits.push((field, m.range()));
-            result.objects.insert((source.edge, source.index));
+            let position = matches!(source.name, "text" | "group" | "label")
+                .then(|| cursor.advance(text, m.start()));
+            result.hits.push(Match {
+                field,
+                span: m.range(),
+                position,
+            });
             at = m.end();
         }
     }
@@ -84,6 +156,8 @@ pub(super) struct Find {
     query: SharedString,
     sensitive: bool,
     whole: bool,
+    scope: Scope,
+    list: bool,
     results: Results,
     index: usize,
     pending: bool,
@@ -97,11 +171,26 @@ enum Op {
     Previous,
     Case,
     Whole,
+    Scope,
+    List,
+    Page(bool),
+    SelectCards(SelectionKind),
     Select(usize),
     Close,
 }
 
+#[derive(Clone, Copy)]
+enum SelectionKind {
+    Nodes,
+    Endpoints,
+}
+
 impl View {
+    pub(super) fn find_endpoint(&self, index: usize) -> bool {
+        self.find
+            .as_ref()
+            .is_some_and(|f| f.results.endpoints.contains(&index))
+    }
     fn find_fields(&self) -> Vec<Field> {
         let mut fields = Vec::new();
         for (index, n) in self.data.nodes.iter().enumerate() {
@@ -155,36 +244,46 @@ impl View {
     }
 
     pub(super) fn find_hit(&self, edge: bool, index: usize) -> bool {
-        self.find
-            .as_ref()
-            .is_some_and(|f| f.results.objects.contains(&(edge, index)))
+        self.find.as_ref().is_some_and(|f| {
+            if edge {
+                f.results.edges.contains(&index)
+            } else {
+                f.results.nodes.contains(&index)
+            }
+        })
     }
 
-    fn result(&self, index: usize) -> Option<(&Field, &Range<usize>, &str)> {
+    fn result(&self, index: usize) -> Option<(&Field, &Match, &str)> {
         let f = self.find.as_ref()?;
-        let (field, span) = f.results.hits.get(index)?;
-        let field = &f.fields[*field];
+        let hit = f.results.hits.get(index)?;
+        let field = &f.fields[hit.field];
         let id = if field.edge {
             &self.data.edges[field.index].id
         } else {
             &self.data.nodes[field.index].id
         };
-        Some((field, span, id))
+        Some((field, hit, id))
     }
 
     fn match_json(&self, i: usize) -> Value {
-        let Some((field, span, id)) = self.result(i) else {
+        let Some((field, hit, id)) = self.result(i) else {
             return Value::Null;
         };
+        let span = &hit.span;
         let excerpt = field.excerpt(span);
         json!({"index":i,"id":id,"edge":field.edge,"field":field.name,"startByte":span.start,"endByte":span.end,
+          "line":hit.position.map(|p| p.0),"column":hit.position.map(|p| p.1),
           "before":excerpt.before,"matched":excerpt.matched,"after":excerpt.after})
     }
 
     pub(super) fn find_state(&self) -> Value {
         let mut state = if let Some(f) = &self.find {
             json!({"open":true,"query":(f.query.len()<=4096).then_some(f.query.as_str()),"caseSensitive":f.sensitive,"wholeWord":f.whole,
-            "pending":f.pending,"invalid":f.results.invalid,"total":f.results.hits.len(),"truncated":f.results.truncated,
+            "scope":Scope::ITEMS[f.scope.index()].1,"listOpen":f.list,"pageSize":PAGE,
+            "listOffset":(f.list && !f.results.hits.is_empty()).then_some(f.index / PAGE * PAGE),
+            "matchedNodes":f.results.nodes.len(),"matchedEdges":f.results.edges.len(),
+            "endpointNodes":f.results.endpoints.len(),
+            "objects":f.results.edges.len()+f.results.nodes.len(),"pending":f.pending,"invalid":f.results.invalid,"total":f.results.hits.len(),"truncated":f.results.truncated,
             "current":(!f.results.hits.is_empty()).then_some(f.index)})
         } else {
             json!({"open":false})
@@ -193,6 +292,9 @@ impl View {
             &json!([
                 self.path,
                 self.data.file_revision(),
+                self.selected_node,
+                self.selected_edge,
+                self.multi,
                 self.find
                     .as_ref()
                     .map(|f| format!("{:?}/{}", f.input.entity_id(), f.serial)),
@@ -217,7 +319,11 @@ impl Desk {
             f.input.update(cx, |field, cx| field.focus(w, cx));
             return;
         }
-        let input = cx.new(|cx| InputState::new(w, cx).placeholder("Найти на холсте"));
+        let hint = self
+            .appearance
+            .language
+            .text("Найти на холсте", "Find in Canvas");
+        let input = cx.new(|cx| InputState::new(w, cx).placeholder(hint));
         let events = cx.subscribe(&input, |s, q, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && s.board
@@ -235,6 +341,8 @@ impl Desk {
             query: SharedString::default(),
             sensitive: false,
             whole: false,
+            scope: Scope::All,
+            list: false,
             results: Default::default(),
             index: 0,
             pending: false,
@@ -275,12 +383,12 @@ impl Desk {
         let alive = id.clone();
         let fields = f.fields.clone();
         let query = f.query.clone();
-        let (sensitive, whole) = (f.sensitive, f.whole);
+        let (sensitive, whole, scope) = (f.sensitive, f.whole, f.scope);
         let task = cx
             .background_executor()
-            .spawn(async move { scan(&fields, &query, sensitive, whole, alive) });
+            .spawn(async move { scan(&fields, &query, sensitive, whole, scope, alive) });
         cx.spawn(async move |this, cx| {
-            let results = task.await;
+            let mut results = task.await;
             let _ = this.update(cx, |s, cx| {
                 let same = |f: &Find| id.ptr_eq(&Arc::downgrade(&f.generation));
                 let active = s
@@ -288,13 +396,22 @@ impl Desk {
                     .as_ref()
                     .and_then(|v| v.find.as_ref())
                     .is_some_and(same);
-                let Some(f) = s
+                let Some(view) = s
                     .watched_boards()
-                    .filter_map(|v| v.find.as_mut())
-                    .find(|f| same(f))
+                    .find(|v| v.find.as_ref().is_some_and(same))
                 else {
                     return;
                 };
+                for &index in &results.edges {
+                    if let Some(e) = view.data.edges.get(index) {
+                        for id in [&e.from_node, &e.to_node] {
+                            if let Some(&node) = view.data.index.get(id) {
+                                results.endpoints.insert(node);
+                            }
+                        }
+                    }
+                }
+                let Some(f) = &mut view.find else { return };
                 f.pending = false;
                 f.index = previous.min(results.hits.len().saturating_sub(1));
                 f.results = results;
@@ -316,7 +433,7 @@ impl Desk {
             return;
         };
         let Some(f) = &v.find else { return };
-        let Some((field, range, id)) = v.result(f.index) else {
+        let Some((field, hit, id)) = v.result(f.index) else {
             return;
         };
         let mark = if field.edge {
@@ -324,7 +441,10 @@ impl Desk {
         } else {
             vault::CanvasMatch::Node(id.into())
         };
-        let excerpt = field.excerpt(range);
+        let mut excerpt = field.excerpt(&hit.span);
+        excerpt.location = hit
+            .position
+            .map(|(line, column)| (line, column, hit.span.clone()));
         v.marked = Some(mark);
         v.excerpt = Some(excerpt);
         let bounds = v.bounds.clone();
@@ -347,6 +467,27 @@ impl Desk {
                 cx.notify();
                 return;
             }
+            Op::List => {
+                f.serial = f.serial.wrapping_add(1);
+                f.list = !f.list;
+                cx.notify();
+                return;
+            }
+            Op::Scope => {
+                f.scope = Scope::ITEMS[(f.scope.index() + 1) % Scope::ITEMS.len()].0;
+                self.scan_canvas(cx);
+                return;
+            }
+            Op::Page(forward) if n > 0 && f.list => {
+                let start = f.index / PAGE * PAGE;
+                f.index = if forward {
+                    if start + PAGE < n { start + PAGE } else { 0 }
+                } else if start == 0 {
+                    (n - 1) / PAGE * PAGE
+                } else {
+                    start - PAGE
+                };
+            }
             Op::Case | Op::Whole => {
                 if matches!(op, Op::Case) {
                     f.sensitive = !f.sensitive;
@@ -358,9 +499,13 @@ impl Desk {
             }
             Op::Next if n > 0 => f.index = (f.index + 1) % n,
             Op::Previous if n > 0 => f.index = (f.index + n - 1) % n,
-            Op::Select(index) if index < n => f.index = index,
+            Op::Select(index) if index < n => {
+                f.index = index;
+                f.list = false;
+            }
             _ => return,
         }
+        f.serial = f.serial.wrapping_add(1);
         self.reveal_local_match(cx);
         cx.notify();
     }
@@ -386,6 +531,24 @@ impl Desk {
         if !v.viewport_ready() || v.options_open || self.mcp_dialog_open() || self.jump_busy(cx) {
             return focused;
         }
+        if focused
+            && k.key == "enter"
+            && (k.modifiers.control || k.modifiers.platform)
+            && !k.modifiers.shift
+            && !k.modifiers.alt
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            if !e.is_held
+                && v.marked_source().is_some()
+                && f.is_some_and(|f| {
+                    !f.pending && f.query == f.input.read(cx).value() && !f.results.hits.is_empty()
+                })
+            {
+                self.edit_marked_source(w, cx);
+            }
+            return true;
+        }
         let open =
             hotkeys::chord(k).is_some_and(|key| match self.resolve_shortcut(&key) {
                 Some(Cmd::FindInNote(false)) => true,
@@ -395,7 +558,37 @@ impl Desk {
         let op = if open {
             None
         } else if f.is_some() && k.key == "escape" {
-            Some(Op::Close)
+            Some(if f.is_some_and(|f| f.list) {
+                Op::List
+            } else {
+                Op::Close
+            })
+        } else if focused
+            && k.modifiers.alt
+            && !k.modifiers.control
+            && !k.modifiers.platform
+            && !k.modifiers.shift
+            && k.key == "down"
+        {
+            if e.is_held {
+                cx.stop_propagation();
+                w.prevent_default();
+                return true;
+            }
+            Some(Op::List)
+        } else if focused
+            && f.is_some_and(|f| f.list)
+            && !k.modifiers.shift
+            && !k.modifiers.platform
+            && !k.modifiers.control
+            && !k.modifiers.alt
+            && matches!(k.key.as_str(), "pageup" | "pagedown" | "up" | "down")
+        {
+            Some(match k.key.as_str() {
+                "up" => Op::Previous,
+                "down" => Op::Next,
+                _ => Op::Page(k.key == "pagedown"),
+            })
         } else if f.is_some() && (k.key == "f3" || (focused && k.key == "enter")) {
             Some(if k.modifiers.shift {
                 Op::Previous
@@ -420,10 +613,11 @@ impl Desk {
             return div().into_any_element();
         };
         let n = f.results.hits.len();
+        let lang = self.appearance.language;
         let caption = if f.pending {
             "…".into()
         } else if f.results.invalid {
-            "Слишком длинный запрос".into()
+            lang.text("Слишком длинный запрос", "Query too long").into()
         } else if f.query.is_empty() {
             String::new()
         } else if n == 0 {
@@ -452,16 +646,49 @@ impl Desk {
             .child(div().flex_1().min_w(px(95.)).child(Input::new(&f.input)))
             .child(div().text_sm().px_1().whitespace_nowrap().child(caption));
         for (i, (name, hint, op)) in [
-            ("Aa", "Учитывать регистр", Op::Case),
-            ("Сл", "Слово целиком", Op::Whole),
-            ("↑", "Предыдущее совпадение · Shift+Enter", Op::Previous),
-            ("↓", "Следующее совпадение · Enter", Op::Next),
-            ("×", "Закрыть поиск · Esc", Op::Close),
+            (
+                lang.text(
+                    Scope::ITEMS[f.scope.index()].2,
+                    ["All", "Text", "Paths", "Preview", "URL", "Groups", "Edges"][f.scope.index()],
+                ),
+                lang.text("Сменить область поиска", "Change search scope"),
+                Op::Scope,
+            ),
+            ("Aa", lang.text("Учитывать регистр", "Match case"), Op::Case),
+            (
+                "☰",
+                lang.text("Список совпадений · Alt+↓", "Show matches · Alt+↓"),
+                Op::List,
+            ),
+            (
+                lang.text("Сл", "W"),
+                lang.text("Слово целиком", "Whole word"),
+                Op::Whole,
+            ),
+            (
+                "↑",
+                lang.text(
+                    "Предыдущее совпадение · Shift+Enter",
+                    "Previous match · Shift+Enter",
+                ),
+                Op::Previous,
+            ),
+            (
+                "↓",
+                lang.text("Следующее совпадение · Enter", "Next match · Enter"),
+                Op::Next,
+            ),
+            (
+                "×",
+                lang.text("Закрыть поиск · Esc", "Close search · Esc"),
+                Op::Close,
+            ),
         ]
         .into_iter()
         .enumerate()
         {
             let input = f.input.clone();
+            let serial = f.serial;
             bar = bar.child(
                 div()
                     .id(("canvas-find-action", i))
@@ -472,7 +699,10 @@ impl Desk {
                     .rounded_md()
                     .cursor_pointer()
                     .when(
-                        matches!(op, Op::Case) && f.sensitive || matches!(op, Op::Whole) && f.whole,
+                        matches!(op, Op::Case) && f.sensitive
+                            || matches!(op, Op::Whole) && f.whole
+                            || matches!(op, Op::List) && f.list
+                            || matches!(op, Op::Scope) && f.scope != Scope::All,
                         |d| d.bg(self.selected()),
                     )
                     .hover(|d| d.bg(rgba(0x88888848)))
@@ -482,12 +712,20 @@ impl Desk {
                         if s.board
                             .as_ref()
                             .and_then(|v| v.find.as_ref())
-                            .is_some_and(|f| f.input == input)
+                            .is_some_and(|f| f.input == input && f.serial == serial)
                         {
                             s.canvas_find_action(op, w, cx);
                         }
                     })),
             );
+        }
+        if f.list && n > 0 {
+            return div()
+                .absolute()
+                .inset_0()
+                .child(bar)
+                .child(self.canvas_match_list(view, f, cx))
+                .into_any_element();
         }
         bar.into_any_element()
     }
@@ -517,25 +755,36 @@ impl Desk {
             })
             .ok_or("Focus the current Canvas")?;
         if a["token"] != v.find_state()["token"]
-            || v.find
-                .as_ref()
-                .is_some_and(|f| f.input.read(cx).is_composing())
+            || v.find.as_ref().is_some_and(|f| {
+                f.input.read(cx).is_composing() || f.query != f.input.read(cx).value()
+            })
         {
             return Err("Refresh desktop_canvas find state");
         }
         let op = a["operation"].as_str().ok_or("Expected operation")?;
         if op == "set" {
-            mcp_session::check_parameters(a, &["query", "caseSensitive", "wholeWord"])?;
+            mcp_session::check_parameters(a, &["query", "caseSensitive", "wholeWord", "scope"])?;
             let query = a["query"].as_str().ok_or("Supply query")?;
             if query.len() > 4096 || query.contains(['\n', '\r', '\0']) {
                 return Err("Expected one line up to 4096 UTF-8 bytes");
             }
+            let scope = a
+                .get("scope")
+                .map(|key| {
+                    Scope::ITEMS
+                        .iter()
+                        .find(|item| key == item.1)
+                        .map(|item| item.0)
+                        .ok_or("Unknown search scope")
+                })
+                .transpose()?;
             self.start_canvas_find(w, cx);
             let f = self
                 .board
                 .as_mut()
                 .and_then(|v| v.find.as_mut())
                 .ok_or("Search unavailable")?;
+            f.scope = scope.unwrap_or(f.scope);
             f.sensitive = a["caseSensitive"].as_bool().unwrap_or(f.sensitive);
             f.whole = a["wholeWord"].as_bool().unwrap_or(f.whole);
             f.input
@@ -543,12 +792,27 @@ impl Desk {
             self.scan_canvas(cx);
         } else {
             mcp_session::check_parameters(a, if op == "select" { &["index"] } else { &[] })?;
+            if matches!(op, "selectNodes" | "selectEndpoints") {
+                let kind = if op == "selectNodes" {
+                    SelectionKind::Nodes
+                } else {
+                    SelectionKind::Endpoints
+                };
+                let count = self.select_canvas_matches(kind, w, cx)?;
+                return Ok(
+                    json!({"find":self.board.as_ref().ok_or("Canvas closed")?.find_state(),"selectedNodes":count}),
+                );
+            }
             if op == "open" {
                 self.start_canvas_find(w, cx);
             } else {
                 let f = v.find.as_ref().ok_or("Open search first")?;
                 let action = match op {
                     "close" => Op::Close,
+                    "toggleList" => Op::List,
+                    "nextPage" | "previousPage" if !f.list => {
+                        return Err("Open the match list first");
+                    }
                     _ if f.pending => return Err("Search pending"),
                     _ if f.results.hits.is_empty() => return Err("No matches"),
                     "select" => Op::Select(
@@ -558,6 +822,8 @@ impl Desk {
                             .filter(|i| *i < f.results.hits.len())
                             .ok_or("Unknown result index")?,
                     ),
+                    "nextPage" => Op::Page(true),
+                    "previousPage" => Op::Page(false),
                     "next" => Op::Next,
                     "previous" => Op::Previous,
                     _ => return Err("Unknown find operation"),
@@ -577,6 +843,32 @@ impl View {
             .filter(|f| !f.pending)
             .ok_or("Wait for an active, completed search")?;
         let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+        if let Some(kind) = a.get("findObjects") {
+            let edges = kind == "edges";
+            let indices = match kind.as_str() {
+                Some("nodes") => &f.results.nodes,
+                Some("endpoints") => &f.results.endpoints,
+                Some("edges") => &f.results.edges,
+                _ => return Err("Expected nodes, edges or endpoints"),
+            };
+            let total = indices.len();
+            let records = indices.iter().skip(offset).take(limit).map(|&index| {
+                if edges {
+                    let e = &self.data.edges[index];
+                    json!({"id":e.id, "fromNode":e.from_node, "toNode":e.to_node,
+                        "selected":self.selected_edge == Some(index)})
+                } else {
+                    json!({"id":self.data.nodes[index].id, "layer":index+1,
+                        "findMatch":self.find_hit(false,index),"findEndpoint":self.find_endpoint(index),
+                        "selected":self.selected_node == Some(index) || self.multi.contains(&index)})
+                }
+            });
+            let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+            return Ok(
+                json!({"path":self.path,"revision":self.data.file_revision(),"find":self.find_state(),
+                "collection":"findObjects","findObjects":kind,"total":total,"items":items,"nextOffset":next}),
+            );
+        }
         let total = f.results.hits.len();
         let (items, next) = mcp_session::record_page(
             a,

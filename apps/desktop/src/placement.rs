@@ -47,6 +47,9 @@ pub(super) fn restore(
 ) -> Option<(Option<DisplayId>, WindowBounds)> {
     let primary = cx.primary_display().map(|d| d.id());
     let second = std::env::var_os("CK_SECOND").is_some();
+    if second && primary.is_none() {
+        return None;
+    }
     let displays = cx.displays();
     let allowed = |id| !second || Some(id) != primary;
     let target = saved

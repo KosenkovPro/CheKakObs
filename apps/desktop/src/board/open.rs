@@ -20,14 +20,40 @@ pub(super) enum Destination {
     Canvas(String),
     Base(String, String),
     Note(String, String),
+    PrepareNote(vault::graph::MissingSource),
     Link(String, String),
     Tag(String),
+    Fold(String, usize, String, bool),
+}
+
+pub(super) fn window_chord(m: gpui::Modifiers) -> bool {
+    (m.control || m.platform) && m.shift && m.alt
 }
 
 impl Destination {
-    pub(super) fn inline(action: &vault::Inline) -> Option<Self> {
+    pub(super) fn picture_link(view:&View, node:&Node, vault:&vault::Vault, pic:&vault::Picture)->Option<Self> {
+        let (from,target)=pic.link.as_ref()?;
+        Self::inline(view,node,vault,&vault::Inline::Link{from:from.clone(),target:target.clone()})
+    }
+
+    pub(super) fn inline(
+        view: &View,
+        node: &Node,
+        vault: &vault::Vault,
+        action: &vault::Inline,
+    ) -> Option<Self> {
         match action {
-            vault::Inline::Link { from, target } => Some(Self::Link(from.clone(), target.clone())),
+            vault::Inline::Link { from, target } => {
+                if from == &view.path
+                    && let Some(source) = vault::graph::MissingSource::canvas_text(
+                        vault, from, &view.data, node, target,
+                    )
+                {
+                    return Some(Self::PrepareNote(source));
+                }
+                Some(Self::Link(from.clone(), target.clone()))
+            }
+            vault::Inline::Picture(pic) => Some(Self::Picture(pic.path.clone())),
             vault::Inline::Tag(name) => Some(Self::Tag(name.clone())),
             _ => None,
         }
@@ -36,6 +62,7 @@ impl Destination {
     pub(super) fn modes(&self) -> &'static [&'static str] {
         match self {
             Self::Link(..) | Self::Note(..) => &["default", "beside", "window"],
+            Self::Pdf(_) => &["default", "window"],
             Self::Tag(_) => &["default", "toggle"],
             _ => &["default"],
         }
@@ -51,7 +78,7 @@ impl Destination {
         let mode = if m.control || m.platform {
             match self {
                 Self::Tag(_) => OpenMode::Toggle,
-                Self::Note(..) | Self::Link(..) if m.shift && m.alt => OpenMode::Window,
+                Self::Note(..) | Self::Link(..) | Self::Pdf(_) if window_chord(m) => OpenMode::Window,
                 Self::Note(..) | Self::Link(..) => OpenMode::Beside,
                 _ => OpenMode::Default,
             }
@@ -63,6 +90,9 @@ impl Destination {
 
     pub(super) fn describe(&self) -> Value {
         match self {
+            Self::PrepareNote(source) => {
+                json!({"kind":"prepareNote","graphLink":crate::graph::missing::details(source)})
+            }
             Self::Picture(path) => json!({"kind":"picture","path":path}),
             Self::Web(url) => json!({"kind":"web","url":url}),
             Self::Pdf(t) => {
@@ -77,6 +107,7 @@ impl Destination {
                 json!({"kind":if matches!(self,Self::Base(..)){"base"}else{"note"},"path":path,"subpath":part})
             }
             Self::Link(from, target) => json!({"kind":"link","from":from,"target":target}),
+            Self::Fold(_, block, identifier, collapsed) => json!({"kind":"calloutFold","block":block,"identifier":identifier,"collapsed":collapsed}),
             Self::Tag(name) => json!({"kind":"tag","tag":name}),
         }
     }
@@ -88,12 +119,19 @@ impl Destination {
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) {
+        if let Self::Fold(id, block, _, collapsed) = &self {
+            if let Some(view) = &mut desk.board {
+                view.set_card_fold(id, *block, !collapsed);
+                cx.notify();
+            }
+            return;
+        }
         if let Some(host) = &desk.file_host {
             host.with_owner(
                 move |d, w, cx| {
                     if !d.mcp_dialog_open() && !d.jump_busy(cx) && d.guard_file_edit(cx) {
-                        self.activate(d, mode, w, cx);
                         w.activate_window();
+                        self.activate(d, mode, w, cx);
                     }
                 },
                 cx,
@@ -101,9 +139,19 @@ impl Destination {
             return;
         }
         match self {
+            Self::PrepareNote(source) => {
+                if desk.mcp_dialog_open() || desk.jump_busy(cx) || !desk.guard_file_edit(cx) {
+                    return;
+                }
+                if let Err(message) = desk.review_graph_note(&source, w, cx) {
+                    desk.status = message.into();
+                }
+                cx.notify();
+            }
+            Self::Fold(..) => unreachable!(),
             Self::Picture(path) => desk.show_picture(Some(path), w, cx),
             Self::Web(url) => desk.open_web(&url, w, cx),
-            Self::Pdf(t) => desk.open_pdf(t, w, cx),
+            Self::Pdf(t) => desk.follow_pdf(t, matches!(mode, OpenMode::Window), w, cx),
             Self::Audio(path, time) => {
                 if let Err(message) = desk.play_audio(Ok(path), time, None, w, cx) {
                     desk.status = message;
@@ -165,11 +213,19 @@ impl View {
             return None;
         };
         let part = subpath.as_deref().unwrap_or_default();
+        if vault.local_media(file) == Some(LocalMedia::Pdf) {
+            return vault::PdfTarget::new(file.clone()).fragment(part).ok().map(Pdf);
+        }
         if vault.is_base(file) {
             return Some(Base(file.clone(), part.into()));
         }
         if vault.contains_note(file) {
             return Some(Note(file.clone(), part.into()));
+        }
+        if let Some(source) =
+            vault::graph::MissingSource::canvas_file(vault, &self.path, &self.data, node)
+        {
+            return Some(PrepareNote(source));
         }
         if part.is_empty() && vault.is_board(file) {
             return Some(Canvas(file.clone()));

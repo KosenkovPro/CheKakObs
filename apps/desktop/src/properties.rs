@@ -5,24 +5,37 @@ use gpui_component::RopeExt;
 use gpui_component::input::Rope;
 use ropey::extra::esoterica::ropes_are_instances;
 mod catalog;
+mod inline;
+mod list_draft;
+pub(crate) use list_draft::{DraftAction, ListDraft};
+pub(crate) mod completion;
 pub(crate) use catalog::CatalogPanel;
+pub(crate) mod form_mcp;
 mod panel;
+pub(crate) mod mirror;
 pub(crate) mod reorder;
 pub(crate) mod rows;
 pub(crate) use panel::Panel;
 // The YAML parser only consumes the opening block. Preserve offsets and
 // avoid flattening the Markdown body when a note is large.
 pub(crate) fn yaml_prefix(text: &Rope) -> String {
+    bounded_yaml_prefix(text, usize::MAX).unwrap_or_default()
+}
+
+pub(crate) fn bounded_yaml_prefix(text: &Rope, max_bytes: usize) -> Option<String> {
     let first: String = text.chars().take(5).collect();
     if !matches!(first.as_str(), "---" | "---\r")
         && !first.starts_with("---\n")
         && !first.starts_with("---\r\n")
     {
-        return String::new();
+        return None;
     }
     let mut prefix = String::new();
     let mut line = 0;
     for ch in text.chars() {
+        if prefix.len() + ch.len_utf8() > max_bytes {
+            return None;
+        }
         prefix.push(ch);
         if ch == '\n' {
             if line > 0 && matches!(&prefix[line..], "---\n" | "...\n" | "---\r\n" | "...\r\n") {
@@ -31,7 +44,7 @@ pub(crate) fn yaml_prefix(text: &Rope) -> String {
             line = prefix.len();
         }
     }
-    prefix
+    Some(prefix)
 }
 pub(crate) fn parse_fields(text: &Rope) -> vault::Result<Vec<yaml::Field>> {
     yaml::fields(&yaml_prefix(text))
@@ -74,6 +87,7 @@ impl Edit {
     fn current(&self, tab: &Tab, cx: &App) -> bool {
         tab.e.entity_id() == self.owner
             && tab.popout == self.window
+            && tab.reading == self.reading
             && tab.n.path == self.path
             && tab.conflict.is_none()
             && tab.property_snapshot(&self.revision, &self.snapshot, tab.e.read(cx).text())
@@ -86,6 +100,7 @@ pub(super) fn list_chip(
     index: usize,
     color: Rgba,
     remove: Stateful<Div>,
+    lang: vault::UiLanguage,
 ) -> Div {
     div()
         .flex()
@@ -99,17 +114,38 @@ pub(super) fn list_chip(
             remove
                 .flex_none()
                 .role(Role::Button)
-                .aria_label(format!("Удалить элемент {} из списка «{}»", index + 1, key))
+                .aria_label(format!("{} {} {} «{}»", lang.text("Удалить элемент", "Delete item"), index + 1, lang.text("из списка", "from list"), key))
                 .px_1()
                 .py_1()
                 .rounded_md()
                 .cursor_pointer()
                 .hover(|d| d.bg(rgba(0xe2717933)))
-                .tooltip(|w, cx| {
-                    gpui_component::tooltip::Tooltip::new("Удалить элемент…").build(w, cx)
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(lang.text("Удалить элемент…", "Delete item…")).build(w, cx)
                 })
                 .child("×"),
         )
+}
+
+impl Edit {
+    fn prepare_removal(&mut self, removal: Op, lang: vault::UiLanguage) -> vault::Result<()> {
+        if self.removal != Some(removal) {
+            return Err("Удаление недоступно".into());
+        }
+        let prefix = yaml_prefix(&self.snapshot);
+        let (span, token) = yaml::change(&prefix, removal, &self.key, "")?;
+        self.preview = Some(preview_yaml(&prefix, span, &token));
+        self.heading = if let Op::RemoveItem(i) = removal {
+            format!("{} {} {} «{}»?", lang.text("Удалить элемент", "Delete item"),
+                i + 1, lang.text("из списка", "from list"), self.key)
+        } else {
+            format!("{} «{}» {}", lang.text("Удалить свойство", "Delete property"),
+                self.key, lang.text("со всеми значениями?", "and all its values?"))
+        };
+        self.confirm = true;
+        self.inline = false;
+        Ok(())
+    }
 }
 
 pub(super) fn removal_action(op: Op, list: bool) -> Option<Op> {
@@ -120,17 +156,22 @@ pub(super) fn removal_action(op: Op, list: bool) -> Option<Op> {
     }
 }
 
-pub(super) fn removal_label(op: Op) -> &'static str {
+pub(super) fn removal_label(op: Op, lang: vault::UiLanguage) -> &'static str {
     if op == Op::Delete {
-        "Удалить свойство…"
+        lang.text("Удалить свойство…", "Delete property…")
     } else {
-        "Удалить элемент…"
+        lang.text("Удалить элемент…", "Delete item…")
     }
 }
 
 pub(super) struct Edit {
+    completion: completion::Completion,
+    _names: Option<Arc<()>>,
+    draft: ListDraft,
+    existing: std::collections::HashSet<String>,
     owner: EntityId,
     window: Option<AnyWindowHandle>,
+    reading: bool,
     snapshot: Rope,
     pub heading: String,
     pub value: String,
@@ -159,12 +200,36 @@ pub(super) const TYPES: [(Format, &str); 6] = [
     (Format::DateTime, "Дата и время"),
 ];
 
-fn type_label(kind: Format) -> &'static str {
-    TYPES
+pub(crate) fn property_icon(key: &str, kind: Option<Format>) -> Icon {
+    if vault::tags::tag_key(key) {
+        return Icon::Tag;
+    }
+    match kind {
+        Some(Format::Text) => Icon::PropertyText,
+        Some(Format::Number) => Icon::PropertyNumber,
+        Some(Format::Boolean) => Icon::PropertyBoolean,
+        Some(Format::List) => Icon::PropertyList,
+        Some(Format::Date) => Icon::Calendar,
+        Some(Format::DateTime) => Icon::Clock,
+        None => Icon::Settings,
+    }
+}
+
+pub(crate) fn type_label(kind: Format, lang: vault::UiLanguage) -> &'static str {
+    let english = match kind {
+        Format::Text => "Text",
+        Format::Number => "Number",
+        Format::Date => "Date",
+        Format::Boolean => "Checkbox",
+        Format::List => "List",
+        Format::DateTime => "Date & time",
+    };
+    let russian = TYPES
         .iter()
         .find(|(k, _)| *k == kind)
         .expect("known format")
-        .1
+        .1;
+    lang.text(russian, english)
 }
 
 impl Edit {
@@ -247,6 +312,7 @@ impl Desk {
                 let extra = q.read(cx);
                 extra.is_composing() || !extra.value().is_empty()
             })
+            || !edit.draft.items.is_empty()
             || edit.op != edit.initial_op;
         if pending {
             p.error = "Сохраните изменения свойства или отмените редактирование".into();
@@ -263,7 +329,7 @@ impl Desk {
         let t = self.tabs.get(self.active)?;
         (edit.inline
             && self.workspace.live
-            && self.workspace.properties
+            && self.workspace.live_property_display() == vault::PropertyDisplay::Visible
             && !self.preview()
             && !self.special_view()
             && self.empty_index().is_none()
@@ -274,11 +340,16 @@ impl Desk {
         .then_some(p)
     }
 
-    fn edit_field(
+    fn edit_field(&mut self, cmd: Cmd, snapshot: &Rope, owner: EntityId, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_field(cmd, snapshot, owner, false, w, cx)
+    }
+
+    fn activate_field(
         &mut self,
         cmd: Cmd,
         snapshot: &Rope,
         owner: EntityId,
+        search: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -300,6 +371,22 @@ impl Desk {
         let tab = &self.tabs[self.active];
         if tab.n.path != path || !tab.property_snapshot(&revision, snapshot, tab.e.read(cx).text())
         {
+            return;
+        }
+        if search {
+            if tab.opening || tab.conflict.is_some() || tab.e.read(cx).is_composing() || self.jump_busy(cx) {
+                return;
+            }
+            let item = match op {
+                Op::Rename => None,
+                Op::Value(i) => Some(i),
+                _ => return,
+            };
+            let query = self.sidebar.properties.inline_fields(snapshot).as_ref().as_ref().ok()
+                .and_then(|fields| fields.iter().find(|f| f.key == key)?.search_query(item));
+            if let Some(query) = query {
+                self.search_property_query(query, w, cx);
+            }
             return;
         }
         let remove = matches!(op, Op::RemoveItem(_));
@@ -347,24 +434,6 @@ impl Desk {
             .w_full()
             .items_center()
             .gap_1()
-            .on_mouse_down_out(cx.listener(move |s, _, w, cx| {
-                if !s.picker.as_ref().is_some_and(|p| p.input == input) {
-                    return;
-                }
-                if s.guard_property_input(cx) {
-                    s.dismiss_picker(w, cx);
-                } else {
-                    w.prevent_default();
-                    cx.stop_propagation();
-                    if !input.read(cx).is_composing()
-                        && let Some(p) = &mut s.picker
-                        && let picker::Mode::Property(edit) = &mut p.mode
-                    {
-                        edit.inline = false;
-                        input.update(cx, |q, cx| q.focus(w, cx));
-                    }
-                }
-            }))
             .child(div().min_w_0().flex_1().child(Input::new(&p.input)))
             .child(
                 div()
@@ -429,7 +498,33 @@ impl Desk {
             .flex()
             .flex_col()
             .w_full()
+            .on_mouse_down_out(cx.listener(move |s, _, w, cx| {
+                if !s.picker.as_ref().is_some_and(|p| p.input == input) {
+                    return;
+                }
+                if s.guard_property_input(cx) {
+                    s.dismiss_picker(w, cx);
+                } else {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    if !input.read(cx).is_composing()
+                        && let Some(p) = &mut s.picker
+                        && let picker::Mode::Property(edit) = &mut p.mode
+                    {
+                        edit.inline = false;
+                        input.update(cx, |q, cx| q.focus(w, cx));
+                    }
+                }
+            }))
             .child(controls)
+            .children(match &p.mode {
+                picker::Mode::Property(edit) if !edit.confirm => edit.draft.controls(self,edit.op,&p.input,cx,Self::stage_property),
+                _ => None,
+            })
+            .children(match &p.mode {
+                picker::Mode::Property(edit) if !edit.confirm => edit.completion.buttons(self,&p.input,cx,Self::choose_property_link),
+                _ => None,
+            })
             .when(!p.error.is_empty(), |d| {
                 d.child(
                     div()
@@ -445,9 +540,12 @@ impl Desk {
     }
 
     pub(super) fn property_layer(t: &Tab, fields: Div) -> impl IntoElement {
-        let editor = t.e.clone();
-        let rows = t.live.1.property_rows.get();
-        let scroll = t.live.1.property_scroll.clone();
+        Self::property_overlay(t.e.clone(), &t.live.1, fields)
+    }
+
+    fn property_overlay(editor: Entity<EditorState>, media: &live_media::Media, fields: Div) -> AnyElement {
+        let rows = media.property_rows.get();
+        let scroll = media.property_scroll.clone();
         canvas(
             move |bounds, w, cx| {
                 let state = editor.read(cx);
@@ -464,30 +562,7 @@ impl Desk {
                 {
                     return None;
                 }
-                let mut form = div()
-                    .id(("inline-properties", editor.entity_id()))
-                    .occlude()
-                    .w(width)
-                    .h(height)
-                    .relative()
-                    .child(
-                        div()
-                            .id("property-list")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .text_sm()
-                            .pr_3()
-                            .py_1()
-                            .child(fields),
-                    )
-                    .child(
-                        gpui_component::scroll::Scrollbar::vertical(&scroll)
-                            .mode(gpui_component::scroll::ScrollbarMode::Always),
-                    )
-                    .into_any_element();
-                form.layout_as_root(size(width, height).map(AvailableSpace::Definite), w, cx);
-                form.prepaint_at(origin, w, cx);
+                let form = Self::property_box(&editor, fields, scroll, origin, width, height, w, cx);
                 Some(form)
             },
             |_, mut form, w, cx| {
@@ -498,6 +573,36 @@ impl Desk {
         )
         .absolute()
         .inset_0()
+        .into_any_element()
+    }
+
+    fn property_box(editor: &Entity<EditorState>, fields: Div, scroll: ScrollHandle,
+        origin: Point<Pixels>, width: Pixels, height: Pixels, w: &mut Window, cx: &mut App) -> AnyElement {
+        let mut form = div()
+            .id(("inline-properties", editor.entity_id()))
+            .occlude()
+            .w(width)
+            .h(height)
+            .relative()
+            .child(
+                div()
+                    .id("property-list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .text_sm()
+                    .pr_3()
+                    .py_1()
+                    .child(fields),
+            )
+            .child(
+                gpui_component::scroll::Scrollbar::vertical(&scroll)
+                    .mode(gpui_component::scroll::ScrollbarMode::Always),
+            )
+            .into_any_element();
+        form.layout_as_root(size(width, height).map(AvailableSpace::Definite), w, cx);
+        form.prepaint_at(origin, w, cx);
+        form
     }
 
     fn inline_property_fields(&self, t: &Tab, cx: &Context<Self>) -> Div {
@@ -540,40 +645,13 @@ impl Desk {
                 picker::Mode::Property(edit) if edit.key == field.key => Some((p, edit.op)),
                 _ => None,
             });
-            let change_type =
-                field.format().map(|kind| {
-                    let src = snapshot.clone();
-                    let cmd = command(Op::Convert(kind));
-                    let symbol = match kind {
-                        Format::Text => "Aa",
-                        Format::Number => "123",
-                        Format::Date => "▦",
-                        Format::Boolean => "☑",
-                        Format::List => "☷",
-                        Format::DateTime => "◷",
-                    };
-                    let label = TYPES.iter().find(|(k, _)| *k == kind).unwrap().1;
-                    let bg = self.selected();
-                    div()
-                        .id(("property-format", field.row))
-                        .flex_none()
-                        .w(px(32.))
-                        .text_center()
-                        .text_xs()
-                        .rounded_md()
-                        .py_1()
-                        .cursor_pointer()
-                        .text_color(self.accent())
-                        .hover(move |d| d.bg(bg))
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(format!("{label} · Изменить тип"))
-                                .build(w, cx)
-                        })
-                        .child(symbol)
-                        .on_click(cx.listener(move |s, _, w, cx| {
-                            s.edit_field(cmd.clone(), &src, owner, w, cx)
-                        }))
-                });
+            let change_type = field.conversion_target(&self.workspace).map(|kind| {
+                let src = snapshot.clone();
+                let cmd = command(Op::Convert(kind));
+                self.inline_type_button(field).on_click(
+                    cx.listener(move |s, _, w, cx| s.edit_field(cmd.clone(), &src, owner, w, cx)),
+                )
+            });
             let src = snapshot.clone();
             let rename = command(Op::Rename);
             let append = command(Op::Append);
@@ -590,21 +668,56 @@ impl Desk {
                 let src = snapshot.clone();
                 let cmd = command(Op::Value(i));
                 let color = self.selected();
-                let label = match v.kind {
-                    Kind::DateTime => format!("◷  {}", v.text.replace('T', " ")),
-                    Kind::Date => format!("▦  {}", v.text),
-                    Kind::Boolean => {
-                        if v.text == "true" {
-                            "☑".into()
-                        } else {
-                            "☐".into()
+                let link=self.rendered_property_link(&t.n.path,v);
+                let web=if self.workspace.web {v.web_destination()}else{None};
+                let tag = self.property_tag_button(id, &field.key, v).map(|(name, button)| {
+                    let path = t.n.path.clone();
+                    let revision = t.n.rev.clone();
+                    let source = snapshot.clone();
+                    button.on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
+                        cx.stop_propagation();
+                        if s.picker.is_none() && !s.special_view() && !s.preview() && !s.jump_busy(cx)
+                            && s.tabs.get(s.active).is_some_and(|tab| tab.e.entity_id() == owner
+                                && tab.n.path == path && tab.conflict.is_none() && !tab.opening
+                                && !tab.e.read(cx).is_composing()
+                                && tab.property_snapshot(&revision, &source, tab.e.read(cx).text()))
+                        {
+                            s.action(Cmd::SearchTag(name.clone(), event.modifiers().shift), w, cx);
                         }
-                    }
-                    _ if v.text.is_empty() => "Пусто".into(),
-                    _ => v.text.clone(),
-                };
-                let value = div()
-                    .id(("prop", id))
+                    }))
+                });
+                let value = self
+                    .inline_value_button(id, &field.key, v,link.as_ref(),web.as_ref(),tag)
+                    .when_some(web,|button,(url,_)|{
+                        let open=self.property_web_button(id,&url);
+                        let path=t.n.path.clone();
+                        let revision=t.n.rev.clone();
+                        let source=snapshot.clone();
+                        button.child(open.on_click(cx.listener(move|s,_,w,cx|{
+                            cx.stop_propagation();
+                            if s.workspace.web && s.picker.is_none() && !s.special_view() && !s.preview() && !s.jump_busy(cx)
+                                && s.tabs.get(s.active).is_some_and(|tab|tab.e.entity_id()==owner && tab.n.path==path
+                                    && tab.conflict.is_none() && !tab.opening && !tab.e.read(cx).is_composing()
+                                    && tab.property_snapshot(&revision,&source,tab.e.read(cx).text())){
+                                s.action(Cmd::Link(path.clone(),url.clone()),w,cx);
+                            }
+                        })))
+                    })
+                    .when_some(link, |button,link|{
+                        let path=t.n.path.clone();
+                        let revision=t.n.rev.clone();
+                        let source=snapshot.clone();
+                        button.child(self.property_link_button(id,&link)
+                            .on_click(cx.listener(move|s,event:&ClickEvent,w,cx|{
+                                cx.stop_propagation();
+                                if s.picker.is_none() && !s.special_view() && !s.preview() && !s.jump_busy(cx)
+                                    && s.tabs.get(s.active).is_some_and(|tab|tab.e.entity_id()==owner&&tab.n.path==path
+                                        &&tab.conflict.is_none()&&!tab.opening&&tab.property_snapshot(&revision,&source,tab.e.read(cx).text()))
+                                    && s.v.journal_link_current(&s.workspace.journal,&path,&link){
+                                    s.action(Cmd::property_link(path.clone(),link.clone(),event.modifiers()),w,cx);
+                                }
+                            })))
+                    })
                     .when(cfg!(all(test, windows)), |d| {
                         #[cfg(all(test, windows))]
                         let d = if id == 1 {
@@ -616,17 +729,9 @@ impl Desk {
                         };
                         d
                     })
-                    .rounded_md()
-                    .px_2()
-                    .py_1()
-                    .max_w_full()
-                    .truncate()
-                    .cursor_pointer()
-                    .min_w_0()
-                    .hover(move |d| d.bg(color).underline())
-                    .child(label)
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        s.edit_field(cmd.clone(), &src, owner, w, cx)
+                    .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                        let m = e.modifiers();
+                        s.activate_field(cmd.clone(), &src, owner, m.control || m.platform, w, cx)
                     }));
                 if field.list && !field.read_only {
                     let source = snapshot.clone();
@@ -638,7 +743,7 @@ impl Desk {
                         },
                     ));
                     let value = target.bind(value, Some(i), cx, drop_field.clone());
-                    values = values.child(list_chip(value, &field.key, i, color, button));
+                    values = values.child(list_chip(value, &field.key, i, color, button, self.appearance.language));
                 } else {
                     values = values.child(value);
                 }
@@ -676,10 +781,20 @@ impl Desk {
                         target.bind(
                             div()
                                 .id(("property-name", field.row))
+                                .role(Role::Button)
+                                .aria_label(format!("{} «{}»", self.appearance.language.text("Переименовать свойство", "Rename property"), field.key))
+                                .tooltip({
+                                    let key = self.property_search_hint(field.key.clone(), &field.key, None);
+                                    move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(key.clone())
+                                            .build(w, cx)
+                                    }
+                                })
                                 .cursor_pointer()
                                 .hover(|d| d.underline())
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.edit_field(rename.clone(), &src, owner, w, cx)
+                                .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                                    let m = e.modifiers();
+                                    s.activate_field(rename.clone(), &src, owner, m.control || m.platform, w, cx)
                                 }))
                                 .w(relative(0.28))
                                 .truncate()
@@ -720,8 +835,9 @@ impl Desk {
         }
         self.leave_graph();
         let tab = self.tabs.get(self.active).ok_or("Откройте заметку")?;
-        parse_fields(tab.e.read(cx).committed_text())?;
-        let extra = cx.new(|cx| InputState::new(w, cx).placeholder("Значение"));
+        let fields = parse_fields(tab.e.read(cx).committed_text())?;
+        let lang = self.appearance.language;
+        let extra = cx.new(|cx| InputState::new(w, cx).placeholder(lang.text("Значение", "Value")));
         cx.subscribe(
             &extra,
             |s, q, ev: &gpui_component::input::InputEvent, cx| {
@@ -744,10 +860,15 @@ impl Desk {
             return Err("Проверьте доступность редактора".into());
         }
         let edit = Edit {
+            reading: tab.reading,
+            completion: Default::default(),
+            draft: Default::default(),
+            _names: Some(self.sidebar.catalog.keep_names()),
+            existing: fields.into_iter().map(|f| f.key.to_lowercase()).collect(),
             owner: tab.e.entity_id(),
             window: tab.popout,
             snapshot: tab.e.read(cx).committed_text().clone(),
-            heading: "Добавить свойство".into(),
+            heading: self.appearance.language.text("Добавить свойство", "Add property").into(),
             key: String::new(),
             value: String::new(),
             op: Op::Add(Format::Text),
@@ -770,6 +891,20 @@ impl Desk {
         }
         self.start_picker(picker::Mode::Property(edit), w, cx);
         Ok(())
+    }
+
+    pub(super) fn check_reading_property(&mut self, key: String, item: usize, checked: bool,
+        path: String, rev: String, w: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.is_some() { return; }
+        if let Err(e) = self.open_property(key, vault::properties::Action::Value(item), path, rev, w, cx) {
+            self.status = e;
+        } else if let Some(p) = &self.picker
+            && let picker::Mode::Property(edit) = &p.mode
+            && edit.boolean && edit.value == checked.to_string()
+        {
+            self.choose_property_value(if checked { "false" } else { "true" }, w, cx);
+            self.apply_property(w, cx);
+        }
     }
 
     pub(super) fn open_property(
@@ -803,27 +938,33 @@ impl Desk {
             .iter()
             .find(|f| f.key == key)
             .ok_or("Свойство не найдено")?;
+        let lang = self.appearance.language;
+        let (op, removal) = match op {
+            Op::Delete if !field.read_only => (Op::Rename, Some(op)),
+            Op::RemoveItem(i) if field.list && !field.read_only => (Op::Value(i), Some(op)),
+            _ => (op, None),
+        };
         let (heading, initial, month) = match op {
             Op::MoveItem { .. } | Op::MoveProperty(_) => (
-                reorder::title(op, &key).ok_or("Недоступное действие")?,
+                reorder::title(op, &key, lang).ok_or("Недоступное действие")?,
                 String::new(),
                 None,
             ),
             Op::Convert(_) => (
-                format!("Изменить тип свойства «{key}»"),
+                format!("{} «{key}»", lang.text("Изменить тип свойства", "Change property type for")),
                 String::new(),
                 None,
             ),
-            Op::Rename => (format!("Переименовать свойство «{key}»"), key.clone(), None),
-            Op::Append => (format!("{key} · Добавить значение"), String::new(), None),
+            Op::Rename => (format!("{} «{key}»", lang.text("Переименовать свойство", "Rename property")), key.clone(), None),
+            Op::Append => (format!("{key} · {}", lang.text("Добавить значение", "Add value")), String::new(), None),
             Op::Value(index) => {
                 let value = field.values.get(index).ok_or("Значение не найдено")?;
                 let kind = match value.kind {
-                    Kind::Text => "Текст",
-                    Kind::Number => "Число",
+                    Kind::Text => lang.text("Текст", "Text"),
+                    Kind::Number => lang.text("Число", "Number"),
                     Kind::Boolean => "true / false",
-                    Kind::DateTime => "Дата и время · ГГГГ-ММ-ДДTчч:мм",
-                    Kind::Date => "Дата · ГГГГ-ММ-ДД",
+                    Kind::DateTime => lang.text("Дата и время · ГГГГ-ММ-ДДTчч:мм", "Date & time · YYYY-MM-DDThh:mm"),
+                    Kind::Date => lang.text("Дата · ГГГГ-ММ-ДД", "Date · YYYY-MM-DD"),
                 };
                 (
                     format!("{key}   ·   {kind}"),
@@ -841,11 +982,17 @@ impl Desk {
         {
             return Err("Проверьте доступность редактора".into());
         }
-        let edit = Edit {
+        let mut conversion_error = None;
+        let mut edit = Edit {
+            reading: tab.reading,
             owner: tab.e.entity_id(),
             window: tab.popout,
             snapshot: tab.e.read(cx).committed_text().clone(),
             heading,
+            completion: Default::default(),
+            draft: ListDraft { append: field.list, ..Default::default() },
+            _names: field.suggests_values(op).then(|| self.sidebar.catalog.keep_names()),
+            existing: Default::default(),
             inline: false,
             datetime: matches!(op,Op::Value(i) if field.values[i].kind==Kind::DateTime),
             boolean: matches!(op,Op::Value(i) if field.values[i].kind==Kind::Boolean),
@@ -864,9 +1011,13 @@ impl Desk {
                 && field.format() != Some(kind)
             {
                 let prefix = yaml_prefix(&snapshot);
-                yaml::change(&prefix, op, &field.key, "")
-                    .ok()
-                    .map(|(span, token)| preview_yaml(&prefix, span, &token))
+                match yaml::change(&prefix, op, &field.key, "") {
+                    Ok((span, token)) => Some(preview_yaml(&prefix, span, &token)),
+                    Err(error) => {
+                        conversion_error = Some(error);
+                        None
+                    }
+                }
             } else {
                 None
             },
@@ -875,7 +1026,13 @@ impl Desk {
             value: initial,
             month,
         };
+        if let Some(action) = removal {
+            edit.prepare_removal(action, lang)?;
+        }
         self.start_picker(picker::Mode::Property(edit), w, cx);
+        if let Some(error) = conversion_error && let Some(p) = &mut self.picker {
+            p.error = error;
+        }
         Ok(())
     }
 
@@ -928,9 +1085,9 @@ impl Desk {
         } else if deleting || edit.confirm {
             return Err("Для удаления нажмите кнопку подтверждения".into());
         } else if let Some(extra) = &edit.extra {
-            yaml::change(&text, edit.op, &input, &extra.read(cx).value())?
+            edit.draft.patch(&text, edit.op, &input, &extra.read(cx).value())?
         } else {
-            yaml::change(&text, edit.op, &edit.key, &input)?
+            edit.draft.patch(&text, edit.op, &edit.key, &input)?
         };
         if (deleting || edit.op.is_move() || matches!(edit.op, Op::Convert(_)))
             && edit.preview.as_ref() != Some(&preview_yaml(&text, span.clone(), &token))
@@ -944,8 +1101,12 @@ impl Desk {
             self.in_note_window(tab, w, cx, |w, cx| {
                 replace_property_token(&tab.e, span, token, w, cx)
             })?;
-            self.tabs[self.active].reading = false;
-            self.persist_property(e.entity_id(), dirty, w, cx)?;
+            let reading=detached.is_none() && self.preview();
+            let saved=self.persist_property(e.entity_id(),dirty,w,cx);
+            if reading && self.preview() && self.tabs.get(self.active).is_some_and(|t| t.e==e){
+                self.reload_page(cx);
+            }
+            saved?;
         }
         self.dismiss_picker(w, cx);
         if changed {
@@ -1007,21 +1168,7 @@ impl Desk {
             && let Some(removal) = edit.removal
         {
             if !edit.confirm {
-                let prefix = yaml_prefix(&edit.snapshot);
-                match yaml::change(&prefix, removal, &edit.key, "") {
-                    Ok((span, token)) => {
-                        edit.preview = Some(preview_yaml(&prefix, span, &token));
-                        edit.heading = if let Op::RemoveItem(i) = removal {
-                            format!("Удалить элемент {} из списка «{}»?", i + 1, edit.key)
-                        } else {
-                            format!("Удалить свойство «{}» со всеми значениями?", edit.key)
-                        };
-                        edit.confirm = true;
-                        edit.inline = false;
-                        p.error.clear();
-                    }
-                    Err(message) => p.error = message,
-                }
+                p.error = edit.prepare_removal(removal, self.appearance.language).err().unwrap_or_default();
             } else if let Err(e) = self.patch_property(true, w, cx)
                 && let Some(p) = &mut self.picker
             {
@@ -1031,27 +1178,60 @@ impl Desk {
         }
     }
 
-    pub(crate) fn property_suggestions(&self, input: &Entity<InputState>, cx: &App) -> Option<Div> {
-        if self.workspace.property_types.is_empty() || input.read(cx).is_composing() {
+    pub(crate) fn property_options(&self, name: &str, existing: &std::collections::HashSet<String>) -> Vec<(String, Format)> {
+        let query = name.to_lowercase();
+        let configured = &self.workspace.property_types;
+        let standard = ["tags", "aliases", "cssclasses"].into_iter()
+            .filter(|key| key.starts_with(&query) && *key != query && !configured.contains_key(*key))
+            .map(|key| (key.to_owned(), Format::List));
+        let keys = self.sidebar.catalog.names(&self.v).map_or(&[][..], |c| c.keys.as_slice());
+        let first = keys.partition_point(|k| k.folded < query);
+        let discovered = keys[first..].iter()
+            .take_while(|k| k.folded.starts_with(&query))
+            .filter(|k| k.folded != query && !existing.contains(&k.folded)
+                && !configured.contains_key(&k.folded)
+                && !matches!(k.folded.as_str(), "tags" | "aliases" | "cssclasses"))
+            .filter_map(|k| {
+                let kind = self.workspace.new_property_type(&k.name).or_else(|| k.suggested_format())?;
+                Some((k.name.clone(), kind))
+            });
+        configured.range(query.clone()..)
+            .take_while(|(k, _)| k.starts_with(&query))
+            .filter(|(k, _)| *k != &query)
+            .map(|(_, entry)| entry.clone())
+            .chain(standard)
+            .chain(discovered)
+            .filter(|(name, _)| !existing.contains(&name.to_lowercase()))
+            .take(5)
+            .collect()
+    }
+    pub(crate) fn property_suggestions<T: 'static>(
+        &self,
+        existing: &std::collections::HashSet<String>,
+        completion: &completion::Completion,
+        input: &Entity<InputState>,
+        cx: &Context<T>,
+        choose: fn(&mut T, String, &mut Window, &mut Context<T>),
+    ) -> Option<Div> {
+        if input.read(cx).is_composing() {
             return None;
         }
-        let query = input.read(cx).value().to_lowercase();
+        let selected = completion.selected_name(input, cx);
+        let names = self.property_options(&input.read(cx).value(), existing);
+        let lang = self.appearance.language;
+        let message = match self.sidebar.catalog.name_coverage(&self.v) {
+            None => Some(lang.text("Поиск свойств…", "Finding properties…").to_owned()),
+            Some(Err(())) => Some(lang.text("Каталог свойств недоступен", "Property catalog unavailable").to_owned()),
+            Some(Ok(0)) => None,
+            Some(Ok(count)) => Some(format!("{} · {count}", lang.text("Пропущено файлов", "Files skipped"))),
+        };
+        if names.is_empty() && message.is_none() {
+            return None;
+        }
         let mut options = div().flex().flex_wrap().gap_1().text_xs();
-        let mut any = false;
-        for (i, (key, (name, kind))) in self
-            .workspace
-            .property_types
-            .range(query.clone()..)
-            .take_while(|(k, _)| k.starts_with(&query))
-            .take(5)
-            .enumerate()
-        {
-            if key == &query {
-                continue;
-            }
-            any = true;
-            let name = name.clone();
+        for (i, (name, kind)) in names.into_iter().enumerate() {
             let input = input.clone();
+            let prefix = input.read(cx).value();
             options = options.child(
                 div()
                     .id(("suggest-property", i))
@@ -1060,18 +1240,41 @@ impl Desk {
                     .px_1()
                     .rounded_sm()
                     .bg(self.selected())
+                    .when(selected.as_ref() == Some(&name), |el| el.text_color(self.accent()).border_1().border_color(self.accent()))
                     .max_w_full()
                     .truncate()
-                    .child(format!("{name} · {}", type_label(*kind)))
+                    .child(format!("{name} · {}", type_label(kind, self.appearance.language)))
                     .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-                    .on_click(move |_, w, cx| {
-                        if !input.read(cx).is_composing() {
-                            input.update(cx, |q, cx| q.set_value(name.clone(), w, cx));
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if !input.read(cx).is_composing() && input.read(cx).value() == prefix {
+                            choose(s, name.clone(), w, cx);
                         }
-                    }),
+                    })),
             );
         }
-        any.then_some(options)
+        if let Some(message) = message {
+            options = options.child(div().text_color(self.muted_text()).child(message));
+        }
+        Some(options)
+    }
+
+    fn set_property_name(&mut self, name: String, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.picker else { return };
+        let picker::Mode::Property(edit) = &mut p.mode else {
+            return;
+        };
+        if !matches!(edit.op, Op::Add(_) | Op::Rename)
+            || edit.confirm
+            || p.input.read(cx).is_composing()
+        {
+            return;
+        }
+        edit.completion.highlight_name(&p.input, None, cx);
+        let kind = self.sidebar.catalog.new_type(&self.v, &self.workspace, &name);
+        p.input.update(cx, |v, cx| v.replace_all(name, w, cx));
+        edit.suggest_type(kind, cx);
+        p.error.clear();
+        cx.notify();
     }
 
     pub(super) fn property_form(
@@ -1080,6 +1283,7 @@ impl Desk {
         query: &str,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.appearance.language;
         let bg = self.selected();
         let extra_text = edit.extra.as_ref().map(|q| q.read(cx).value());
         let current = extra_text.as_ref().map_or(query, |text| text.as_ref());
@@ -1089,17 +1293,18 @@ impl Desk {
         {
             match edit.op {
                 Op::Add(_) | Op::Rename => {
-                    tools = tools.child(copy_field_input(&p.input, "Копировать имя"))
+                    tools = tools.child(copy_field_input(&p.input, lang.text("Копировать имя", "Copy name")))
                 }
                 Op::Value(_) | Op::Append => {
-                    tools = tools.child(copy_field_input(&p.input, "Копировать значение"))
+                    tools = tools.child(copy_field_input(&p.input, lang.text("Копировать значение", "Copy value")))
                 }
                 _ => {}
             }
             if let Some(extra) = &edit.extra {
-                tools = tools.child(copy_field_input(extra, "Копировать значение"));
+                tools = tools.child(copy_field_input(extra, lang.text("Копировать значение", "Copy value")));
             }
         }
+        tools = tools.children(edit.draft.copy_button(lang)).children(edit.draft.pending_button(lang));
         tools = tools.child(
             div()
                 .id("cancel-property-form")
@@ -1108,7 +1313,7 @@ impl Desk {
                 .px_2()
                 .py_1()
                 .text_xs()
-                .child("Отменить")
+                .child(lang.text("Отменить", "Cancel"))
                 .on_click(cx.listener(|s, _, w, cx| s.cancel_property_edit(w, cx))),
         );
         let mut form = div()
@@ -1129,18 +1334,20 @@ impl Desk {
             return form.child(
                 div()
                     .text_sm()
-                    .child("Источник изменился или недоступен. Скопируйте ввод перед отменой."),
+                    .child(lang.text("Источник изменился или недоступен. Скопируйте ввод перед отменой.", "Source changed or unavailable. Copy your input before cancelling.")),
             );
         }
         if matches!(edit.op, Op::Add(_))
             && let Some(p) = &self.picker
         {
-            form = form.children(self.property_suggestions(&p.input, cx));
+            form = form.children(self.property_suggestions(&edit.existing, &edit.completion, &p.input, cx, Self::set_property_name));
         }
         let converting = matches!(edit.op, Op::Convert(_));
         if edit.extra.is_some() || converting {
             let mut types = div().flex().flex_wrap().gap_1();
-            for (i, (kind, label)) in TYPES.into_iter().enumerate() {
+            for (i, (kind, _)) in TYPES.into_iter().enumerate() {
+                if !edit.draft.items.is_empty() && kind != Format::List { continue; }
+                let label = type_label(kind, lang);
                 types = types.child(
                     div()
                         .id(("prop-type", i))
@@ -1174,7 +1381,7 @@ impl Desk {
                                             Err(e) => p.error = e,
                                         }
                                     } else {
-                                        p.error = "Заметка изменилась".into();
+                                        p.error = lang.text("Заметка изменилась", "Note changed").into();
                                     }
                                     cx.notify();
                                     return;
@@ -1191,9 +1398,9 @@ impl Desk {
         }
         if converting || edit.confirm || edit.op.is_move() {
             form = form.child(div().text_xs().child(if edit.op.is_move() {
-                "Проверьте новый порядок в текущей заметке."
+                lang.text("Проверьте новый порядок в текущей заметке.", "Review the new order in the current note.")
             } else {
-                "Изменится только это свойство в текущей заметке."
+                lang.text("Изменится только это свойство в текущей заметке.", "Only this property in the current note will change.")
             }));
             let Some((before, after)) = &edit.preview else {
                 return form;
@@ -1202,7 +1409,7 @@ impl Desk {
                 .id("property-preview")
                 .max_h(px(205.))
                 .overflow_y_scroll();
-            for (title, value) in [("Сейчас", before), ("После изменения", after)]
+            for (title, value) in [(lang.text("Сейчас", "Current"), before), (lang.text("После изменения", "After change"), after)]
             {
                 diff = diff
                     .child(
@@ -1228,42 +1435,28 @@ impl Desk {
             form = form
                 .child(Input::new(extra))
                 .child(div().text_xs().child(match edit.op {
-                    Op::Add(Format::List) => "Введите первый элемент или оставьте список пустым",
-                    Op::Add(Format::DateTime) => "ГГГГ-ММ-ДДTчч:мм или ГГГГ-ММ-ДДTчч:мм:сс",
-                    Op::Add(Format::Date) => "ГГГГ-ММ-ДД",
-                    Op::Add(Format::Boolean) => "true или false",
-                    Op::Add(Format::Number) => "Десятичный разделитель — точка",
-                    _ => "Кавычки добавятся автоматически",
+                    Op::Add(Format::List) if edit.draft.editing.is_some() => lang.text("Исправьте выбранное значение", "Edit the selected item"),
+                    Op::Add(Format::List) => lang.text("При применении непустое поле добавится последним", "A nonempty input is added last on apply"),
+                    Op::Add(Format::DateTime) => lang.text("ГГГГ-ММ-ДДTчч:мм или ГГГГ-ММ-ДДTчч:мм:сс", "YYYY-MM-DDThh:mm or YYYY-MM-DDThh:mm:ss"),
+                    Op::Add(Format::Date) => lang.text("ГГГГ-ММ-ДД", "YYYY-MM-DD"),
+                    Op::Add(Format::Boolean) => lang.text("true или false", "true or false"),
+                    Op::Add(Format::Number) => lang.text("Десятичный разделитель — точка", "Use a decimal point"),
+                    _ => lang.text("Кавычки добавятся автоматически", "Quotes will be added automatically"),
                 }));
         }
+        if !edit.confirm && matches!(edit.op, Op::Add(Format::Text | Format::List) | Op::Value(_) | Op::Append)
+            && let Some(p) = &self.picker {
+            form = form.children(edit.draft.controls(self, edit.op, edit.extra.as_ref().unwrap_or(&p.input),cx,Self::stage_property));
+            form = form.children(edit.completion.buttons(self,edit.extra.as_ref().unwrap_or(&p.input),cx,Self::choose_property_link));
+        }
         if edit.boolean && !edit.confirm {
-            let mut buttons = div().flex().gap_2();
-            for (id, value, label) in [
-                ("yes", "true", "☑ Отмечено"),
-                ("no", "false", "☐ Не отмечено"),
-            ] {
-                buttons = buttons.child(
-                    div()
-                        .id(id)
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(current == value, |d| d.bg(bg))
-                        .hover(move |d| d.bg(bg))
-                        .child(label)
-                        .on_click(
-                            cx.listener(move |s, _, w, cx| s.choose_property_value(value, w, cx)),
-                        ),
-                );
-            }
-            form = form.child(buttons);
+            form = form.child(self.boolean_controls(current, cx, Self::choose_property_value));
         }
         if let Some(removal) = edit.removal {
             let label = if edit.confirm {
-                "Подтвердить удаление"
+                lang.text("Подтвердить удаление", "Confirm deletion")
             } else {
-                removal_label(removal)
+                removal_label(removal, lang)
             };
             form = form.child(
                 div()
@@ -1290,24 +1483,7 @@ impl Desk {
             edit.month.as_deref(),
             current,
             cx,
-            |s, choice, w, cx| {
-                let Some(p) = &mut s.picker else { return };
-                let picker::Mode::Property(edit) = &mut p.mode else {
-                    return;
-                };
-                let input = edit.extra.as_ref().unwrap_or(&p.input).read(cx);
-                if input.is_composing() {
-                    return;
-                }
-                match choice.resolve(&mut edit.month, edit.datetime, &input.value()) {
-                    Ok(Some(value)) => s.choose_property_value(&value, w, cx),
-                    Ok(None) => cx.notify(),
-                    Err(e) => {
-                        p.error = e;
-                        cx.notify();
-                    }
-                }
-            },
+            Self::pick_property_date,
         );
         form.child(
             div()
@@ -1317,11 +1493,29 @@ impl Desk {
                 .bg(bg)
                 .p_2()
                 .text_center()
-                .child("Применить")
+                .child(lang.text("Применить", "Apply"))
                 .on_click(cx.listener(|s, _, w, cx| s.apply_property(w, cx))),
         )
     }
 
+    fn pick_property_date(&mut self, choice: DatePick, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.picker else { return };
+        let picker::Mode::Property(edit) = &mut p.mode else {
+            return;
+        };
+        let input = edit.extra.as_ref().unwrap_or(&p.input).read(cx);
+        if input.is_composing() {
+            return;
+        }
+        match choice.resolve(&mut edit.month, edit.datetime, &input.value()) {
+            Ok(Some(value)) => self.choose_property_value(&value, w, cx),
+            Ok(None) => cx.notify(),
+            Err(e) => {
+                p.error = e;
+                cx.notify();
+            }
+        }
+    }
     pub(super) fn choose_property_value(
         &mut self,
         value: &str,
@@ -1336,7 +1530,7 @@ impl Desk {
                 return;
             }
             input.update(cx, |q, cx| {
-                q.set_value(value.to_owned(), w, cx);
+                q.replace_all(value.to_owned(), w, cx);
                 q.focus(w, cx);
             });
             p.error.clear();
@@ -1408,6 +1602,41 @@ impl DatePick {
     }
 }
 impl Desk {
+    pub(super) fn boolean_controls<T: 'static>(
+        &self,
+        current: &str,
+        cx: &Context<T>,
+        pick: fn(&mut T, &str, &mut Window, &mut Context<T>),
+    ) -> Div {
+        let lang = self.appearance.language;
+        let bg = self.selected();
+        let mut buttons = div().flex().flex_wrap().gap_2();
+        for (id, value, label) in [
+            ("yes", "true", lang.text("☑ Отмечено", "☑ Checked")),
+            ("no", "false", lang.text("☐ Не отмечено", "☐ Unchecked")),
+        ] {
+            buttons = buttons.child(
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(if current == value {
+                        format!("{label} · {}", lang.text("выбрано", "selected"))
+                    } else {
+                        label.to_owned()
+                    })
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(current == value, |d| d.bg(bg))
+                    .hover(move |d| d.bg(bg))
+                    .child(label)
+                    .on_click(cx.listener(move |s, _, w, cx| pick(s, value, w, cx))),
+            );
+        }
+        buttons
+    }
+
     pub(super) fn date_controls<T: 'static>(
         &self,
         mut form: Div,
@@ -1417,15 +1646,16 @@ impl Desk {
         cx: &Context<T>,
         pick: fn(&mut T, DatePick, &mut Window, &mut Context<T>),
     ) -> Div {
+        let lang = self.appearance.language;
         let bg = self.selected();
         if datetime {
             let mut clock = div().flex().flex_wrap().items_center().gap_1();
             for (i, (label, step)) in [
-                ("Сейчас", 0),
-                ("−1 ч", -60),
-                ("−1 мин", -1),
-                ("+1 мин", 1),
-                ("+1 ч", 60),
+                (lang.text("Сейчас", "Now"), 0),
+                (lang.text("−1 ч", "−1 h"), -60),
+                (lang.text("−1 мин", "−1 min"), -1),
+                (lang.text("+1 мин", "+1 min"), 1),
+                (lang.text("+1 ч", "+1 h"), 60),
             ]
             .into_iter()
             .enumerate()
@@ -1433,6 +1663,8 @@ impl Desk {
                 clock = clock.child(
                     div()
                         .id(("property-time", i))
+                        .role(Role::Button)
+                        .aria_label(label)
                         .px_2()
                         .py_1()
                         .rounded_md()
@@ -1448,22 +1680,25 @@ impl Desk {
         }
         if let Some(month) = selected_month.and_then(|s| yaml::month(s, 0)) {
             let date = month.first.to_string();
+            let today = vault::Journal::default().clock_text(false).ok();
+            let selected = current.split('T').next();
+            let accent = self.accent();
             let mut header = div().flex().items_center().justify_between();
             for step in [-1, 0, 1] {
                 if step == 0 {
                     let months = [
-                        "Январь",
-                        "Февраль",
-                        "Март",
-                        "Апрель",
-                        "Май",
-                        "Июнь",
-                        "Июль",
-                        "Август",
-                        "Сентябрь",
-                        "Октябрь",
-                        "Ноябрь",
-                        "Декабрь",
+                        lang.text("Январь", "January"),
+                        lang.text("Февраль", "February"),
+                        lang.text("Март", "March"),
+                        lang.text("Апрель", "April"),
+                        lang.text("Май", "May"),
+                        lang.text("Июнь", "June"),
+                        lang.text("Июль", "July"),
+                        lang.text("Август", "August"),
+                        lang.text("Сентябрь", "September"),
+                        lang.text("Октябрь", "October"),
+                        lang.text("Ноябрь", "November"),
+                        lang.text("Декабрь", "December"),
                     ];
                     header = header.child(format!(
                         "{} {}",
@@ -1476,6 +1711,12 @@ impl Desk {
                     header = header.child(
                         div()
                             .id(("month", (step + 1) as usize))
+                            .role(Role::Button)
+                            .aria_label(if step < 0 {
+                                lang.text("Предыдущий месяц", "Previous month")
+                            } else {
+                                lang.text("Следующий месяц", "Next month")
+                            })
                             .cursor_pointer()
                             .px_3()
                             .py_1()
@@ -1489,7 +1730,7 @@ impl Desk {
                 }
             }
             let mut grid = div().flex().flex_wrap();
-            for day in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"] {
+            for day in [lang.text("Пн", "Mo"), lang.text("Вт", "Tu"), lang.text("Ср", "We"), lang.text("Чт", "Th"), lang.text("Пт", "Fr"), lang.text("Сб", "Sa"), lang.text("Вс", "Su")] {
                 grid = grid.child(
                     div()
                         .w(relative(1. / 7.01))
@@ -1503,17 +1744,27 @@ impl Desk {
             }
             for d in 1..=month.days {
                 let value = format!("{}-{d:02}", &date[..7]);
+                let active = selected == Some(value.as_str());
+                let is_today = today.as_deref() == Some(value.as_str());
                 grid = grid.child(
                     div()
                         .id(("day", d as usize))
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "{}{}{}",
+                            value,
+                            if is_today { lang.text(" · сегодня", " · today") } else { "" },
+                            if active { lang.text(" · выбрано", " · selected") } else { "" }
+                        ))
+                        .when(is_today, |el| {
+                            el.text_color(accent).font_weight(FontWeight::SEMIBOLD)
+                        })
                         .w(relative(1. / 7.01))
                         .py_1()
                         .rounded_md()
                         .cursor_pointer()
                         .text_center()
-                        .when(current.split('T').next() == Some(value.as_str()), |el| {
-                            el.bg(bg)
-                        })
+                        .when(active, |el| el.bg(bg))
                         .hover(move |el| el.bg(bg))
                         .child(d.to_string())
                         .on_click(cx.listener(move |s, _, w, cx| {
@@ -1522,6 +1773,24 @@ impl Desk {
                 );
             }
             form = form.child(header).child(grid);
+            if let Some(today) = today {
+                form = form.child(
+                    div()
+                        .id("property-today")
+                        .role(Role::Button)
+                        .aria_label(format!("{} · {today}", lang.text("Сегодня", "Today")))
+                        .cursor_pointer()
+                        .text_color(accent)
+                        .rounded_md()
+                        .py_1()
+                        .text_center()
+                        .hover(move |el| el.bg(bg))
+                        .child(lang.text("Сегодня", "Today"))
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            pick(s, DatePick::Day(today.clone()), w, cx)
+                        })),
+                );
+            }
         }
 
         form

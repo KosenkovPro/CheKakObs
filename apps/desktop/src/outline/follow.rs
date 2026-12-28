@@ -15,6 +15,12 @@ impl Tree {
         !self.follow.paused.get()
     }
 
+    pub(super) fn keyboard_start(&self, start: usize) {
+        self.follow.start.set(start);
+    }
+    pub(crate) fn keyboard_cursor(&self) -> Option<usize> {
+        self.follow.last.get()
+    }
     pub(crate) fn page_start(&self) -> usize {
         self.follow.start.get()
     }
@@ -48,8 +54,20 @@ impl Tree {
         dragging: bool,
         owner_active: bool,
     ) -> (usize, Option<usize>) {
+        if !dragging && let Some(index) = self.take_reveal() {
+            // Collapsing a branch can move the editor marker up to its
+            // parent on the following paint. Keep the keyboard choice.
+            self.follow.last.set(
+                current
+                    .and_then(|i| self.headings.get(i))
+                    .and_then(|h| self.at_row(h.row)),
+            );
+            self.follow.force.set(false);
+            self.reveal.set(None);
+            return (self.display_start(query), Some(index));
+        }
         if !query.is_empty() {
-            return (0, None);
+            return (self.display_start(query), None);
         }
         let state = &self.follow;
         if dragging {
@@ -69,6 +87,9 @@ impl Tree {
             }
             false
         };
+        if changed {
+            self.clear_choice();
+        }
         let restored = state.restored.replace(false);
         let force = state.force.replace(false);
         if moved.is_none() && !force && (restored || !changed || state.paused.get()) {
@@ -110,6 +131,7 @@ impl Tree {
 
     pub(crate) fn follow_controls(
         &self,
+        lang: vault::UiLanguage,
         action: impl Fn(&mut Desk, u8, &mut Context<Desk>) + 'static,
         cx: &Context<Desk>,
     ) -> Div {
@@ -119,13 +141,13 @@ impl Tree {
             (
                 0,
                 if self.follow.paused.get() {
-                    "Включить слежение"
+                    lang.text("Включить слежение", "Resume following")
                 } else {
-                    "Приостановить слежение"
+                    lang.text("Приостановить слежение", "Pause following")
                 },
             ),
-            (1, "К разделу"),
-            (2, "← Ранее"),
+            (1, lang.text("К разделу", "Reveal section")),
+            (2, lang.text("← Ранее", "← Previous")),
         ] {
             if i == 2 && self.page_start() == 0 {
                 continue;
@@ -144,6 +166,7 @@ impl Tree {
         bar
     }
     pub(crate) fn follow_action(&self, action: u8, limit: usize, scroll: &ScrollHandle) {
+        self.clear_choice();
         match action {
             0 => {
                 let paused = !self.follow.paused.get();

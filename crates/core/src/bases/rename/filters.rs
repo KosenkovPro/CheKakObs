@@ -15,10 +15,16 @@ impl Filters {
 impl Document {
     pub fn filters(&self) -> Result<Filters> {
         let (_, index) = self.origin.as_ref().ok_or("Откройте файл базы")?;
+        self.filters_at(*index)
+    }
+    pub fn filters_at(&self, index: usize) -> Result<Filters> {
+        if self.revision != super::super::position_revision(&self.source, index) {
+            return Err("Обновите представление базы".into());
+        }
         let root: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
         Ok(Filters {
             common: root.filters,
-            local: root.views.get(*index).ok_or("Нет представления")?["filters"].clone(),
+            local: root.views.get(index).ok_or("Нет представления")?["filters"].clone(),
             formulas: root.formulas,
         })
     }
@@ -37,6 +43,31 @@ impl Vault {
         {
             return Err("Обновите базу и выберите поддерживаемое представление".into());
         }
+        Self::update_filters(path, doc, index, next, rev)
+    }
+    pub fn plan_embedded_filters(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        next: &Filters,
+        route: &[(String, String)],
+    ) -> Result<EmbeddedEdit> {
+        if doc.table.is_err() || doc.origin.as_ref().is_some_and(|(_, i)| *i != index) {
+            return Err("Обновите представление базы".into());
+        }
+        self.plan_embedded_definition(path, doc, route, |target, rev| {
+            Self::update_filters(target, doc, &index, next, rev)
+        })
+    }
+    fn update_filters(
+        path: &str,
+        doc: &Document,
+        index: &usize,
+        next: &Filters,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
         {
@@ -44,7 +75,7 @@ impl Vault {
         }
         let src = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut expected: Value = parse(src)?;
-        let old = doc.filters()?;
+        let old = doc.filters_at(*index)?;
         if old == *next {
             return Err("Фильтры не изменились".into());
         }
@@ -80,7 +111,10 @@ impl Vault {
         let describe =
             |f: &Filters| format!("Все представления · {}\nТекущее · {}", f.common, f.local);
         Ok(RenamePlan {
-            remap: None,
+            remap: Some(PositionChange::Filters {
+                index: *index,
+                common: old.common != next.common,
+            }),
             path: path.into(),
             rev: rev.clone(),
             original: raw.clone(),
@@ -118,6 +152,9 @@ impl RenamePlan {
             source: self.replacement.clone(),
             index: *index,
             affected: match &self.remap {
+                Some(PositionChange::Filters { common: true, .. }) => {
+                    (0..doc.views.len()).filter(|i| i != index).collect()
+                }
                 Some(PositionChange::FormulaViews(views)) => {
                     views.iter().copied().filter(|i| i != index).collect()
                 }
@@ -187,7 +224,7 @@ impl FilterPreview {
         if v.base_changed(&self.path, &self.revision) {
             return Err("База изменилась. Обновите представление".into());
         }
-        // Shared formula changes can affect other views. Do not approve a
+        // Shared formula and filter changes can affect other views. Do not approve a
         // preview when a dependent background view cannot be evaluated.
         for i in self.affected {
             if cancelled() {

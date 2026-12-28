@@ -3,6 +3,9 @@ use super::{Result, Vault, err, properties, tags};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, io::Read};
+mod clipboard;
+mod folds;
+pub use folds::FoldSnapshot;
 mod expr;
 mod watch;
 pub use watch::RowWatch;
@@ -13,13 +16,13 @@ mod property_usage;
 pub use property_usage::PropertyUsage;
 mod cell;
 mod frontmatter;
-pub use cell::{CellDraft, CellRequest};
+pub use cell::{CellDraft, CellRequest, RangeHistory, RangeMode, RangeOutcome, RangePlan};
 mod links;
 mod outgoing;
 mod rename;
-pub use links::{ViewLinks, view_fragment};
+pub use links::{RestoreLinks, ViewLinkHit, ViewLinks, view_fragment};
 pub use rename::{
-    Appearance, Columns, FilterPreview, Filters, FormulaCatalog, FormulaInfo, Grouping, RenamePlan,
+    Appearance, BaseLinkCheck, BaseSnapshot, Columns, EmbeddedEdit, FormulaChange, ViewChange, FilterPreview, Filters, FormulaCatalog, FormulaInfo, Grouping, PreviousName, RenamePlan,
 };
 mod embed;
 mod scalar;
@@ -41,6 +44,8 @@ pub struct Position {
     pub sort: Option<(usize, bool)>,
     pub page: u16,
     pub scroll: [u16; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folds: Option<FoldSnapshot>,
 }
 fn position_revision(source: &str, index: usize) -> String {
     let mut revision = blake3::Hasher::new();
@@ -53,6 +58,7 @@ impl Position {
         self.revision.len() == 64
             && self.revision.bytes().all(|c| c.is_ascii_hexdigit())
             && self.sort.is_none_or(|(i, _)| i < 64)
+            && self.folds.as_ref().is_none_or(FoldSnapshot::valid)
     }
 }
 pub struct Document {
@@ -61,9 +67,28 @@ pub struct Document {
     revision: String,
     pub source: String,
     pub views: Vec<String>,
+    view_kinds: Vec<Option<String>>,
+    unique_name: Option<String>,
     pub table: Result<Table>,
 }
+pub(crate) fn valid_saved_name(name: &str) -> bool {
+    name.len() <= 1024 && !name.trim().is_empty() && !name.chars().any(char::is_control)
+}
 impl Document {
+    /// Literal type from YAML, including types the renderer cannot load.
+    pub fn view_kind(&self, index: usize) -> Option<&str> {
+        self.view_kinds.get(index)?.as_deref()
+    }
+
+    pub fn link_name(&self) -> Option<&str> {
+        self.origin.as_ref()?;
+        self.unique_name.as_deref().filter(|n| crate::link_format::valid_view_name(n))
+    }
+    /// Layout identity is a literal YAML name, never a link fragment.
+    pub fn saved_view_name(&self) -> Option<&str> {
+        self.origin.as_ref()?;
+        self.unique_name.as_deref().filter(|n| valid_saved_name(n))
+    }
     pub fn file_revision(&self) -> Option<&str> {
         self.origin.as_ref().map(|(r, _)| r.as_str())
     }
@@ -73,8 +98,18 @@ impl Document {
         offset: usize,
         scroll: [u16; 2],
     ) -> Option<Position> {
+        self.position_with_folds(sort, offset, scroll, None)
+    }
+    pub fn position_with_folds(
+        &self,
+        sort: Option<(usize, bool)>,
+        offset: usize,
+        scroll: [u16; 2],
+        folds: Option<FoldSnapshot>,
+    ) -> Option<Position> {
         self.table.as_ref().ok()?;
-        if sort.is_none() && offset == 0 && scroll == [0; 2] {
+        let folds = folds.filter(FoldSnapshot::valid);
+        if sort.is_none() && offset == 0 && scroll == [0; 2] && folds.is_none() {
             return None;
         }
         Some(Position {
@@ -82,6 +117,7 @@ impl Document {
             sort,
             page: (offset / PAGE_SIZE).try_into().ok()?,
             scroll,
+            folds,
         })
     }
     pub fn restore_position(&mut self, saved: Option<Position>) -> Option<Position> {
@@ -113,10 +149,11 @@ pub struct Table {
     pub incomplete_backlinks: usize,
     pub incomplete_yaml: usize,
     pub group_label: Option<String>,
+    groups: folds::Groups,
     descending: bool,
     directions: Vec<bool>,
 }
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct CellLink {
     pub available: bool,
     pub path: String,
@@ -139,6 +176,9 @@ pub struct Row {
     sort_keys: Vec<(String, Scalar)>,
 }
 impl Row {
+    pub fn checkbox(&self, column: usize) -> Option<bool> {
+        self.checks.get(column).copied().flatten()
+    }
     pub fn same_group(&self, other: &Self) -> bool {
         self.rank == other.rank
             && self
@@ -152,6 +192,12 @@ impl Row {
     }
 }
 impl Table {
+    /// Sorting always compares group rank and typed group key before columns.
+    /// The range therefore includes the whole group even across page boundaries.
+    pub fn group_range(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        self.groups.range(index, self.rows.len())
+    }
+
     pub fn column_key(&self, index: usize) -> Option<&str> {
         self.keys.get(index).map(String::as_str)
     }
@@ -251,6 +297,32 @@ struct View {
     #[serde(default, alias = "columnSize")]
     column_size: Value,
 }
+/// Check a proposed inline definition without evaluating formulas or opening files.
+/// Keep the original YAML intact. Extension fields require a separate review.
+pub(crate) fn check_inline_source(source: &str) -> Result<()> {
+    if source.len() > 1_048_576 {
+        return Err("Описание базы больше 1 МиБ".into());
+    }
+    let raw: Value = rename::parse(source)?;
+    let fields = rename::fields(&raw);
+    if let Some(first) = fields.first() {
+        return Err(format!("Перед вставкой проверьте неизвестные поля базы · {first}"));
+    }
+    let definition: Definition = serde_json::from_value(raw).map_err(err)?;
+    if !(1..=128).contains(&definition.views.len()) {
+        return Err("В базе нужно от 1 до 128 представлений".into());
+    }
+    for value in definition.views {
+        let view: View = serde_json::from_value(value).map_err(err)?;
+        view.presentation()?;
+        views::ranks(&view)?;
+    }
+    Ok(())
+}
+
+pub(crate) const TABLE_TEMPLATE: &str =
+    "views:\n  - type: table\n    name: Таблица\n    order:\n      - file.name\n";
+
 fn label(key: &str) -> &str {
     match key {
         "file.name" => "Имя",
@@ -572,6 +644,8 @@ impl Vault {
             return Err("Описание базы больше 1 МиБ".into());
         }
         let mut views = vec![];
+        let mut view_kinds = vec![];
+        let mut unique_name = None;
         let mut rows_watch = RowWatch::default();
         let table = (|| {
             let def: Definition =
@@ -579,6 +653,14 @@ impl Vault {
             if def.views.len() > 128 {
                 return Err("Больше 128 представлений".into());
             }
+            if let Some(name) = def.views.get(index).and_then(|v| v["name"].as_str())
+                && def.views.iter().filter(|v| v["name"].as_str() == Some(name)).count() == 1
+            {
+                unique_name = Some(name.to_owned());
+            }
+            view_kinds = def.views.iter()
+                .map(|v| v["type"].as_str().map(str::to_owned))
+                .collect();
             views = def
                 .views
                 .iter()
@@ -840,6 +922,7 @@ impl Vault {
                 incomplete_backlinks: relations.failed.len(),
                 incomplete_yaml: partial.len(),
                 group_label,
+                groups: Default::default(),
                 descending,
             };
             if table.group_label.is_some() || !view.sort.is_empty() {
@@ -847,6 +930,13 @@ impl Vault {
             }
             if let Some(n) = view.limit {
                 table.rows.truncate(n)
+            }
+            if let Some(group) = &view.group_by {
+                table.groups = folds::Groups::new(
+                    &group.property,
+                    &table.rows,
+                    view.group_order.as_deref().unwrap_or_default(),
+                );
             }
             for (position, row) in table.rows.iter_mut().enumerate() {
                 row.saved_order = position;
@@ -865,9 +955,11 @@ impl Vault {
         Ok(Document {
             rows_watch: std::sync::Arc::new(rows_watch),
             origin: None,
+            unique_name,
             revision: position_revision(&source, index),
             source,
             views,
+            view_kinds,
             table,
         })
     }

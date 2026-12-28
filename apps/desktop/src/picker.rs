@@ -1,32 +1,23 @@
 use super::*;
 mod quick;
+mod tab_controls;
+pub(super) use quick::scope_bar;
 pub(crate) mod agent;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(super) fn quick_label(path: &str, alias: Option<&str>, recent: bool) -> String {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let title = name.strip_suffix(".md").unwrap_or(name);
-    let mut details = vec![];
-    if let Some(alias) = alias {
-        details.push(format!("Псевдоним · {alias}"));
-    }
-    if recent {
-        details.push("Недавнее".into());
-    }
-    if !dir.is_empty() {
-        details.push(dir.to_owned());
-    }
-    format!("{title}   {}", details.join("  ·  "))
-}
+mod result;
+pub(super) use result::{QuickLabel, literal_ranges, match_ranges};
 
 pub(super) enum Mode {
     GoTo(go_to::Target),
     Property(properties::Edit),
+    PropertyList(Box<popout::fields::Sheet>),
     Destination {
         input: Entity<InputState>,
         source: String,
     },
     NewNote,
+    GraphSources(graph::missing::Sources),
     NewFolder,
     NewCanvas,
     Base {
@@ -68,7 +59,7 @@ impl QuickContext {
     pub(super) fn capture(d: &Desk, query: &str) -> Self {
         Self {
             catalog: Arc::downgrade(&d.v),
-            aliases: (!query.trim().is_empty()).then(|| Arc::downgrade(&d.quick_alias_epoch)),
+            aliases: vault::quick::SwitcherQuery::parse(query).uses_aliases().then(|| Arc::downgrade(&d.quick_alias_epoch)),
             epoch: d.window_epoch.clone(),
             recent: d.recent_documents.clone(),
             canvas: d.workspace.canvas,
@@ -100,40 +91,94 @@ pub(super) enum QuickTarget {
     Current,
     Tab,
     Right,
+    Down,
+    Window,
+}
+
+impl Desk {
+    pub(crate) fn quick_note_actions(
+        &self,
+        detached: bool,
+        mut bind: impl FnMut(QuickTarget, gpui::Stateful<Div>) -> gpui::Stateful<Div>,
+    ) -> Div {
+        let lang = self.appearance.language;
+        let mut row = div().flex().flex_wrap().gap_1().text_xs().text_color(self.accent());
+        for (target, id, key, title) in [
+            (QuickTarget::Window, "quick-window", "Alt+Enter", lang.text("Отдельное окно", "New window")),
+            (QuickTarget::Right, "quick-right", "Ctrl+Alt+Enter", if detached {
+                lang.text("Справа в главном окне", "Split right in main window")
+            } else { lang.text("Справа", "Split right") }),
+            (QuickTarget::Down, "quick-down", "Ctrl+Alt+Shift+Enter", if detached {
+                lang.text("Снизу в главном окне", "Split below in main window")
+            } else { lang.text("Снизу", "Split below") }),
+        ] {
+            let button = div().id(id).role(Role::Button).aria_label(title)
+                .px_2().py_1().rounded_sm().cursor_pointer()
+                .hover(|r| r.bg(rgba(0x98989a33)))
+                .child(format!("{}  {title}", hotkeys::display_chord(key)))
+                .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                });
+            row = row.child(bind(target, button));
+        }
+        row
+    }
 }
 
 impl QuickTarget {
-    pub(super) fn from_keys(new_tab: bool, alt: bool) -> Self {
-        match (new_tab, alt) {
-            (true, true) => Self::Right,
-            (true, false) => Self::Tab,
-            _ => Self::Current,
+    pub(super) fn from_modifiers(m: Modifiers) -> Self {
+        match (m.control || m.platform, m.alt, m.shift) {
+            (true, true, true) => Self::Down,
+            (true, true, false) => Self::Right,
+            (true, false, _) => Self::Tab,
+            (false, true, _) => Self::Window,
+            (false, false, _) => Self::Current,
         }
+    }
+
+    pub(super) fn create_chord(m: Modifiers) -> bool {
+        m.shift && Self::from_modifiers(m) != Self::Down
+    }
+
+    pub(super) fn split_error(self, language: vault::UiLanguage) -> Option<String> {
+        matches!(self, Self::Right | Self::Down).then(|| language.text(
+            "Для открытия в группе выберите заметку. Для файла используйте Alt+Enter.",
+            "Select a note to open in a group. Use Alt+Enter for a file.",
+        ).replace("Alt+Enter", &hotkeys::display_chord("Alt+Enter")))
     }
 }
 
 pub(super) struct Picker {
+    filter_focus: FocusHandle,
     enter: Option<sidebar::Enter<(sidebar::Origin, QuickTarget)>>,
     intent: Arc<()>,
     pub input: Entity<InputState>,
     _subscription: Subscription,
     previous: Option<FocusHandle>,
+    palette_link: Option<(u64, EntityId)>,
     pub(super) tab_origin: Option<AnyWindowHandle>,
+    tab_types: std::collections::BTreeSet<&'static str>,
     pub(super) mode: Mode,
+    pub(super) graph_plan: Option<vault::graph::MissingPlan>,
     pub(super) parent_folder: Option<String>,
     query: String,
     pub(super) error: String,
     pub(super) pending: bool,
     pub(super) review: Option<vault::Composition>,
     pub(super) composition_editor: Option<EntityId>,
+    pub(super) composition_generation: u64,
     pub(super) composition_page: usize,
     pub(super) composition_diff: Option<(usize, usize)>,
+    pub(super) composition_changes: Option<composer::Changes>,
     pub(super) template: Option<Arc<journal::TemplateReview>>,
     pub(super) cancel: Arc<AtomicBool>,
+    pub(super) tab_generation: u64,
     scroll: ScrollHandle,
     pub index: usize,
     pub rows: Vec<(String, Cmd)>,
     recent: std::collections::HashSet<String>,
+    quick_hits: std::collections::HashMap<String, vault::quick::Hit>,
     context: Option<QuickContext>,
     restoring: Option<String>,
     blank_slot: Option<tabs::QuickTab>,
@@ -151,6 +196,38 @@ impl Drop for Picker {
     }
 }
 impl Desk {
+    pub(super) fn suggest_linked_note(&mut self, mut path: String, w: &mut Window, cx: &mut Context<Self>) {
+        if !path.contains('/') && self.workspace.new_note_folder != "/" {
+            path = format!("./{path}");
+        }
+        self.start_picker(Mode::NewNote, w, cx);
+        if let Some(p) = self.picker.as_ref().filter(|p| matches!(p.mode, Mode::NewNote)) {
+            p.input.update(cx, |input, cx| input.set_value(path, w, cx));
+        }
+    }
+
+    pub(crate) fn quick_tree_query(&self,folder:&str)->Option<String>{
+        if !self.enabled(&Cmd::Quick) || !folder.ends_with('/') || !self.v.all_folder_paths().contains(folder) {
+            return None;
+        }
+        let query=vault::quick::SwitcherQuery::default().with_folder(folder)?;
+        (query.len()<=4096).then_some(query)
+    }
+
+    pub(crate) fn quick_tree_folder(&mut self,folder:&str,w:&mut Window,cx:&mut Context<Self>)->bool{
+        if self.mcp_dialog_open() || self.jump_busy(cx) || cx.has_active_drag()
+            || self.q.read(cx).is_composing()
+            || self.tabs.get(self.active).is_some_and(|t|t.e.read(cx).is_composing()) {
+            return false;
+        }
+        let Some(query)=self.quick_tree_query(folder) else{return false};
+        let end=query.len();
+        self.start_picker_at(Mode::Quick,None,Some(vault::QuickTab{query,..Default::default()}),w,cx);
+        let Some(p)=self.picker.as_ref().filter(|p|matches!(p.mode,Mode::Quick)) else{return false};
+        p.input.update(cx,|field,cx|field.set_selected_range(end..end,cx));
+        true
+    }
+
     pub(super) fn start_picker(&mut self, mode: Mode, w: &mut Window, cx: &mut Context<Self>) {
         self.start_picker_in(mode, None, w, cx)
     }
@@ -231,32 +308,35 @@ impl Desk {
             Mode::Property(edit) => edit.value.clone(),
             _ => String::new(),
         };
+        let lang = self.appearance.language;
         let input = cx.new(|cx| {
             InputState::new(w, cx)
                 .placeholder(match &mode {
-                    Mode::Base { .. } if parent_folder.is_some() => "Название базы",
-                    Mode::NewFolder if parent_folder.is_some() => "Имя папки",
-                    Mode::NewCanvas if parent_folder.is_some() => "Название холста",
+                    Mode::Base { .. } if parent_folder.is_some() => lang.text("Название базы", "Base name"),
+                    Mode::NewFolder if parent_folder.is_some() => lang.text("Имя папки", "Folder name"),
+                    Mode::NewCanvas if parent_folder.is_some() => lang.text("Название холста", "Canvas name"),
                     Mode::Property(edit)
                         if edit.extra.is_some() || edit.op == vault::properties::Action::Rename =>
                     {
-                        "Имя свойства"
+                        lang.text("Имя свойства", "Property name")
                     }
-                    Mode::Property(_) => "Значение свойства",
-                    Mode::GoTo(_) => "Строка или строка:столбец · 42, 42:5, +10, -3",
+                    Mode::PropertyList(_) => "",
+                    Mode::Property(_) => lang.text("Значение свойства", "Property value"),
+                    Mode::GoTo(target) => target.placeholder(lang),
                     Mode::Web => "https://…",
-                    Mode::Base { .. } => "Название базы или путь в существующей папке",
-                    Mode::NewCanvas => "Название холста или путь в существующей папке",
-                    Mode::Destination { .. } => "Название папки, путь или / для корня",
-                    Mode::NewNote => "Название заметки",
-                    Mode::NewFolder => "Имя папки или путь внутри хранилища",
-                    Mode::Compose(_) => "Заметка или путь для нового файла",
-                    Mode::Quick => "Введите название, путь или псевдоним",
-                    Mode::Links { .. } => "Уточните путь к заметке",
-                    Mode::Slash(_) => "Введите команду",
-                    Mode::OpenTabs(_) => "Название, путь, группа или фильтр is:pinned",
-                    Mode::Palette => "Найти команду или сочетание клавиш",
-                    Mode::Templates { .. } => "Найти шаблон по названию или пути",
+                    Mode::Base { .. } => lang.text("Название базы или путь в существующей папке", "Base name or path in an existing folder"),
+                    Mode::NewCanvas => lang.text("Название холста или путь в существующей папке", "Canvas name or path in an existing folder"),
+                    Mode::Destination { .. } => lang.text("Название папки, путь или / для корня", "Folder name, path or / for vault root"),
+                    Mode::NewNote => lang.text("Название заметки", "Note name"),
+                    Mode::NewFolder => lang.text("Имя папки или путь внутри хранилища", "Folder name or path in this vault"),
+                    Mode::Compose(_) => lang.text("Заметка или путь для нового файла", "Note or path for the new file"),
+                    Mode::Quick => lang.text("Введите название, путь или псевдоним", "Type a name, path or alias"),
+                    Mode::GraphSources(_) => lang.text("Путь документа или ID карточки", "Document path or card ID"),
+                    Mode::Links { .. } => lang.text("Уточните путь к заметке", "Specify the note path"),
+                    Mode::Slash(_) => lang.text("Введите команду", "Type a command"),
+                    Mode::OpenTabs(_) => lang.text("Название, путь, folder:Папка, type:pdf, group:2, window:1", "Name, path, folder:Notes, type:pdf, group:2, window:1"),
+                    Mode::Palette => lang.text("Найти команду или сочетание клавиш", "Find a command or hotkey"),
+                    Mode::Templates { .. } => lang.text("Найти шаблон по названию или пути", "Find a template by name or path"),
                 })
                 .default_value(initial.clone())
         });
@@ -270,11 +350,15 @@ impl Desk {
             }
         });
         self.picker = Some(Picker {
+            filter_focus: cx.focus_handle(),
             enter: None,
             intent: Arc::new(()),
             input: input.clone(),
             previous,
+            palette_link: self.selected_link(false).map(|l| (l.visit_id, l.source)),
             tab_origin: None,
+            tab_types: Default::default(),
+            graph_plan: None,
             parent_folder,
             mode,
             query: String::new(),
@@ -282,15 +366,19 @@ impl Desk {
             pending: false,
             review: None,
             composition_editor: None,
+            composition_generation: 0,
             composition_page: 0,
             composition_diff: None,
+            composition_changes: None,
             template: None,
             _subscription: subscription,
             cancel: Arc::default(),
+            tab_generation: 0,
             scroll: ScrollHandle::new(),
             index: 0,
             rows: vec![],
             recent: Default::default(),
+            quick_hits: Default::default(),
             context: None,
             restoring: None,
             blank_slot,
@@ -330,6 +418,15 @@ impl Desk {
         }
     }
 
+    fn palette_commands(&self, query: &str, cx: &App) -> Vec<(String, Cmd)> {
+        let mut rows = self.commands(query);
+        rows.retain(|(_, cmd)| match cmd {
+            Cmd::LocalLinkHistory(undo) => self.visible_note().is_some_and(|t|
+                self.paired_step(t, *undo, cx).is_some()),
+            _ => true,
+        });
+        rows
+    }
     pub(super) fn filter_picker(&mut self, query: String, offset: usize, cx: &mut Context<Self>) {
         self.filter_picker_at(query, offset, None, None, cx)
     }
@@ -346,8 +443,9 @@ impl Desk {
             mode,
             Mode::Quick | Mode::Compose(_) | Mode::Destination { .. }
         );
+        let mut tab_types = Default::default();
         let commands = match mode {
-            Mode::GoTo(target) => target.rows(&query),
+            Mode::GoTo(target) => target.rows(&query, self.appearance.language),
             Mode::Web
             | Mode::Destination { .. }
             | Mode::Quick
@@ -356,12 +454,20 @@ impl Desk {
             | Mode::Base { .. }
             | Mode::NewNote
             | Mode::NewFolder
+            | Mode::PropertyList(_)
             | Mode::Property(_) => {
                 vec![]
             }
-            Mode::OpenTabs(recent) => self.open_tab_rows(&query, *recent),
-            Mode::Palette => self.commands(&query),
-            Mode::Slash(_) => hotkeys::ranked(&self.workspace, &query, |c| self.enabled(c)),
+            Mode::GraphSources(sources) => {
+                graph::missing::filtered(sources, &query)
+                    .map(|source| {
+                        let label = format!("{} → {}", graph::missing::label(source),source.target());
+                        (label, Cmd::Open(source.source().to_owned()))
+                    }).collect()
+            }
+            Mode::OpenTabs(recent) => self.open_tab_rows(&query, *recent, &mut tab_types),
+            Mode::Palette => self.palette_commands(&query, cx),
+            Mode::Slash(_) => hotkeys::ranked(&self.workspace, self.appearance.language, &query, |c| !matches!(c, Cmd::LocalLinkHistory(_)) && self.enabled(c)),
             Mode::Links {
                 paths,
                 link,
@@ -396,6 +502,7 @@ impl Desk {
             None
         };
         let p = self.picker.as_mut().unwrap();
+        p.tab_types = tab_types;
         let mut restore = if p.context.is_some() && p.query == query && p.offset == offset {
             p.rows
                 .get(p.index)
@@ -415,6 +522,7 @@ impl Desk {
         p.offset = offset;
         p.review = None;
         p.composition_diff = None;
+        p.composition_changes = None;
         p.template = None;
         if let Some(slot) = &p.blank_slot {
             let mut state = slot.borrow_mut();
@@ -429,26 +537,31 @@ impl Desk {
         if p.query != query
             && let Mode::Property(edit) = &mut p.mode
         {
-            edit.suggest_type(self.workspace.property_type(&query), cx);
+            edit.suggest_type(self.sidebar.catalog.new_type(&self.v, &self.workspace, &query), cx);
         }
         p.query = query.clone();
         p.error.clear();
         p.index = 0;
         p.scroll = ScrollHandle::new();
         p.rows = commands;
+        if matches!(p.mode, Mode::OpenTabs(_)) {
+            p.tab_generation = p.tab_generation.wrapping_add(1);
+        }
+        p.quick_hits.clear();
         if let Mode::GoTo(target) = &p.mode
+            && !target.pending()
             && p.rows.is_empty()
         {
-            p.error = target.hint(&query);
+            p.error = target.hint(&query, self.appearance.language);
         }
         // A synchronous refilter can also reuse the same row for a different path.
         if matches!(
             p.mode,
-            Mode::Links { .. } | Mode::OpenTabs(_) | Mode::GoTo(_)
+            Mode::GraphSources(_) | Mode::Links { .. } | Mode::OpenTabs(_) | Mode::GoTo(_)
         ) {
             p.cancel = Arc::default();
         }
-        p.pending = quick;
+        p.pending = quick || matches!(&p.mode, Mode::GoTo(target) if target.pending());
         cx.notify();
         if !quick {
             return;
@@ -508,6 +621,7 @@ impl Desk {
                     .map(|path| vault::quick::Hit {
                         path,
                         alias: None,
+                        matched: None,
                         recent: false,
                     })
                     .collect::<Vec<_>>();
@@ -568,6 +682,7 @@ impl Desk {
                     };
                     p.rows.clear();
                     p.recent.clear();
+                    p.quick_hits.clear();
                     p.index = 0;
                     let count = hits.len().min(200);
                     let more = hits.len() > 200;
@@ -577,7 +692,7 @@ impl Desk {
                         p.index = usize::from(!hits.is_empty());
                     }
                     for hit in hits.into_iter().take(200) {
-                        let path = hit.path;
+                        let path = hit.path.clone();
                         if matches!(p.mode, Mode::Destination { .. }) {
                             let label = if path.is_empty() {
                                 "/  Корень хранилища".to_owned()
@@ -591,7 +706,10 @@ impl Desk {
                         if recent {
                             p.recent.insert(path.clone());
                         }
-                        let label = quick_label(&path, hit.alias.as_deref(), recent);
+                        let label = QuickLabel::new(&path, hit.alias.as_deref(), hit.matched.as_ref(), recent, s.appearance.language).label();
+                        if matches!(p.mode, Mode::Quick) {
+                            p.quick_hits.insert(path.clone(), hit);
+                        }
                         p.rows.push((label, Cmd::Open(path)));
                     }
                     if more {
@@ -704,12 +822,29 @@ impl Desk {
         let Some((_, cmd)) = p.rows.get(i).cloned() else {
             return;
         };
-        if matches!(p.mode, Mode::GoTo(_)) {
-            return self.choose_line_jump(w, cx);
+        if let Mode::GraphSources(sources) = &p.mode {
+            let Cmd::Open(path) = cmd else {return};
+            let Some(source) = graph::missing::filtered(sources,&p.query).nth(i)
+                .filter(|s|s.source()==path).cloned() else {return};
+            if let Err(message) = self.review_graph_note(&source,w,cx)
+                && let Some(p) = &mut self.picker {
+                p.error = message.into();
+            }
+            cx.notify();
+            return;
+        }
+        if let Mode::GoTo(jump) = &p.mode {
+            if let Cmd::Page(offset) = cmd {
+                if jump.turn(offset) {
+                    self.filter_picker(p.query.clone(), 0, cx);
+                }
+                return;
+            }
+            return self.choose_line_jump(i, w, cx);
         }
         if matches!(cmd, Cmd::TabHit(_)) && self.jump_busy(cx) {
             if let Some(p) = &mut self.picker {
-                p.error = "Завершите ввод или текущую операцию перед переходом".into();
+                p.error = self.appearance.language.text("Завершите ввод или текущую операцию перед переходом", "Finish current input or operation before switching tabs").into();
             }
             cx.notify();
             return;
@@ -719,7 +854,7 @@ impl Desk {
         {
             self.filter_picker(p.query.clone(), 0, cx);
             if let Some(p) = &mut self.picker {
-                p.error = "Список вкладок изменился. Выберите вкладку ещё раз".into();
+                p.error = self.appearance.language.text("Список вкладок изменился. Выберите вкладку ещё раз","Tabs changed. Select a tab again").into();
             }
             return;
         }
@@ -757,6 +892,13 @@ impl Desk {
                 && let Cmd::Open(path) = &cmd
                 && !self.v.contains_note(path)
             {
+                if let Some(message) = target.split_error(self.appearance.language) {
+                    if let Some(p) = &mut self.picker {
+                        p.error = message;
+                    }
+                    cx.notify();
+                    return;
+                }
                 self.dismiss_picker(w, cx);
                 if let Err(message) = self.open_quick_file(path, true, w, cx) {
                     self.status = message;
@@ -768,10 +910,11 @@ impl Desk {
                 && let Cmd::Open(path) = &cmd
                 && self.v.contains_note(path)
             {
-                let result = if target == QuickTarget::Right {
-                    self.note_to_right(path, w, cx)
-                } else {
-                    self.new_note_tab(path.clone(), w, cx)
+                let result = match target {
+                    QuickTarget::Right => self.note_to_right(path, w, cx),
+                    QuickTarget::Down => self.note_in_split(path, true, w, cx),
+                    QuickTarget::Window => self.quick_note_window(path, w, cx),
+                    _ => self.new_note_tab(path.clone(), w, cx),
                 };
                 if let Err(message) = result {
                     if let Some(p) = &mut self.picker {
@@ -827,9 +970,20 @@ impl Desk {
             return;
         }
         if matches!(p.mode, Mode::Palette | Mode::Slash(_)) {
+            if matches!(p.mode, Mode::Palette)
+                && p.palette_link != self.selected_link(false).map(|l| (l.visit_id, l.source))
+            {
+                self.picker.as_mut().unwrap().error = self.appearance.language.text(
+                    "Связанная вкладка изменилась. Откройте палитру заново",
+                    "Linked tab changed. Reopen the command palette",
+                ).into();
+                cx.notify();
+                return;
+            }
             if !self.enabled(&cmd) || matches!(&p.mode, Mode::Slash(t) if !self.slash_valid(t,cx)) {
                 self.picker.as_mut().unwrap().error =
-                    "Команда недоступна или текст изменился. Нажмите Esc".into();
+                    self.appearance.language.text("Команда недоступна или текст изменился. Нажмите Esc",
+                        "Command unavailable or text changed. Press Esc").into();
                 cx.notify();
                 return;
             }
@@ -840,6 +994,8 @@ impl Desk {
     }
     pub(super) fn create_from_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let origin = self.note_origin();
+        let stale_graph = self.picker.as_ref().and_then(|p|p.graph_plan.as_ref())
+            .is_some_and(|plan| !self.graph_plan_current(plan,cx));
         let Some(p) = self.picker.as_mut() else {
             return;
         };
@@ -847,9 +1003,13 @@ impl Desk {
             return;
         }
         if matches!(p.mode, Mode::Quick)
-            && (!self.workspace.quick_switcher || self.workspace.quick_existing_only)
+            && (!self.workspace.quick_switcher || self.workspace.quick_existing_only
+                || vault::quick::SwitcherQuery::parse(&p.input.read(cx).value()).filtered())
         {
-            p.error = "В быстром переходе разрешено только открытие существующих файлов".into();
+            p.error = self.appearance.language.text(
+                "Для создания заметки уберите фильтры и разрешите создание в быстром переходе",
+                "Clear filters and enable note creation in Quick Switcher to create a note",
+            ).into();
             cx.notify();
             return;
         }
@@ -897,7 +1057,14 @@ impl Desk {
             let rule = if contextual { "/" } else { &self.workspace.new_note_folder };
             self.v.new_note_path(&path, rule, origin.as_deref()).and_then(|resolved| {
                 path = resolved;
-                Arc::make_mut(&mut self.v).create(&path, "")
+                if let Some(plan) = &p.graph_plan {
+                    if stale_graph || plan.destination() != path {
+                        return Err("Изменился путь или исходный документ. Повторите переход из графа".into());
+                    }
+                    Arc::make_mut(&mut self.v).create_graph_note(plan)
+                } else {
+                    Arc::make_mut(&mut self.v).create(&path, "")
+                }
             })
         };
         if let Err(e) = result {
@@ -943,8 +1110,8 @@ impl Desk {
     pub(super) fn refresh_palette_pins(&mut self, cx: &mut Context<Self>) {
         let Some(p) = &self.picker else { return };
         let rows = match &p.mode {
-            Mode::Palette => self.commands(&p.query),
-            Mode::Slash(_) => hotkeys::ranked(&self.workspace, &p.query, |c| self.enabled(c)),
+            Mode::Palette => self.palette_commands(&p.query, cx),
+            Mode::Slash(_) => hotkeys::ranked(&self.workspace, self.appearance.language, &p.query, |c| !matches!(c, Cmd::LocalLinkHistory(_)) && self.enabled(c)),
             _ => return,
         };
         let p = self.picker.as_mut().unwrap();
@@ -961,74 +1128,48 @@ impl Desk {
         cx.notify();
     }
 
-    fn tab_filter_buttons(&self, p: &Picker, cx: &Context<Self>) -> Div {
-        let selected = self.selected();
-        let accent = self.accent();
-        let mut bar = div().flex().flex_wrap().gap_1().text_xs();
-        for (i, (title, active, query)) in
-            tab_search::TabQuery::parse(&p.query).controls().enumerate()
+    pub(super) fn pin_picker_command(&mut self, index: usize, desired: bool, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let p = self.picker.as_ref().ok_or("Picker closed")?;
+        if !matches!(p.mode, Mode::Palette | Mode::Slash(_)) || p.pending
+            || p.input.read(cx).is_composing() || p.input.read(cx).value().as_ref() != p.query
+            || cx.has_active_drag() || self.recovery_in_progress() || self.move_progress.is_some()
         {
-            let request = p.cancel.clone();
-            bar = bar.child(
-                div()
-                    .id(("tab-filter", i))
-                    .role(Role::Button)
-                    .aria_label(if active {
-                        format!("Снять фильтр · {title}")
-                    } else {
-                        title.to_owned()
-                    })
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(selected).text_color(accent))
-                    .hover(move |d| d.bg(selected))
-                    .child(title)
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-                    .on_click(cx.listener(move |s, _, w, cx| {
-                        let Some(p) = s.picker.as_mut() else { return };
-                        if !Arc::ptr_eq(&request, &p.cancel)
-                            || !matches!(p.mode, Mode::OpenTabs(_))
-                            || p.input.read(cx).is_composing()
-                            || p.input.read(cx).value().as_ref() != p.query
-                        {
-                            return;
-                        }
-                        p.cancel_enter();
-                        p.input.update(cx, |field, cx| {
-                            field.set_value(query.clone(), w, cx);
-                            field.focus(w, cx);
-                        });
-                        s.filter_picker(query.clone(), 0, cx);
-                    })),
-            );
+            return Err("Picker busy or changed");
         }
-        bar
+        let (_, cmd) = p.rows.get(index).cloned().ok_or("Unknown row")?;
+        if self.command_pin_state(&cmd) != Some(!desired) {
+            return Err("Pin state changed or unavailable");
+        }
+        if let Some(p) = self.picker.as_mut() { p.highlight(index); }
+        self.toggle_palette_pin(&cmd, cx).map_err(|error| {
+            if let Some(p) = self.picker.as_mut() {p.error = error;}
+            cx.notify();
+            "Could not save palette pin"
+        })
     }
 
-    fn pin_picker_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn pin_picker_tab(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
         let Some(p) = self.picker.as_mut() else {
-            return;
+            return false;
         };
         if !matches!(p.mode, Mode::OpenTabs(_))
             || p.input.read(cx).is_composing()
             || p.input.read(cx).value().as_ref() != p.query
             || cx.has_active_drag()
         {
-            return;
+            return false;
         }
         let Some((_, Cmd::TabHit(hit))) = p.rows.get(index).cloned() else {
-            return;
+            return false;
         };
-        let Some(pinned) = hit.pinned else { return };
+        let Some(pinned) = hit.pinned else { return false };
         p.cancel_enter();
         let query = p.query.clone();
         let changed = !self.jump_busy(cx) && self.set_tab_hit_pin(&hit, !pinned, cx);
         self.filter_picker(query, 0, cx);
         if let Some(p) = self.picker.as_mut() {
             if !changed {
-                p.error = "Вкладка изменилась или занята. Проверьте обновлённый список".into();
+                p.error = self.appearance.language.text("Вкладка изменилась или занята. Проверьте обновлённый список", "Tab changed or busy. Check the refreshed list").into();
             }
             p.index = p
                 .rows
@@ -1040,9 +1181,13 @@ impl Desk {
             }
         }
         cx.notify();
+        changed
     }
 
     pub(super) fn picker_key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.property_completion_key(e,w,cx) || self.property_list_key(e, w, cx) {
+            return;
+        }
         if self.slash_special_key(e, w, cx) {
             return;
         }
@@ -1053,21 +1198,19 @@ impl Desk {
             return;
         }
         let key = e.keystroke.key.as_str();
+        if key=="enter" && p.filter_focus.contains_focused(w,cx) {
+            p.cancel_enter();
+            return;
+        }
         if !e.is_held || key != "enter" {
             p.cancel_enter();
         }
         match key {
+            "f5" if matches!(p.mode,Mode::OpenTabs(_)) && !e.keystroke.modifiers.modified() => {
+                if !e.is_held { self.refresh_tab_picker(w,cx); }
+            }
             "escape" => {
-                let origin = p.tab_origin;
-                self.dismiss_picker(w, cx);
-                if let Some(h) = origin
-                    && (self.has_window(h)
-                        || self.files_out.values().any(|link| link.window == h)
-                        || self.media_out.values().any(|slot| slot.window == Some(h))
-                        || self.web.items.iter().any(|page| page.host == Some(h)))
-                {
-                    let _ = h.update(cx, |_, child, _| child.activate_window());
-                }
+                self.cancel_picker_from_origin(w,cx);
             }
             "enter" if matches!(p.mode, Mode::OpenTabs(_)) && hotkeys::pin_key(&e.keystroke) => {
                 if !e.is_held {
@@ -1124,7 +1267,7 @@ impl Desk {
                 if matches!(
                     p.mode,
                     Mode::NewNote | Mode::NewFolder | Mode::NewCanvas | Mode::Base { .. }
-                ) || (matches!(p.mode, Mode::Quick) && e.keystroke.modifiers.shift) =>
+                ) || (matches!(p.mode, Mode::Quick) && QuickTarget::create_chord(e.keystroke.modifiers)) =>
             {
                 if !e.is_held {
                     self.create_from_picker(w, cx)
@@ -1134,21 +1277,19 @@ impl Desk {
                 if matches!(p.mode, Mode::Palette | Mode::Slash(_))
                     && hotkeys::pin_key(&e.keystroke) =>
             {
+                let index = p.index;
                 if !e.is_held
-                    && p.input.read(cx).value().as_ref() == p.query
-                    && let Some((_, cmd)) = p.rows.get(p.index).cloned()
-                    && let Err(error) = self.toggle_palette_pin(&cmd, cx)
-                    && let Some(p) = &mut self.picker
+                    && let Some((_, cmd)) = p.rows.get(index).cloned()
+                    && let Some(state) = self.command_pin_state(&cmd)
                 {
-                    p.error = error;
-                    cx.notify();
+                    let _ = self.pin_picker_command(index, !state, cx);
                 }
             }
             "enter" if matches!(p.mode, Mode::Quick) => {
                 if !e.is_held {
                     let m = e.keystroke.modifiers;
                     self.quick_enter(
-                        QuickTarget::from_keys(m.control || m.platform, m.alt),
+                        QuickTarget::from_modifiers(m),
                         w,
                         cx,
                     )
@@ -1165,6 +1306,12 @@ impl Desk {
                 p.scroll.scroll_to_item(p.index);
                 cx.notify();
             }
+            "pageup" | "pagedown" if p.review.is_some() => {
+                let file = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
+                if !file || !e.is_held {
+                    self.turn_composition_page(key == "pagedown", file, cx);
+                }
+            }
             "pageup" | "pagedown" if matches!(p.mode, Mode::Quick) => {
                 let whole = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
                 if !whole || !e.is_held {
@@ -1180,7 +1327,7 @@ impl Desk {
                 let i = p.index;
                 if !e.is_held {
                     let separate = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
-                    self.choose_with_tab(i, QuickTarget::from_keys(separate, false), w, cx)
+                    self.choose_with_tab(i, if separate { QuickTarget::Tab } else { QuickTarget::Current }, w, cx)
                 }
             }
             _ => return,
@@ -1189,8 +1336,14 @@ impl Desk {
         w.prevent_default()
     }
     pub(super) fn picker_view(&self, p: &Picker, cx: &Context<Self>) -> impl IntoElement {
+        let lang = self.appearance.language;
+        if let Mode::PropertyList(sheet) = &p.mode {
+            return self.property_list_view(sheet, cx);
+        }
         let selected = self.selected();
         let accent = self.accent();
+        let existing_only = self.workspace.quick_existing_only
+            || matches!(p.mode, Mode::Quick) && vault::quick::SwitcherQuery::parse(&p.query).filtered();
         let mut list = div()
             .id("picker-list")
             .min_h_0()
@@ -1244,18 +1397,41 @@ impl Desk {
             let palette_row =
                 matches!(p.mode, Mode::Palette | Mode::Slash(_)).then(|| label.clone());
             let layout = matches!(cmd, Cmd::LoadLayout(_));
-            let (title, details) = if let Cmd::TabHit(hit) = cmd {
-                (hit.title.as_str(), hit.details.as_str())
-            } else if layout && !label.ends_with('»') {
-                label.rsplit_once("   ").unwrap_or((label, ""))
-            } else if destination || layout {
-                (label.as_str(), "")
+            let result = expected.as_ref().and_then(|path| p.quick_hits.get(path));
+            let block = match (&p.mode,cmd) {
+                (Mode::GoTo(target), Cmd::GoToBlock) => target.block_parts(i,self),
+                _ => None,
+            };
+            let (title, details) = if let Some(parts) = block {
+                parts
+            } else if palette_row.is_some() {
+                hotkeys::command_parts(self, cmd, label, true, &p.query, if matches!(p.mode,Mode::Slash(_)){Default::default()}else{self.command_view()})
+            } else if let Cmd::TabHit(hit)=cmd {
+                let (title,details)=hit.styled(self.appearance.light);
+                (title.into_any_element(),details.into_any_element())
+            } else if let Some(hit) = result {
+                let (title, details) = QuickLabel::new(&hit.path, hit.alias.as_deref(), hit.matched.as_ref(), recent, lang)
+                    .styled(self.appearance.light);
+                (title.into_any_element(), details.into_any_element())
             } else {
-                label.split_once("   ").unwrap_or((label, ""))
+                let (title, details) = if layout && !label.ends_with('»') {
+                    label.rsplit_once("   ").unwrap_or((label, ""))
+                } else if destination || layout {
+                    (label.as_str(), "")
+                } else {
+                    label.split_once("   ").unwrap_or((label, ""))
+                };
+                (title.to_owned().into_any_element(), details.to_owned().into_any_element())
             };
             list = list.child(
                 div()
                     .id(("choice", i))
+                    .when_some(result.map(QuickLabel::hint).or_else(||match cmd{
+                        Cmd::TabHit(hit)=>Some(format!("{}\n{}",hit.title,hit.details)),
+                        _=>None,
+                    }), |d, hint| {
+                        d.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
+                    })
                     .flex()
                     .items_center()
                     .gap_3()
@@ -1268,17 +1444,28 @@ impl Desk {
                     .when(((quick||destination) && expected.is_some()) || matches!(cmd,Cmd::TabHit(_)), |d| {
                         d.child(self.glyph(icon, 16.))
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(title.to_owned()))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
                         div()
                             .max_w(relative(0.52))
                             .truncate()
                             .text_xs()
                             .text_color(accent)
-                            .child(details.to_owned()),
+                            .child(details),
                     )
+                    .when_some(palette_row.as_ref().and_then(|_|self.command_pin_state(cmd)), |d, state| {
+                        let shown = cmd.clone();
+                        let guard = request.clone();
+                        d.child(self.palette_pin_button(i,state).on_click(cx.listener(move|s,_,_,cx|{
+                            cx.stop_propagation();
+                            if s.picker.as_ref().is_some_and(|p|Arc::ptr_eq(&guard,&p.cancel)
+                                && hotkeys::row_index(&p.rows,&shown)==Some(i)) {
+                                let _ = s.pin_picker_command(i,!state,cx);
+                            }
+                        })))
+                    })
                     .when_some(pinned,|d,pinned|{
-                        let title=if pinned{"Открепить вкладку"}else{"Закрепить вкладку"};
+                        let title=if pinned{lang.text("Открепить вкладку", "Unpin tab")}else{lang.text("Закрепить вкладку", "Pin tab")};
                         d.child(div().id(("pin-open-tab",i)).role(Role::Button).aria_label(title)
                             .size(px(22.)).flex_none().flex().items_center().justify_center().rounded_sm()
                             .opacity(if pinned{1.}else{0.52}).hover(|d|d.opacity(1.).bg(rgba(0x98989a44)))
@@ -1288,7 +1475,7 @@ impl Desk {
                             .on_click(cx.listener(move|s,_,_,cx|{
                                 cx.stop_propagation();
                                 if s.picker.as_ref().is_some_and(|p|Arc::ptr_eq(&pin_request,&p.cancel)){
-                                    s.pin_picker_tab(i,cx)
+                                    s.pin_picker_tab(i,cx);
                                 }
                             })))
                     })
@@ -1303,8 +1490,8 @@ impl Desk {
                                 .rounded_sm()
                                 .hover(|d| d.bg(rgba(0x98989a44)))
                                 .child(self.glyph(Icon::Close, 13.))
-                                .tooltip(|w, cx| {
-                                    gpui_component::tooltip::Tooltip::new("Убрать из недавних")
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(lang.text("Убрать из недавних", "Remove from recent files"))
                                         .build(w, cx)
                                 })
                                 .on_click(cx.listener(move |s, _, _, cx| {
@@ -1341,7 +1528,7 @@ impl Desk {
                                 return;
                             };
                             let m=event.modifiers();
-                            s.choose_with_tab(i,QuickTarget::from_keys(m.control || m.platform,m.alt),w,cx)
+                            s.choose_with_tab(i,QuickTarget::from_modifiers(m),w,cx)
                         } else {
                             s.choose(i, w, cx)
                         }
@@ -1352,6 +1539,11 @@ impl Desk {
             list = self
                 .template_preview(review)
                 .track_focus(&p.input.read(cx).focus_handle(cx));
+        }
+        if let Mode::GoTo(target) = &p.mode
+            && target.pending()
+        {
+            list = list.child(div().p_3().child(target.hint(&p.query, lang)));
         }
         if p.rows.is_empty()
             && p.template.is_none()
@@ -1367,9 +1559,11 @@ impl Desk {
             )
         {
             list = list.child(div().p_3().child(if p.pending {
-                "Поиск…"
+                lang.text("Поиск…", "Searching…")
+            } else if matches!(p.mode, Mode::Palette | Mode::Slash(_)) {
+                lang.text("Нет подходящих команд", "No matching commands")
             } else {
-                "Ничего не найдено"
+                lang.text("Ничего не найдено", "No results found")
             }))
         }
         if let Mode::Compose(r) = &p.mode {
@@ -1409,7 +1603,7 @@ impl Desk {
                     s.dismiss_picker(w, cx)
                 }),
             );
-            return self.slash_popup(target, &p.input, &p.error, list, backdrop);
+            return self.slash_popup(target, &p.input, &p.error, list, backdrop, p.rows.is_empty());
         }
         div()
             .absolute()
@@ -1454,28 +1648,30 @@ impl Desk {
                     .rounded_lg()
                     .p_3()
                     .child(div().flex().items_center().justify_between().child(div().text_xs().text_color(accent).child(match &p.mode {
+                        Mode::PropertyList(_) => "",
                         Mode::Property(edit)=>edit.heading.as_str(),
-                            Mode::GoTo(_)=>"ПЕРЕЙТИ К СТРОКЕ",
-                            Mode::Web=>"ОТКРЫТЬ ВЕБ-СТРАНИЦУ",
-                            Mode::Base{target:Some(_),..}=>"ВСТАВИТЬ НОВУЮ БАЗУ",
-                            Mode::Base{..}=>"СОЗДАТЬ БАЗУ",
-                            Mode::NewCanvas=>"СОЗДАТЬ ХОЛСТ",
-                            Mode::Destination{..}=>"ПАПКА НАЗНАЧЕНИЯ",
-                            Mode::NewNote=>"СОЗДАТЬ ЗАМЕТКУ",
-                            Mode::NewFolder=>"СОЗДАТЬ ПАПКУ",
-                            Mode::Compose(_) if p.review.is_some()=>"ПРОВЕРКА ИЗМЕНЕНИЙ",
-                            Mode::Compose(r) if r.selection.is_some()=>"ИЗВЛЕЧЬ ВЫДЕЛЕНИЕ",
-                            Mode::Compose(_)=>"ОБЪЕДИНИТЬ ЗАМЕТКИ",
-                            Mode::OpenTabs(true) => "НЕДАВНИЕ ВКЛАДКИ",
-                            Mode::OpenTabs(false) => "ОТКРЫТЫЕ ВКЛАДКИ",
-                            Mode::Quick => "БЫСТРЫЙ ПЕРЕХОД",
-                            Mode::Links { .. } => "НЕСКОЛЬКО ЗАМЕТОК С ЭТИМ ИМЕНЕМ",
-                        Mode::Palette | Mode::Slash(_) => "ПАЛИТРА КОМАНД",
-                        Mode::Templates { .. } if p.template.is_some() => "ПРОВЕРКА СВОЙСТВ ШАБЛОНА",
-                        Mode::Templates { .. } => "ВСТАВИТЬ ШАБЛОН",
+                            Mode::GoTo(target)=>target.title(lang),
+                            Mode::Web=>lang.text("ОТКРЫТЬ ВЕБ-СТРАНИЦУ", "OPEN WEB PAGE"),
+                            Mode::Base{target:Some(_),..}=>lang.text("ВСТАВИТЬ НОВУЮ БАЗУ", "INSERT NEW BASE"),
+                            Mode::Base{..}=>lang.text("СОЗДАТЬ БАЗУ", "CREATE BASE"),
+                            Mode::NewCanvas=>lang.text("СОЗДАТЬ ХОЛСТ", "CREATE CANVAS"),
+                            Mode::Destination{..}=>lang.text("ПАПКА НАЗНАЧЕНИЯ", "DESTINATION FOLDER"),
+                            Mode::NewNote=>lang.text("СОЗДАТЬ ЗАМЕТКУ", "CREATE NOTE"),
+                            Mode::NewFolder=>lang.text("СОЗДАТЬ ПАПКУ", "CREATE FOLDER"),
+                            Mode::Compose(_) if p.review.is_some()=>lang.text("ПРОВЕРКА ИЗМЕНЕНИЙ", "REVIEW CHANGES"),
+                            Mode::Compose(r) if r.selection.is_some()=>lang.text("ИЗВЛЕЧЬ ВЫДЕЛЕНИЕ", "EXTRACT SELECTION"),
+                            Mode::Compose(_)=>lang.text("ОБЪЕДИНИТЬ ЗАМЕТКИ", "MERGE NOTES"),
+                            Mode::OpenTabs(true) => lang.text("НЕДАВНИЕ ВКЛАДКИ", "RECENT TABS"),
+                            Mode::OpenTabs(false) => lang.text("ОТКРЫТЫЕ ВКЛАДКИ", "OPEN TABS"),
+                            Mode::Quick => lang.text("БЫСТРЫЙ ПЕРЕХОД", "QUICK SWITCHER"),
+                            Mode::GraphSources(_) => lang.text("ВЫБЕРИТЕ ИСТОЧНИК ССЫЛКИ", "CHOOSE LINK SOURCE"),
+                            Mode::Links { .. } => lang.text("НЕСКОЛЬКО ЗАМЕТОК С ЭТИМ ИМЕНЕМ", "MULTIPLE NOTES WITH THIS NAME"),
+                        Mode::Palette | Mode::Slash(_) => lang.text("ПАЛИТРА КОМАНД", "COMMAND PALETTE"),
+                        Mode::Templates { .. } if p.template.is_some() => lang.text("ПРОВЕРКА СВОЙСТВ ШАБЛОНА", "REVIEW TEMPLATE PROPERTIES"),
+                        Mode::Templates { .. } => lang.text("ВСТАВИТЬ ШАБЛОН", "INSERT TEMPLATE"),
                     }.to_owned())).when(matches!(p.mode,Mode::Quick) && !self.recent_documents.is_empty(),|d|d.child(
                         div().id("clear-recent-documents").cursor_pointer().text_xs().text_color(accent).rounded_md().px_2().py_1()
-                        .hover(move|d|d.bg(selected)).child("Очистить недавние")
+                        .hover(move|d|d.bg(selected)).child(lang.text("Очистить недавние", "Clear recent files"))
                         .on_click(cx.listener(move|s,_,_,cx|{
                             if let Some(p)=s.picker.as_mut().filter(|p|Arc::ptr_eq(&clear_request,&p.cancel) && !p.input.read(cx).is_composing()){
                                 p.cancel_enter();
@@ -1485,32 +1681,73 @@ impl Desk {
                     .when(matches!(p.mode,Mode::Quick) && (p.offset>0 || p.rows.iter().any(|(_,cmd)| matches!(cmd,Cmd::Page(_)))),|d|{
                         d.child(div().flex().justify_between().text_xs().text_color(accent)
                             .child(format!("Страница {}",p.offset/200+1))
-                            .child(hotkeys::display_chord("Ctrl+PgUp / Ctrl+PgDn  Сменить страницу")))
+                            .child(hotkeys::display_chord(lang.text("Ctrl+PgUp / Ctrl+PgDn  Сменить страницу", "Ctrl+PgUp / Ctrl+PgDn  Change page"))))
                     })
                     .when(matches!(p.mode,Mode::NewCanvas) && p.parent_folder.is_none() && !self.workspace.canvas_folder.is_empty(),|d|
                         d.child(div().text_sm().child(format!("По умолчанию · {}/   ·   ./Имя для корня",self.workspace.canvas_folder))))
-                    .when((matches!(p.mode,Mode::NewNote) || (matches!(p.mode, Mode::Quick) && !self.workspace.quick_existing_only)) && p.parent_folder.is_none() && self.workspace.new_note_folder != "/", |d| {
+                    .when_some(p.graph_plan.as_ref(),|d,plan|d.child(div().text_sm()
+                        .child(format!("{} → {}",graph::missing::label(plan.link()),plan.destination()))))
+                    .when(p.graph_plan.is_none() && (matches!(p.mode,Mode::NewNote) || (matches!(p.mode, Mode::Quick) && !existing_only)) && p.parent_folder.is_none() && self.workspace.new_note_folder != "/", |d| {
                         d.child(div().text_sm().child(self.new_note_hint(self.note_origin().as_deref())))
                     })
                     .when_some(p.parent_folder.clone(),|d,parent|d.child(div().text_sm().child(format!("Папка · {}",if parent.is_empty(){"/"}else{&parent}))))
                     .when(p.review.is_none() && p.template.is_none() && !matches!(&p.mode,Mode::Property(edit) if edit.confirm || edit.op.is_move() || matches!(edit.op,vault::properties::Action::Convert(_))),|d|d.child(Input::new(&p.input)))
                     .when(matches!(p.mode,Mode::OpenTabs(_)),|d|d.child(self.tab_filter_buttons(p,cx)))
+                    .when(matches!(p.mode, Mode::Palette), |body| {
+                        let owner = cx.weak_entity();
+                        let input = p.input.clone();
+                        let shown = p.query.clone();
+                        body.child(hotkeys::filter_bar(self, &p.query, &p.filter_focus, move |query, w, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                let Some(p) = s.picker.as_mut() else { return };
+                                if p.input != input || p.query != shown || !matches!(p.mode, Mode::Palette)
+                                    || input.read(cx).is_composing() || input.read(cx).value().as_ref() != shown { return; }
+                                p.cancel_enter();
+                                input.update(cx, |field, cx| {
+                                    field.set_value(query.clone(), w, cx);
+                                    field.focus(w, cx);
+                                });
+                                s.filter_picker(query, 0, cx);
+                            });
+                        }))
+                    })
+                    .when(matches!(p.mode,Mode::Quick), |d| {
+                        let path = match p.rows.get(p.index) {
+                            Some((_, Cmd::Open(path))) => Some(path.as_str()),
+                            _ => None,
+                        };
+                        let request = p.cancel.clone();
+                        let owner = cx.weak_entity();
+                        d.child(scope_bar(self, &p.query, path, &p.filter_focus, move |query, w, cx| {
+                            let _ = owner.update(cx, |s, cx| {
+                                let Some(p) = s.picker.as_mut() else { return };
+                                if !Arc::ptr_eq(&request, &p.cancel) || p.input.read(cx).is_composing()
+                                    || p.input.read(cx).value().as_ref() != p.query { return; }
+                                p.cancel_enter();
+                                p.input.update(cx, |field, cx| {
+                                    field.set_value(query.clone(), w, cx);
+                                    field.focus(w, cx);
+                                });
+                                s.filter_picker(query, 0, cx);
+                            });
+                        }))
+                    })
                     .when_some(if let Mode::Property(edit)=&p.mode{Some(edit)}else{None},|d,edit| d.child(self.property_form(edit,&p.query,cx)))
                     .when(!p.error.is_empty(),|d|d.child(div().text_color(rgb(0xdf647b)).child(p.error.clone())))
                     .when(matches!(p.mode,Mode::NewNote|Mode::NewFolder|Mode::NewCanvas|Mode::Base{..}),|d|d.child(div().id("create-folder").p_2().bg(selected).rounded_md().cursor_pointer()
-                        .child(if matches!(p.mode,Mode::Base{target:Some(_),..}){"Создать и вставить"}else if matches!(p.mode,Mode::Base{..}){"Создать базу"}else if matches!(p.mode,Mode::NewCanvas){"Создать холст"}else if matches!(p.mode,Mode::NewNote){"Создать заметку"}else{"Создать папку"}).on_click(cx.listener(|s,_,w,cx|s.create_from_picker(w,cx)))))
+                        .child(if matches!(p.mode,Mode::Base{target:Some(_),..}){lang.text("Создать и вставить", "Create and insert")}else if matches!(p.mode,Mode::Base{..}){lang.text("Создать базу", "Create base")}else if matches!(p.mode,Mode::NewCanvas){lang.text("Создать холст", "Create canvas")}else if matches!(p.mode,Mode::NewNote){lang.text("Создать заметку", "Create note")}else{lang.text("Создать папку", "Create folder")}).on_click(cx.listener(|s,_,w,cx|s.create_from_picker(w,cx)))))
                     .child(list)
                     .when_some(p.template.clone(),|d,review| {
                         let back = review.clone();
                         d.child(div().flex().gap_2()
                         .child(div().id("template-confirm").cursor_pointer().bg(selected).p_2().rounded_md()
-                            .child("Вставить шаблон").on_click(cx.listener(move |s,_,w,cx| {
+                            .child(lang.text("Вставить шаблон", "Insert template")).on_click(cx.listener(move |s,_,w,cx| {
                                 if s.picker.as_ref().and_then(|p| p.template.as_ref()).is_some_and(|r| Arc::ptr_eq(r, &review)) {
                                     s.confirm_template(w,cx);
                                 }
                             })))
                         .child(div().id("template-back").cursor_pointer().p_2().rounded_md()
-                            .child("К списку").on_click(cx.listener(move |s,_,w,cx|{
+                            .child(lang.text("К списку", "Back to list")).on_click(cx.listener(move |s,_,w,cx|{
                                 if let Some(p)=&s.picker && p.template.as_ref().is_some_and(|r| Arc::ptr_eq(r, &back)) {
                                     let input=p.input.clone();
                                     s.filter_picker(p.query.clone(),0,cx);
@@ -1525,33 +1762,55 @@ impl Desk {
                             .pt_2()
                             .border_t_1()
                             .border_color(selected)
+                            .when(matches!(p.mode,Mode::Quick) && !p.pending, |footer| {
+                                let Some((_,Cmd::Open(path))) = p.rows.get(p.index) else {return footer};
+                                if !self.v.contains_note(path) {return footer;}
+                                footer.child(self.quick_note_actions(false, |target,button| {
+                                    let path = path.clone();
+                                    let request = p.cancel.clone();
+                                    button.on_click(cx.listener(move|s,_,w,cx|{
+                                        cx.stop_propagation();
+                                        let Some(p) = s.picker.as_mut() else { return };
+                                        if !Arc::ptr_eq(&request,&p.cancel) || p.pending
+                                            || p.input.read(cx).is_composing()
+                                            || p.input.read(cx).value().as_ref() != p.query
+                                            || !matches!(p.rows.get(p.index),Some((_,Cmd::Open(now))) if now==&path)
+                                        {return;}
+                                        let index = p.index;
+                                        p.cancel_enter();
+                                        s.choose_with_tab(index,target,w,cx);
+                                    }))
+                                }))
+                            })
                             .child(hotkeys::display_chord(match &p.mode{
-                                Mode::Property(edit) if edit.confirm=>"Esc  Отмена",
-                                Mode::Property(_)=>"Enter  Применить      Esc  Отмена",
-                                Mode::Destination{..}=>"↑ ↓  Выбор      Enter  Подставить путь      Esc  Назад",
-                                Mode::GoTo(_)=>"Enter  Перейти      Esc  Отмена      Столбец в UTF-16",
-                                Mode::Web=>"Enter  Открыть в новой вкладке      Esc  Отмена",
-                                Mode::NewNote|Mode::NewFolder|Mode::NewCanvas|Mode::Base{..}=>"Enter  Создать      Esc  Отмена",
-                                Mode::Compose(_) if p.review.is_some()=>"Enter  Подтвердить      Backspace  К списку      Esc  Отмена",
-                                Mode::Compose(_)=>"Enter  В конец    Shift+Enter  В начало    Ctrl+Enter  Новый файл    Esc  Отмена",
-                                Mode::OpenTabs(_) if cfg!(target_os="macos")=>"↑ ↓  Выбор    Enter  Перейти    ⌘Enter  Закрепить / открепить",
-                                Mode::OpenTabs(_)=>"↑ ↓  Выбор    Enter  Перейти    Ctrl+Enter  Закрепить / открепить",
+                                Mode::PropertyList(_) => "",
+                                Mode::Property(edit) if edit.confirm=>lang.text("Esc  Отмена", "Esc  Cancel"),
+                                Mode::Property(_)=>lang.text("Enter  Применить      Esc  Отмена", "Enter  Apply      Esc  Cancel"),
+                                Mode::Destination{..}=>lang.text("↑ ↓  Выбор      Enter  Подставить путь      Esc  Назад", "↑ ↓  Select      Enter  Use path      Esc  Back"),
+                                Mode::GoTo(target)=>target.footer(lang),
+                                Mode::Web=>lang.text("Enter  Открыть в новой вкладке      Esc  Отмена", "Enter  Open in new tab      Esc  Cancel"),
+                                Mode::NewNote|Mode::NewFolder|Mode::NewCanvas|Mode::Base{..}=>lang.text("Enter  Создать      Esc  Отмена", "Enter  Create      Esc  Cancel"),
+                                Mode::Compose(_) if p.review.is_some()=>lang.text("PgUp/PgDn  Листать    Enter  Подтвердить    Backspace  К списку    Esc  Отмена", "PgUp/PgDn  Navigate    Enter  Confirm    Backspace  Back to list    Esc  Cancel"),
+                                Mode::Compose(_)=>lang.text("Enter  В конец    Shift+Enter  В начало    Ctrl+Enter  Новый файл    Esc  Отмена", "Enter  Append    Shift+Enter  Prepend    Ctrl+Enter  New file    Esc  Cancel"),
+                                Mode::OpenTabs(_) if cfg!(target_os="macos")=>lang.text("↑ ↓  Выбор    Enter  Перейти    ⌘Enter  Закрепить / открепить", "↑ ↓  Select    Enter  Go to    ⌘Enter  Pin or unpin"),
+                                Mode::OpenTabs(_)=>lang.text("↑ ↓  Выбор    Enter  Перейти    Ctrl+Enter  Закрепить / открепить", "↑ ↓  Select    Enter  Go to    Ctrl+Enter  Pin or unpin"),
                                 Mode::Quick if p.rows.get(p.index).is_some_and(|(_,cmd)| matches!(cmd, Cmd::Open(path) if self.v.contains_note(path))) => {
-                                    if self.workspace.quick_existing_only {
-                                        "Enter  Открыть    Ctrl+Enter  Вкладка    Ctrl+Alt+Enter  Справа    Esc  Закрыть"
+                                    if existing_only {
+                                        lang.text("Enter  Открыть    Ctrl+Enter  Вкладка    Esc  Закрыть", "Enter  Open    Ctrl+Enter  New tab    Esc  Close")
                                     } else {
-                                        "Enter  Открыть    Ctrl+Enter  Вкладка    Ctrl+Alt+Enter  Справа    Shift+Enter  Создать"
+                                        lang.text("Enter  Открыть    Ctrl+Enter  Вкладка    Shift+Enter  Создать", "Enter  Open    Ctrl+Enter  New tab    Shift+Enter  Create")
                                     }
                                 }
-                                Mode::Quick if matches!(p.rows.get(p.index),Some((_,Cmd::Page(_))))=>"↑ ↓  Выбор    Enter  Сменить страницу    Esc  Закрыть",
-                                Mode::Quick if p.rows.is_empty() && self.workspace.quick_existing_only=>"Esc  Закрыть",
-                                Mode::Quick if p.rows.is_empty()=>"Shift+Enter  Создать заметку    Esc  Закрыть",
-                                Mode::Quick if self.workspace.quick_existing_only=>"Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть",
-                                Mode::Quick=>"Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Shift+Enter  Создать",
-                                Mode::Templates{..} if p.template.is_some()=>"Enter  Подтвердить      Esc  Отмена",
-                                Mode::Templates{..}=>"↑ ↓  Выбор      Enter  Вставить      Esc  Отмена",
-                                Mode::Links{..}=>"↑ ↓  Выбор      Enter  Открыть      Esc  Отмена",
-                                Mode::Palette | Mode::Slash(_)=>"Enter  Выполнить    Ctrl+Enter  Закрепить / открепить    Esc  Закрыть",
+                                Mode::Quick if matches!(p.rows.get(p.index),Some((_,Cmd::Page(_))))=>lang.text("↑ ↓  Выбор    Enter  Сменить страницу    Esc  Закрыть", "↑ ↓  Select    Enter  Change page    Esc  Close"),
+                                Mode::Quick if p.rows.is_empty() && existing_only=>lang.text("Esc  Закрыть", "Esc  Close"),
+                                Mode::Quick if p.rows.is_empty()=>lang.text("Shift+Enter  Создать заметку    Esc  Закрыть", "Shift+Enter  Create note    Esc  Close"),
+                                Mode::Quick if existing_only=>lang.text("Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Esc  Закрыть", "Enter  Open file    Ctrl+Enter  New window    Esc  Close"),
+                                Mode::Quick=>lang.text("Enter  Открыть файл    Ctrl+Enter  Отдельное окно    Shift+Enter  Создать", "Enter  Open file    Ctrl+Enter  New window    Shift+Enter  Create"),
+                                Mode::Templates{..} if p.template.is_some()=>lang.text("Enter  Подтвердить      Esc  Отмена", "Enter  Confirm      Esc  Cancel"),
+                                Mode::Templates{..}=>lang.text("↑ ↓  Выбор      Enter  Вставить      Esc  Отмена", "↑ ↓  Select      Enter  Insert      Esc  Cancel"),
+                                Mode::GraphSources(_)=>lang.text("↑ ↓  Выбор      Enter  Проверить путь      Esc  Отмена", "↑ ↓  Select      Enter  Check path      Esc  Cancel"),
+                                Mode::Links{..}=>lang.text("↑ ↓  Выбор      Enter  Открыть      Esc  Отмена", "↑ ↓  Select      Enter  Open      Esc  Cancel"),
+                                Mode::Palette | Mode::Slash(_)=>lang.text("Enter  Выполнить    Ctrl+Enter  Закрепить / открепить    Esc  Закрыть", "Enter  Run    Ctrl+Enter  Pin or unpin    Esc  Close"),
                             })),
                     ),
             )
@@ -1591,10 +1850,13 @@ impl Desk {
                     div()
                         .mt_2()
                         .text_sm()
-                        .child(if review.list.selection.0.is_empty() {
-                            "Текст для вставки в позицию курсора"
+                        .child(if review.list.selections.len()>1 {
+                            let replaced=review.list.selections.iter().filter(|(r,_)| !r.is_empty()).count();
+                            format!("Мест вставки · {} · Заменяемых выделений · {replaced}",review.list.selections.len())
+                        } else if review.list.selections[0].0.is_empty() {
+                            "Текст для вставки в позицию курсора".to_string()
                         } else {
-                            "Этот текст заменит выделение"
+                            "Этот текст заменит выделение".to_string()
                         }),
                 )
                 .child(

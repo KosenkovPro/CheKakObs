@@ -28,6 +28,17 @@ impl<'a> Point<'a> {
         }
     }
 
+    pub(crate) fn preview(&self) -> vault::PreviewTarget {
+        match (self.view, self.offset()) {
+            (Some(view), Some(byte)) if !view.revision.is_empty() => vault::PreviewTarget::Visit {
+                path: self.path.to_owned(),
+                revision: view.revision.clone(),
+                byte,
+            },
+            _ => vault::PreviewTarget::File(self.path.to_owned(), None),
+        }
+    }
+
     fn offset(&self) -> Option<usize> {
         let v = self.view?;
         if v.reading == Some(true) {
@@ -45,6 +56,13 @@ pub(crate) struct Previews<'a> {
     tabs: HashMap<&'a str, &'a Tab>,
     revisions: HashMap<EntityId, Option<String>>,
 }
+pub(super) struct Location {
+    pub line: usize,
+    pub column_utf16: usize,
+    pub character: usize,
+    pub snippet: String,
+}
+
 impl<'a> Previews<'a> {
     pub fn new(desk: &'a Desk) -> Self {
         Self {
@@ -58,7 +76,19 @@ impl<'a> Previews<'a> {
             revisions: HashMap::new(),
         }
     }
-    pub fn line(&mut self, point: &Point<'_>, cx: &App) -> Option<(usize, String)> {
+    pub(super) fn preview_enabled(&self) -> bool {
+        self.desk.workspace.page_preview
+    }
+
+    pub(super) fn preview_hint(&self) -> &'static str {
+        self.desk.appearance.language.text("Alt+щелчок · Предпросмотр", "Alt-click · Preview")
+    }
+
+    pub(super) fn language(&self) -> vault::UiLanguage {
+        self.desk.appearance.language
+    }
+
+    pub(super) fn line(&mut self, point: &Point<'_>, cx: &App) -> Option<Location> {
         let at = point.offset()?;
         let view = point.view?;
         let t = match point.editor {
@@ -83,8 +113,18 @@ impl<'a> Previews<'a> {
         }
         let row = text.byte_to_line_idx(at, ropey::LineType::LF);
         let start = text.line_to_byte_idx(row, ropey::LineType::LF);
+        let character = text.byte_to_char_idx(at);
+        let column_utf16 = text.byte_to_utf16_idx(at) - text.byte_to_utf16_idx(start) + 1;
+        // Bound both the work and the excerpt on very long logical lines.
+        // Shift the excerpt only when the cursor would be near its right edge.
+        let first = text.byte_to_char_idx(start);
+        let left = if character - first > 72 {
+            text.char_to_byte_idx(character - 40)
+        } else {
+            start
+        };
         let mut chars = text
-            .slice(start..)
+            .slice(left..)
             .chars()
             .take_while(|c| !matches!(c, '\n' | '\r'));
         let mut snippet = chars
@@ -93,10 +133,13 @@ impl<'a> Previews<'a> {
             .collect::<String>()
             .trim()
             .to_owned();
+        if left > start {
+            snippet.insert(0, '…');
+        }
         if chars.next().is_some() {
             snippet.push('…')
         }
-        Some((row + 1, snippet))
+        Some(Location { line: row + 1, column_utf16, character, snippet })
     }
 }
 
@@ -117,6 +160,7 @@ impl Outcome {
 pub(crate) enum Action {
     Read(Value),
     Go(usize),
+    Preview(vault::PreviewTarget),
 }
 pub(crate) fn direction(a: &Value) -> Result<bool, &'static str> {
     match a["direction"].as_str() {
@@ -170,7 +214,11 @@ pub(crate) fn inspect(
         if !entries.get(i).is_some_and(|p| a["path"] == p.path) {
             return Err("Check index and path");
         }
-        return Ok(Action::Go(i));
+        return match a.get("preview") {
+            Some(Value::Bool(true)) => Ok(Action::Preview(entries[i].preview())),
+            None | Some(Value::Bool(false)) => Ok(Action::Go(i)),
+            _ => Err("Expected boolean preview"),
+        };
     }
     if offset > total {
         return Err("Invalid history offset");
@@ -180,11 +228,13 @@ pub(crate) fn inspect(
     let records=entries.iter().enumerate().skip(offset).take(limit).map(|(index,p)|{
         let line=previews.line(p,cx);
         json!({"index":index,"path":p.path,"linked":p.linked.is_some(),"reading":p.view.and_then(|v|v.reading),
-        "savedByte":p.offset(),"line":line.as_ref().map(|v|v.0),"snippet":line.map(|v|v.1)})
+        "savedByte":p.offset(),"line":line.as_ref().map(|v|v.line),
+        "columnUtf16":line.as_ref().map(|v|v.column_utf16),
+        "character":line.as_ref().map(|v|v.character),"snippet":line.map(|v|v.snippet)})
     });
     let (items, next) = record_page(a, offset, total, records)?;
     Ok(Action::Read(
-        json!({"direction":a["direction"],"items":items,"total":total,"nextOffset":next,"token":token}),
+        json!({"direction":a["direction"],"items":items,"total":total,"nextOffset":next,"token":token,"previewEnabled":d.workspace.page_preview}),
     ))
 }
 
@@ -233,6 +283,7 @@ impl Desk {
         );
         match inspect(self, name, a, identity, entries, cx)? {
             Action::Read(v) => Ok(v),
+            Action::Preview(target) => self.preview_visit(target, None, w, cx),
             Action::Go(distance) => {
                 let menu = VisitMenu {
                     pane,

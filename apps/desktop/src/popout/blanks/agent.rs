@@ -56,7 +56,7 @@ impl Popout {
                 let origin = source
                     .and_then(|id| d.link_source(id))
                     .map(|t| t.n.path.as_str());
-                let destination = (!d.workspace.quick_existing_only)
+                let destination = (!d.workspace.quick_existing_only && !vault::quick::SwitcherQuery::parse(&query).filtered())
                     .then(|| {
                         d.v.new_note_path(&query, &d.workspace.new_note_folder, origin)
                             .ok()
@@ -67,12 +67,7 @@ impl Popout {
                     .iter()
                     .map(|hit| {
                         let recent = hit.recent && query.trim().is_empty();
-                        row(
-                            d,
-                            &hit.path,
-                            &picker::quick_label(&hit.path, hit.alias.as_deref(), recent),
-                            recent,
-                        )
+                        row(d, &hit.path, recent, Some(hit))
                     })
                     .collect();
                 let mut state = Snapshot {
@@ -98,6 +93,7 @@ impl Popout {
                         "open",
                         "tab",
                         "right",
+                        "down",
                         "filter",
                         if source.is_none() { "new" } else { "dismiss" },
                     ],
@@ -130,7 +126,7 @@ impl Popout {
                 self.search(cx);
             }
             "nextPage" | "previousPage" => self.turn_page(op == "nextPage", cx),
-            "open" | "right" | "tab" => {
+            "open" | "right" | "down" | "tab" | "window" => {
                 self.submit_note(Some(path.into()), false, target(op), w, cx)
             }
             "create" => self.submit_note(None, true, QuickTarget::Tab, w, cx),

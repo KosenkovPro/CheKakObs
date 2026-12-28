@@ -7,10 +7,18 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ReadingLayout {
     pub quotes: usize,
+    /// First title line and first body line in the original note (zero-based).
+    pub heading_rows: Option<(u32, u32)>,
     /// Last source row of a joined paragraph, inclusive.
     pub last_source_row: Option<u32>,
     pub soft_break: bool,
+    /// Inline code continues on the next source row. True inserts a space,
+    /// false denotes padding removed by the Markdown parser.
+    pub code_break: Option<bool>,
     pub list_depth: usize,
+    /// Original visual column of a plain indentation tree member, including leaves.
+    pub indent_columns: Option<usize>,
+    pub plain_guides: u64,
     pub marker: Option<ListMarker>,
     pub prefix_bytes: usize,
     pub rule: bool,
@@ -85,8 +93,47 @@ pub(crate) fn sections(rows: &mut [ReadingLine], first: usize, depth: usize) {
     }
 }
 
+/// Match against source rows before paragraph joining. Child notes may
+/// interleave with these lines, so only index rows at the current depth.
+pub(crate) fn plain_indents(
+    rows: &mut [ReadingLine],
+    first: usize,
+    depth: usize,
+    indents: &[crate::IndentRow],
+) {
+    if indents.is_empty() { return; }
+    let indices = (first..rows.len()).filter(|&i| rows[i].depth == depth).collect::<Vec<_>>();
+    for (pos, &i) in indices.iter().enumerate() {
+        let row = rows[i].source_row as usize;
+        let Ok(at) = indents.binary_search_by_key(&row, |r| r.row) else { continue };
+        let item = indents[at];
+        let line = &mut rows[i];
+        if !line.paragraph_text() || line.layout.list_depth != 0 || line.layout.quotes != 0
+            || line.task.is_some() || line.layout.fold_end.is_some()
+        {
+            continue;
+        }
+        let prefix = line.text.len() - line.text.trim_start_matches([' ', '\t']).len();
+        if line.spans.iter().any(|(r, _)| r.start < prefix)
+            || line.formats.iter().any(|(r, _)| r.start < prefix)
+        {
+            continue;
+        }
+        line.layout.indent_columns = Some(item.columns);
+        line.layout.plain_guides = item.guides;
+        line.layout.prefix_bytes = prefix;
+        if item.end > row + 1 {
+            let count = indices[pos + 1..].partition_point(|&j| (rows[j].source_row as usize) < item.end);
+            if count > 0 {
+                close(rows, i, indices[pos + count] + 1);
+            }
+        }
+    }
+}
+
 enum Kind {
     Soft,
+    CodeBreak(bool),
     Quote,
     Item(ListMarker),
     Rule,
@@ -113,6 +160,9 @@ impl Structure {
             strict,
             ..Self::default()
         }
+    }
+    pub(crate) fn code_break(&mut self, at: usize, space: bool) {
+        self.entries.push(Entry { span: at..at+1, kind: Kind::CodeBreak(space) });
     }
     pub(crate) fn observe(&mut self, event: &Event<'_>, span: Range<usize>) {
         let kind = match event {
@@ -175,7 +225,10 @@ impl Structure {
             while quotes.last().is_some_and(|until| *until <= start) {
                 quotes.pop();
             }
-            let mut style = ReadingLayout::default();
+            let mut style = ReadingLayout {
+                heading_rows: rows[index].layout.heading_rows,
+                ..Default::default()
+            };
             while let Some(entry) = entries.next_if(|e| e.span.start < end) {
                 if entry.span.end <= start {
                     continue;
@@ -185,6 +238,7 @@ impl Structure {
                     Kind::Quote => quotes.push(entry.span.end),
                     Kind::Rule => style.rule = here,
                     Kind::Soft => style.soft_break = here,
+                    Kind::CodeBreak(space) => style.code_break = here.then_some(space),
                     Kind::Item(marker) => {
                         if here {
                             style.marker = Some(marker)
@@ -278,15 +332,17 @@ impl ReadingLine {
             && self.media.is_none()
             && self.picture.is_none()
             && !self.embed_warning
-            && !self.text.is_empty()
     }
 
     fn continues(&self, previous: &Self) -> bool {
-        previous.layout.soft_break
+        (previous.layout.code_break.is_some()
+            || (previous.layout.soft_break && !previous.text.is_empty() && !self.text.is_empty()))
             && self.paragraph_text()
             && previous.paragraph_text()
             && self.task.is_none()
             && self.layout.marker.is_none()
+            && self.layout.indent_columns.is_none()
+            && previous.layout.indent_columns.is_none()
             && previous
                 .layout
                 .last_source_row
@@ -304,36 +360,57 @@ impl ReadingLine {
 
 /// Join only after every embed has stamped its own origin and the source-based
 /// task, footnote and fold indexes have been built. Never rewrite a source note.
-pub(crate) fn paragraphs(lines: Vec<ReadingLine>) -> Vec<ReadingLine> {
+pub(crate) fn paragraphs(
+    lines: Vec<ReadingLine>,
+    mut on_join: impl FnMut(usize, usize, u32),
+) -> Vec<ReadingLine> {
     let mut result: Vec<ReadingLine> = Vec::with_capacity(lines.len());
     let mut indices = Vec::with_capacity(lines.len() + 1);
     for line in lines {
+        let next = result.len();
         if let Some(prev) = result.last_mut()
             && line.continues(prev)
         {
             let prefix = line.layout.prefix_bytes;
             let body = &line.text[prefix..];
-            let skip = line
-                .spans
-                .iter()
-                .map(|(r, _)| r.start)
-                .chain(line.formats.iter().map(|(r, _)| r.start))
-                .min()
-                .unwrap_or(line.text.len())
-                .min(line.text.len() - body.trim_start_matches([' ', '\t']).len());
-            if skip < line.text.len() {
-                if !prev.text.ends_with([' ', '\t']) {
+            let code = prev.layout.code_break;
+            let skip = if code.is_some() {
+                prefix
+            } else {
+                line.spans
+                    .iter()
+                    .map(|(r, _)| r.start)
+                    .chain(line.formats.iter().map(|(r, _)| r.start))
+                    .min()
+                    .unwrap_or(line.text.len())
+                    .min(line.text.len() - body.trim_start_matches([' ', '\t']).len())
+            };
+            if skip < line.text.len() || code.is_some() {
+                if let Some(space) = code {
+                    if space {
+                        let at = prev.text.len();
+                        prev.text.push(' ');
+                        prev.formats.push((at..at+1, crate::Format::Code));
+                    }
+                } else if !prev.text.ends_with([' ', '\t']) {
                     prev.text.push(' ');
                 }
                 let base = prev.text.len();
+                on_join(next - 1, base, line.source_row);
                 let shift = |r: Range<usize>| (r.start - skip + base)..(r.end - skip + base);
                 prev.text.push_str(&line.text[skip..]);
+                prev.source_map.extend(line.source_map.into_iter().filter_map(|(r,at)|{
+                    if r.end<=skip {return None}
+                    let start=r.start.max(skip);
+                    Some((shift(start..r.end),at+(start-r.start)))
+                }));
                 prev.spans
                     .extend(line.spans.into_iter().map(|(r, a)| (shift(r), a)));
                 prev.formats
                     .extend(line.formats.into_iter().map(|(r, f)| (shift(r), f)));
                 prev.layout.last_source_row = Some(line.source_row);
                 prev.layout.soft_break = line.layout.soft_break;
+                prev.layout.code_break = line.layout.code_break;
                 indices.push(result.len() - 1);
                 continue;
             }

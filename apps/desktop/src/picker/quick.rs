@@ -130,7 +130,7 @@ impl Desk {
     ) -> impl FnOnce() -> vault::quick::Index + Send + 'static {
         let index = self.quick_index.watching(self.quick_alias_epoch.clone());
         let mut drafts = Vec::new();
-        if !query.trim().is_empty() {
+        if vault::quick::SwitcherQuery::parse(query).uses_aliases() {
             for tab in &self.tabs {
                 if tab.opening {
                     continue;
@@ -151,4 +151,122 @@ impl Desk {
             }))
         }
     }
+}
+
+pub(crate) fn scope_bar(
+    d: &Desk,
+    query: &str,
+    path: Option<&str>,
+    focus: &FocusHandle,
+    apply: impl Fn(String, &mut Window, &mut App) + Clone + 'static,
+) -> Div {
+    let lang = d.appearance.language;
+    let selected = d.selected();
+    let accent = d.accent();
+    let choices = scope_choices(d, query, path);
+    let mut bar = div()
+        .track_focus(focus)
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .text_xs();
+    for (i, (label, active, next)) in choices.into_iter().enumerate() {
+        let apply = apply.clone();
+        let hint = if active {
+            format!("{} · {label}", lang.text("Снять фильтр", "Remove filter"))
+        } else {
+            label.clone()
+        };
+        bar = bar.child(
+            div()
+                .id(("quick-filter", i))
+                .tab_index(0)
+                .focus_visible(|el| el.underline())
+                .role(Role::Button)
+                .aria_label(hint.clone())
+                .max_w(px(245.))
+                .truncate()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .when(active, |d| d.bg(selected).text_color(accent))
+                .hover(move |d| d.bg(selected))
+                .child(label)
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                .on_click(move |_, w, cx| apply(next.clone(), w, cx)),
+        );
+    }
+    bar
+}
+
+pub(super) fn scope_choices(
+    d: &Desk,
+    query: &str,
+    path: Option<&str>,
+) -> Vec<(String, bool, String)> {
+    let lang = d.appearance.language;
+    let scope = vault::quick::SwitcherQuery::parse(query);
+    let mut choices = Vec::new();
+    for (kind, ru, en, available) in [
+        ("note", "Заметки", "Notes", true),
+        ("canvas", "Холсты", "Canvas", d.workspace.canvas),
+        ("base", "Базы", "Bases", d.workspace.bases),
+        ("pdf", "PDF", "PDF", d.workspace.quick_attachments),
+        (
+            "image",
+            "Изображения",
+            "Images",
+            d.workspace.quick_attachments,
+        ),
+        ("audio", "Аудио", "Audio", d.workspace.quick_attachments),
+        ("video", "Видео", "Video", d.workspace.quick_attachments),
+    ] {
+        let active = scope.types.contains(kind);
+        if !active && !available {
+            continue;
+        }
+        let mut next = scope.clone();
+        if active {
+            next.types.remove(kind);
+        } else {
+            next.types.insert(kind);
+        }
+        choices.push((lang.text(ru, en).to_owned(), active, next.render()));
+    }
+    if let Some(folder) = &scope.folder {
+        let mut next = scope.clone();
+        next.folder = None;
+        if let Some((parent, _)) = folder.rsplit_once('/')
+            && let Some(query) = scope.with_folder(parent)
+        {
+            choices.push((format!("↑ /{parent}"), false, query));
+        }
+        choices.push((
+            format!("{} /{folder} ×", lang.text("Папка", "Folder")),
+            true,
+            next.render(),
+        ));
+    }
+    if let Some(path) = path
+        && let Some(next) = scope.folder_query(path)
+        && next != scope.render()
+    {
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        choices.push((
+            format!("{} /{dir}", lang.text("Только в", "Only in")),
+            false,
+            next,
+        ));
+    }
+    if scope.filtered() {
+        choices.push((lang.text("Сбросить", "Reset").to_owned(), false, scope.text));
+    }
+    choices.retain(|(_, _, query)| {
+        query.chars().count() <= 4096 && !query.chars().any(char::is_control)
+    });
+    choices
 }

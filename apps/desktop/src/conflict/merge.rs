@@ -19,12 +19,28 @@ impl Desk {
         let tab = &mut self.tabs[index];
         let editor_id = tab.e.entity_id();
         let popout = tab.popout;
+        let alternate = self.review.as_ref().and_then(|r| r.alternate.clone());
+        let mut adjusted = false;
         let (base, local, merge_input, expected, token) = if let Some(r) = &mut self.review {
-            if r.saving || r.written || r.id != editor_id {
+            if r.saving || r.written || r.id != editor_id || r.picker.is_some() {
                 return;
             }
             let Some(data) = &r.data else { return };
+            if !merge && (r.preview.is_some() || r.preparing) {
+                return;
+            }
+            if alternate.is_some() && data.disk_format.is_err() {
+                return;
+            }
             let input = if merge {
+                if data.links.is_some() {
+                    if !data.writable_preview(&self.v) {
+                        r.notice = "Список файлов изменился. Повторите предпросмотр ссылок.".into();
+                        cx.notify();
+                        return;
+                    }
+                    adjusted = true;
+                }
                 let (Some(target), Ok(_)) = (r.preview.clone(), &data.disk) else {
                     return;
                 };
@@ -74,15 +90,22 @@ impl Desk {
                 // Validate after staging and before publication, on this worker.
                 let mut stale = false;
                 let result = (|| {
+                    if adjusted && v.rescan(&[])?.is_some() {
+                        return Err("Дерево изменилось. Обновите сравнение и пересчитайте ссылки.".into());
+                    }
                     let text = if let Some(target) = &merge_input {
                         v.preserve_buffer(&base, &local, &mut slot)?;
                         target
                     } else {
                         &local
                     };
-                    let copy = match &expected {
-                        Some(disk) => v.reviewed_copy(&base, text, disk)?,
-                        None => Some(v.conflict_copy(&base, text)?),
+                    let copy = match (&expected, &alternate) {
+                        (Some(Ok(revision)), Some(destination)) => {
+                            v.reviewed_moved_copy(&base, text, destination, revision)?
+                        }
+                        (_, Some(_)) => return Err("Проверьте выбранный файл".into()),
+                        (Some(disk), None) => v.reviewed_copy(&base, text, disk)?,
+                        (None, None) => Some(v.conflict_copy(&base, text)?),
                     };
                     let Some(copy) = copy else {
                         stale = true;

@@ -1,4 +1,6 @@
 use super::*;
+mod captions;
+pub(super) use captions::Captions;
 use std::{cell::Cell, rc::Rc};
 
 type SpineBounds = Rc<std::cell::RefCell<Vec<(Bounds<Pixels>, usize)>>>;
@@ -17,7 +19,7 @@ pub(super) fn dragging(w: &Window, cx: &App) -> bool {
         || active::<file_tabs::Drag>(w, cx)
         || active::<grid::BranchDrag>(w, cx)
 }
-fn active<T: 'static>(w: &Window, cx: &App) -> bool {
+pub(super) fn active<T: 'static>(w: &Window, cx: &App) -> bool {
     cx.try_global::<DragSession<T>>().is_some_and(|s| {
         s.source.window_id() == w.window_handle().window_id() && s.preview.upgrade().is_some()
     })
@@ -27,13 +29,75 @@ pub(crate) type QuickTab = Rc<std::cell::RefCell<vault::QuickTab>>;
 
 #[derive(Default)]
 pub(super) struct WindowRow {
+    pub stacked: bool,
+    pub spines: SpineBounds,
+    pub graph_editor_id: usize,
     // Session-only. The row survives mirror rebuilds and follows its grid slot.
     pub web: Option<std::rc::Weak<()>>,
+    pub graph: Option<EntityId>,
     pub quick_tabs: std::collections::BTreeMap<usize, QuickTab>,
+    pub file_pins: std::collections::BTreeSet<String>,
     pub group: Arc<()>,
     pub links: std::collections::BTreeMap<usize, std::rc::Rc<crate::popout::linked::Linked>>,
     pub scroll: ScrollHandle,
     pub slots: vault::EmptySlots,
+}
+
+impl WindowRow {
+    pub fn drop_boundary(&self, point: Point<Pixels>, count: usize) -> Option<usize> {
+        if !self.stacked {
+            return boundary(&self.scroll, point, count);
+        }
+        self.spine_boundary(point, count)
+    }
+
+    pub fn spine_boundary(&self, point: Point<Pixels>, count: usize) -> Option<usize> {
+        let bounds = self.spines.borrow();
+        let (rect, index) = bounds.iter().find(|(rect, i)| *i < count && rect.contains(&point))?;
+        Some(*index + usize::from(point.x >= rect.center().x))
+    }
+}
+
+pub(super) fn spine_hint(
+    d: Stateful<Div>,
+    rects: &SpineBounds,
+    accent: Rgba,
+    main: bool,
+) -> Stateful<Div> {
+    fn hint<T: 'static>(
+        rects: &SpineBounds, accent: Rgba,
+    ) -> impl Fn(StyleRefinement, &T, &mut Window, &mut App) -> StyleRefinement + 'static {
+        let rects = rects.clone();
+        move |style, _, w, _| {
+            let point = w.mouse_position();
+            let bounds = rects.borrow();
+            let Some((rect, _)) = bounds.iter().find(|(rect, _)| rect.contains(&point)) else {
+                return style;
+            };
+            let style = if point.x >= rect.center().x {
+                style.border_r_2()
+            } else {
+                style.border_l_2()
+            };
+            style.border_color(accent)
+        }
+    }
+    d.group("workspace-tab").drag_over::<DragTab>(hint(rects, accent))
+        .drag_over::<empty_tabs::EmptyDrag>(hint(rects, accent))
+        .when(main, |d| {
+            d.drag_over::<file_tabs::Drag>(hint(rects, accent))
+                .drag_over::<grid::BranchDrag>(hint(rects, accent))
+        })
+}
+
+pub(super) fn track_spines(strip: Div, rects: SpineBounds, indices: Vec<Option<usize>>) -> Div {
+    strip.on_children_prepainted(move |children, _, _| {
+        let mut out = rects.borrow_mut();
+        out.clear();
+        if children.len() == indices.len() {
+            out.extend(children.iter().zip(&indices).filter_map(|(rect, i)| i.map(|p| (*rect, p))));
+        }
+    })
 }
 
 pub(super) fn boundary(row: &ScrollHandle, p: Point<Pixels>, len: usize) -> Option<usize> {
@@ -63,6 +127,10 @@ impl Strip {
         {
             self.scroll.scroll_to_item(index);
         }
+    }
+
+    pub(crate) fn viewport(&self) -> (ScrollHandle, Option<usize>) {
+        (self.scroll.clone(), self.selected.get().map(|(_,i)|i))
     }
 
     pub fn row(&self) -> Div {
@@ -182,36 +250,33 @@ pub(super) fn begin_drag<T: Clone + 'static>(
     preview
 }
 
-// Windows routes mouse-up to the window holding capture. Only allow the
-// actual topmost destination, and never export the path to another process.
-#[cfg(windows)]
+mod hit;
+
+pub(super) fn explorer_outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
+    if event.button == MouseButton::Left
+        && cx.has_active_drag()
+        && popout::files_dragging(w, cx)
+        && let Some(hit) = hit::at(w, event.position, cx)
+    {
+        release(hit, w, cx, Desk::transfer_explorer);
+    }
+}
+
+pub(super) fn tree_hit(
+    source: &Window,
+    position: Point<Pixels>,
+    cx: &mut App,
+) -> Option<(AnyWindowHandle, Point<Pixels>)> {
+    hit::at(source, position, cx)
+}
+
+#[cfg(test)]
 pub(super) fn destination(
     source: &Window,
     position: Point<Pixels>,
     cx: &mut App,
 ) -> Option<AnyWindowHandle> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::WindowFromPoint};
-    // Use the release event, even if the pointer has already moved again.
-    let screen = source.bounds().origin + position;
-    let physical = |v: Pixels| (f32::from(v) * source.scale_factor()).round() as i32;
-    let point = POINT {
-        x: physical(screen.x),
-        y: physical(screen.y),
-    };
-    // SAFETY: HWND is only compared, never dereferenced.
-    let target = unsafe { WindowFromPoint(point) };
-    cx.windows().into_iter().find(|h|{
-        if h.window_id()==source.window_handle().window_id(){return false;}
-        h.update(cx,|_,w,_|{
-            let Ok(handle)=HasWindowHandle::window_handle(w) else{return false;};
-            matches!(handle.as_raw(),RawWindowHandle::Win32(native) if native.hwnd.get()==target as isize)
-        }).unwrap_or(false)
-    })
-}
-#[cfg(not(windows))]
-pub(super) fn destination(_: &Window, _: Point<Pixels>, _: &mut App) -> Option<AnyWindowHandle> {
-    None
+    hit::at(source, position, cx).map(|(target, _)| target)
 }
 
 mod tear;
@@ -219,24 +284,27 @@ pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
     if event.button != MouseButton::Left || !cx.has_active_drag() {
         return;
     }
-    if !Bounds::new(point(px(0.), px(0.)), w.viewport_size()).contains(&event.position)
-        && destination(w, event.position, cx).is_none()
-    {
-        tear::outside(event.position, w, cx);
+    if !dragging(w, cx) && !active::<file_window::ReturnDrag>(w, cx) {
         return;
     }
+    let Some(hit) = hit::at(w, event.position, cx) else {
+        if !Bounds::new(point(px(0.), px(0.)), w.viewport_size()).contains(&event.position) {
+            tear::outside(event.position, w, cx);
+        }
+        return;
+    };
     if active::<empty_tabs::EmptyDrag>(w, cx) {
-        release(event, w, cx, Desk::transfer_empty)
+        release(hit, w, cx, Desk::transfer_empty)
     } else if active::<grid::BranchDrag>(w, cx) {
-        release(event, w, cx, Desk::send_branch_blank)
+        release(hit, w, cx, Desk::send_branch_blank)
     } else if active::<file_window::ReturnDrag>(w, cx) {
-        release(event, w, cx, Desk::transfer_file)
+        release(hit, w, cx, Desk::transfer_file)
     } else {
-        release(event, w, cx, Desk::transfer_tab)
+        release(hit, w, cx, Desk::transfer_tab)
     }
 }
 fn release<T: Clone + 'static>(
-    event: &MouseUpEvent,
+    (target, screen): hit::Hit,
     w: &mut Window,
     cx: &mut App,
     transfer: impl FnOnce(
@@ -262,10 +330,6 @@ fn release<T: Clone + 'static>(
     let drag = preview.read(cx).clone();
     let owner = session.owner;
     let desk = session.desk.clone();
-    let Some(target) = destination(w, event.position, cx) else {
-        return;
-    };
-    let screen = w.bounds().origin + event.position;
     cx.stop_active_drag(w);
     cx.stop_propagation();
     cx.defer(move |cx| {
@@ -284,56 +348,41 @@ pub(super) struct DropSite {
     pub count: usize,
 }
 impl Desk {
-    pub(super) fn main_drop(&self, local: Point<Pixels>) -> Option<DropSite> {
-        for other in [false, true] {
-            if other && self.split.is_none() {
-                break;
-            }
-            if self.is_stack(other) {
-                continue;
-            }
-            let side = other ^ self.split.as_ref().is_some_and(|p| p.state.second_active);
-            let row = &self.strips[side as usize].scroll;
-            let notes = self.strip_tabs(other).len();
-            let count = self.blank_order(other).0.len();
-            let extra = self.pane_row(notes, other).order.len() - notes - count;
-            let Some(pos) = tabs::boundary(row, local, notes + count + extra) else {
-                continue;
-            };
-
-            return Some(DropSite {
-                other,
-                pos,
-                notes,
-                count,
-            });
-        }
-        None
+    pub(super) fn main_spine_hint(&self, d: Stateful<Div>, other: bool) -> Stateful<Div> {
+        let side = other ^ self.split.as_ref().is_some_and(|p| p.state.second_active);
+        spine_hint(d, &self.strips[side as usize].spines, self.accent(), true)
     }
+
     pub(super) fn local_drop(&self, point: Point<Pixels>) -> Option<DropSite> {
         self.pane_drop(point, false)
     }
     pub(super) fn pane_drop(&self, point: Point<Pixels>, other: bool) -> Option<DropSite> {
-        if !self.is_stack(other) {
-            return self.main_drop(point).filter(|site| site.other == other);
+        if other && self.split.is_none() {
+            return None;
         }
         let side = other ^ self.split.as_ref().is_some_and(|p| p.state.second_active);
-        let bounds = self.strips[side as usize].spines.borrow();
-        let (rect, position) = bounds.iter().find(|(rect, _)| rect.contains(&point))?;
+        let strip = &self.strips[side as usize];
         let notes = self.strip_tabs(other).len();
         let row = self.pane_row(notes, other);
-        // Spines omit the horizontal spacer and web pages.
-        let (index, _) = row
-            .order
-            .iter()
-            .enumerate()
-            .filter(|&(_, &id)| row.document(id) || row.file(id).is_some())
-            .nth(*position)?;
+        let pos = if self.is_stack(other) {
+            let bounds = strip.spines.borrow();
+            let (rect, position) = bounds.iter().find(|(rect, _)| rect.contains(&point))?;
+            // The spacer has no vertical header. Pages occupy a slot but
+            // cannot be used as document drop targets.
+            let (index, _) = row.order.iter().enumerate()
+                .filter(|&(_, &id)| id != notes)
+                .nth(*position)?;
+            let id = row.order[index];
+            if !row.document(id) && row.file(id).is_none() { return None; }
+            index + usize::from(point.x >= rect.center().x)
+        } else {
+            boundary(&strip.scroll, point, row.order.len())?
+        };
         Some(DropSite {
             other,
+            pos,
             notes,
             count: self.blank_order(other).0.len(),
-            pos: index + usize::from(point.x >= rect.center().x),
         })
     }
     fn place_returned_note(
@@ -405,8 +454,8 @@ impl Desk {
             return;
         }
         if target.window_id() == main {
-            let site = self.main_drop(screen - w.bounds().origin);
-            self.dock_window_note(index, source, site, w, cx);
+            let at = self.window_drop_at(screen - w.bounds().origin);
+            self.return_editor_at(drag.editor, source, at, w, cx);
         } else if self.has_window(target) {
             let Ok(local) = target.update(cx, |_, other, _| screen - other.bounds().origin) else {
                 return;
@@ -419,43 +468,54 @@ impl Desk {
             let pos = self
                 .window_rows
                 .get(&target.window_id())
-                .and_then(|row| boundary(&row.scroll, local, count));
+                .and_then(|row| row.drop_boundary(local, count));
             self.place_window_note(index, target, pos, w, cx);
         }
     }
 
-    pub(super) fn dock_window_note(
+    pub(super) fn return_editor_at(
         &mut self,
-        index: usize,
+        editor: EntityId,
         source: AnyWindowHandle,
-        site: Option<DropSite>,
+        at: Option<(usize, usize)>,
         w: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let drag = DragTab::detached(&self.tabs[index]);
+    ) -> bool {
+        let eligible = |t: &Tab| {
+            t.e.entity_id() == editor && t.in_window(source) && !t.opening && t.conflict.is_none()
+        };
+        let Some(tab) = self.tabs.iter().find(|t| eligible(t)) else {
+            return false;
+        };
+        // Activating a group may restore its mirror. Keep the selection of
+        // the detached editor before rotating any panes.
+        let path = tab.n.path.clone();
+        let mut view = tab.capture(&tab.e, cx);
+        view.reading = Some(false);
+        let site = if let Some(at) = at {
+            let Some(site) = self.prepare_window_site(at, Some(&path), w, cx) else {
+                return false;
+            };
+            Some(site)
+        } else {
+            None
+        };
         if !self.sync(w, cx) {
             cx.notify();
-            return;
+            return false;
         }
-        // Switching panes can restore the read-only mirror over the detached
-        // editor. The dragged view owns its selection and editing mode.
-        let mut view = self.tabs[index].capture(&self.tabs[index].e, cx);
-        view.reading = Some(false);
-        if site.as_ref().is_some_and(|s| s.other) {
-            let side = self.split.as_ref().map(|p| p.state.second_active);
-            self.switch_group(None, w, cx);
-            if self.split.as_ref().map(|p| p.state.second_active) == side {
-                return;
+        let Some(index) = self.tabs.iter().position(|t| eligible(t) && t.n.path == path) else {
+            return false;
+        };
+        if site.is_some() && !self.group_tabs().iter().any(|t| t.n.path == path) {
+            self.sync_mirror(w, cx);
+            if !self.capture_split(cx).is_some_and(|state| {
+                state.other.iter().any(|v| v.path == path)
+            }) {
+                return false;
             }
         }
-        let Some(index) = self
-            .tabs
-            .iter()
-            .position(|t| t.e.entity_id() == drag.editor)
-        else {
-            return;
-        };
-        self.leaving_window(source, drag.editor);
+        self.leaving_window(source, editor);
         let t = &mut self.tabs[index];
         if t.popout_selected {
             let _ = source.update(cx, |_, child, cx| child.blur(cx));
@@ -463,12 +523,12 @@ impl Desk {
         t.clear_popout();
         t.reading = false;
         if let Some(site) = site {
-            self.place_returned_note(site, index, drag.path.clone(), w, cx);
+            self.place_returned_note(site, index, path, w, cx);
         } else {
-            self.navigate(drag.path.clone(), w, cx);
+            self.navigate(path, w, cx);
         }
         if let Some(t) = self.tabs.get_mut(self.active)
-            && t.e.entity_id() == drag.editor
+            && t.e.entity_id() == editor
         {
             let was_reading = t.reading;
             t.restore_view(&view, cx);
@@ -479,6 +539,7 @@ impl Desk {
         }
         w.activate_window();
         cx.notify();
+        self.tabs.iter().any(|t| t.e.entity_id() == editor && t.popout.is_none())
     }
 
     pub(super) fn place_window_note(
@@ -518,29 +579,81 @@ impl Desk {
     }
 }
 
-pub(super) fn tab_names(tabs: &[&Tab]) -> Vec<String> {
-    let mut names = std::collections::HashMap::new();
-    let stem = |t: &&Tab| {
-        t.n.path
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .trim_end_matches(".md")
-            .to_owned()
-    };
-    for t in tabs {
-        *names.entry(stem(t)).or_insert(0) += 1;
+impl Desk {
+    /// Share the available strip width until every horizontal tab reaches
+    /// the minimum. The strip handles overflow and drag scrolling after that.
+    pub(super) fn horizontal_tab(&self, tab: Stateful<Div>, active: bool) -> Stateful<Div> {
+        self.horizontal_tab_with_palette(tab, active, self.labels.palette)
     }
-    tabs.iter()
-        .map(|t| {
-            let name = stem(t);
-            if names[&name] > 1 {
-                t.n.path.trim_end_matches(".md").to_owned()
-            } else {
-                name
-            }
-        })
-        .collect()
+
+    pub(super) fn horizontal_tab_with_palette(&self, tab: Stateful<Div>, active: bool, palette: stack::TabPalette) -> Stateful<Div> {
+        let hover = self.chrome_hover();
+        tab.group("workspace-tab")
+            .role(Role::Button)
+            .flex()
+            .items_center()
+            .flex_1()
+            .flex_basis(px(208.))
+            .min_w(px(112.))
+            .max_w(px(208.))
+            .mt_1()
+            .h(px(36.))
+            .rounded_t_md()
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .text_color(rgba(palette.text[active as usize]))
+            .when(active, |d| d.bg(rgba(palette.selected)))
+            .when(!active, |d| d.border_r_1().border_color(rgba(palette.divider)).hover(move |d| d.bg(hover)))
+    }
+
+    /// Reserve the hit area even while hidden so tab widths and drag targets
+    /// stay fixed as the pointer crosses the strip.
+    pub(super) fn tab_close_button(
+        &self,
+        button: Stateful<Div>,
+        active: bool,
+        detached: bool,
+    ) -> Stateful<Div> {
+        let lang = self.appearance.language;
+        let label = if detached {
+            lang.text("Закрыть вкладку в этом окне", "Close tab in this window")
+        } else {
+            lang.text("Закрыть вкладку", "Close tab")
+        };
+        button
+            .role(Role::Button)
+            .aria_label(label)
+            .flex_none()
+            .size(px(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .cursor_pointer()
+            .when(!active, |d| d.invisible().group_hover("workspace-tab", |d| d.visible()))
+            .hover(|d| d.bg(rgba(0x98989a44)))
+            .child(self.glyph(Icon::Close, 14.))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
+            .on_mouse_down(MouseButton::Left, |_, w, cx| {
+                cx.stop_propagation();
+                w.prevent_default();
+            })
+    }
+
+    pub(super) fn group_close_button(
+        &self,
+        button: Stateful<Div>,
+        row: &WindowRow,
+        key: grid::Pick,
+        active: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.tab_close_button(button, active, false)
+            .on_click(self.tab_close_handler(row, key, cx))
+    }
 }
 
 impl Render for DragTab {
@@ -619,6 +732,7 @@ impl Desk {
             std::iter::once((secondary, secondary_row)).chain(branches.into_iter().zip(rows))
         {
             let offset = self.empty_tabs.len();
+            self.main_links[0].file_pins.extend(row.file_pins);
             self.main_links[0]
                 .quick_tabs
                 .extend(row.quick_tabs.into_iter().map(|(i, q)| (i + offset, q)));
@@ -693,6 +807,11 @@ impl Desk {
         let row = &self.strips[side as usize];
         let tabs = self.strip_tabs(other);
         let files = self.pane_row(tabs.len(), other);
+        let owner = &self.main_links[other as usize];
+        let page = if other { self.peer_web() } else { self.web.active };
+        let peer_pages = if other { self.group_pages(owner) } else { Vec::new() };
+        let graph = self.selected_graph_header(owner, files.order.len() + peer_pages.len());
+        let showing_graph = graph.is_some();
         if !vertical {
             let selected = if other {
                 let state = &self.split.as_ref().unwrap().state;
@@ -730,25 +849,15 @@ impl Desk {
                         + self.web.items.len()
                         + i,
                 ))
-            } else if self.graph.is_some() {
-                // Graph follows the free drop area at the end of the strip.
-                Some((
-                    None,
-                    tabs.len()
-                        + 1
-                        + self.boards.len()
-                        + self.bases.len()
-                        + self.pdf.tabs.len()
-                        + self.web.items.len()
-                        + self.empty_tabs.len(),
-                ))
             } else {
                 let path = self.tabs.get(self.active).map(|t| &t.n.path);
                 tabs.iter()
                     .position(|t| Some(&t.n.path) == path)
                     .map(|i| (Some(tabs[i].e.entity_id()), if stacked { 0 } else { i }))
             };
-            row.select(selected.map(|(id, index)| {
+            let peer = peer_pages.iter().position(|&i| Some(i) == page)
+                .map(|pos| (None, if stacked { 0 } else { files.order.len() + pos }));
+            row.select(graph.map(|(id, i)| (id, if stacked { 0 } else { i })).or(peer).or_else(|| selected.map(|(id, index)| {
                 (
                     id,
                     if stacked {
@@ -761,33 +870,31 @@ impl Desk {
                             .unwrap_or(files.order.len())
                     },
                 )
-            }));
+            })));
         }
         let spines = vertical.then(|| self.spines(other));
-        let spine_drop = vertical && !other;
+        let graphs = if vertical { self.group_graphs(&owner.group).collect::<Vec<_>>() } else { vec![] };
         let mut strip = if vertical {
             let rects = row.spines.clone();
             let mut indices = vec![];
             for (position, item) in spines.as_ref().unwrap().iter().enumerate() {
                 if self.labels.visible(other, position) {
                     indices.push(Some(position));
-                    if item.active {
+                    if item.active && !showing_graph {
                         indices.push(None);
                     }
                 }
             }
-            div().on_children_prepainted(move |children, _, _| {
-                let mut out = rects.borrow_mut();
-                out.clear();
-                if children.len() == indices.len() {
-                    out.extend(
-                        children
-                            .iter()
-                            .zip(&indices)
-                            .filter_map(|(rect, i)| i.map(|p| (*rect, p))),
-                    );
+            for (offset, (_, g)) in graphs.iter().enumerate() {
+                let position = spines.as_ref().unwrap().len() + offset;
+                if self.labels.visible(other, position) {
+                    indices.push(Some(position));
+                    if self.graph_visible(g.query.entity_id()) {
+                        indices.push(None);
+                    }
                 }
-            })
+            }
+            track_spines(div(), rects, indices)
         } else {
             row.row()
         }
@@ -811,27 +918,30 @@ impl Desk {
             s.drop_from_branch(drag, other, w, cx)
         }));
         let accent = self.accent();
-        let names = tab_names(&tabs);
         let (blanks, _) = self.blank_order(other);
         let mixed = (!stacked).then_some(&files);
-        if mixed.is_some() || spine_drop {
+        if mixed.is_some() || vertical {
             strip =
                 strip.on_drop(cx.listener(move |s, drag: &file_tabs::Drag, w, cx| {
                     s.drop_file(drag, other, w, cx)
                 }));
         }
-        if spine_drop {
+        if vertical {
             strip = strip
-                .on_drop(cx.listener(|s, drag: &DragTab, w, cx| {
-                    if s.local_drop(w.mouse_position()).is_some() {
-                        s.drop_tab(drag, false, None, w, cx);
+                .on_drop(cx.listener(move |s, drag: &DragTab, w, cx| {
+                    if s.pane_drop(w.mouse_position(), other).is_some() {
+                        s.drop_tab(drag, other, None, w, cx);
                     }
                 }))
-                .on_drop(cx.listener(|s, drag: &empty_tabs::EmptyDrag, w, cx| {
-                    if s.local_drop(w.mouse_position()).is_some() {
-                        s.drop_empty(drag, false, None, w, cx);
+                .on_drop(cx.listener(move |s, drag: &empty_tabs::EmptyDrag, w, cx| {
+                    if s.pane_drop(w.mouse_position(), other).is_some() {
+                        s.drop_empty(drag, other, None, w, cx);
                     }
                 }));
+        }
+        if stacked && !vertical {
+            if showing_graph { return strip; }
+            if let Some(i) = page { return strip.child(self.web_header(i, None, cx)); }
         }
         let count = mixed.map_or_else(
             || spines.as_ref().map_or(tabs.len(), Vec::len),
@@ -844,13 +954,14 @@ impl Desk {
                     strip = self.tab_gap(strip, other, cx);
                     continue;
                 }
-                if m.file(i).is_some() {
-                    strip = strip.child(m.header(self, i, true, cx).on_drop(cx.listener(
+                if let Some(k)=m.file(i) {
+                    let tab=m.header(self, i, true, cx).on_drop(cx.listener(
                         move |s, drag: &DragTab, w, cx| {
                             cx.stop_propagation();
                             s.drop_tab(drag, other, None, w, cx);
                         },
-                    )));
+                    ));
+                    strip=strip.child(self.file_context(tab,m.files[k].0,other,cx));
                     continue;
                 }
                 if i >= m.blank_start() {
@@ -865,6 +976,7 @@ impl Desk {
                             - self.boards.len()
                             - self.bases.len()
                             - self.pdf.tabs.len(),
+                        None,
                         cx,
                     ));
                     continue;
@@ -875,18 +987,26 @@ impl Desk {
                     continue;
                 }
                 let item = &spines[position];
+                if let Some(page) = item.page {
+                    strip = strip.child(self.web_header(page, Some(position), cx));
+                    if item.active && let Some(body) = area.take() {
+                        strip = stack_body(strip, body, other, position);
+                    }
+                    continue;
+                }
                 let Some(i) = item.document else {
                     let m = &files;
                     let index =
                         m.notes + 1 + m.files.iter().position(|(p, _)| *p == item.title).unwrap();
-                    strip = strip.child(m.draggable(
+                    let tab=m.draggable(
                         self.file_spine(item, position, other, cx),
                         self,
                         index,
                         item.title,
                         cx,
-                    ));
-                    if item.active
+                    );
+                    strip=strip.child(self.file_context(tab,item.title,other,cx));
+                    if item.active && !showing_graph
                         && let Some(body) = area.take()
                     {
                         strip = stack_body(strip, body, other, position);
@@ -900,7 +1020,7 @@ impl Desk {
             let Some(t) = tabs.get(i) else {
                 let k = i - tabs.len();
                 strip = self.empty_items(strip, other, k..k + 1, Some(position), cx);
-                if blanks[k]
+                if blanks[k] && !showing_graph && page.is_none()
                     && let Some(body) = area.take()
                 {
                     strip = stack_body(strip, body, other, position);
@@ -908,7 +1028,7 @@ impl Desk {
                 continue;
             };
             let active = if other {
-                self.peer_web().is_none()
+                self.row_graph(&self.main_links[1]).is_none() && self.peer_web().is_none()
                     && self.other_file_path().is_none()
                     && self.split.as_ref().unwrap().state.selected == t.n.path
                     && !self
@@ -928,14 +1048,16 @@ impl Desk {
             }
 
             let path = t.n.path.clone();
-            let tip = path.clone();
+            let tip = self.save_tooltip(t, cx);
             let target = path.clone();
             let action = if other {
                 Cmd::GroupTab(path.clone())
             } else {
                 Cmd::Open(path.clone())
             };
-            let menu = action.clone();
+            let owner = cx.weak_entity();
+            let group = Arc::downgrade(&self.main_links[other as usize].group);
+            let menu_path = path.clone();
             let editor_id = t.e.entity_id();
             let hover = self.chrome_hover();
             let desk = cx.weak_entity();
@@ -948,6 +1070,10 @@ impl Desk {
             strip = strip.child(
                 div()
                     .id((if other { "other-tab" } else { "tab" }, t.e.entity_id()))
+                    .aria_label(tip.clone())
+                    .on_mouse_down(MouseButton::Middle, self.middle_close(
+                        &self.main_links[other as usize], grid::Pick::Note(path.clone()), cx,
+                    ))
                     .when(!other, |d| {
                         #[cfg(all(test, windows))]
                         let d = if vertical && t.n.path == "A.md" {
@@ -963,37 +1089,18 @@ impl Desk {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .when(!vertical, |d| {
-                        d.mt_1()
-                            .rounded_t_md()
-                            .min_w(px(92.))
-                            .max_w(px(226.))
-                            .h(px(36.))
-                            .gap_2()
-                            .px_2()
-                    })
+                    .when(!vertical, |d| self.horizontal_tab(d, active))
                     .when(vertical, |d| {
                         d.flex_col()
                             .w(px(32.))
                             .h_full()
                             .pt_3()
                             .gap_2()
-                            .bg(self.panel())
-                            .border_r_1()
-                            .border_color(self.chrome_line())
+                            .map(|d| self.labels.palette.spine(d, active))
                             .overflow_hidden()
                     })
                     .whitespace_nowrap()
-                    .when(active, |d| {
-                        d.bg(if vertical {
-                            self.panel_active()
-                        } else {
-                            self.tab_surface()
-                        })
-                    })
-                    .when(!active, |d| {
-                        d.text_color(self.muted_text()).hover(move |d| d.bg(hover))
-                    })
+                    .when(vertical && !active, |d| d.hover(move |d| d.bg(hover)))
                     .when(
                         if other {
                             self.split
@@ -1003,59 +1110,39 @@ impl Desk {
                         } else {
                             t.pinned
                         },
-                        |d| d.child("◆ "),
+                        |d| d.child(self.glyph(Icon::PinView, 14.)),
                     )
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                     })
-                    .when(vertical, |d| d.child(self.labels.title(&path, position)))
-                    .when(!vertical, |d| {
-                        d.child(div().flex_1().min_w_0().truncate().child(names[i].clone()))
-                            .when(active && !other, |d| {
-                                let close = div().id(("close-current-tab", editor_id));
-                                #[cfg(all(test, windows))]
-                                let close = smoke::toolbar_point(close, 14);
-                                d.child(
-                                    close
-                                        .flex_none()
-                                        .size(px(20.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded_sm()
-                                        .hover(move |d| d.bg(hover))
-                                        .child(self.glyph(Icon::Close, 14.))
-                                        .tooltip(|w, cx| {
-                                            gpui_component::tooltip::Tooltip::new("Закрыть вкладку")
-                                                .build(w, cx)
-                                        })
-                                        .on_click(cx.listener(move |s, _, w, cx| {
-                                            cx.stop_propagation();
-                                            if s.tabs
-                                                .get(s.active)
-                                                .is_some_and(|t| t.e.entity_id() == editor_id)
-                                                && !s.special_view()
-                                                && s.graph.is_none()
-                                            {
-                                                s.action(Cmd::Close, w, cx)
-                                            }
-                                        })),
-                                )
-                            })
+                    .when(!vertical, |d| d.child(div().flex_1().min_w_0().truncate().child(self.labels.captions.title(&path).to_owned())))
+                    .when(t.popout.is_none() || (active && !other), |d| {
+                        let close = div().id((if vertical { "close-note-spine" } else { "close-current-tab" }, editor_id));
+                        if active && !other {
+                            #[cfg(all(test, windows))]
+                            let close = if vertical { close } else { smoke::toolbar_point(close, 14) };
+                            d.child(self.tab_close_button(close, true, false)
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    if s.tabs.get(s.active).is_some_and(|t| t.e.entity_id() == editor_id)
+                                        && !s.special_view() && s.graph.is_none()
+                                    {
+                                        s.action(Cmd::Close, w, cx)
+                                    }
+                                })))
+                        } else {
+                            d.child(self.group_close_button(
+                                close, &self.main_links[other as usize],
+                                grid::Pick::Note(path.clone()), active, cx,
+                            ))
+                        }
                     })
+                    .when(vertical, |d| d.child(self.labels.title(&path, position, active)))
                     .on_click(cx.listener(move |s, _, w, cx| s.action(action.clone(), w, cx)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |s, _, w, cx| {
-                            s.action(menu.clone(), w, cx);
-                            s.tab_menu = true;
-                            cx.notify()
-                        }),
-                    )
                     .when(vertical || !stacked, |d| {
-                        d.drag_over::<empty_tabs::EmptyDrag>(move |d, _, _, _| {
+                        d.when(!vertical, |d| d.drag_over::<empty_tabs::EmptyDrag>(move |d, _, _, _| {
                             d.border_l_2().border_color(accent)
-                        })
+                        }))
                         .on_drop(cx.listener(
                             move |s, drag: &empty_tabs::EmptyDrag, w, cx| {
                                 cx.stop_propagation();
@@ -1066,23 +1153,39 @@ impl Desk {
                     .on_drag(drag, move |drag, _, w, cx| {
                         drag.begin(desk.clone(), w.window_handle(), w, cx)
                     })
-                    .drag_over::<DragTab>(move |d, _, _, _| d.border_l_2().border_color(accent))
+                    .when(vertical, |d| self.main_spine_hint(d, other))
+                    .when(!vertical, |d| d.drag_over::<DragTab>(move |d, _, _, _| d.border_l_2().border_color(accent)))
                     .on_drop(cx.listener(move |s, drag: &DragTab, w, cx| {
                         cx.stop_propagation();
                         s.drop_tab(drag, other, Some(&target), w, cx);
-                    })),
+                    }))
+                    .context_menu(move |menu, w, cx| {
+                        Self::note_tab_menu(menu, &owner, &group, &menu_path, editor_id, w, cx)
+                    }),
             );
             if active && let Some(body) = area.take() {
                 strip = stack_body(strip, body, other, position);
             }
         }
         if vertical {
-            return strip;
+            for (offset, (index, g)) in graphs.into_iter().enumerate() {
+                let position = count + offset;
+                if self.labels.visible(other, position) {
+                    strip = strip.child(self.graph_header(index, g, Some(position), cx));
+                    if self.graph_visible(g.query.entity_id()) && let Some(body) = area.take() {
+                        strip = stack_body(strip, body, other, position);
+                    }
+                }
+            }
+            return self.group_drop_target(strip, &owner.group, cx);
         }
         if stacked && let Some(i) = blanks.iter().position(|&a| a) {
             strip = self.empty_items(strip, other, i..i + 1, None, cx);
         }
         if mixed.is_some() {
+            for i in peer_pages {
+                strip = strip.child(self.web_header(i, None, cx));
+            }
             return strip;
         }
         strip = self.tab_gap(strip, other, cx);
@@ -1092,11 +1195,8 @@ impl Desk {
                 if let Some(k) = m.file(i)
                     && m.files[k].1
                 {
-                    strip = strip.child(m.header(self, i, false, cx));
+                    strip = strip.child(self.file_context(m.header(self, i, false, cx),m.files[k].0,other,cx));
                 }
-            }
-            for i in 0..if other { 0 } else { self.web.items.len() } {
-                strip = strip.child(self.web_header(i, cx));
             }
         }
         strip
@@ -1106,10 +1206,10 @@ impl Desk {
         let trailing_tabs = !self.boards.is_empty()
             || !self.bases.is_empty()
             || !self.pdf.tabs.is_empty()
-            || !self.web.items.is_empty()
+            || !self.group_pages(&self.main_links[0]).is_empty()
             || !self.empty_tabs.is_empty()
-            || self.graph.is_some()
-            || self.graph_tab.is_some();
+            || self.graph_tabs().any(|g|
+                Arc::ptr_eq(&self.graph_owner(g),&self.main_links[0].group));
         strip.child(
             div()
                 .id(if other { "other-tab-end" } else { "tab-end" })
@@ -1117,6 +1217,9 @@ impl Desk {
                     if other {
                         self.split.as_ref().unwrap().state.empty_tabs.is_empty()
                             && self.split.as_ref().unwrap().state.file_slots.is_empty()
+                            && self.group_pages(&self.main_links[1]).is_empty()
+                            && !self.graph_tabs().any(|g|
+                                Arc::ptr_eq(&self.graph_owner(g),&self.main_links[1].group))
                     } else {
                         !trailing_tabs
                     },
@@ -1154,6 +1257,12 @@ impl Desk {
         else {
             return;
         };
+        if (other || drag.other) && self.is_stack(other)
+            && let Some(site) = self.pane_drop(w.mouse_position(), other)
+        {
+            self.move_note_to_boundary(index, drag.other, other, site.pos, w, cx);
+            return;
+        }
         if !other
             && !drag.other
             && (self.mixed_files() || self.is_stack(false))
@@ -1171,6 +1280,9 @@ impl Desk {
                     .position(|&id| id == target)
             {
                 site.pos = boundary;
+            }
+            if self.move_graph_document((false, false), grid::Pick::Note(drag.path.clone()), site.pos, w, cx).is_some() {
+                return;
             }
             self.place_returned_note(site, index, drag.path.clone(), w, cx);
             cx.notify();
@@ -1224,6 +1336,9 @@ impl Desk {
             return;
         }
         let path = t.n.path.clone();
+        if self.move_graph_document((from_other, to_other), grid::Pick::Note(path.clone()), boundary, w, cx).is_some() {
+            return;
+        }
         let active = self.tabs[self.active].n.path.clone();
         let source = self.strip_tabs(from_other);
         let Some(src) = source.iter().position(|v| v.n.path == path) else {
@@ -1278,7 +1393,7 @@ impl Desk {
             state.other.remove(src)
         } else {
             state.current.remove(src);
-            t.capture_main(cx)
+            self.tabs[index].capture_main(cx)
         };
         if let Some(row) = outgoing {
             // Remove only the source occurrence. A duplicate in the destination

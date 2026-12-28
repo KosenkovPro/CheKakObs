@@ -71,6 +71,20 @@ impl Vault {
         {
             return Err("Обновите базу и откройте поддерживаемое представление".into());
         }
+        Self::formula_update(path, doc, name, expression, create, show, rev, index)
+    }
+
+    fn formula_update(
+        path: &str,
+        doc: &Document,
+        name: &str,
+        expression: &str,
+        create: bool,
+        show: bool,
+        rev: &String,
+        index: &usize,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         if name.trim().is_empty()
             || name.trim() != name
             || name.chars().any(char::is_control)
@@ -102,7 +116,11 @@ impl Vault {
             return Err("Формула отсутствует".into());
         }
         let key = format!("formula.{name}");
-        let mut order = doc.columns()?.order;
+        let mut order = if show || doc.origin.is_some() {
+            doc.columns_at(index)?.order
+        } else {
+            Vec::new()
+        };
         let append = show && !order.contains(&key);
         if append && order.len() >= 64 {
             return Err(
@@ -170,6 +188,385 @@ impl Vault {
                 |old| format!("{key} = {old}"),
             ),
             new: description,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum FormulaChange<'a> {
+    Create(&'a str),
+    Edit(&'a str),
+    Rename(&'a str),
+    Remove,
+}
+
+/// An embedded definition update is bound to the exact chain of Markdown revisions.
+pub struct EmbeddedEdit {
+    plan: RenamePlan,
+    route: Vec<(String, String)>,
+    note: Option<String>,
+    previous_rows: Option<Vec<String>>,
+}
+
+impl EmbeddedEdit {
+    pub fn path(&self) -> &str {
+        &self.plan.path
+    }
+    pub fn revision(&self) -> &str {
+        &self.plan.rev
+    }
+    pub fn link_check(&self) -> Option<BaseLinkCheck> {
+        if self.note.is_some() {
+            return None;
+        }
+        self.plan.link_check()
+    }
+    pub fn review(&self) -> &RenamePlan {
+        &self.plan
+    }
+    /// Re-evaluate the selected and dependent views in the embedded reader's context.
+    pub fn preview_definition(
+        &self,
+        v: &Vault,
+        index: usize,
+        shared: Option<&str>,
+        selected_path: Option<&str>,
+        column: &str,
+        mut inspect: impl FnMut(&super::super::Table),
+        cancelled: impl Fn() -> bool,
+    ) -> Result<String> {
+        let (origin, _) = self.route.last().ok_or("Нет заметки с блоком")?;
+        let source = self.plan.preview();
+        let root: Definition = parse(source.trim_start_matches('\u{feff}'))?;
+        if index >= root.views.len() {
+            return Err("Нет выбранного представления".into());
+        }
+        let changed = || {
+            self.route.iter().any(|(path, rev)| v.changed(path, rev))
+                || self.note.is_none() && v.base_changed(self.path(), self.revision())
+        };
+        if changed() {
+            return Err("Обновите блок и заметку".into());
+        }
+        let mut lines = Vec::new();
+        for (i, view) in root.views.iter().enumerate() {
+            let affected = match &self.plan.remap {
+                Some(PositionChange::Filters { common, .. }) => *common,
+                Some(PositionChange::FormulaViews(indices)) => indices.contains(&i),
+                Some(PositionChange::FormulaColumns(mappings)) => mappings.contains_key(&i),
+                _ => shared.is_some_and(|name| summaries::uses(view, name)),
+            };
+            if i != index && !affected {
+                continue;
+            }
+            if cancelled() {
+                return Err("Отменено".into());
+            }
+            let title = view["name"].as_str().unwrap_or("Без названия");
+            let table = v
+                .source_in(source.to_owned(), i, Some(origin), &cancelled)
+                .and_then(|d| d.table)
+                .map_err(|e| format!("Представление {} · {title} · {e}", i + 1))?;
+            lines.push(format!(
+                "{} · {title} · строк {} · итогов {}",
+                i + 1,
+                table.rows.len(),
+                table.summaries.len()
+            ));
+            if table.skipped + table.incomplete_yaml + table.incomplete_backlinks > 0 {
+                lines.push(format!(
+                    "Пропущено {} · неполный YAML {} · неполные обратные ссылки {}",
+                    table.skipped, table.incomplete_yaml, table.incomplete_backlinks
+                ));
+            }
+            if i == index {
+                inspect(&table);
+            }
+            if let Some(PositionChange::Width(col)) = &self.plan.remap {
+                if table.column_key(*col) != Some(column) {
+                    return Err("Столбец изменился".into());
+                }
+                let width = table.widths.get(*col).ok_or("Нет ширины столбца")?;
+                lines.push(format!("{column} · {width} px"));
+                for row in table.rows.iter().take(3) {
+                    if let Some(value) = row.cells.get(*col) {
+                        lines.push(value.chars().take(128).collect());
+                    }
+                }
+                continue;
+            }
+            if let Some(previous) = &self.previous_rows {
+                if i != index {
+                    continue;
+                }
+                let before: std::collections::BTreeSet<_> =
+                    previous.iter().map(String::as_str).collect();
+                let after: std::collections::BTreeSet<_> =
+                    table.rows.iter().map(|r| r.path.as_str()).collect();
+                lines.push(format!("Строк до изменения · {}", previous.len()));
+                for (title, source, other) in [
+                    ("Появятся", &after, &before),
+                    ("Исчезнут из представления", &before, &after),
+                ] {
+                    let paths = source.difference(other);
+                    lines.push(format!("{title} · {}", paths.clone().count()));
+                    for path in paths.take(5) {
+                        lines.push(format!("  {path}"));
+                    }
+                }
+            }
+            if matches!(
+                self.plan.remap,
+                Some(
+                    PositionChange::Filters { .. }
+                        | PositionChange::Columns(..)
+                        | PositionChange::Titles
+                        | PositionChange::Rename
+                        | PositionChange::AssignedName
+                        | PositionChange::Remove { .. }
+                        | PositionChange::Views { .. }
+                        | PositionChange::Added
+                        | PositionChange::Sort(_)
+                        | PositionChange::FirstPage(_)
+                )
+            ) {
+                if let Some(label) = &table.group_label {
+                    let mut groups = 0;
+                    let mut start = 0;
+                    while start < table.rows.len() {
+                        if cancelled() {
+                            return Err("Отменено".into());
+                        }
+                        let range = table.group_range(start).ok_or("Нет границ группы")?;
+                        if range.end <= start {
+                            return Err("Неверные границы группы".into());
+                        }
+                        if groups < 5 {
+                            let name = table.rows[start]
+                                .group
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("Без значения");
+                            lines.push(format!(
+                                "{} · {} · строк {}",
+                                label,
+                                name.chars().take(128).collect::<String>(),
+                                range.len()
+                            ));
+                        }
+                        start = range.end;
+                        groups += 1;
+                    }
+                    lines.push(format!("Всего групп · {groups}"));
+                }
+                lines.push(table.headers.join(" · "));
+                for row in table.rows.iter().take(3) {
+                    lines.push(format!(
+                        "{} · {}",
+                        row.path,
+                        row.cells
+                            .iter()
+                            .map(|s| s.chars().take(80).collect::<String>())
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    ));
+                }
+                continue;
+            }
+            if i == index
+                && let Some(col) =
+                    (0..table.headers.len()).find(|&c| table.column_key(c) == Some(column))
+            {
+                if matches!(self.plan.remap, Some(PositionChange::FormulaViews(_))) {
+                    let chosen =
+                        selected_path.and_then(|path| table.rows.iter().find(|r| r.path == path));
+                    if let Some(path) = selected_path
+                        && chosen.is_none()
+                    {
+                        lines.push(format!("{path} · нет в результате"));
+                    }
+                    for row in chosen
+                        .into_iter()
+                        .chain(
+                            table
+                                .rows
+                                .iter()
+                                .filter(|r| Some(r.path.as_str()) != selected_path),
+                        )
+                        .take(3)
+                    {
+                        let value = row.cells.get(col).ok_or("Нет значения формулы")?;
+                        let sample = value.chars().take(512).collect::<String>();
+                        let suffix = if sample.len() < value.len() {
+                            "…"
+                        } else {
+                            ""
+                        };
+                        lines.push(format!("{} · {sample}{suffix}", row.path));
+                    }
+                    continue;
+                }
+                for (start, values) in table.summaries.iter().take(3) {
+                    if let Some(value) = values.get(col).filter(|s| !s.is_empty()) {
+                        let group = table
+                            .rows
+                            .get(*start)
+                            .and_then(|r| r.group.as_deref())
+                            .unwrap_or(column);
+                        lines.push(format!(
+                            "{} · {}",
+                            group.chars().take(128).collect::<String>(),
+                            value.chars().take(512).collect::<String>()
+                        ));
+                    }
+                }
+            }
+        }
+        if cancelled() || changed() {
+            return Err("Обновите блок и заметку".into());
+        }
+        Ok(lines.join("\n"))
+    }
+
+    pub fn apply(&self, v: &Vault, reviewed: bool) -> Result<()> {
+        if !reviewed {
+            return Err("Проверьте определение и дополнительные поля".into());
+        }
+        let mut claims = crate::Claims::new();
+        v.claim_notes(self.route.iter().map(|(p, _)| p).collect(), &mut claims)?;
+        for (path, rev) in &self.route {
+            if v.changed(path, rev) || crate::pair::has_draft(v, path)? {
+                return Err(format!("Обновите заметку · {path}"));
+            }
+        }
+        if let Some(text) = &self.note {
+            let lock = claims
+                .get_mut(self.path())
+                .ok_or("Нет блокировки заметки")?;
+            v.save_claimed(self.path(), self.revision(), text, lock)
+                .map(|_| ())
+        } else {
+            v.apply_base_rename(&self.plan, true)
+        }
+    }
+}
+
+impl Vault {
+    pub fn plan_embedded_formula(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        name: &str,
+        change: FormulaChange<'_>,
+        route: &[(String, String)],
+    ) -> Result<EmbeddedEdit> {
+        if doc.revision != super::super::position_revision(&doc.source, index)
+            || doc.table.is_err()
+            || index >= doc.views.len()
+            || doc.origin.as_ref().is_some_and(|(_, i)| *i != index)
+        {
+            return Err("Обновите представление базы".into());
+        }
+        self.plan_embedded_definition(path, doc, route, |target, revision| match change {
+            FormulaChange::Create(expression) | FormulaChange::Edit(expression) => {
+                if expression.len() > 8192 || expression.chars().any(char::is_control) {
+                    return Err("Введите одну строку до 8192 байт".into());
+                }
+                let create = matches!(change, FormulaChange::Create(_));
+                Self::formula_update(
+                    target, doc, name, expression, create, create, revision, &index,
+                )
+            }
+            FormulaChange::Rename(new) => {
+                Self::rename_formula_update(target, doc, name, new, revision)
+            }
+            FormulaChange::Remove => Self::remove_formula_update(target, doc, name, revision),
+        })
+    }
+
+    pub(super) fn plan_embedded_definition(
+        &self,
+        path: &str,
+        doc: &Document,
+        route: &[(String, String)],
+        build: impl FnOnce(&str, &String) -> Result<RenamePlan>,
+    ) -> Result<EmbeddedEdit> {
+        let (origin, revision) = route.last().ok_or("Нет заметки с блоком")?;
+        let (plan, note) = if let Some((rev, _)) = &doc.origin {
+            if self.base_changed(path, rev) {
+                return Err("Обновите файл базы".into());
+            }
+            if !self.is_base(path) || self.revision(path, doc.source.as_bytes()) != *rev {
+                return Err("Обновите файл базы".into());
+            }
+            (build(path, rev)?, None)
+        } else {
+            let note = self.read(origin)?;
+            if &note.rev != revision {
+                return Err("Обновите заметку с блоком".into());
+            }
+            let mut blocks = Vec::new();
+            let _ = crate::references::scan_code(&note.text, Some(&mut blocks));
+            let mut matches = blocks
+                .iter()
+                .filter(|b| b.language == "base" && b.text == doc.source);
+            let block = matches.next().ok_or("Блок базы изменился")?;
+            if matches.next().is_some() {
+                return Err("В заметке несколько одинаковых блоков базы".into());
+            }
+            let start: usize = note
+                .text
+                .split_inclusive('\n')
+                .take(block.content_start)
+                .map(str::len)
+                .sum();
+            let end = start + doc.source.len();
+            if note.text.get(start..end) != Some(doc.source.as_str())
+                || !doc.source.ends_with('\n')
+                || block.end != block.content_start + doc.source.lines().count() + 1
+            {
+                return Err("Нужен закрытый блок базы без изменения отступов".into());
+            }
+            let plan = build(origin, revision)?;
+            if !plan.preview().ends_with('\n') {
+                return Err("Невозможно сохранить границу блока".into());
+            }
+            let mut next = note.text.clone();
+            next.replace_range(start..end, plan.preview());
+            let mut after = Vec::new();
+            let _ = crate::references::scan_code(&next, Some(&mut after));
+            if after.len() != blocks.len()
+                || !after.iter().any(|b| {
+                    b.start == block.start
+                        && b.end == block.content_start + plan.preview().lines().count() + 1
+                        && b.language == "base"
+                        && b.text == plan.preview()
+                })
+            {
+                return Err("Изменились границы блока базы".into());
+            }
+            note.encoded(&next)?;
+            (plan, Some(next))
+        };
+        let previous_rows = if matches!(plan.remap, Some(PositionChange::Filters { .. })) {
+            Some(
+                doc.table
+                    .as_ref()
+                    .map_err(Clone::clone)?
+                    .rows
+                    .iter()
+                    .map(|r| r.path.clone())
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Ok(EmbeddedEdit {
+            previous_rows,
+            plan,
+            note,
+            route: route.to_vec(),
         })
     }
 }
@@ -299,6 +696,16 @@ impl Vault {
         {
             return Err("Обновите базу и откройте поддерживаемое представление".into());
         }
+        Self::remove_formula_update(path, doc, name, rev)
+    }
+
+    pub(super) fn remove_formula_update(
+        path: &str,
+        doc: &Document,
+        name: &str,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         if source.replace("\r\n", "\n").contains(['\r', '\0'])
             || (source.contains("\r\n")

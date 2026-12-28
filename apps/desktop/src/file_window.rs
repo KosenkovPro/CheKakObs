@@ -2,6 +2,10 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub(super) type Windows = BTreeMap<String, Link>;
+// Pointer identity guards the asynchronous OS request. A later PDF link can
+// replace its destination without opening another window for the same file.
+pub(super) type Openings =
+    BTreeMap<String, std::rc::Rc<std::cell::Cell<Option<vault::PdfTarget>>>>;
 pub(super) struct Link {
     pub window: AnyWindowHandle,
     pub view: Entity<Desk>,
@@ -14,7 +18,7 @@ pub(super) struct Host {
     epoch: Arc<()>,
 }
 impl Host {
-    pub(super) fn canvas_owner(&self, cx: &App) -> Option<Entity<Desk>> {
+    pub(super) fn owner_desk(&self, cx: &App) -> Option<Entity<Desk>> {
         self.desk
             .upgrade()
             .filter(|owner| Arc::ptr_eq(&self.epoch, &owner.read(cx).window_epoch))
@@ -38,6 +42,13 @@ impl Host {
                 if matches!(c, Cmd::FindTabs | Cmd::RecentTabs) {
                     let origin = s.files_out[&path].window;
                     s.show_window_tabs(c, origin, w, cx);
+                    return;
+                }
+                if matches!(c, Cmd::Pin) {
+                    let row=s.detached_file_row(&path);
+                    let group=row.group.clone();
+                    let enabled=!row.file_pins.contains(&path);
+                    s.set_file_pin(&group,&path,enabled,cx);
                     return;
                 }
                 if matches!(c, Cmd::Quick) {
@@ -279,6 +290,7 @@ impl Desk {
 
     pub(super) fn clear_file_windows(&mut self, cx: &mut Context<Self>) {
         self.clear_media_windows(cx);
+        self.clear_graph_windows(cx);
         self.file_openings.clear();
         for (_, link) in std::mem::take(&mut self.files_out) {
             let h = link.window;
@@ -383,6 +395,7 @@ impl Desk {
             return;
         };
         let options = WindowOptions {
+            app_id: Some(crate::APP_ID.into()),
             display_id,
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
@@ -406,7 +419,7 @@ impl Desk {
         );
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let out = slot.clone();
-        let request = std::rc::Rc::new(());
+        let request = std::rc::Rc::new(std::cell::Cell::new(None));
         self.file_openings.insert(path.clone(), request.clone());
         let lease = std::rc::Rc::downgrade(&self.window_openings);
         let pending = cx.open_window(options, move |win, cx| {
@@ -473,7 +486,13 @@ impl Desk {
                         child.workspace = s.workspace.clone();
                         child.appearance = s.appearance.clone();
                         file.put(&mut child.boards, &mut child.bases, &mut child.pdf.tabs);
-                        child.action(Cmd::Open(path.clone()), win, cx);
+                        if let Some(target) = request.take() {
+                            child.show_pdf(target, false, win, cx);
+                        } else if let Some(target) = s.pdf.active.as_ref().filter(|t| t.path == path) {
+                            child.show_pdf(target.clone(), true, win, cx);
+                        } else {
+                            child.action(Cmd::Open(path.clone()), win, cx);
+                        }
                         child.active_file_path().as_deref() == Some(path.as_str())
                     });
                     if !active {
@@ -524,7 +543,11 @@ impl Desk {
                                     s.update_returned_preview(&file, cx);
                                     file.put(&mut s.boards, &mut s.bases, &mut s.pdf.tabs);
                                     if selected {
-                                        s.action(Cmd::Open(key.clone()), w, cx);
+                                        if let Some(target) = link.view.read(cx).pdf.active.clone().filter(|t| t.path == key) {
+                                            s.show_pdf(target, true, w, cx);
+                                        } else {
+                                            s.action(Cmd::Open(key.clone()), w, cx);
+                                        }
                                     }
                                 }
                                 cx.notify();
@@ -585,17 +608,23 @@ impl Desk {
         file.put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
     }
 
+    fn stage_file_return(&self) -> bool {
+        !self.grid.branches.is_empty()
+            || (self.split.is_some()
+                && (self.graph.is_some() || self.row_graph(&self.main_links[1]).is_some()))
+    }
+
     pub(super) fn dock_file_view(
         &mut self,
         path: &str,
         source: AnyWindowHandle,
+        at: Option<(usize, usize)>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.guard_file_edit(cx)
             || !self.guard_file_windows(|_, p| p == path, cx)
             || !self.file_items().iter().any(|(p, _)| *p == path)
-            || !self.sync(w, cx)
         {
             return false;
         }
@@ -609,11 +638,31 @@ impl Desk {
         let Some(file) = File::get(link.view.read(cx), path) else {
             return false;
         };
+        let pdf_target = link.view.read(cx).pdf.active.clone().filter(|t| t.path == path);
+        if let Some((role, pos)) = at {
+            if self.shared_file(path) {
+                return false;
+            }
+            if self.stage_file_return() {
+                return self.return_grid_file(file, (role, pos), w, cx);
+            }
+            let Some(site) = self.window_site(role, pos) else {
+                return false;
+            };
+            return self.return_file_to_strip(file, site, w, cx);
+        }
+        if !self.sync(w, cx) {
+            return false;
+        }
         let selected = self.active_file_path().as_deref() == Some(path);
         self.update_returned_preview(&file, cx);
         self.finish_file_return(file, cx);
         if selected {
-            self.action(Cmd::Open(path.to_owned()), w, cx)
+            if let Some(target) = pdf_target {
+                self.show_pdf(target, true, w, cx);
+            } else {
+                self.action(Cmd::Open(path.to_owned()), w, cx);
+            }
         }
         w.activate_window();
         cx.notify();
@@ -652,8 +701,10 @@ impl Desk {
         let Some(file) = File::get(link.view.read(cx), path) else {
             return;
         };
-        if !self.grid.branches.is_empty() {
-            self.return_grid_file(file, local, w, cx);
+        if self.stage_file_return() {
+            if let Some(at) = self.window_drop_at(local) {
+                self.return_grid_file(file, at, w, cx);
+            }
             return;
         }
         let Some(site) = self
@@ -662,22 +713,37 @@ impl Desk {
         else {
             return;
         };
+        self.return_file_to_strip(file, site, w, cx);
+    }
+
+    fn return_file_to_strip(
+        &mut self,
+        file: File,
+        site: tabs::DropSite,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = file.path().to_owned();
         let Some(k) = self.file_items().iter().position(|(p, _)| *p == path) else {
-            return;
+            return false;
         };
         if !self.sync(w, cx) {
-            return;
+            return false;
         }
+        let from_other=self.split.as_ref().is_some_and(|p|p.state.file_slots.iter().any(|(p,_)|p==&path));
+        if from_other!=site.other{self.move_file_pin(&path,from_other);}
         self.finish_file_return(file, cx);
-        self.place_file(path, k, site);
-        self.action(Cmd::Open(path.clone()), w, cx);
+        self.place_file(&path, k, site);
+        self.action(Cmd::Open(path), w, cx);
         self.settle_groups(w, cx);
         w.activate_window();
         cx.notify();
+        true
     }
 
     pub(super) fn file_window_view(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         self.images(false, cx);
+        self.sync_figures(cx);
         self.pdf_pages(false, cx);
         let mut area = div()
             .flex_1()
@@ -697,6 +763,11 @@ impl Desk {
         let host = self.file_host.as_ref().unwrap();
         let desk = host.desk.clone();
         let owner = host.owner;
+        let menu_desk = desk.clone();
+        let pinned = desk.read_with(cx,|d,_|d.detached_file_row(&host.path).file_pins.contains(&host.path)).unwrap_or(false);
+        let pin_label=if pinned{"Открепить вкладку"}else{"Закрепить вкладку"};
+        let source = w.window_handle();
+        let pick = tab_search::WindowTab::File(cx.entity_id());
         if w.is_window_active() {
             let _ = desk.read_with(cx, |d, _| d.tab_visits.detached(cx.entity_id()));
         }
@@ -706,20 +777,16 @@ impl Desk {
             .size_full()
             .flex()
             .flex_col()
-            .font_family(crate::fonts::UI)
+            .font_family(crate::fonts::ui())
             .text_sm()
-            .bg(rgb(if self.appearance.light {
-                0xffffff
-            } else {
-                0x1e1e20
-            }))
-            .text_color(rgb(if self.appearance.light {
-                0x272433
-            } else {
-                0xeeeaf9
-            }))
+            .bg(self.tab_surface())
+            .text_color(self.normal_text())
             .track_focus(&self.view_focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.zoom.is_some() {
+                    s.key(e,w,cx);
+                    return;
+                }
                 if s.card_edit_key(e, w, cx) || s.base_edit_key(e, w, cx) {
                     return;
                 }
@@ -733,6 +800,7 @@ impl Desk {
                         match hotkeys::resolve(&owner.workspace, &chord)? {
                             Cmd::Quick if owner.workspace.quick_switcher => Some(Cmd::Quick),
                             cmd @ (Cmd::FindTabs
+                            | Cmd::Pin
                             | Cmd::RecentTabs
                             | Cmd::Close
                             | Cmd::CloseWindow) => Some(cmd),
@@ -788,8 +856,17 @@ impl Desk {
                                     tabs::begin_drag(drag, desk.clone(), owner, w, cx)
                                 },
                             )
-                            .child(div().truncate().child(host.path.clone())),
+                            .child(div().truncate().child(host.path.clone()))
+                            .context_menu(move |menu, _, cx| {
+                                popout::transfer::move_menu(menu, owner, &menu_desk, source, pick, cx)
+                            }),
                     )
+                    .child(div().id("file-pin").role(Role::Button).aria_label(pin_label)
+                        .flex_none().px_2().py_1().cursor_pointer()
+                        .when(pinned,|b|b.bg(self.panel_active()))
+                        .child(self.glyph(Icon::PinView,16.))
+                        .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(pin_label).build(w,cx))
+                        .on_click(cx.listener(|s,_,w,cx|s.action(Cmd::Pin,w,cx))))
                     .children([false, true].map(|recent| {
                         self.window_tab_button(recent)
                             .on_click(cx.listener(move |s, _, w, cx| {
@@ -809,5 +886,6 @@ impl Desk {
             .child(area)
             .when_some(self.card_overlay(cx), |d, overlay| d.child(overlay))
             .when_some(self.base_rename_overlay(cx), |d, overlay| d.child(overlay))
+            .when_some(self.zoom.as_ref(), |d, path| d.child(self.picture_overlay(path,cx)))
     }
 }

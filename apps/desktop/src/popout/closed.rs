@@ -1,6 +1,6 @@
 use super::palette::Target;
 use super::*;
-use crate::reopen::list::{Action, List, Row};
+use crate::reopen::list::{Action, List, Row, forget};
 pub(super) mod group;
 use std::rc::Rc;
 
@@ -110,6 +110,7 @@ impl Desk {
                 let _ = h.update(cx, |_, w, cx| {
                     if let Ok(p) = Root::read(w, cx).view().clone().downcast::<Popout>() {
                         p.update(cx, |s, cx| {
+                            s.relocate_quick_input(&moves,w,cx);
                             for (old, new) in moves.iter() {
                                 s.trail.relocate(old, new);
                                 if let Some((_, view)) = &mut s.pending_reopen
@@ -389,6 +390,7 @@ impl Popout {
                         );
                         return;
                     };
+                    t.open_window_reader.set(false);
                     let editor = t.e.clone();
                     let id = editor.entity_id();
                     let exact = path == view.path
@@ -411,6 +413,7 @@ impl Popout {
                         .map(|t| t.e.entity_id());
                     d.reorder_window(h, id, before, cx);
                     if exact {
+                        if let Some(t) = d.tabs.iter().find(|t| t.e == editor) { t.live.queue_folds(view, editor.read(cx)); }
                         groups::restore_editor(&editor, view, cx);
                     }
                     if let Some(t) = d.tabs.iter_mut().find(|t| t.e == editor) {
@@ -462,13 +465,13 @@ impl Popout {
             .rev()
             .map(|e| {
                 if let Some((_, v)) = &e.note {
-                    Row::note(v, e.visual)
+                    Row::note(v, e.visual, d.appearance.language)
                 } else {
                     Row::blank(d, e.link.as_deref(), e.quick.as_ref(), e.visual)
                 }
             })
             .collect();
-        List::new(id, self.closed.epoch, rows)
+        List::new(id, self.closed.epoch, rows, d)
     }
 
     pub(super) fn closed_button(&self, d: &Desk, cx: &Context<Self>) -> impl IntoElement {
@@ -477,14 +480,17 @@ impl Popout {
             menu::DropdownMenu,
         };
         let weak = cx.weak_entity();
+        let lang = d.appearance.language;
+        let light = d.appearance.light;
+        let title = lang.text("Недавно закрытые вкладки", "Recently closed tabs");
         Button::new("window-closed-tabs")
             .ghost()
             .compact()
             .w(px(28.))
             .child(d.glyph(Icon::Reopen, 16.))
-            .tooltip("Недавно закрытые вкладки")
-            .accessibility_label("Недавно закрытые вкладки")
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+            .tooltip(title)
+            .accessibility_label(title)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, w, cx| {
                 let Some(window) = weak.upgrade() else {
                     return menu;
                 };
@@ -494,7 +500,7 @@ impl Popout {
                 };
                 let list = p.closed_list(window.entity_id(), owner.read(cx));
                 let weak = weak.clone();
-                list.menu(menu, move |index, token, w, cx| {
+                list.menu(menu, lang, light, w, cx, move |action, token, w, cx| {
                     let _ = weak.update(cx, |p, cx| {
                         let Some(owner) = p.desk.upgrade() else {
                             return;
@@ -504,7 +510,18 @@ impl Popout {
                             && !d.jump_busy(cx)
                             && !d.mcp_dialog_open()
                         {
-                            p.reopen_index(index, true, w, cx);
+                            match action {
+                                Action::Preview(target) => {
+                                    let _ = owner.update(cx, |d, cx| d.preview_visit(target, Some(w.window_handle()), w, cx));
+                                    cx.notify();
+                                }
+                                Action::Restore(index) => { p.reopen_index(index, true, w, cx); }
+                                Action::Forget(index) => {
+                                    forget(&mut p.closed.stack, &mut p.closed.epoch, index);
+                                    cx.notify();
+                                }
+                                Action::Read(_) => unreachable!(),
+                            }
                         } else {
                             p.format_error = Some(
                                 "Список изменился или открыто другое окно. Повторите выбор".into(),
@@ -514,6 +531,55 @@ impl Popout {
                     });
                 })
             })
+    }
+
+    pub(crate) fn mcp_close_view(
+        &mut self,
+        args: &serde_json::Value,
+        views: &mut tab_search::Views,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use tab_search::WindowTab;
+        let h = w.window_handle();
+        let owner = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = owner.read(cx);
+        if d.jump_busy(cx) || d.mcp_dialog_open() || cx.has_active_drag()
+            || d.window_move_pending() || d.window_slides.contains_key(&h.window_id())
+            || self.blank.input.read(cx).is_composing()
+            || self.palette.is_some() || self.blank.quick.is_some()
+            || self.field_sheet.is_some() || self.picture.is_some() || self.link_choice.is_some()
+            || d.window_tabs(h).iter().any(|t| t.e.read(cx).is_composing())
+            || d.window_rows.get(&h.window_id()).is_none_or(|r| r.links.values()
+                .any(|l| l.editor().is_some_and(|e| e.read(cx).is_composing())))
+        {
+            return Err("Finish current operation first");
+        }
+        let target = views.close_window_target(d, args, h)?;
+        match target {
+            WindowTab::Editor(id) => {
+                let t = d.window_tabs(h).into_iter().find(|t| t.e.entity_id() == id)
+                    .ok_or("Editor closed")?;
+                if t.opening || t.conflict.is_some() {
+                    return Err("Wait for loading or resolve the note conflict first");
+                }
+                self.close_note_tab(id, w, cx);
+                if !owner.read(cx).tabs.iter().any(|t| t.e.entity_id() == id && t.popout.is_none()) {
+                    return Err("Note could not be returned to the main window");
+                }
+            }
+            WindowTab::Blank(i) => {
+                let count = d.window_blanks.get(&h.window_id()).ok_or("Tab closed")?.len();
+                let identity = linked::SlotIdentity::detached(d, h, i);
+                let epoch = self.closed.epoch;
+                self.close_blank_at(Some((i, count, identity)), false, w, cx);
+                if self.closed.epoch == epoch {
+                    return Err("Tab could not be closed");
+                }
+            }
+            WindowTab::File(_) => return Err("Choose an editor window tab"),
+        }
+        views.close_result(owner.read(cx))
     }
 
     pub(super) fn mcp_closed(
@@ -532,6 +598,27 @@ impl Popout {
         }
         match self.closed_list(cx.entity_id(), d).action(name, a)? {
             Action::Read(v) => Ok(v),
+            Action::Preview(target) => {
+                if d.window_slides.contains_key(&h.window_id())
+                    || self.blank.input.read(cx).is_composing()
+                    || self.palette.is_some() || self.blank.quick.is_some()
+                    || self.field_sheet.is_some() || self.picture.is_some() || self.link_choice.is_some()
+                {
+                    return Err("Finish current operation first");
+                }
+                let reply = owner.update(cx, |d, cx| d.preview_visit(target, Some(h), w, cx));
+                cx.notify();
+                reply
+            }
+            Action::Forget(index) => {
+                if d.jump_busy(cx) || d.mcp_dialog_open() || cx.has_active_drag()
+                    || d.window_slides.contains_key(&h.window_id()) || self.palette.is_some() {
+                    return Err("Finish current operation first");
+                }
+                let removed = forget(&mut self.closed.stack, &mut self.closed.epoch, index);
+                cx.notify();
+                Ok(serde_json::json!({"removed":removed,"remaining":self.closed.stack.len()}))
+            }
             Action::Restore(index) => {
                 if d.jump_busy(cx)
                     || d.mcp_dialog_open()

@@ -54,6 +54,10 @@ fn field(h: &mut blake3::Hasher, s: &str) {
 }
 
 impl SearchPosition {
+    pub(crate) fn path_mut(&mut self) -> &mut String {
+        &mut self.path
+    }
+
     pub fn new(path: &str, hit: Option<&Hit>) -> Self {
         Self {
             path: path.to_owned(),

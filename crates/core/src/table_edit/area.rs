@@ -50,6 +50,35 @@ fn area<'a>(rows: &'a [MarkdownRow], sel: &Range<usize>) -> Result<Area<'a>> {
     })
 }
 
+// Structural edits require both complete corner cells. A partial selection
+// spanning two cells must not remove whole rows or columns.
+pub(super) fn structural_range(
+    src: &str,
+    rows: &[MarkdownRow],
+    sel: &Range<usize>,
+) -> Result<(Range<usize>, Range<usize>)> {
+    let block = area(rows, sel)?;
+    if endpoints(src, &block)? != *sel {
+        return Err("Выделите ячейки целиком".into());
+    }
+    Ok((
+        physical(block.y.start)..physical(block.y.end - 1) + 1,
+        block.x,
+    ))
+}
+
+/// Physical source rows (including the delimiter if crossed) and zero-based
+/// columns for painting. Avoid enumerating off-screen cells in large tables.
+pub fn table_selection_bounds(
+    rows: &[MarkdownRow],
+    sel: &Range<usize>,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let block = area(rows, sel).ok()?;
+    let first = block.rows[physical(block.y.start)].row;
+    let last = block.rows[physical(block.y.end - 1)].row;
+    Some((first..last + 1, block.x))
+}
+
 /// Row and column count plus the original byte ranges in row-major order.
 /// A text selection within one cell remains ordinary text.
 pub fn selected_cells(rows: &[MarkdownRow], sel: &Range<usize>) -> Option<CellSelection> {
@@ -155,16 +184,7 @@ pub fn copy_table_part(src: &str, sel: Range<usize>, scope: TableCopy) -> Result
             }
             let cell = src[block.rows[physical(y)].cells[x].clone()].trim();
             let cell = crate::markup::spreadsheet_text(cell);
-            if cell.contains(['\r', '\0']) {
-                return Err("В ячейке есть управляющие символы".into());
-            }
-            if cell.contains(['"', '\t', '\n']) {
-                out.push('"');
-                out.push_str(&cell.replace('"', "\"\""));
-                out.push('"');
-            } else {
-                out.push_str(&cell);
-            }
+            append_tsv_cell(&mut out, &cell)?;
         }
     }
     // Distinguish a trailing empty row from a spreadsheet's final newline.
@@ -172,6 +192,20 @@ pub fn copy_table_part(src: &str, sel: Range<usize>, scope: TableCopy) -> Result
         out.push('\n')
     }
     Ok(out)
+}
+
+pub fn append_tsv_cell(out: &mut String, cell: &str) -> Result<()> {
+    if cell.contains(['\r', '\0']) {
+        return Err("В ячейке есть управляющие символы".into());
+    }
+    if cell.contains(['"', '\t', '\n']) {
+        out.push('"');
+        out.push_str(&cell.replace('"', "\"\""));
+        out.push('"');
+    } else {
+        out.push_str(cell);
+    }
+    Ok(())
 }
 
 pub(crate) fn escape_pipes(text: &str) -> String {

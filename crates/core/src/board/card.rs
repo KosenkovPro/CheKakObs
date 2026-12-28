@@ -7,7 +7,57 @@ use std::{
 
 pub struct CardPreview {
     pub line: ReadingLine,
+    pub truncated: bool,
     pub blocks: Vec<CardBlock>,
+    pub tasks: super::CardTasks,
+    pub note_tasks: Vec<(usize, crate::Task)>,
+    pub fold_source: Option<[u8; 32]>,
+}
+impl CardPreview {
+    /// Keep original block indices so nested folds and actions remain stable.
+    pub fn visible_blocks(&self) -> impl Iterator<Item = (usize, &CardBlock)> {
+        let mut hidden = None;
+        self.blocks.iter().enumerate().filter(move |(i, block)| {
+            if let Some(root) = hidden
+                && block.parent.is_some_and(|p| p >= root)
+            {
+                return false;
+            }
+            hidden =
+                matches!(&block.style,CardStyle::Callout(c) if c.fold==Some(true)).then_some(*i);
+            true
+        })
+    }
+
+    fn visible_objects<'a, T: 'a>(
+        &'a self,
+        select: impl Fn(&'a Inline) -> Option<&'a T> + 'a,
+    ) -> impl Iterator<Item = (&'a Range<usize>, &'a T)> {
+        let mut blocks = self.visible_blocks().peekable();
+        self.spans.iter().filter_map(move |(range, action)| {
+            let value = select(action)?;
+            while blocks.next_if(|(_, b)| b.text.end <= range.start).is_some() {}
+            blocks
+                .peek()
+                .is_some_and(|(_, b)| b.text.contains(&range.start))
+                .then_some((range, value))
+        })
+    }
+
+    pub fn visible_figures(&self) -> impl Iterator<Item = (&Range<usize>, &crate::Figure)> {
+        self.visible_objects(|action| match action {
+            Inline::Formula(f) => Some(f),
+            _ => None,
+        })
+    }
+
+    pub fn visible_pictures(&self) -> impl Iterator<Item = &crate::Picture> {
+        self.visible_objects(|action| match action {
+            Inline::Picture(pic) => Some(pic),
+            _ => None,
+        })
+        .map(|(_, pic)| pic)
+    }
 }
 impl Deref for CardPreview {
     type Target = ReadingLine;
@@ -19,43 +69,104 @@ impl From<ReadingLine> for CardPreview {
     fn from(line: ReadingLine) -> Self {
         Self {
             line,
+            truncated: false,
             blocks: vec![],
+            note_tasks: Vec::new(),
+            tasks: Default::default(),
+            fold_source: None,
         }
     }
 }
 pub struct CardBlock {
     pub text: Range<usize>,
     pub style: CardStyle,
+    pub parent: Option<usize>,
+    /// Bytes reserved for text-only markers in the searchable preview.
+    pub marker: usize,
+}
+pub struct CardCode {
+    pub info: crate::LiveCode,
+    pub folded: bool,
+    pub at_end: bool,
+}
+impl CardCode {
+    pub fn foldable(&self) -> bool {
+        !self.info.diagram && self.info.contents.trim_end_matches('\n').contains('\n')
+    }
+}
+impl CardBlock {
+    pub fn displayed<'a>(&self, text: &'a str) -> &'a str {
+        let body = &text[self.text.clone()];
+        if matches!(&self.style,CardStyle::Code(c) if c.folded) {
+            body.lines().next().unwrap_or("")
+        } else {
+            body
+        }
+    }
+    pub fn set_fold(&mut self, closed: bool) -> bool {
+        match &mut self.style {
+            CardStyle::Code(c) if c.foldable() => c.folded = closed,
+            CardStyle::Callout(c) if c.fold.is_some() => c.fold = Some(closed),
+            _ => return false,
+        }
+        true
+    }
 }
 pub enum CardStyle {
     Paragraph,
+    Illustrated,
+    Callout(crate::Callout),
+    Task {
+        line: usize,
+        done: bool,
+    },
     Heading(usize),
-    Code,
+    Code(Box<CardCode>),
     Table {
         header: bool,
+        alternate: bool,
         align: Arc<[crate::ColumnAlignment]>,
         cells: Vec<Range<usize>>,
     },
 }
 
-fn push_block(blocks: &mut Vec<CardBlock>, text: Range<usize>, style: CardStyle) {
-    if matches!(style, CardStyle::Paragraph)
+fn push_block(
+    blocks: &mut Vec<CardBlock>,
+    text: Range<usize>,
+    style: CardStyle,
+    parent: Option<usize>,
+    marker: usize,
+) {
+    if parent.is_none()
+        && matches!(style, CardStyle::Paragraph)
         && let Some(CardBlock {
             text: previous,
             style: CardStyle::Paragraph,
+            parent: None,
+            ..
         }) = blocks.last_mut()
     {
         previous.end = text.end;
     } else {
-        blocks.push(CardBlock { text, style });
+        blocks.push(CardBlock {
+            text,
+            style,
+            parent,
+            marker,
+        });
     }
 }
 
 // Keep ranges in the displayed UTF-8 string. A card is a read-only excerpt:
 // no task revision, transclusion, query execution or file access here.
-pub(super) fn render(from: &str, raw: &str) -> CardPreview {
+#[cfg(test)]
+fn render(from: &str, raw: &str) -> CardPreview {
+    render_with(None, from, raw)
+}
+
+pub(super) fn render_with(vault: Option<&crate::Vault>, from: &str, raw: &str) -> CardPreview {
     if !raw.contains([
-        ':', '%', '*', '_', '~', '[', '=', '`', '#', '>', '-', '+', '\n', '\r',
+        '$', ':', '%', '*', '_', '~', '[', '=', '`', '#', '>', '-', '+', '\n', '\r',
     ]) {
         return ReadingLine {
             text: raw.to_owned(),
@@ -63,6 +174,7 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
         }
         .into();
     }
+    let original = raw;
     let (projected, comments) = crate::delimiters::project(raw);
     let raw = projected.as_ref();
     let mut result = ReadingLine::default();
@@ -87,7 +199,10 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
     }
     let defined = crate::defined_links::Defined::parse(raw);
     let mut links = crate::web_links::clickable(raw, &visible, &defined).peekable();
+    let mut figures = crate::figures(raw).into_iter().peekable();
+    let total_rows = raw.lines().count();
     let mut code = blocks.into_iter().peekable();
+    let mut picture_budget = 128usize;
     let mut skip = 0;
     let mut first = true;
     for (row, line) in raw.lines().enumerate() {
@@ -110,15 +225,51 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
         }
         first = false;
         let base = result.text.len();
+        while figures.next_if(|f| f.first < row).is_some() {}
+        while code.next_if(|b| b.start < row).is_some() {}
         let in_code = code.peek().is_some_and(|b| b.start == row);
-        let quote = quotes.parse(line, row, in_code);
+        let quote = quotes.parse(line, layout.len(), in_code);
+        if let Some(f) = figures.next_if(|f| {
+            f.first == row && f.last > row && f.figure.kind == crate::FigureKind::Display
+        }) {
+            skip = f.last + 1;
+            result.text.push_str(&raw[f.range]);
+            let range = base..result.text.len();
+            result
+                .spans
+                .push((range.clone(), Inline::Formula(f.figure)));
+            push_block(&mut layout, range, CardStyle::Illustrated, quote.parent, 0);
+            continue;
+        }
         if in_code {
             let block = code.next().unwrap();
             skip = block.end;
             result.text.push_str(block.text.trim_end_matches('\n'));
             if base < result.text.len() {
-                result.formats.push((base..result.text.len(), Format::Code));
-                push_block(&mut layout, base..result.text.len(), CardStyle::Code);
+                let range = base..result.text.len();
+                let diagram = figures.next_if(|f| {
+                    f.first == row
+                        && f.figure.kind == crate::FigureKind::Mermaid
+                        && f.last + 1 == block.end
+                });
+                let info = crate::LiveCode::from_block(&block, 0, diagram.is_some(), false);
+                if let Some(f) = diagram {
+                    result
+                        .spans
+                        .push((range.clone(), Inline::Formula(f.figure)));
+                }
+                result.formats.push((range, Format::Code));
+                push_block(
+                    &mut layout,
+                    base..result.text.len(),
+                    CardStyle::Code(Box::new(CardCode {
+                        info,
+                        folded: false,
+                        at_end: block.end >= total_rows,
+                    })),
+                    quote.parent,
+                    0,
+                );
             }
             continue;
         }
@@ -128,6 +279,8 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
             prefix.push_str("│ ");
             rest = tail.trim_start();
         }
+        let mut marker = 0;
+        let mut task = None;
         let mut heading = titles.get(&row).copied();
         let body = if table.is_some() {
             prefix.clear();
@@ -138,9 +291,12 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
                 crate::callouts::callout_icon(header.kind),
                 quote.fallback
             );
+            marker = prefix.len() - quote.fallback.len();
             &line[quote.prefix..]
         } else if let Some(&(col, done)) = tasks.get(&row) {
             prefix.push_str(if done { "☑ " } else { "☐ " });
+            marker = prefix.len();
+            task = Some(done);
             line[col + 2..].trim_start()
         } else if let Some((level, title)) = references::heading(rest) {
             heading = Some(level);
@@ -161,15 +317,80 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
         let offset = body.as_ptr() as usize - raw.as_ptr() as usize;
         let end = offset + body.len();
         let mut tokens = Vec::new();
-        while let Some((r, _, target)) = links.next_if(|(r, ..)| r.start < end) {
-            if r.start < offset || r.end > end || raw[..r.start].ends_with('!') || target.is_empty()
+        while let Some(f) = figures.next_if(|f| f.first == row) {
+            if f.last == row
+                && f.range.start >= offset
+                && f.range.end <= end
+                && table.as_ref().is_none_or(|t| t.contains_span(&f.range))
             {
+                tokens.push((
+                    f.range.start - offset..f.range.end - offset,
+                    raw[f.range].to_owned(),
+                    Inline::Formula(f.figure),
+                ));
+            }
+        }
+        while let Some((r, _, target)) = links.next_if(|(r, ..)| r.start < end) {
+            if r.start < offset || r.end > end || target.is_empty() {
+                continue;
+            }
+            if raw[..r.start].ends_with('!') {
+                let span = r.start - 1..r.end;
+                if let Some(v) = vault
+                    && picture_budget > 0
+                    && span.start >= offset
+                    && !crate::delimiters::escaped(raw, span.start)
+                    && visible.get(span.clone()) == Some(&raw[span.clone()])
+                    && let Some(Ok(pic)) = v.picture_at(
+                        from,
+                        defined
+                            .embed(span.start, &raw[span.clone()])
+                            .as_deref()
+                            .unwrap_or(&raw[span.clone()]),
+                        &span,
+                        table.as_ref(),
+                    )
+                {
+                    picture_budget -= 1;
+                    let label = pic.path.rsplit('/').next().unwrap_or(&pic.path).to_owned();
+                    tokens.push((
+                        span.start - offset..span.end - offset,
+                        label,
+                        Inline::Picture(pic),
+                    ));
+                }
                 continue;
             }
             if (target.contains(':') || target.starts_with("//"))
                 && crate::web::address(target).is_err()
             {
                 continue;
+            }
+            if let Some(v) = vault
+                && picture_budget > 0
+                && raw[r.clone()].contains("![")
+            {
+                for (span, pic) in v
+                    .caption_pictures(
+                        from,
+                        &raw[r.clone()],
+                        target,
+                        |at, image| defined.embed(at, image),
+                        &r,
+                        table.as_ref(),
+                    )
+                    .into_iter()
+                    .take(picture_budget)
+                {
+                    if visible.get(span.clone()) == Some(&raw[span.clone()]) {
+                        picture_budget -= 1;
+                        tokens.push((
+                            span.start - offset..span.end - offset,
+                            pic.path.rsplit('/').next().unwrap_or(&pic.path).to_owned(),
+                            Inline::Picture(pic),
+                        ));
+                    }
+                }
             }
             let range = r.start - offset..r.end - offset;
             let label = if raw[r.clone()].starts_with('[') {
@@ -219,12 +440,16 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
             if let Some(t) = out.table {
                 let style = CardStyle::Table {
                     header: t.original.header == t.original.row,
+                    alternate: (t.original.row - t.original.header) % 2 == 1,
                     align: t.original.align,
                     cells: t.cells.into_iter().map(shift).collect(),
                 };
-                push_block(&mut layout, base..result.text.len(), style);
+                push_block(&mut layout, base..result.text.len(), style, quote.parent, 0);
             }
             continue;
+        }
+        if quote.parent.is_some() && quote.header.is_none() && task.is_none() {
+            marker = prefix.strip_prefix("│ ").map_or(0, |_| "│ ".len());
         }
         let mut markup = Markup::parse(body, 0);
         if !comments.is_empty() {
@@ -240,7 +465,31 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
         push_block(
             &mut layout,
             base..result.text.len(),
-            heading.map_or(CardStyle::Paragraph, CardStyle::Heading),
+            if let Some(header) = &quote.header {
+                CardStyle::Callout(header.clone())
+            } else if let Some(done) = task {
+                CardStyle::Task {
+                    line: row + 1,
+                    done,
+                }
+            } else {
+                heading.map_or_else(
+                    || {
+                        if out
+                            .spans
+                            .iter()
+                            .any(|(_, a)| matches!(a, Inline::Picture(_) | Inline::Formula(_)))
+                        {
+                            CardStyle::Illustrated
+                        } else {
+                            CardStyle::Paragraph
+                        }
+                    },
+                    CardStyle::Heading,
+                )
+            },
+            quote.parent,
+            marker,
         );
         if (heading.is_some() || quote.header.is_some()) && !out.text.is_empty() {
             result
@@ -264,8 +513,25 @@ pub(super) fn render(from: &str, raw: &str) -> CardPreview {
     {
         layout.clear()
     }
+    let fold_source = layout
+        .iter()
+        .any(|b| {
+            matches!(&b.style, CardStyle::Callout(c) if c.fold.is_some())
+                || matches!(&b.style,CardStyle::Code(c) if c.foldable())
+        })
+        .then(|| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(from.as_bytes())
+                .update(&[0])
+                .update(original.as_bytes());
+            *hash.finalize().as_bytes()
+        });
     CardPreview {
+        note_tasks: Vec::new(),
+        tasks: Default::default(),
+        fold_source,
         line: result,
+        truncated: false,
         blocks: layout,
     }
 }

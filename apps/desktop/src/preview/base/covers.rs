@@ -1,0 +1,132 @@
+use super::*;
+use std::collections::BTreeMap;
+
+#[derive(Default)]
+pub(super) struct Covers {
+    loaded: BTreeMap<String, vault::Result<Arc<RenderImage>>>,
+    task: Option<Task<()>>,
+    requested: usize,
+}
+
+impl Snapshot {
+    pub(in crate::preview) fn clear_covers(&mut self, cx: &mut App) {
+        let covers = std::mem::take(&mut self.covers);
+        for image in covers.loaded.into_values().flatten() {
+            cx.drop_image(image, None);
+        }
+    }
+
+    pub(in crate::preview) fn cover_progress(&self) -> serde_json::Value {
+        let loaded = &self.covers.loaded;
+        serde_json::json!({"pending":loaded.len()<self.covers.requested,"total":self.covers.requested,
+            "ready":loaded.values().filter(|v|v.is_ok()).count(),
+            "failed":loaded.iter().filter_map(|(path,r)|r.is_err().then_some(path)).collect::<Vec<_>>()})
+    }
+
+    pub(super) fn cover_frame(
+        &self,
+        cover: &Cover,
+        aspect: f32,
+        contain: bool,
+        desk: &Desk,
+    ) -> Div {
+        let frame = div()
+            .flex_none()
+            .w_full()
+            .aspect_ratio(aspect)
+            .bg(desk.selected())
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden();
+        let lang = desk.appearance.language;
+        let unavailable = lang.text("Нет локальной обложки", "Local cover unavailable");
+        match cover {
+            Cover::Color(c) => frame.bg(rgb(*c)),
+            Cover::Unavailable => frame.text_xs().child(unavailable),
+            Cover::Image(path) => match self.covers.loaded.get(path) {
+                Some(Ok(image)) => {
+                    frame.child(img(image.clone()).size_full().object_fit(if contain {
+                        ObjectFit::Contain
+                    } else {
+                        ObjectFit::Cover
+                    }))
+                }
+                Some(Err(_)) => frame.text_xs().child(unavailable),
+                None => frame.text_xs().child(lang.text("Загрузка…", "Loading…")),
+            },
+        }
+    }
+}
+
+impl Desk {
+    pub(in crate::preview) fn load_preview_covers(&mut self, cx: &mut Context<Self>) {
+        let Some(h) = self.hover.as_mut() else { return };
+        let Some(Ok(data)) = &mut h.result else {
+            return;
+        };
+        let Some(base) = data.base.as_mut() else {
+            return;
+        };
+        base.clear_covers(cx);
+        if !matches!(base.style, Presentation::Cards { .. }) {
+            return;
+        }
+        let mut paths = Vec::new();
+        for row in data.pages.indices() {
+            if let Some(Cover::Image(path)) = &base.rows[row].cover
+                && !paths.contains(path)
+            {
+                paths.push(path.clone());
+            }
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let vault = self.v.clone();
+        let generation = Arc::downgrade(&h.generation);
+        base.covers.requested = paths.len();
+        base.covers.task = Some(cx.spawn(async move |this, cx| {
+            // Decode in display order, never holding more than one full-size source.
+            for path in paths {
+                if generation.strong_count() == 0 {
+                    break;
+                }
+                let v = vault.clone();
+                let key = path.clone();
+                let token = generation.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let bytes = v.image_bytes(&key)?;
+                        if token.strong_count() == 0 {
+                            return Err("Preview closed".into());
+                        }
+                        pictures::hover_image(&key, &bytes).map(|(image, _)| image)
+                    })
+                    .await;
+                let active = this.update(cx, |desk, cx| {
+                    let Some(h) = desk
+                        .hover
+                        .as_mut()
+                        .filter(|h| generation.ptr_eq(&Arc::downgrade(&h.generation)))
+                    else {
+                        return false;
+                    };
+                    let Some(Ok(data)) = &mut h.result else {
+                        return false;
+                    };
+                    let Some(base) = data.base.as_mut() else {
+                        return false;
+                    };
+                    base.covers.loaded.insert(path, result);
+                    cx.notify();
+                    true
+                });
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+}

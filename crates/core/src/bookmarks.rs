@@ -33,6 +33,7 @@ impl TryFrom<GraphState> for GraphBookmark {
             return Err("Недопустимые параметры графа".into());
         }
         state.active = true;
+        state.tab_pinned = false;
         let key = serde_json::to_string(&state).map_err(err)?;
         Ok(Self {
             state: Box::new(state),
@@ -283,6 +284,9 @@ mod tests {
     #[test]
     fn graph_and_link_bookmarks_are_validated() {
         let mut state = GraphState {
+            tab_pinned: false,
+            follow_note: false,
+            follow_editor: None,
             active: false,
             options: graph::Options {
                 query: "Книга".into(),

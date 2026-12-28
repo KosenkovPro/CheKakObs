@@ -95,6 +95,7 @@ impl Desk {
         host: AnyWindowHandle,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
+        let lang = self.appearance.language;
         let belongs = |l: &&Linked| self.linked_window(l) == Some(h.window_id());
         let selected = self.linked_backlinks.iter().rev().find(belongs)?;
         let mut strip = div()
@@ -102,14 +103,52 @@ impl Desk {
             .flex_wrap()
             .items_center()
             .text_xs()
-            .child(div().text_color(self.accent()).child("Обратные ссылки"))
+            .child(div().text_color(self.accent()).child(lang.text("Обратные ссылки", "Backlinks")))
             .child(self.linked_button(
                 Some(host),
                 199000,
-                "В главное окно".into(),
+                lang.text("В главное окно", "Move to main window").into(),
                 Cmd::DockLinked(selected.note, None),
                 cx,
             ));
+        let mut destinations = div()
+            .id(("linked-destinations", selected.id()))
+            .w_full()
+            .flex()
+            .gap_1()
+            .overflow_x_scroll();
+        let mut count = 0;
+        if self.web.active.is_none() {
+            for (position, slot) in self.linked_group_order().into_iter().enumerate() {
+                destinations = destinations.child(div().flex_none().child(self.linked_button(
+                    Some(host),
+                    298000 + count,
+                    format!("{} {}", lang.text("Группа", "Group"), position + 1),
+                    Cmd::DockLinked(selected.note, Some(slot)),
+                    cx,
+                )));
+                count += 1;
+            }
+        }
+        for &other in &self.popouts {
+            if other != h
+                && let Some(tab) = self.window_tab(other)
+            {
+                destinations = destinations.child(div().flex_none().max_w(px(280.)).child(
+                    self.linked_button(
+                        Some(host),
+                        298000 + count,
+                        format!("{} · {}", lang.text("В окно", "Move to window"), tab.n.path),
+                        Cmd::WindowLinked(selected.note, tab.e.entity_id()),
+                        cx,
+                    ),
+                ));
+                count += 1;
+            }
+        }
+        if count > 0 {
+            strip = strip.child(destinations);
+        }
         for (i, t) in self
             .tabs
             .iter()
@@ -152,14 +191,38 @@ impl Desk {
             div()
                 .id(("window-links", selected.id()))
                 .flex_none()
-                .h(relative(0.39))
-                .overflow_y_scroll()
+                .relative()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .h(relative(
+                    selected.sizes.window_height.unwrap_or(390) as f32 / 1000.,
+                ))
+                .overflow_hidden()
                 .border_t_1()
                 .border_color(self.selected())
                 .px_3()
                 .py_1()
-                .child(strip)
-                .child(self.mentions_at(Some(selected.id()), &selected.panel, Some(host), cx))
+                .child(
+                    div()
+                        .id(("linked-window-scroll", selected.id()))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&selected.panel.scroll)
+                        .child(strip)
+                        .child(self.mentions_at(
+                            Some(selected.id()),
+                            &selected.panel,
+                            Some(host),
+                            cx,
+                        )),
+                )
+                .child(self.linked_divider(
+                    selected,
+                    linked_backlinks::Dock::Window(h.window_id()),
+                    cx,
+                ))
                 .into_any_element(),
         )
     }

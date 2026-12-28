@@ -103,7 +103,7 @@ fn line_start(src: &str, row: usize) -> Result<usize> {
         .ok_or("Не найдена строка YAML".into())
 }
 
-fn check_name(data: &[Field], name: &str, old: Option<&str>) -> Result<()> {
+pub(super) fn check_name(data: &[Field], name: &str, old: Option<&str>) -> Result<()> {
     if name.trim() != name
         || name.is_empty()
         || name.starts_with("- ")
@@ -140,9 +140,9 @@ fn remove(src: &str, field: &Field, start: usize) -> Result<(Range<usize>, Strin
     Ok((start..end, keep))
 }
 
-fn append(src: &str, field: &Field, start: usize, value: &str) -> Result<(Range<usize>, String)> {
+fn append(src: &str, field: &Field, start: usize, tokens: &[String]) -> Result<(Range<usize>, String)> {
     let where_value = start + field.key.len() + 1;
-    let token = encode(Format::Text, value)?;
+    let token = tokens.join(", ");
     if !field.list {
         if !field.values.is_empty() {
             return Err("Свойство не является списком".into());
@@ -166,10 +166,22 @@ fn append(src: &str, field: &Field, start: usize, value: &str) -> Result<(Range<
         + 1;
     let prefix = &src[line..last.span.start];
     let i = src[last.span.end..].find('\n').ok_or("Нет конца строки")? + last.span.end + 1;
-    Ok((i..i, format!("{prefix}{token}\n")))
+    let lines = tokens.iter().map(|value| format!("{prefix}{value}\n")).collect();
+    Ok((i..i, lines))
 }
 
 impl Field {
+    /// Only explicit preferences suggest a conversion. Creation defaults
+    /// (including special list keys) must not flag existing scalar notes.
+    pub fn type_mismatch(&self, workspace: &crate::Workspace) -> Option<Format> {
+        let actual = self.format()?;
+        workspace.property_type(&self.key).filter(|kind| *kind != actual)
+    }
+
+    pub fn conversion_target(&self, workspace: &crate::Workspace) -> Option<Format> {
+        self.type_mismatch(workspace).or_else(|| self.format())
+    }
+
     pub fn format(&self) -> Option<Format> {
         if self.read_only {
             return None;
@@ -337,6 +349,15 @@ pub fn removal(src: &str, key: &str, index: Option<usize>) -> Result<(Range<usiz
 
 /// Operate on normalized editor text. The caller must check revision and persist via Vault.
 pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Range<usize>, String)> {
+    change_staged(src, action, key, value, &[])
+}
+
+/// A list draft produces one insertion in source coordinates. No splitting
+/// on punctuation, and the empty input after staging is not another item.
+pub fn change_staged(src: &str, action: Action, key: &str, value: &str, staged: &[String]) -> Result<(Range<usize>, String)> {
+    if !staged.is_empty() && !matches!(action, Action::Add(Format::List) | Action::Append) {
+        return Err("Сначала завершите редактирование списка".into());
+    }
     if action.is_move() {
         return super::reorder::change_order(src, key, action);
     }
@@ -350,9 +371,17 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
         return edit(src, key, index, value);
     }
     let data = fields(src)?;
+    let mut items: Vec<&str> = staged.iter().map(String::as_str).collect();
+    if !value.is_empty() || staged.is_empty() {
+        items.push(value);
+    }
+    let tokens = || items.iter().map(|s| encode(Format::Text, s)).collect::<Result<Vec<_>>>();
     let (span, token) = if let Action::Add(format) = action {
         check_name(&data, key, None)?;
-        let line = format!("{key}: {}\n", encode(format, value)?);
+        let encoded = if staged.is_empty() { encode(format, value)? } else {
+            format!("[{}]", tokens()?.join(", "))
+        };
+        let line = format!("{key}: {encoded}\n");
         if src.starts_with("---\n") {
             let i = src
                 .split_inclusive('\n')
@@ -377,7 +406,12 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
                 check_name(&data, value, Some(key))?;
                 (start..start + key.len(), value.into())
             }
-            Action::Append => append(src, field, start, value)?,
+            Action::Append => {
+                if !staged.is_empty() && (!field.list || field.read_only) {
+                    return Err("Выберите редактируемый список".into());
+                }
+                append(src, field, start, &tokens()?)?
+            }
             _ => unreachable!(),
         }
     };
@@ -387,6 +421,16 @@ pub fn change(src: &str, action: Action, key: &str, value: &str) -> Result<(Rang
     let expected = data.len() + usize::from(matches!(action, Action::Add(_)));
     if body(&updated) != body(src) || next.len() != expected {
         return Err("Не удалось сохранить структуру документа".into());
+    }
+    if !staged.is_empty() {
+        let old = data.iter().find(|f| f.key == key).map_or(&[][..], |f| f.values.as_slice());
+        let list = next.iter().find(|f| f.key == key && f.list).ok_or("Список не распознан")?;
+        if list.values.len() != old.len() + items.len()
+            || old.iter().zip(&list.values).any(|(a,b)| a.kind != b.kind || a.text != b.text)
+            || list.values[old.len()..].iter().zip(items).any(|(v,s)| v.kind != Kind::Text || v.text != s)
+        {
+            return Err("Не удалось сохранить значения списка без изменений".into());
+        }
     }
     if let Action::Convert(format) = action {
         for (old, new) in data.iter().zip(&next) {

@@ -43,10 +43,9 @@ impl Fragment {
                 std::str::from_utf8(&bytes).map_err(err)?,
                 String::new(),
             )?;
-            let Some(rows) = crate::references::fragment_range(&note.text, part) else {
-                return Ok(
-                    json!({"kind":"markdown","status":"missing","message":"Заголовок или блок не найден"}),
-                );
+            let rows = match crate::resolve_fragment(&note.text, part).into_range(crate::UiLanguage::Ru) {
+                Ok(rows) => rows,
+                Err(reason) => return Ok(json!({"kind":"markdown","status":"missing","message":reason})),
             };
             let excerpt = note
                 .text

@@ -35,12 +35,28 @@ impl RecoveryVersion {
             Source::Media(m) => m.modified,
         }
     }
+    pub fn kind(&self) -> &'static str {
+        match &self.0 {
+            Source::History(s) if s.draft => "draft",
+            Source::History(_) => "snapshot",
+            Source::Trash(_) => "trash",
+            Source::Media(_) => "attachment",
+        }
+    }
+    pub fn timestamp(&self) -> Option<String> {
+        jiff::Timestamp::try_from(self.modified())
+            .ok()
+            .map(|t| t.to_string())
+    }
     pub fn label(&self) -> String {
-        let kind = match &self.0 {
-            Source::History(s) if s.draft => "Черновик",
-            Source::History(_) => "Снимок",
-            Source::Trash(_) => "Корзина",
-            Source::Media(_) => "Вложение",
+        self.label_in(crate::UiLanguage::Ru)
+    }
+    pub fn label_in(&self, lang: crate::UiLanguage) -> String {
+        let kind = match self.kind() {
+            "draft" => lang.text("Черновик", "Draft"),
+            "snapshot" => lang.text("Снимок", "Snapshot"),
+            "trash" => lang.text("Корзина", "Trash"),
+            _ => lang.text("Вложение", "Attachment"),
         };
         let date = jiff::Timestamp::try_from(self.modified())
             .map(|t| {
@@ -48,7 +64,7 @@ impl RecoveryVersion {
                     .strftime("%d.%m.%Y %H:%M:%S")
                     .to_string()
             })
-            .unwrap_or_else(|_| "Дата неизвестна".into());
+            .unwrap_or_else(|_| lang.text("Дата неизвестна", "Unknown date").into());
         format!("{date} · {kind}")
     }
 }
@@ -67,9 +83,10 @@ impl RecoveryPreview {
         self.dest == self.source.path()
     }
     pub fn folder(&self) -> &str {
-        self.dest
-            .rsplit_once('/')
-            .map_or("Корень хранилища", |(folder, _)| folder)
+        self.folder_path().unwrap_or("Корень хранилища")
+    }
+    pub fn folder_path(&self) -> Option<&str> {
+        self.dest.rsplit_once('/').map(|(folder, _)| folder)
     }
 }
 /// A vault-scoped snapshot of recovery metadata. No file contents are cached.
@@ -77,6 +94,7 @@ impl RecoveryPreview {
 pub struct RecoveryCatalog {
     root: PathBuf,
     paths: Vec<String>,
+    renamed: std::collections::BTreeMap<String, String>,
     drafts: std::collections::BTreeMap<String, Vec<Snapshot>>,
     trash: std::collections::BTreeMap<String, Vec<Deleted>>,
     skipped: usize,
@@ -85,6 +103,16 @@ pub struct RecoveryCatalog {
 impl RecoveryCatalog {
     pub fn paths(&self) -> &[String] {
         &self.paths
+    }
+    pub fn renamed_to(&self, path: &str) -> Option<&str> {
+        self.renamed.get(path).map(String::as_str)
+    }
+    pub fn matches_path(&self, path: &str, query: &str) -> bool {
+        query.is_empty()
+            || path.to_lowercase().contains(query)
+            || self
+                .renamed_to(path)
+                .is_some_and(|p| p.to_lowercase().contains(query))
     }
     pub fn skipped(&self) -> usize {
         self.skipped
@@ -140,6 +168,7 @@ impl Vault {
         let mut catalog = RecoveryCatalog {
             root: self.root.clone(),
             paths: Vec::new(),
+            renamed: Default::default(),
             drafts: Default::default(),
             trash: Default::default(),
             skipped: 0,
@@ -179,7 +208,16 @@ impl Vault {
         // this vault, without walking any other vault's history.
         let probe = self.recovery_dir("history", &self.root)?;
         let parent = probe.parent().ok_or("Недоступна папка истории")?;
-        for path in self.paths.iter().chain(&self.missing) {
+        match self.history_path_hints() {
+            Ok(hints) => catalog.renamed = hints,
+            Err(_) => catalog.skipped += 1,
+        }
+        for path in self
+            .paths
+            .iter()
+            .chain(&self.missing)
+            .chain(catalog.renamed.keys())
+        {
             if cancelled() {
                 return Err("Поиск отменён".into());
             }
@@ -227,6 +265,7 @@ impl Vault {
                 catalog.skipped += 1;
             }
         }
+        catalog.renamed.retain(|old, _| paths.contains(old));
         catalog.paths = paths.into_iter().collect();
         Ok(catalog)
     }

@@ -149,7 +149,7 @@ fn renamed(text: &str, from: &str, to: &str) -> Result<String> {
 }
 
 impl Vault {
-    fn property_journal(&self) -> Result<PathBuf> {
+    pub(crate) fn property_journal(&self) -> Result<PathBuf> {
         self.state_dir("property-rename", &self.root)
     }
     pub fn pending_property_rename(&self) -> Result<Option<PropertyRename>> {
@@ -269,6 +269,9 @@ impl Vault {
         let dir = self.property_journal()?;
         let _guard = Vault::writer(&dir.join("operation"))?;
         let journal = Some(plan.clone());
+        if !undo && self.pending_base_range()?{
+            return Err("Проверьте прерванную вставку в Bases".into())
+        }
         if self.pending_property_rename()?.as_ref() != undo.then_some(plan) {
             return Err("Состояние операции изменилось. Обновите список".into());
         }

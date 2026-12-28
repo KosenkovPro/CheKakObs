@@ -65,7 +65,7 @@ impl Desk {
             });
             return;
         }
-        if p.opening || (p.browser.is_none() && p.portable.is_none()) {
+        if p.suspended || p.opening || (!p.text_only && p.browser.is_none() && p.portable.is_none()) {
             return;
         }
         let Some((display_id, bounds)) =
@@ -86,6 +86,7 @@ impl Desk {
             "Веб-просмотр — CheKakObs".to_owned()
         };
         let options = WindowOptions {
+            app_id: Some(crate::APP_ID.into()),
             display_id,
             window_bounds: Some(bounds),
             titlebar: Some(TitlebarOptions {
@@ -145,7 +146,8 @@ impl Desk {
                     return;
                 };
                 let _ = handle.update(cx, |_, w, _| {
-                    if p.portable.is_some() {
+                    if p.text_only || p.portable.is_some() {
+                        p.find=None;
                         p.host = Some(w.window_handle());
                         if fullscreen && !w.is_fullscreen() {
                             w.toggle_fullscreen();
@@ -156,6 +158,7 @@ impl Desk {
                     if let Some(view) = &p.browser {
                         match view.attach(w) {
                             Ok(()) => {
+                                p.find=None;
                                 p.host = Some(w.window_handle());
                                 if fullscreen && !w.is_fullscreen() {
                                     w.toggle_fullscreen();
@@ -213,6 +216,7 @@ impl Desk {
             p.message = format!("Не удалось вернуть вкладку · {e}");
             return false;
         }
+        p.find=None;
         p.host = None;
         p.fullscreen.set(false);
         // A system close returns the controller without replacing a background
@@ -345,16 +349,17 @@ impl Render for Detached {
             s.tab_visits.web(self.key.clone());
         }
         let video = p.video.is_some();
+        let reading=p.text.is_some();
         let fullscreen = video && w.is_fullscreen();
         let free_f11 = video && s.resolve_shortcut("F11").is_none();
         p.fullscreen.set(fullscreen);
         let mut bar = div().flex().flex_none().items_center().p_1().bg(s.panel());
         if p.video.is_none() {
             bar = bar
-                .child(self.button(1, "←", Op::Back, cx))
-                .child(self.button(2, "→", Op::Forward, cx))
+                .when(p.can_move(Op::Back),|b|b.child(self.button(1, "←", Op::Back, cx)))
+                .when(p.can_move(Op::Forward),|b|b.child(self.button(2, "→", Op::Forward, cx)))
                 .child(self.button(3, "↻", Op::Reload, cx))
-                .child(self.button(
+                .when(!p.text_only,|b|b.child(self.button(
                     4,
                     if p.text.is_some() {
                         "Страница"
@@ -363,7 +368,7 @@ impl Render for Detached {
                     },
                     Op::Reader,
                     cx,
-                ));
+                )));
             if p.blocked > 0 {
                 bar = bar.child(
                     div()
@@ -372,7 +377,7 @@ impl Render for Detached {
                 );
             }
             if p.text.is_some() {
-                bar = bar.child(self.button(5, "Сохранить копию", Op::Save, cx))
+                bar = bar.child(self.button(5, if p.selected().is_some() {"Сохранить выделение"}else{"Сохранить копию"}, Op::Save, cx))
             }
         }
         let shortcut = hotkeys::Command::lookup(&Cmd::Close).and_then(|cmd| {
@@ -406,9 +411,11 @@ impl Render for Detached {
                         );
                     }))
             }))
+            .children(p.timestamp_button(self.desk.clone()))
             .when(video, |b| {
                 b.child(self.button(7, "На весь экран", Op::Fullscreen, cx))
             })
+            .child(self.button(8, if p.pinned { "Открепить" } else { "Закрепить" }, Op::Pin, cx))
             .child(self.button(6, label, Op::Dock, cx));
         let area = empty
             .flex()
@@ -421,9 +428,22 @@ impl Render for Detached {
             }))
             .when(!fullscreen, |d| d.child(bar));
         div().size_full().child(
-            p.content(area, i, false, &s.workspace.web_folder)
+            p.content(area, i, false, &s.workspace.web_folder,self.desk.clone(),s.accent(),self.focus.clone(),s.appearance.language)
                 .track_focus(&self.focus)
                 .capture_key_down(cx.listener(move |s, event: &KeyDownEvent, w, cx| {
+                    if reading && s.desk.update(cx,|d,cx|{
+                        let Some(i)=d.web.locate(&s.key) else {return false};
+                        d.web_find_key(i,event,s.focus.is_focused(w),w,cx)
+                    }).unwrap_or(false) {return;}
+                    if reading && s.focus.is_focused(w) && s.desk.update(cx,|d,cx|{
+                        let Some(i)=d.web.locate(&s.key) else {return false};
+                        let page=&mut d.web.items[i];
+                        page.host==Some(w.window_handle()) && page.reader_key(event,cx)
+                    }).unwrap_or(false) {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        return;
+                    }
                     if video
                         && event.keystroke.modifiers == Modifiers::default()
                         && ((event.keystroke.key == "escape" && w.is_fullscreen())
@@ -457,7 +477,7 @@ impl Render for Detached {
                         }
                         Cmd::Close => Some(Op::Dock),
                         _ => {
-                            let Some(op) = history_op(&cmd) else { return };
+                            let Some(op) = page_shortcut(&cmd) else { return };
                             Some(op)
                         }
                     };

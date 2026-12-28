@@ -1,11 +1,16 @@
 use super::*;
 use std::{rc::Rc, sync::mpsc};
 mod detached;
+mod session;
+pub(crate) use session::RestorePage;
 mod inline;
 #[cfg(windows)]
 mod keyboard;
 mod mcp;
 mod page_agent;
+mod reader;
+mod selection;
+mod find;
 mod portable;
 #[cfg(windows)]
 mod site;
@@ -38,6 +43,7 @@ pub(super) enum Op {
     Close,
     Dock,
     Fullscreen,
+    Pin,
 }
 #[cfg_attr(not(windows), allow(dead_code))]
 enum Event {
@@ -60,6 +66,18 @@ pub(super) struct Tabs {
     previous_peers: Vec<std::rc::Weak<()>>,
 }
 impl Tabs {
+    // Window hosts, parked groups and pending callbacks track the page by identity.
+    // Only the active tab is addressed by index.
+    pub(super) fn move_page(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let active = self.active.and_then(|i| self.key(i));
+        let page = self.items.remove(from);
+        self.items.insert(to, page);
+        self.active = active.and_then(|key| self.locate(&key));
+    }
+
     pub(super) fn key(&self, index: usize) -> Option<std::rc::Weak<()>> {
         Some(Rc::downgrade(&self.items.get(index)?.life))
     }
@@ -79,6 +97,11 @@ impl Tabs {
 }
 type SharedFilter = Rc<std::cell::RefCell<vault::web::Filter>>;
 pub(super) struct Page {
+    remembered: Option<String>,
+    pub(crate) suspended: bool,
+    // The row, not its current role or its selected tab, owns this page.
+    group: std::sync::Weak<()>,
+    pub pinned: bool,
     filter: SharedFilter,
     pub url: String,
     pub video: Option<String>,
@@ -93,6 +116,10 @@ pub(super) struct Page {
     pub blocked: usize,
     generation: u64,
     reader_pending: bool,
+    text_only: bool,
+    nav: reader::Navigation,
+    selection:selection::Selection,
+    find:Option<find::Find>,
     browser: Option<Rc<Browser>>,
     portable: Option<portable::Player>,
     events: mpsc::Receiver<Event>,
@@ -106,8 +133,9 @@ pub(super) struct Page {
     detach_when_ready: Option<AnyWindowHandle>,
     failed: bool,
 }
-fn history_op(cmd: &Cmd) -> Option<Op> {
+fn page_shortcut(cmd: &Cmd) -> Option<Op> {
     match cmd {
+        Cmd::Pin => Some(Op::Pin),
         Cmd::GoBack => Some(Op::Back),
         Cmd::GoForward => Some(Op::Forward),
         _ => None,
@@ -116,9 +144,12 @@ fn history_op(cmd: &Cmd) -> Option<Op> {
 
 impl Page {
     pub(super) fn closed(&self) -> reopen::Closed {
+        if self.suspended {
+            return reopen::Closed::Suspended(self.session_state(1, true), self.remembered());
+        }
         match &self.video {
-            Some(path) => reopen::Closed::Video(path.clone(), self.time),
-            None => reopen::Closed::Web(self.url.clone()),
+            Some(path) => reopen::Closed::Video(path.clone(), self.time, self.pinned),
+            None => reopen::Closed::Web(self.url.clone(), self.pinned),
         }
     }
     #[cfg(all(test, windows))]
@@ -153,6 +184,8 @@ impl Page {
                 Event::VideoReady => self.message.clear(),
                 Event::Blocked => self.blocked += 1,
                 Event::Loading => {
+                    self.find=None;
+                    self.selection=Default::default();
                     self.reader_pending = false;
                     self.blocked = 0;
                     self.loaded = false;
@@ -162,6 +195,7 @@ impl Page {
                 }
                 Event::Loaded(url, title) => {
                     self.loaded = true;
+                    if self.url != url { self.remembered = None; }
                     self.url = url;
                     self.title = title
                         .chars()
@@ -171,6 +205,8 @@ impl Page {
                     self.message.clear()
                 }
                 Event::Failed(s) => {
+                    self.find=None;
+                    self.selection=Default::default();
                     self.reader_pending = false;
                     self.detach_when_ready = None;
                     self.failed = true;
@@ -180,6 +216,10 @@ impl Page {
                 }
                 Event::Text(g, text) if g == self.generation && self.loaded => {
                     self.reader_pending = false;
+                    self.find=None;
+                    self.selection=Default::default();
+                    self.nav=Default::default();
+                    self.generation=self.generation.wrapping_add(1);
                     let (selection, too_long, body) = text.unwrap_or_default();
                     self.text = (!body.trim().is_empty()).then_some(body);
                     self.message = if too_long {
@@ -200,6 +240,35 @@ impl Page {
     }
 }
 impl Desk {
+    pub(super) fn page_owner(&self, i: usize) -> &Arc<()> {
+        let owner = &self.web.items[i].group;
+        if self.split.is_some() {
+            for row in std::iter::once(&self.main_links[1])
+                .chain(self.grid.branches.iter().map(|(_, p)| &p.branch_links))
+            {
+                if owner.ptr_eq(&Arc::downgrade(&row.group)) { return &row.group; }
+            }
+        }
+        &self.main_links[0].group
+    }
+
+    pub(super) fn group_pages(&self, row: &tabs::WindowRow) -> Vec<usize> {
+        (0..self.web.items.len())
+            .filter(|&i| Arc::ptr_eq(self.page_owner(i), &row.group))
+            .collect()
+    }
+
+    // During restore_split the split can temporarily be taken out of Desk.
+    // Resolve ownership directly rather than treating all pages as active.
+    pub(super) fn resume_peer_page(&mut self) {
+        let row = &self.main_links[1];
+        if self.row_web(row).is_some() || self.row_graph(row).is_some() { return; }
+        let group = Arc::downgrade(&row.group);
+        if let Some(i) = self.web.items.iter().position(|p| p.group.ptr_eq(&group)) {
+            self.main_links[1].web = self.web.key(i);
+        }
+    }
+
     pub(super) fn row_web(&self, row: &tabs::WindowRow) -> Option<usize> {
         self.web.locate(row.web.as_ref()?)
     }
@@ -236,6 +305,11 @@ impl Desk {
         self.web.key(self.web.active?)
     }
     pub(super) fn update_web_visibility(&mut self) {
+        // A merged or closed group hands its remaining tabs to the current row.
+        for i in 0..self.web.items.len() {
+            let group = Arc::downgrade(self.page_owner(i));
+            self.web.items[i].group = group;
+        }
         let now: Vec<_> = self
             .parked_pages()
             .filter(|_| self.graph.is_none())
@@ -255,6 +329,7 @@ impl Desk {
     }
     pub(super) fn peer_web_view(&self, i: usize, target: PaneTarget, cx: &Context<Self>) -> Div {
         let p = &self.web.items[i];
+        if p.suspended { return self.suspended_page(i, cx); }
         let title = if p.title.is_empty() { &p.url } else { &p.title };
         let key = Rc::downgrade(&p.life);
         let area = div().flex().flex_col().flex_1().min_h_0().min_w_0().child(
@@ -281,7 +356,7 @@ impl Desk {
         if p.host.is_some() {
             return area.child("Открыто в отдельном окне");
         }
-        p.content(area, i, self.web_obscured(), &self.workspace.web_folder)
+        p.content(area, i, self.web_obscured(), &self.workspace.web_folder, cx.weak_entity(),self.accent(),self.view_focus.clone(),self.appearance.language)
     }
     pub(super) fn web_obscured(&self) -> bool {
         self.tab_menu
@@ -317,28 +392,32 @@ impl Desk {
             return Err("Веб-просмотр выключен".into());
         }
         let url = vault::web::address(raw)?;
-        #[cfg(windows)]
-        {
-            let count = self.web.items.len();
-            self.open_view(url, None, Default::default(), w, cx);
-            if self.web.items.len() == count {
-                return Err(self.status.clone());
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = w;
+        if !cfg!(windows) {
             if vault::web::Filter::parse(&self.workspace.web_domains)?.blocks(&url) {
                 return Err("Домен заблокирован в настройках".into());
             }
-            if rfd::MessageDialog::new()
-                .set_title("Внешний браузер")
-                .set_description(format!("Открыть в браузере системы?\n{url}\nФильтр вложенных ресурсов CheKakObs в нём не действует."))
-                .set_buttons(rfd::MessageButtons::OkCancel).show()!=rfd::MessageDialogResult::Ok{
-                return Err("Открытие страницы отменено".into())
+            use rfd::MessageDialogResult as Answer;
+            let lang=self.appearance.language;
+            let inside=lang.text("Читать здесь","Read here");
+            let outside=lang.text("В браузере","Open in browser");
+            let note=lang.text("Загрузить только текст страницы? В системном браузере фильтр CheKakObs не действует.",
+                "Load page text only? The system browser does not apply the CheKakObs filter.");
+            let answer=rfd::MessageDialog::new()
+                .set_title(lang.text("Открыть ссылку","Open link"))
+                .set_description(format!("{note}\n{url}"))
+                .set_buttons(rfd::MessageButtons::YesNoCancelCustom(inside.into(),outside.into(),lang.text("Отмена","Cancel").into())).show();
+            match answer {
+                Answer::Yes=>{},
+                Answer::Custom(label) if label==inside=>{},
+                Answer::No=>{cx.open_url(&url);return Ok(());}
+                Answer::Custom(label) if label==outside=>{cx.open_url(&url);return Ok(());}
+                _=>return Err("Открытие страницы отменено".into()),
             }
-            cx.open_url(&url);
-            cx.notify();
+        }
+        let count = self.web.items.len();
+        self.open_view(url, None, Default::default(), w, cx);
+        if self.web.items.len() == count {
+            return Err(self.status.clone());
         }
         Ok(())
     }
@@ -373,6 +452,10 @@ impl Desk {
             };
             i
         };
+        if self.web.items[index].suspended {
+            self.focus_web_tab(index, w, cx);
+            return;
+        }
         let page = &mut self.web.items[index];
         if page.browser.is_some() || page.portable.is_some() {
             self.detach_page(index, w, cx);
@@ -429,15 +512,21 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Page {
+        self.make_page(url, video, time, false, Rc::new(()), w, cx)
+    }
+
+    fn make_page(
+        &self, url: String, video: Option<String>, time: vault::MediaTime,
+        suspended: bool, life: Rc<()>, w: &mut Window, cx: &mut Context<Self>,
+    ) -> Page {
         let (tx, events) = mpsc::channel();
         let portable =
-            video.is_some() && (!cfg!(windows) || std::env::var_os("CK_FFMPEG").is_some());
-        let life = Rc::new(());
+            !suspended && video.is_some() && (!cfg!(windows) || std::env::var_os("CK_FFMPEG").is_some());
         let filter = SharedFilter::default();
         #[cfg(windows)]
         let network = filter.clone();
         #[cfg(windows)]
-        if !portable {
+        if !suspended && !portable {
             if let Some(file) = video.clone() {
                 let v = self.v.clone();
                 let alive = Rc::downgrade(&life);
@@ -484,16 +573,23 @@ impl Desk {
                 let _ = tx.send(Event::Failed(message));
             }
         }
-        #[cfg(not(windows))]
-        if !portable {
-            let _ = tx.send(Event::Failed(
-                "Веб-просмотр пока доступен только на Windows".into(),
-            ));
-        }
+        let text_only=!cfg!(windows) && video.is_none();
         let weak = Rc::downgrade(&life);
         let (wake, commands) = async_channel::bounded(1);
+        let mut player = portable.then(|| portable::Player::new(wake, time));
+        if let (Some(player), Some(path)) = (&mut player, video.as_ref()) {
+            player.prepare(self.v.clone(), path.clone(), cx);
+        }
         static NEXT_PLAYER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let page = Page {
+        let mut page = Page {
+            suspended,
+            remembered: None,
+            group: Arc::downgrade(&self.main_links[0].group),
+            text_only,
+            nav: Default::default(),
+            selection: Default::default(),
+            find:None,
+            pinned: false,
             player_id: NEXT_PLAYER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             presented: Default::default(),
             fullscreen: Default::default(),
@@ -506,7 +602,7 @@ impl Desk {
             video,
             time,
             url,
-            portable: portable.then(|| portable::Player::new(wake, time)),
+            portable: player,
             message: if portable {
                 String::new()
             } else {
@@ -529,6 +625,18 @@ impl Desk {
             detach_when_ready: None,
             failed: false,
         };
+        if suspended {
+            page.message.clear();
+            return page;
+        }
+        if text_only {
+            page.title=page.url.chars().take(100).collect();
+            match vault::web::Filter::parse(&self.workspace.web_domains) {
+                Ok(filter)=>{page.filter.replace(filter);page.load_text(cx);}
+                Err(error)=>{page.failed=true;page.message=error;}
+            }
+            return page;
+        }
         cx.spawn(async move |this, cx| {
             let mut running = false;
             loop {
@@ -589,15 +697,42 @@ impl Desk {
         page
     }
     pub(super) fn focus_web_tab(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
-        if self.peer_web() == Some(i) {
-            self.action(Cmd::SwitchGroup, w, cx);
-        } else if let Some(id) = self.grid.branches.iter().find_map(|(_, pane)| {
-            (self.row_web(&pane.branch_links) == Some(i)).then_some(pane.mirror.entity_id())
-        }) {
-            PaneTarget::Branch(id).focus(self, w, cx);
-        } else {
-            self.select_web(i, w, cx);
+        if i >= self.web.items.len() { return; }
+        let owner = self.page_owner(i).clone();
+        let _ = self.place_page(i, &owner, w, cx);
+    }
+
+    pub(super) fn place_page(
+        &mut self, i: usize, group: &Arc<()>, w: &mut Window, cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let key = self.web.key(i).ok_or("Page closed")?;
+        if self.review.is_some() || self.move_progress.is_some()
+            || self.tabs.iter().any(|t| t.e.read(cx).is_composing())
+        {
+            return Err("Finish editing before changing pages");
         }
+        if !Arc::ptr_eq(group, &self.main_links[0].group) {
+            let target = if self.split.is_some() && Arc::ptr_eq(group, &self.main_links[1].group) {
+                PaneTarget::Secondary
+            } else {
+                let (_, pane) = self.grid.branches.iter()
+                    .find(|(_, p)| Arc::ptr_eq(group, &p.branch_links.group))
+                    .ok_or("Group closed")?;
+                PaneTarget::Branch(pane.mirror.entity_id())
+            };
+            if !target.focus(self, w, cx) || !Arc::ptr_eq(group, &self.main_links[0].group) {
+                return Err("Cannot activate destination group");
+            }
+        }
+        let page = self.web.locate(&key).ok_or("Page closed")?;
+        if self.web.active != Some(page) || !Arc::ptr_eq(self.page_owner(page), group) {
+            self.select_web(page, w, cx);
+        }
+        if self.web.active != Some(page) || !Arc::ptr_eq(self.page_owner(page), group) {
+            return Err("Cannot select page");
+        }
+        self.view_focus.focus(w, cx);
+        Ok(())
     }
 
     pub(super) fn select_web(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -612,6 +747,7 @@ impl Desk {
         self.leave_base();
         self.leave_graph();
         self.unpark_page(i);
+        self.web.items[i].group = Arc::downgrade(&self.main_links[0].group);
         self.web.active = Some(i);
         if let Some(path) = self.web.items[i].video.clone() {
             self.visit_document(&path);
@@ -625,7 +761,7 @@ impl Desk {
     }
     fn save_reader_copy(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) -> Option<String> {
         let p = self.web.items.get_mut(i)?;
-        let text = p.text.as_deref()?;
+        let text = p.copy_source()?;
         let path = match Arc::make_mut(&mut self.v).save_page_in(
             &self.workspace.web_folder, &p.url, &p.title, text,
         ) {
@@ -645,9 +781,15 @@ impl Desk {
         Some(path)
     }
 
-    fn page_op(&mut self, i: usize, op: Op, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn page_op(&mut self, i: usize, op: Op, w: &mut Window, cx: &mut Context<Self>) {
         let p = &mut self.web.items[i];
+        if p.suspended && !matches!(op, Op::Pin | Op::Close) { return; }
         match op {
+            Op::Pin => {
+                p.pinned = !p.pinned;
+                cx.notify();
+                return;
+            }
             Op::Fullscreen if p.video.is_some() => {
                 self.video_fullscreen(i, true, w, cx);
                 return;
@@ -677,7 +819,7 @@ impl Desk {
                 self.web.items.remove(i);
                 let next = (i..self.web.items.len())
                     .chain((0..i).rev())
-                    .find(|&n| !self.parked_pages().any(|page| page == n));
+                    .find(|&n| Arc::ptr_eq(self.page_owner(n), &self.main_links[0].group));
                 if let Some(next) = next {
                     self.select_web(next, w, cx)
                 } else if self.split.is_some() {
@@ -688,12 +830,17 @@ impl Desk {
                 }
             }
             _ if p.video.is_some() => return,
+            Op::Reload if p.text_only => p.load_text(cx),
+            Op::Back | Op::Forward if p.text_only => p.history(op,cx),
+            Op::Reader if p.text_only=>return,
             Op::Reader if p.text.is_some() => {
                 p.text = None;
+                p.find=None;
+                p.selection=Default::default();
                 p.message.clear()
             }
             Op::Clip => {
-                if let Some(text) = &p.text {
+                if let Some(text) = p.copy_source() {
                     match vault::web::Clip::from_reader(&p.url, &p.title, text) {
                         Ok(clip) => self.show_clip(clip, w, cx),
                         Err(error) => p.message = error,
@@ -724,6 +871,7 @@ impl Desk {
     }
     pub(super) fn web_view(&self, i: usize, cx: &Context<Self>) -> Div {
         let p = &self.web.items[i];
+        if p.suspended { return self.suspended_page(i, cx); }
         if p.host.is_some() {
             return div()
                 .flex_1()
@@ -746,13 +894,14 @@ impl Desk {
                         .truncate()
                         .child(format!("Видео · {path}{}", p.time.fragment())),
                 )
+                .children(p.timestamp_button(cx.weak_entity()))
                 .when(p.portable.is_some() || p.browser.is_some(), |b| {
                     b.child(button(140010, "На весь экран", Op::Fullscreen))
                 });
         } else {
             bar = bar
-                .child(button(140001, "←", Op::Back))
-                .child(button(140002, "→", Op::Forward))
+                .when(p.can_move(Op::Back), |b|b.child(button(140001, "←", Op::Back)))
+                .when(p.can_move(Op::Forward), |b|b.child(button(140002, "→", Op::Forward)))
                 .child(button(140003, "↻", Op::Reload))
                 .child(
                     div()
@@ -764,7 +913,7 @@ impl Desk {
                         .child(p.url.clone())
                         .on_click(cx.listener(|s, _, w, cx| s.action(Cmd::Web, w, cx))),
                 )
-                .child(button(
+                .when(!p.text_only,|b|b.child(button(
                     140004,
                     if p.text.is_some() {
                         "Страница"
@@ -772,7 +921,7 @@ impl Desk {
                         "Чтение"
                     },
                     Op::Reader,
-                ));
+                )));
         }
         if self.workspace.bookmarks_enabled && p.loaded {
             let button = self.tool(140007, Icon::Bookmark, Cmd::Bookmark, cx);
@@ -791,8 +940,8 @@ impl Desk {
         }
         if p.text.is_some() {
             bar = bar
-                .child(button(140005, "Сохранить копию", Op::Save))
-                .child(button(140008, "Вырезка…", Op::Clip))
+                .child(button(140005, if p.selected().is_some() {"Сохранить выделение"}else{"Сохранить копию"}, Op::Save))
+                .child(button(140008, if p.selected().is_some() {"Вырезка выделения…"}else{"Вырезка…"}, Op::Clip))
         }
         if p.blocked > 0 {
             bar = bar.child(
@@ -809,11 +958,11 @@ impl Desk {
             .min_w_0()
             .h_full()
             .child(bar);
-        p.content(area, i, self.web_obscured(), &self.workspace.web_folder)
+        p.content(area, i, self.web_obscured(), &self.workspace.web_folder, cx.weak_entity(),self.accent(),self.view_focus.clone(),self.appearance.language)
     }
 }
 impl Page {
-    fn content(&self, mut area: Div, i: usize, hidden: bool, folder: &str) -> Div {
+    fn content(&self, mut area: Div, i: usize, hidden: bool, folder: &str,desk:WeakEntity<Desk>,accent:Rgba,focus:FocusHandle,lang:vault::UiLanguage) -> Div {
         let p = self;
         p.presented.set(!hidden);
         if !p.message.is_empty() {
@@ -847,18 +996,13 @@ impl Page {
             } else {
                 folder
             };
-            area = area.child(
-                div()
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .truncate()
-                    .child(format!("Папка для копии · {destination}")),
-            );
+            let caption=p.nav.focus.and_then(|index|p.nav.links.get(index))
+                .map(|link|link.url.clone()).unwrap_or_else(||format!("{} · {destination}",lang.text("Папка для копии","Copy folder")));
+            area=area.child(p.find_bar(desk.clone(),lang,caption));
             area = area.child(
                 div()
                     .id(("web-text", i))
+                    .track_scroll(&p.nav.scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -866,7 +1010,7 @@ impl Page {
                     .text_size(px(18.))
                     .line_height(px(29.))
                     .child(div().text_2xl().mb_4().child(p.title.clone()))
-                    .child(text.clone()),
+                    .child(p.body(text,desk,accent,focus)),
             )
         }
         #[cfg(windows)]

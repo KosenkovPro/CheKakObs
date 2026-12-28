@@ -64,6 +64,41 @@ fn frames_for(base: TimeBase, ts: u64, rate: u32) -> u64 {
     frames.try_into().unwrap_or(u64::MAX)
 }
 impl Vault {
+    /// Best available container duration. Never use a track estimate to
+    /// truncate playback: fragmented files may describe just one fragment.
+    pub fn video_duration_ms(&self, path: &str) -> Option<u64> {
+        let (file, _) = self.video_source(path).ok()?;
+        // A malformed container can panic inside the demuxer. This optional
+        // metadata probe owns a separate handle and shares no decoder state.
+        std::panic::catch_unwind(move || {
+            let mut hint = Hint::new();
+            if let Some((_, ext)) = path.rsplit_once('.') {
+                hint.with_extension(&ext.to_ascii_lowercase());
+            }
+            let source = MediaSourceStream::new(Box::new(file), Default::default());
+            let format = get_probe()
+                .format(&hint, source, &Default::default(), &Default::default())
+                .ok()?
+                .format;
+            format
+                .tracks()
+                .iter()
+                .filter_map(|track| {
+                    let params = &track.codec_params;
+                    let base = params.time_base?;
+                    let ticks = params.n_frames?;
+                    if base.denom == 0 || base.numer == 0 || ticks == u64::MAX {
+                        return None;
+                    }
+                    let ms = frames_for(base, ticks, 1000);
+                    (ms > 0 && ms < u64::MAX).then_some(ms)
+                })
+                .max()
+        })
+        .ok()
+        .flatten()
+    }
+
     pub fn playback(&self, path: &str) -> Result<Playback> {
         self.playback_at(path, None, 0)
     }

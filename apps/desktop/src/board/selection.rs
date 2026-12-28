@@ -102,6 +102,7 @@ impl View {
             && self.gesture.is_none()
             && self.drag.is_none()
             && self.marquee.is_none()
+            && self.scroll_drag.is_none()
             && self.wire.is_none()
             && self.pending.is_none()
             && self.error.is_none()
@@ -145,6 +146,31 @@ impl View {
             .take(64)
             .collect::<String>();
         format!("Слой {} из {} · {title}", index + 1, self.data.nodes.len())
+    }
+
+    /// Returns whether a pointer click may also follow a card destination.
+    /// Selection itself never opens a file or activates a URL.
+    pub(super) fn pick_at(&mut self, p: Point<Pixels>, extend: bool, cycle: bool) -> bool {
+        let top = self.layer_at(p, false);
+        if extend && let Some(i) = top {
+            self.toggle_node(i);
+            return false;
+        }
+        self.multi.clear();
+        self.selected_edge = self.edge_at(p, top.is_none(), cycle);
+        self.marked = None;
+        self.selected_node = if self.selected_edge.is_some() {
+            None
+        } else if cycle {
+            self.layer_at(p, true)
+        } else {
+            top
+        };
+        !cycle && self.selected_node.is_some()
+    }
+
+    pub(super) fn select_all_nodes(&mut self) {
+        self.set_nodes((0..self.data.nodes.len()).collect());
     }
 
     pub(super) fn set_nodes(&mut self, mut set: BTreeSet<usize>) {
@@ -271,6 +297,12 @@ impl Desk {
             return false;
         };
         let m = e.keystroke.modifiers;
+        if !m.control && !m.platform && !m.alt && !m.shift && self.view_focus.is_focused(w) && v.scroll_card_key(&e.keystroke.key) {
+            w.prevent_default();
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
         if m.shift
             && !m.control
             && !m.platform
@@ -298,7 +330,7 @@ impl Desk {
             return false;
         }
         match e.keystroke.key.as_str() {
-            "a" => v.set_nodes((0..v.data.nodes.len()).collect()),
+            "a" => v.select_all_nodes(),
             "c" | "x"
                 if v.viewport_ready()
                     && !v.options_open

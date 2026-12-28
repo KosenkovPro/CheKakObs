@@ -1,7 +1,12 @@
 use super::*;
 use vault::proposal::Proposal;
 
-pub(super) struct Review {
+pub(super) enum Review {
+    Edit(EditReview),
+    Uri(Box<crate::launch::UriReview>),
+}
+
+pub(super) struct EditReview {
     edit: Proposal,
     line: usize,
     context: String,
@@ -33,7 +38,7 @@ impl Desk {
         edit.range(&tab.n.path, &tab.n.rev, &tab.n.text)
     }
     pub(super) fn review_proposal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let result = (|| -> vault::Result<Review> {
+        let result = (|| -> vault::Result<EditReview> {
             let raw = live_table::clipboard(cx)
                 .and_then(|item| item.text())
                 .ok_or("Скопируйте JSON предложения")?;
@@ -61,7 +66,7 @@ impl Desk {
             let suffix = text[range.end..].chars().take(80).collect::<String>();
             let context = format!("{prefix} ⟦…⟧ {suffix}");
             focus.focus(w, cx);
-            Ok(Review {
+            Ok(EditReview {
                 edit,
                 line,
                 context,
@@ -69,16 +74,23 @@ impl Desk {
             })
         })();
         match result {
-            Ok(p) => self.proposal = Some(p),
+            Ok(p) => self.proposal = Some(Review::Edit(p)),
             Err(e) => self.status = e,
         }
         cx.notify();
     }
     pub(super) fn finish_proposal(&mut self, apply: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if apply && matches!(self.proposal, Some(Review::Uri(_))) {
+            return;
+        }
         let Some(p) = self.proposal.take() else {
             return;
         };
         self.focus_document(w, cx);
+        let Review::Edit(p) = p else {
+            cx.notify();
+            return;
+        };
         if apply {
             match self.proposal_range(&p.edit, cx) {
                 Err(e) => self.status = e,
@@ -102,7 +114,14 @@ impl Desk {
         }
         cx.notify();
     }
-    pub(super) fn proposal_view(&self, p: &Review, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn proposal_view(&self, p: &Review, cx: &Context<Self>) -> AnyElement {
+        match p {
+            Review::Edit(p) => self.edit_review_view(p,cx).into_any_element(),
+            Review::Uri(p) => self.uri_review_view(p,cx).into_any_element(),
+        }
+    }
+
+    fn edit_review_view(&self, p: &EditReview, cx: &Context<Self>) -> impl IntoElement {
         let block = |label: &str, text: &str| {
             div()
                 .flex()

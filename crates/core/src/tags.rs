@@ -17,6 +17,22 @@ fn valid(name: &str) -> bool {
         && !name.split('/').any(str::is_empty)
 }
 
+pub fn tag_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag")
+}
+
+fn tag_name(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let name = value.strip_prefix('#').unwrap_or(value);
+    valid(name).then_some(name)
+}
+
+/// Same normalized spelling used for indexing YAML, without a leading hash.
+pub fn property_tag<'a>(key: &str, value: &'a str) -> Option<&'a str> {
+    if !tag_key(key) { return None; }
+    tag_name(value)
+}
+
 pub(crate) fn occurrences(text: &str) -> Vec<Tag> {
     visible_tags(text, &references::mask_code(text))
 }
@@ -25,12 +41,8 @@ pub(super) fn visible_tags(text: &str, visible: &str) -> Vec<Tag> {
     let body = properties::body(text);
     let offset = text.len() - body.len();
     if offset > 0 {
-        let tag_key =
-            |key: &str| key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag");
         let mut add = |value: &str, span: Range<usize>| {
-            let value = value.trim();
-            let name = value.strip_prefix('#').unwrap_or(value);
-            if valid(name) {
+            if let Some(name) = tag_name(value) {
                 found.push(Tag {
                     name: name.to_string(),
                     span,

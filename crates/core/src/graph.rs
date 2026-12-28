@@ -1,8 +1,12 @@
 use super::*;
 mod cache;
+mod inline;
+pub(crate) use inline::{caption as inline_caption, image as linked_image, images as linked_images, label_range as caption_range};
 mod filter;
+mod missing;
 pub use cache::Snapshot;
 pub use filter::{Group, Selection};
+pub use missing::{MissingPlan, MissingSource, MissingSources};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub(super) fn occurrences(text: &str) -> Vec<(usize, String)> {
@@ -35,23 +39,28 @@ pub(super) fn visible_links<'a>(
     } else {
         Vec::new()
     };
-    LINKS
+    let simple = LINKS
         .captures_iter(visible)
         .filter_map(|c| {
-            if text[..c.get(0)?.start()].ends_with('\\') {
+            if crate::delimiters::escaped(text, c.get(0)?.start()) {
                 return None;
             }
             let m = c.iter().skip(1).flatten().next()?;
             let source = text.get(m.range())?;
             let range = c.get(0)?.range();
+            // The fast path may stop at an escaped bracket or consume an
+            // unmatched opener before the real link. Never expose that prefix.
+            if c.get(1).is_none() && inline_caption(&text[range.clone()]).is_none() {
+                return None;
+            }
             let i = comments.partition_point(|span| span.end <= range.start);
             if comments.get(i).is_some_and(|span| span.start < range.end) {
                 return None;
             }
             (source == m.as_str()).then_some((range, m.start(), source))
         })
-        .collect::<Vec<_>>()
-        .into_iter()
+        .collect::<Vec<_>>();
+    inline::supplement(text, visible, &comments, simple).into_iter()
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -65,7 +74,26 @@ pub struct Node {
     pub path: String,
     pub kind: Kind,
 }
+struct CardOrigin {
+    id: String,
+    position: usize,
+    file: bool,
+    revision: std::sync::Arc<str>,
+}
+
+#[derive(Clone)]
+struct TextOrigin {
+    // Canvas revisions are shared by all occurrences through CardOrigin.
+    revision: Option<std::sync::Arc<blake3::Hash>>,
+    span: std::ops::Range<usize>,
+    row: u32,
+    column: u32,
+    offset: usize,
+}
+
 pub struct Reference {
+    site: Option<TextOrigin>,
+    card: Option<std::sync::Arc<CardOrigin>>,
     pub from: usize,
     pub to: usize,
     pub offset: Option<usize>,
@@ -79,15 +107,47 @@ pub struct Index {
     ids: HashMap<String, usize>,
     names: HashMap<String, Vec<usize>>,
 }
-fn tags(text: &str) -> BTreeSet<String> {
+fn tag_sites(text: &str) -> BTreeMap<String, std::ops::Range<usize>> {
     let mut names = BTreeMap::new();
     for tag in crate::tags::occurrences(text) {
-        names
-            .entry(tag.name.to_lowercase())
-            .or_insert_with(|| format!("#{}", tag.name));
+        names.entry(tag.name.to_lowercase())
+            .or_insert_with(|| (format!("#{}", tag.name), tag.span));
     }
     names.into_values().collect()
 }
+
+#[cfg(test)]
+fn tags(text: &str) -> BTreeSet<String> {
+    tag_sites(text).into_keys().collect()
+}
+impl Reference {
+    pub fn source_card(&self) -> Option<(&str, &str)> {
+        let card = self.card.as_ref()?;
+        (!card.id.is_empty()).then_some((&card.id, &card.revision))
+    }
+
+    pub fn source_row(&self) -> Option<u32> {
+        self.site.as_ref().filter(|s| s.revision.is_some()).map(|m| m.row)
+    }
+
+    /// Byte positions in the decoded JSON text field. Preserve CRLF here.
+    pub fn card_location(&self) -> Option<(u32, u32, std::ops::Range<usize>)> {
+        let site = self.site.as_ref()?;
+        self.card.as_ref().filter(|c| !c.file)?;
+        Some((site.row, site.column, site.span.clone()))
+    }
+
+    /// The selection is only valid for the normalized buffer used by the index.
+    pub fn source_hit(&self) -> Option<crate::SearchHit> {
+        let m = self.site.as_ref()?;
+        Some(crate::SearchHit {
+            line_offset: 0, span: m.span.clone(), revision: **m.revision.as_ref()?,
+            canvas_raw_span: None, canvas: None, row: m.row, before: String::new(),
+            matched: String::new(), after: String::new(),
+        })
+    }
+}
+
 impl Index {
     fn add(&mut self, path: &str, kind: Kind) -> usize {
         if let Some(i) = self.ids.get(path) {
@@ -151,8 +211,9 @@ impl Index {
         if name.contains(':') || name.starts_with("//") {
             return None;
         }
-        if canvas && let Some(&id) = self.ids.get(name) {
-            return Some((id, false));
+        // A Canvas file node is a literal vault path, not a short wiki link.
+        if canvas {
+            return self.ids.get(raw).copied().map(|id| (id, false));
         }
         self.resolve(from, name).or_else(|| {
             self.resolve(
@@ -161,19 +222,36 @@ impl Index {
             )
         })
     }
-    fn connect(&mut self, from: usize, raw: String, offset: Option<usize>, file_card: bool) {
-        let name = references::path_part(&raw).trim();
+    fn connect(
+        &mut self,
+        from: usize,
+        raw: String,
+        site: Option<TextOrigin>,
+        card: Option<std::sync::Arc<CardOrigin>>,
+    ) {
+        let file_card = card.as_ref().is_some_and(|c| c.file);
+        let name = if file_card {
+            raw.as_str()
+        } else {
+            references::path_part(&raw).trim()
+        };
         if name.contains(':') || name.starts_with("//") {
             return;
         }
-        let decoded = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+        let decoded = if file_card {
+            std::borrow::Cow::Borrowed(name)
+        } else {
+            percent_encoding::percent_decode_str(name).decode_utf8_lossy()
+        };
         let (to, ambiguous) = self
             .destination(from, &raw, file_card)
             .unwrap_or_else(|| (self.add(&decoded, Kind::Missing), false));
         self.links.push(Reference {
+            card,
             from,
             to,
-            offset,
+            offset: site.as_ref().filter(|s| s.revision.is_some()).map(|m| m.offset),
+            site,
             raw,
             ambiguous,
         });
@@ -556,11 +634,21 @@ fn yaml_comments_are_not_tags() {
 pub(super) fn inline_label(source: &str, target: &str) -> String {
     if source.starts_with("[[") {
         link_label(target)
-    } else if let Some(label) = crate::defined_links::caption(source) {
-        source[label].to_owned()
+    } else if let Some(label) = caption_range(source) {
+        let mut value = String::new();
+        let mut at = label.start;
+        for (inner, address) in linked_images(source) {
+            value.push_str(&source[at..inner.start - 1]);
+            at = inner.end;
+            let image = &source[inner];
+            let alt = caption_range(image).map(|r| &image[r]).unwrap_or("");
+            let path = address.map_or(image, |(_,path)|path);
+            let alt = crate::pictures::sized_caption(alt).unwrap_or(alt);
+            value.push_str(if alt.is_empty() { path } else { alt });
+        }
+        value.push_str(&source[at..label.end]);
+        value
     } else {
-        source[1..]
-            .split_once("](")
-            .map_or_else(String::new, |(caption, _)| caption.to_owned())
+        String::new()
     }
 }

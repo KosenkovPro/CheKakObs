@@ -329,6 +329,7 @@ impl Desk {
         if &actual.0 != before || &actual.1 != after {
             return Err("Изменился результат правки".into());
         }
+        let history = draft.cell_history(&self.v, &self.workspace, span.clone(), &token)?;
         if let Some(tab) = self.tabs.iter().find(|t| t.n.path == note.path) {
             let id = tab.e.entity_id();
             self.in_note_window(tab, w, cx, |w, cx| {
@@ -344,6 +345,7 @@ impl Desk {
                 tags.update_note(&next)
             }
         }
+        self.property_steps.record_cell(history);
         Ok(change)
     }
     fn cell_step(&mut self, step: Step, w: &mut Window, cx: &mut Context<Self>) {

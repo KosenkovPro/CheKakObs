@@ -49,6 +49,7 @@ pub(super) struct FoldMap {
 
     // CheKakObs: preview-only ranges are independent of saved/manual folds.
     projected: Vec<FoldRange>,
+    hidden_prefix: Option<FoldRange>,
 
     /// Flag indicating if the fold projection needs rebuilding
     /// Used for lazy evaluation to avoid expensive rebuilds on every text change
@@ -63,6 +64,24 @@ pub(super) struct FoldMap {
 }
 
 impl FoldMap {
+    pub(super) fn set_hidden_prefix(&mut self, range: Option<FoldRange>) -> bool {
+        let range = range.filter(|r| r.start_line == 0 && r.end_line > 1);
+        if self.hidden_prefix == range {
+            return false;
+        }
+        self.hidden_prefix = range;
+        self.needs_rebuild = true;
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
+    pub(super) fn hidden_prefix_end(&self) -> Option<usize> {
+        self.hidden_prefix
+            .filter(|r| self.folded.first() == Some(r))
+            .filter(|_| self.hidden.first().is_some_and(|h| h.wrap_rows.start == 0))
+            .map(|r| r.end_line)
+    }
+
     pub(super) fn set_projected(&mut self, ranges: Vec<FoldRange>) -> bool {
         if self.projected == ranges {
             return false;
@@ -85,6 +104,7 @@ impl FoldMap {
             candidates: Vec::new(),
             folded: Vec::new(),
             projected: Vec::new(),
+            hidden_prefix: None,
             needs_rebuild: true,
             cached_wrap_row_count: 0,
             version: 0,
@@ -191,11 +211,10 @@ impl FoldMap {
         // Remove any folded ranges that are no longer in candidates
         let folded = self.folded.len();
         self.folded.retain(|fold| {
-            self.candidates
-                .iter()
-                .any(|c| c.start_line == fold.start_line)
+            self.candidates.binary_search_by_key(&fold.start_line, |c| c.start_line).is_ok()
         });
         if self.folded.len() != folded {
+            self.needs_rebuild = true;
             self.version = self.version.wrapping_add(1);
         }
     }
@@ -308,12 +327,12 @@ impl FoldMap {
 
     /// Check if a line is currently folded
     pub(super) fn is_folded_at(&self, start_line: usize) -> bool {
-        self.folded.iter().any(|f| f.start_line == start_line)
+        self.folded.binary_search_by_key(&start_line, |f| f.start_line).is_ok()
     }
 
     /// Check if a line is a fold candidate
     pub(super) fn is_fold_candidate(&self, start_line: usize) -> bool {
-        self.candidates.iter().any(|c| c.start_line == start_line)
+        self.candidates.binary_search_by_key(&start_line, |c| c.start_line).is_ok()
     }
 
     /// Get all fold candidates
@@ -339,6 +358,7 @@ impl FoldMap {
     pub(super) fn clear_folds(&mut self) {
         if !self.folded.is_empty() {
             self.folded.clear();
+            self.needs_rebuild = true;
             self.version = self.version.wrapping_add(1);
         }
     }
@@ -355,12 +375,18 @@ impl FoldMap {
         edit_end_line: usize,
         line_delta: isize,
     ) {
-        // Adjust folded ranges
+        // A prefix ends *before* the first body line. Editing that line
+        // must not expose metadata between consecutive keystrokes.
+        if self.hidden_prefix.is_some_and(|p| edit_start_line < p.end_line) {
+            self.set_hidden_prefix(None);
+        }
+        let prefix = self.hidden_prefix;
+        let keep = |r: &FoldRange| {
+            Some(*r) == prefix || r.start_line > edit_end_line || r.end_line < edit_start_line
+        };
         if !self.folded.is_empty() {
             self.version = self.version.wrapping_add(1);
-            self.folded.retain(|fold| {
-                !(fold.start_line <= edit_end_line && fold.end_line >= edit_start_line)
-            });
+            self.folded.retain(keep);
 
             if line_delta != 0 {
                 for fold in &mut self.folded {
@@ -374,8 +400,7 @@ impl FoldMap {
 
         // Adjust candidates the same way
         if !self.candidates.is_empty() {
-            self.candidates
-                .retain(|c| !(c.start_line <= edit_end_line && c.end_line >= edit_start_line));
+            self.candidates.retain(keep);
 
             if line_delta != 0 {
                 for c in &mut self.candidates {
@@ -402,10 +427,17 @@ impl FoldMap {
             return;
         }
 
+        if self.hidden_prefix.is_some_and(|p| line_edits[0].0 < p.end_line) {
+            self.set_hidden_prefix(None);
+        }
+        let prefix = self.hidden_prefix;
         let adjust_sorted = |items: &mut Vec<FoldRange>| {
             let mut edit_ix = 0;
             let mut acc_delta: isize = 0;
             items.retain_mut(|item| {
+                if Some(*item) == prefix {
+                    return true;
+                }
                 while edit_ix < line_edits.len() && line_edits[edit_ix].1 < item.start_line {
                     acc_delta += line_edits[edit_ix].2;
                     edit_ix += 1;
@@ -459,7 +491,14 @@ impl FoldMap {
         for fold in self.folded.iter().chain(&self.projected) {
             // Hide wrap rows from (start_line + 1) to (end_line - 1) (inclusive)
             // Both the first line and last line of the fold remain visible
-            let hide_start_line = fold.start_line + 1;
+            let hide_start_line = if Some(*fold) == self.hidden_prefix
+                && self.folded.first() == Some(fold)
+                && fold.end_line < wrap_map.buffer_line_count()
+            {
+                0
+            } else {
+                fold.start_line + 1
+            };
             let hide_end_line = fold.end_line.saturating_sub(1);
 
             if hide_start_line > hide_end_line || hide_start_line >= wrap_map.buffer_line_count() {

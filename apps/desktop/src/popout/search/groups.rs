@@ -100,6 +100,7 @@ impl Panel {
 impl Popout {
     pub(super) fn result_row(
         &self,
+        lang: vault::UiLanguage,
         i: usize,
         hover: Rgba,
         accent: Rgba,
@@ -151,7 +152,7 @@ impl Popout {
                 if stamp.ptr_eq(&Arc::downgrade(&p.search.groups.stamp)) {
                     p.open_search_item(
                         choice,
-                        e.modifiers().control || e.modifiers().platform,
+                        crate::search_panel::SearchOpen::from_modifiers(e.modifiers()),
                         header,
                         w,
                         cx,
@@ -183,9 +184,9 @@ impl Popout {
                     .id(("search-fold", i))
                     .role(Role::Button)
                     .aria_label(if closed {
-                        "Раскрыть совпадения"
+                        lang.text("Раскрыть совпадения", "Expand matches")
                     } else {
-                        "Свернуть совпадения"
+                        lang.text("Свернуть совпадения", "Collapse matches")
                     })
                     .cursor_pointer()
                     .px_1()
@@ -229,6 +230,7 @@ impl Popout {
                 let group = row.group;
                 let token = Arc::downgrade(&s.groups.stamp);
                 line.child(search_panel::excerpt_controls(
+                    lang,
                     g,
                     group,
                     s.turning_group() == Some(group),

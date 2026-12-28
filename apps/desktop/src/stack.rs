@@ -5,23 +5,73 @@ use std::ops::Range;
 
 pub(super) const EMPTY_TITLE: &str = "Новая вкладка";
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct TabPalette {
+    pub focused: bool,
+    pub strip: u32,
+    pub selected: u32,
+    pub divider: u32,
+    pub text: [u32; 2],
+}
+impl TabPalette {
+    pub(super) fn new(a: &vault::Appearance, focused: bool) -> Self {
+        let color = |key: &str, fallback| a.theme_colors.get(a.light, key).unwrap_or(fallback);
+        let mode = |day, night| if a.light { day } else { night };
+        let mut text = [
+            color("--tab-text-color", color("--text-muted",mode(0x606060ff,0xb3b3b3ff))),
+            color("--tab-text-color-active", color("--text-normal",mode(0x272433ff,0xeeeaf9ff))),
+        ];
+        if focused {
+            text[0] = color("--tab-text-color-focused", text[0]);
+            text[1] = color("--tab-text-color-focused-active", text[1]);
+        }
+        Self {
+            focused,
+            strip: color("--tab-container-background", color("--background-secondary",mode(0xf6f6f6ff,0x262626ff))),
+            selected: color("--tab-background-active", color("--background-primary",mode(0xffffffff,0x1e1e20ff))),
+            divider: color("--tab-divider-color", color("--background-modifier-border",mode(0xdcdcdcff,0x383838ff))),
+            text,
+        }
+    }
+    pub(super) fn spine(self, tab: Stateful<Div>, active: bool) -> Stateful<Div> {
+        tab.bg(rgba(if active {self.selected} else {self.strip}))
+            .text_color(rgba(self.text[active as usize]))
+            .border_r_1().border_color(rgba(self.divider))
+    }
+}
+
+type Wanted = BTreeSet<(String, bool)>;
+
 #[derive(Default)]
 pub(super) struct Labels {
+    overflow: Vec<[usize; 2]>,
     visible: [Range<usize>; 2],
-    titles: BTreeMap<String, Option<Arc<RenderImage>>>,
-    light: bool,
+    pub branches: Vec<Option<Range<usize>>>,
+    titles: BTreeMap<(String, bool), Option<Arc<RenderImage>>>,
+    pub palette: TabPalette,
+    pub captions: Arc<tabs::Captions>,
+    family: &'static str,
 }
 
 // Keep the selected spine and room for the editor even in a narrow split.
-fn visible(width: f32, count: usize, index: usize) -> Range<usize> {
+pub(super) fn visible(width: f32, count: usize, index: usize) -> Range<usize> {
     let n = (((width - 220.) / 32.) as usize).max(1).min(count);
     let start = index.saturating_sub(n / 2).min(count - n);
     start..start + n
 }
 
-fn label(path: &str, light: bool) -> Option<Arc<RenderImage>> {
+fn label(title: &str, ink: u32, family: &str) -> Option<Arc<RenderImage>> {
     static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    let fonts = FONTS.get_or_init(|| {
+    static CUSTOM: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    let custom = !matches!(family,"Segoe UI"|".SystemUIFont"|"");
+    let fonts = if custom {
+        CUSTOM.get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            db.set_sans_serif_family(crate::fonts::svg_face(&db));
+            Arc::new(db)
+        })
+    } else { FONTS.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
         if let Some(dir) = std::env::var_os("WINDIR") {
             let _ = db.load_font_file(std::path::PathBuf::from(dir).join("Fonts/segoeui.ttf"));
@@ -31,26 +81,44 @@ fn label(path: &str, light: bool) -> Option<Arc<RenderImage>> {
         }
         db.set_sans_serif_family(crate::fonts::svg_face(&db));
         Arc::new(db)
-    });
-    let text = path
-        .rsplit('/')
-        .next()?
-        .trim_end_matches(".md")
-        .chars()
-        .take(40)
-        .collect::<String>()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let color = if light { "#272433" } else { "#eeeaf9" };
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="320"><text transform="translate(6 0) rotate(90)" font-family="sans-serif" font-size="14" fill="{color}">{text}</text></svg>"#
-    );
+    }) };
+    let family = if custom && fonts.faces().any(|face| face.families.iter().any(|(name,_)| name==family)) {
+        family.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;")
+    } else {
+        "sans-serif".into()
+    };
+    use unicode_segmentation::UnicodeSegmentation;
+    let cuts = title.grapheme_indices(true).map(|(i,_)|i).take(81).collect::<Vec<_>>();
+    let color = format!("#{:06x}", ink >> 8);
     let opt = usvg::Options {
         fontdb: fonts.clone(),
         ..Default::default()
     };
-    let tree = usvg::Tree::from_str(&svg, &opt).ok()?;
+    let shape = |count: usize| {
+        let mut text = match cuts.get(count) {
+            Some(&end) => format!("{}…", &title[..end]),
+            None => title.to_owned(),
+        };
+        text = text.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="320"><text transform="translate(6 0) rotate(90)" font-family="{family}" font-size="14" fill="{color}">{text}</text></svg>"#
+        );
+        usvg::Tree::from_str(&svg, &opt).ok()
+    };
+    let mut high = cuts.len().min(80);
+    let mut tree = shape(high)?;
+    if tree.root().bounding_box().bottom() > 318. {
+        let mut low = 0;
+        while low + 1 < high {
+            let mid = (low + high) / 2;
+            if shape(mid)?.root().bounding_box().bottom() <= 318. {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        tree = shape(low)?;
+    }
     let mut pixels = tiny_skia::Pixmap::new(44, 640)?;
     resvg::render(
         &tree,
@@ -68,11 +136,40 @@ fn label(path: &str, light: bool) -> Option<Arc<RenderImage>> {
     Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
 }
 impl Labels {
+    pub(super) fn prepare(&mut self, wanted: Wanted, palette: TabPalette, cx: &mut App) {
+        let wanted = wanted.into_iter().map(|(path,active)| {
+            (self.captions.title(&path).to_owned(),active)
+        }).collect::<Wanted>();
+        self.prepare_captions(wanted, palette, cx);
+    }
+
+    fn prepare_captions(&mut self, wanted: Wanted, palette: TabPalette, cx: &mut App) {
+        let family = crate::fonts::ui();
+        self.titles.retain(|key, data| {
+            let i = key.1 as usize;
+            if self.family == family && self.palette.text[i] == palette.text[i] && wanted.contains(key) {
+                return true;
+            }
+            if let Some(image) = data.take() {
+                cx.drop_image(image, None)
+            }
+            false
+        });
+        self.family = family;
+        self.palette = palette;
+        for key in wanted {
+            self.titles.entry(key).or_insert_with_key(|(path,active)| label(path,palette.text[*active as usize],family));
+        }
+    }
     pub fn visible(&self, other: bool, i: usize) -> bool {
         self.visible[other as usize].contains(&i)
     }
-    pub fn title(&self, path: &str, i: usize) -> AnyElement {
-        match self.titles.get(path) {
+    pub fn title(&self, path: &str, i: usize, active: bool) -> AnyElement {
+        self.caption(self.captions.title(path), i, active)
+    }
+
+    pub fn caption(&self, title: &str, i: usize, active: bool) -> AnyElement {
+        match self.titles.get(&(title.to_owned(),active)) {
             Some(Some(image)) => img(image.clone())
                 .flex_none()
                 .w(px(22.))
@@ -83,11 +180,34 @@ impl Labels {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct StackPage(std::rc::Weak<()>);
+impl PartialEq for StackPage {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for StackPage {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum StackPick {
+    Document(grid::Pick),
+    Graph(EntityId),
+    Page(usize, StackPage),
+}
+
+pub(super) struct Positions {
+    pub active: usize,
+    pub range: Range<usize>,
+    pub count: usize,
+}
+
 pub(super) struct Spine<'a> {
     pub title: &'a str,
     pub active: bool,
     // Notes followed by blanks. File views are addressed by their full path.
     pub document: Option<usize>,
+    pub page: Option<usize>,
 }
 impl Desk {
     pub(super) fn spines(&self, other: bool) -> Vec<Spine<'_>> {
@@ -98,7 +218,10 @@ impl Desk {
         } else {
             self.tabs.get(self.active).map(|t| &t.n.path)
         };
-        let note_active = !blanks.contains(&true)
+        let graph = if other { self.row_graph(&self.main_links[1]).is_some() } else { self.graph.is_some() };
+        let page = if other { self.peer_web() } else { self.web.active };
+        let covered = graph || page.is_some();
+        let note_active = !covered && !blanks.contains(&true)
             && if other {
                 self.other_file_path().is_none()
             } else {
@@ -111,15 +234,25 @@ impl Desk {
                     note_active && Some(&t.n.path) == selected,
                 )
             } else {
-                (EMPTY_TITLE, blanks[i - tabs.len()])
+                let slot = i - tabs.len();
+                let path = self.main_links[other as usize].links.get(&slot)
+                    .map_or(self.appearance.language.text(EMPTY_TITLE, "New tab"), |link| link.path(self));
+                (path, blanks[slot] && !covered)
             };
             Spine {
                 title,
                 active,
                 document: Some(i),
+                page: None,
             }
         };
         let row = self.pane_row(tabs.len(), other);
+        let web = |i| Spine {
+            title: self.page_title(i),
+            active: page == Some(i) && !graph,
+            document: None,
+            page: Some(i),
+        };
         row.order
             .iter()
             .filter_map(|&id| {
@@ -127,17 +260,21 @@ impl Desk {
                     let (title, active) = row.files[k];
                     Some(Spine {
                         title,
-                        active,
+                        active: active && !covered,
+                        page: None,
                         document: None,
                     })
                 } else if id < tabs.len() {
                     Some(document(id))
                 } else if id >= row.blank_start() {
                     Some(document(tabs.len() + (id - row.blank_start())))
+                } else if id > tabs.len() {
+                    Some(web(id - tabs.len() - 1 - row.files.len()))
                 } else {
                     None
                 }
             })
+            .chain(other.then(|| self.group_pages(&self.main_links[1])).into_iter().flatten().map(web))
             .collect()
     }
     pub(super) fn file_spine(
@@ -150,24 +287,31 @@ impl Desk {
         let path = item.title.to_owned();
         let tip = path.clone();
         let hover = self.chrome_hover();
-        let d = div().id(("file-spine", position));
+        let d = div().id(("file-spine", position)).role(Role::Button).aria_label(path.clone());
         #[cfg(all(test, windows))]
         let d = smoke::toolbar_point(d, 185000 + position);
-        d.flex_none()
+        self.main_spine_hint(d, other).flex_none()
             .flex()
             .flex_col()
             .items_center()
             .w(px(32.))
             .h_full()
             .pt_3()
-            .bg(self.panel())
-            .border_r_1()
-            .border_color(hover)
+            .map(|d| self.labels.palette.spine(d,item.active))
             .overflow_hidden()
-            .when(item.active, |d| d.bg(self.tab_surface()))
             .when(!item.active, |d| d.hover(move |d| d.bg(hover)))
             .cursor_pointer()
-            .child(self.labels.title(item.title, position))
+            .when(
+                self.main_links[other as usize]
+                    .file_pins
+                    .contains(item.title),
+                |d| d.child(self.glyph(Icon::PinView, 14.)),
+            )
+            .when(!self.files_out.contains_key(item.title), |d| d.child(self.group_close_button(
+                div().id(("close-file-spine", position)), &self.main_links[other as usize],
+                grid::Pick::File(path.clone()), item.active, cx,
+            )))
+            .child(self.labels.title(item.title, position, item.active))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |s, _, w, cx| s.activate_file(path.clone(), other, w, cx)))
     }
@@ -178,7 +322,12 @@ impl Desk {
         let web_start = pdf_start + self.pdf.tabs.len();
         let empty_start = web_start + self.web.items.len();
         let keys = self.file_row(tabs.len()).keys();
-        let n = keys.len();
+        let graphs = self
+            .graph_tabs()
+            .filter(|g| Arc::ptr_eq(&self.graph_owner(g), &self.main_links[0].group))
+            .map(|g| g.query.entity_id())
+            .collect::<Vec<_>>();
+        let n = keys.len() + graphs.len();
         if n == 0
             || self
                 .tabs
@@ -212,7 +361,15 @@ impl Desk {
                     .position(|t| t.n.path == self.tabs[self.active].n.path)
             })
             .unwrap_or(n);
-        let i = keys.iter().position(|&v| v == i).unwrap_or(n);
+        let i = if let Some(graph) = &self.graph {
+            graphs
+                .iter()
+                .position(|id| *id == graph.query.entity_id())
+                .map(|slot| keys.len() + slot)
+        } else {
+            keys.iter().position(|&v| v == i)
+        }
+        .unwrap_or(n);
         let target = match c {
             Cmd::Cycle(true) => (i + 1) % n,
             Cmd::Cycle(false) => (i + n - 1) % n,
@@ -220,10 +377,12 @@ impl Desk {
             Cmd::TabNumber(k) => k.saturating_sub(1),
             _ => return,
         };
-        if target == i && self.graph.is_none() {
+        if target == i || target >= n {
             return;
         }
-        if target >= n {
+        if target >= keys.len() {
+            let group = self.main_links[0].group.clone();
+            self.place_graph(graphs[target - keys.len()], &group, w, cx);
             return;
         }
         let target = keys[target];
@@ -242,18 +401,128 @@ impl Desk {
         }
     }
     pub(super) fn is_stack(&self, other: bool) -> bool {
-        self.graph.is_none()
-            && if other {
-                self.split.as_ref().is_some_and(|p| p.state.stacked)
-            } else {
-                self.stacked
-                    && ((!self.special_view() && !self.tabs.is_empty())
-                        || self.empty_index().is_some()
-                        || self.base.is_some()
-                        || self.board.is_some()
-                        || self.pdf.active.is_some())
-            }
+        if other {
+            self.split.as_ref().is_some_and(|p| p.state.stacked)
+        } else {
+            self.stacked && (self.graph.is_some() || self.special_view() || !self.tabs.is_empty())
+        }
     }
+    // Slots 0 and 1 follow focus. Layout roles instead follow the split geometry.
+    pub(super) fn stack_pick(&self, slot: usize, index: usize) -> Option<StackPick> {
+        use grid::Pick;
+        if slot >= 2 {
+            let pane = &self.grid.branches.get(slot - 2)?.1;
+            let items = self.branch_items(&pane.state);
+            if let Some(item) = items.get(index) {
+                return Some(StackPick::Document(item.2.clone()));
+            }
+            let pages = self.group_pages(&pane.branch_links);
+            if let Some(&i) = pages.get(index - items.len()) {
+                return Some(StackPick::Page(i, StackPage(self.web.key(i)?)));
+            }
+            return self.group_graphs(&pane.branch_links.group).nth(index - items.len() - pages.len())
+                .map(|(_, g)| StackPick::Graph(g.query.entity_id()));
+        }
+        let other = slot == 1;
+        if other && self.split.is_none() {
+            return None;
+        }
+        let items = self.spines(other);
+        let Some(item) = items.get(index) else {
+            return self.group_graphs(&self.main_links[slot].group).nth(index - items.len())
+                .map(|(_, g)| StackPick::Graph(g.query.entity_id()));
+        };
+        if let Some(i) = item.page {
+            return Some(StackPick::Page(i, StackPage(self.web.key(i)?)));
+        }
+        let notes = self.strip_tabs(other).len();
+        Some(StackPick::Document(match item.document {
+            Some(i) if i >= notes => Pick::Blank(i - notes),
+            Some(_) => Pick::Note(item.title.to_owned()),
+            None => Pick::File(item.title.to_owned()),
+        }))
+    }
+
+    pub(super) fn visit_spine(
+        &mut self, slot: usize, pick: StackPick, w: &mut Window, cx: &mut Context<Self>,
+    ) {
+        use grid::Pick;
+        let pick = match pick {
+            StackPick::Page(i, key) => {
+                if self.web.locate(&key.0) == Some(i) {
+                    self.action(Cmd::WebTab(i), w, cx);
+                }
+                return;
+            }
+            StackPick::Graph(id) => return self.activate_graph_header(id, w, cx),
+            StackPick::Document(pick) => pick,
+        };
+        if slot >= 2 {
+            self.pick_branch(slot - 2, pick, w, cx);
+            return;
+        }
+        match pick {
+            Pick::File(path) => self.activate_file(path, slot == 1, w, cx),
+            Pick::Note(path) => self.action(if slot == 1 { Cmd::GroupTab(path) } else { Cmd::Open(path) }, w, cx),
+            Pick::Blank(i) if slot == 1 => self.activate_other_empty(Some(i), w, cx),
+            Pick::Blank(i) => self.action(Cmd::SelectEmpty(i), w, cx),
+            _ => {}
+        }
+    }
+
+    pub(super) fn stack_edge_button(&self, slot: usize, right: bool, count: usize) -> Stateful<Div> {
+        let lang = self.appearance.language;
+        let (icon, label) = if right {
+            (Icon::Forward, lang.text("Скрытые вкладки справа", "Hidden tabs on the right"))
+        } else {
+            (Icon::Back, lang.text("Скрытые вкладки слева", "Hidden tabs on the left"))
+        };
+        let tip = format!("{label} ({count})");
+        let hover = self.chrome_hover();
+        div().id(("stack-edge", slot * 2 + right as usize))
+            .role(Role::Button).aria_label(tip.clone()).flex().flex_none().items_center()
+            .rounded_md().px_1().h(px(26.)).text_xs().cursor_pointer()
+            .hover(move |d| d.bg(hover))
+            .when(!right, |d| d.child(self.glyph(icon, 14.)))
+            .child(count.to_string())
+            .when(right, |d| d.child(self.glyph(icon, 14.)))
+            .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w,cx))
+    }
+
+    pub(super) fn stack_edge(
+        &self, bar: Div, slot: usize, right: bool, cx: &Context<Self>,
+    ) -> Div {
+        let current = usize::from(self.split.as_ref().is_some_and(|p| p.state.second_active));
+        let role = if slot < 2 { slot ^ current } else { slot };
+        let Some(count) = self.labels.overflow.get(role).map(|v| v[right as usize]) else {
+            return bar;
+        };
+        if count == 0 { return bar; }
+        let range = if slot < 2 {
+            &self.labels.visible[slot]
+        } else {
+            let Some(Some(range)) = self.labels.branches.get(slot - 2) else { return bar };
+            range
+        };
+        let index = if right { range.end } else { range.start - 1 };
+        let Some(pick) = self.stack_pick(slot, index) else { return bar };
+        let group = if slot < 2 { &self.main_links[slot].group }
+            else { &self.grid.branches[slot - 2].1.branch_links.group };
+        let owner = Arc::downgrade(group);
+        bar.child(self.stack_edge_button(slot, right, count)
+            .on_click(cx.listener(move |s,_,w,cx| {
+                cx.stop_propagation();
+                let group = if slot < 2 { Some(&s.main_links[slot].group) }
+                    else { s.grid.branches.get(slot - 2).map(|(_, p)| &p.branch_links.group) };
+                if let Some(group) = group
+                    && owner.ptr_eq(&Arc::downgrade(group))
+                    && s.stack_pick(slot, index).as_ref() == Some(&pick)
+                {
+                    s.visit_spine(slot, pick.clone(), w, cx);
+                }
+            })))
+    }
+
     pub(super) fn stack_area(&self, other: bool, area: Div, cx: &Context<Self>) -> Div {
         if !self.is_stack(other) {
             return area;
@@ -265,49 +534,142 @@ impl Desk {
             .min_w_0()
             .child(self.tab_strip(other, Some(area), cx))
     }
-    pub(super) fn prepare_stack(&mut self, width: f32, cx: &mut Context<Self>) {
-        let mut wanted = BTreeSet::new();
-        for other in [false, true] {
-            if !self.is_stack(other) {
-                continue;
-            }
-            let span = match &self.split {
-                Some(p) if !p.state.down => {
-                    let r = p.state.ratio as f32 / 1000.;
-                    width
-                        * if other == p.state.second_active {
-                            r
-                        } else {
-                            1. - r
-                        }
-                }
-                _ => width,
-            };
-            let spines = self.spines(other);
-            let active = spines.iter().position(|v| v.active).unwrap_or_default();
-            let range = visible(span, spines.len(), active);
-            for item in &spines[range.clone()] {
-                wanted.insert(item.title.to_owned());
-            }
-            self.labels.visible[other as usize] = range;
+    pub(super) fn editor_widths(&self, w: &Window, widths: [f32; 2]) -> (f32, f32) {
+        let mut area = f32::from(w.viewport_size().width);
+        if self.appearance.ribbon {
+            area -= 43.;
         }
-        let light = self.appearance.light;
-        self.labels.titles.retain(|path, data| {
-            if self.labels.light == light && wanted.contains(path) {
-                return true;
-            }
-            if let Some(image) = data.take() {
-                cx.drop_image(image, None)
-            }
-            false
+        if self.left {
+            area -= widths[0] + 5.;
+        }
+        if self.inspector_strip() {
+            area -= 40.;
+        }
+        if self.sidebar_visible() && !self.inspector_docked() {
+            area -= widths[1] + 5.;
+        }
+        let linked = self.linked_selected(None).map_or(0., |l| {
+            let preferred = l.sizes.width.map(f32::from).unwrap_or_else(|| (area * 0.42).clamp(185., 480.));
+            preferred.min((area * 0.75).max(100.))
         });
-        self.labels.light = light;
-        for path in wanted {
-            self.labels
-                .titles
-                .entry(path)
-                .or_insert_with_key(|k| label(k, light));
+        ((area - linked).max(0.), linked)
+    }
+
+    pub(super) fn set_inactive_stack(
+        &mut self, group: &Arc<()>, stacked: bool, cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        if self.review.is_some() || self.move_progress.is_some() || cx.has_active_drag() {
+            return Err("Finish the current operation first");
         }
+        let pane = if Arc::ptr_eq(group, &self.main_links[1].group) {
+            self.split.as_mut().ok_or("Group closed")?
+        } else {
+            let index = self.grid.branches.iter()
+                .position(|(_, p)| Arc::ptr_eq(group, &p.branch_links.group))
+                .ok_or("Group changed")?;
+            &mut self.grid.branches[index].1
+        };
+        pane.state.stacked = stacked;
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn stack_button(
+        &self, group: &Arc<()>, stacked: bool, cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let group = Arc::downgrade(group);
+        let hover = self.chrome_hover();
+        let lang = self.appearance.language;
+        let label = if stacked {
+            lang.text("Развернуть вкладки", "Unstack tabs")
+        } else {
+            lang.text("Сложить вкладки в стопку", "Stack tabs")
+        };
+        div().id("inactive-stack").role(Role::Button).aria_label(label)
+            .cursor_pointer().flex_none().rounded_md().p_2()
+            .hover(move |d| d.bg(hover))
+            .when(stacked, |d| d.bg(hover).text_color(self.accent()))
+            .child(self.glyph(Icon::Layout, 16.))
+            .tooltip(move |w,cx| gpui_component::tooltip::Tooltip::new(label).build(w,cx))
+            .on_click(cx.listener(move |s,_,_,cx| {
+                cx.stop_propagation();
+                if let Some(group) = group.upgrade() {
+                    let _ = s.set_inactive_stack(&group, !stacked, cx);
+                }
+            }))
+    }
+
+    pub(super) fn branch_stacked(&self, p: &groups::Pane) -> bool {
+        p.state.stacked
+    }
+
+    // Indexed by role, independently of the current visual group order.
+    pub(super) fn stack_layout(
+        &self, width: f32, mut wanted: Option<&mut Wanted>,
+    ) -> Vec<Option<Positions>> {
+        let widths = self.split.as_ref().map_or_else(
+            || vec![width], |p| self.grid.widths(&p.state, width),
+        );
+        let current = usize::from(self.split.as_ref().is_some_and(|p| p.state.second_active));
+        widths.into_iter().enumerate().map(|(role, span)| {
+            let (row, mut entries) = if role < 2 {
+                let other = role != current;
+                if !self.is_stack(other) { return None; }
+                let items = self.spines(other).into_iter()
+                    .map(|item| {
+                        let title = if item.page.is_some() { item.title } else { self.labels.captions.title(item.title) };
+                        (title.to_owned(), item.active)
+                    }).collect::<Vec<_>>();
+                (&self.main_links[other as usize], items)
+            } else {
+                let pane = &self.grid.branches[role - 2].1;
+                if !self.branch_stacked(pane) { return None; }
+                let page = self.row_web(&pane.branch_links);
+                let mut items = self.branch_items(&pane.state).into_iter().map(|(title, active, pick)| {
+                    let linked = match pick {
+                        grid::Pick::Blank(slot) => pane.branch_links.links.get(&slot),
+                        _ => None,
+                    };
+                    let title = linked.map_or(title.as_str(), |l| l.path(self));
+                    (self.labels.captions.title(title).to_owned(), active && page.is_none())
+                }).collect::<Vec<_>>();
+                for i in self.group_pages(&pane.branch_links) {
+                    items.push((self.page_title(i).to_owned(), page == Some(i)));
+                }
+                (&pane.branch_links, items)
+            };
+            let documents = entries.len();
+            entries.extend(self.group_graphs(&row.group).map(|(_, g)| {
+                (self.graph_caption(g), self.graph_visible(g.query.entity_id()))
+            }));
+            // The group retains its previously selected document while displaying a graph.
+            let active = entries[documents..].iter().position(|v| v.1)
+                .map(|n| n + documents).or_else(|| entries.iter().position(|v| v.1))?;
+            let range = visible(span, entries.len(), active);
+            if let Some(set) = wanted.as_deref_mut() {
+                set.extend(range.clone().map(|n| (entries[n].0.clone(), n == active)));
+            }
+            Some(Positions { active, range, count: entries.len() })
+        }).collect()
+    }
+
+    pub(super) fn prepare_stack(&mut self, width: f32, focused: bool, cx: &mut Context<Self>) {
+        let mut wanted = BTreeSet::new();
+        self.labels.captions = self.tab_captions();
+        let layout = self.stack_layout(width, Some(&mut wanted));
+        let current = usize::from(self.split.as_ref().is_some_and(|p| p.state.second_active));
+        self.labels.overflow = layout.iter().map(|p| p.as_ref().map_or([0,0],
+            |p| [p.range.start, p.count - p.range.end])).collect();
+        self.labels.branches.clear();
+        for (role, stack) in layout.into_iter().enumerate() {
+            let range = stack.map(|positions| positions.range);
+            if role < 2 {
+                self.labels.visible[role ^ current] = range.unwrap_or_default();
+            } else {
+                self.labels.branches.push(range);
+            }
+        }
+        self.labels.prepare_captions(wanted, TabPalette::new(&self.appearance,focused), cx);
     }
 }
 #[cfg(test)]
@@ -324,8 +686,8 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn rotated_titles_escape_markup() {
-        for light in [true, false] {
-            assert!(label("Путь/Ёж & 42.md", light).is_some());
+        for ink in [0x272433ff, 0xeeeaf9ff] {
+            assert!(label("Путь/Ёж & 42", ink, "Segoe UI").is_some());
         }
     }
 }

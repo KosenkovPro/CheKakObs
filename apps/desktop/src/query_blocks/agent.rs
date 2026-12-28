@@ -8,11 +8,14 @@ pub(crate) enum QueryAction {
     Reveal(usize),
     Scroll(ScrollHandle, Pixels),
     Page(usize, usize),
+    Control(usize, ResultControl),
+    Sort(usize, Option<SearchOrder>),
+    Fold(usize, Option<String>, bool),
     Preview(String, Option<u32>, Weak<()>),
     Open {
         path: String,
         hit: Option<vault::SearchHit>,
-        separate: bool,
+        opening: SearchOpen,
         version: Weak<()>,
     },
 }
@@ -31,6 +34,15 @@ impl Desk {
             QueryAction::Scroll(scroll, y) => {
                 scroll.set_offset(point(px(0.), -y.min(scroll.max_offset().y)))
             }
+            QueryAction::Fold(row, path, closed) => self
+                .host_queries(host)
+                .ok_or("Query closed")?
+                .fold(row, path.as_deref(), closed),
+            QueryAction::Sort(row, order) => self
+                .host_queries(host)
+                .ok_or("Query closed")?
+                .sort(row, order),
+            QueryAction::Control(id, control) => self.control_results(host, id, control, w, cx)?,
             QueryAction::Page(id, offset) => self
                 .host_queries(host)
                 .ok_or("Query closed")?
@@ -48,13 +60,13 @@ impl Desk {
             QueryAction::Open {
                 path,
                 hit,
-                separate,
+                opening,
                 version,
             } => self.query_target(
                 host,
                 path,
                 hit.as_ref().map(|h| h.row),
-                separate,
+                opening,
                 hit.as_ref(),
                 version,
                 w,
@@ -71,6 +83,9 @@ impl Blocks {
         &self,
         desk: &Desk,
         t: &Tab,
+        host: Host,
+        field: &Entity<EditorState>,
+        linked: bool,
         reader: Option<(&[ReadingLine], &Arc<vault::ReadingSources>)>,
         name: &str,
         a: &Value,
@@ -82,7 +97,7 @@ impl Blocks {
             if !desk.workspace.live {
                 return Err("Use Reading or Live Preview");
             }
-            let (queries, mask) = t.current_queries(cx)?;
+            let (queries, mask) = desk.current_queries(host, cx)?;
             if mask != 0
                 && !self
                     .live
@@ -105,7 +120,7 @@ impl Blocks {
             return Err("Wait for search settings to refresh");
         }
         let mut blocks = Vec::new();
-        for (&row, id) in self.rows.iter().take(16) {
+        for (&row, id) in self.rows.iter().take(vault::bases::LiveQuery::MAX_BLOCKS) {
             let from = reader
                 .and_then(|(rows, _)| rows.get(row)?.origin.as_ref())
                 .map_or(t.n.path.as_str(), |origin| origin.path.as_str());
@@ -126,44 +141,44 @@ impl Blocks {
             }
             let r = slot.result.as_ref();
             let scroll = self.scrolls.get(&row);
+            let menu = self.copy.as_ref().filter(|m| m.row == row);
             blocks.push(json!({"y":scroll.map(|s|-f32::from(s.offset().y)),"maxY":scroll.map(|s|f32::from(s.max_offset().y)),"row":row,"from":from,"slot":id.as_ref().ok(),"query":slot.query.chars().take(256).collect::<String>(),
                 "queryTruncated":slot.query.chars().nth(256).is_some(),"pending":r.is_none(),"error":r.and_then(|r|r.error),
+                "canBookmark":desk.workspace.bookmarks_enabled,"bookmarked":desk.workspace.targets.contains(&vault::Bookmark::Search{term:slot.query.clone(),case_sensitive:false}),
+                "explain":slot.explanation.is_some(),"copyMenu":menu.is_some(),"copyReady":menu.is_some_and(|m|m.results.as_ref().is_some_and(|r|r.files > 0)),"copyChanged":menu.is_some_and(|m|m.changed()),
+                "extended":slot.extended,"loadingGroup":slot.loading_group(),"excerptError":slot.excerpt_error,"order":slot.order,"sortMenu":self.sort_menu==Some(row),"foldableFiles":r.map(|r|r.groups.iter().filter(|g|!g.lines.is_empty()).count()),"collapsedFiles":self.folded.get(&row).map_or(0,|p|p.len()),
                 "files":r.map(|r|r.files),"matches":r.map(|r|r.total),"fileOffset":slot.offset,
                 "previous":slot.offset>=SIZE,"next":r.is_some_and(|r|slot.offset+SIZE<r.files)}));
         }
-        // Bind commands to this render, including hit revisions and Canvas identities.
-        let versions = self
-            .slots
-            .iter()
-            .map(|s| {
-                digest_hex(&format!(
-                    "{:p}/{}/{:?}",
-                    Arc::as_ptr(&s.version),
-                    s.query,
-                    s.result.as_ref().map(|r| &r.groups)
-                ))
-            })
-            .collect::<Vec<_>>();
+        // A result or excerpt replacement advances its slot revision. Avoid
+        // formatting every hit in every block on the UI thread for each command.
+        let versions = self.slots.iter().map(|s| s.revision).collect::<Vec<_>>();
         let token = digest_hex(&format!(
             "{:?}/{mode}/{:?}/{:p}/{}/{versions:?}/{}",
-            t.e.entity_id(),
+            (t.e.entity_id(), field.entity_id(), &t.n.rev),
             reader.map(|(_, sources)| Arc::as_ptr(sources)),
             Arc::as_ptr(&self.generation),
             digest_hex(&t.e.read(cx).value()),
-            json!(blocks)
+            json!([blocks, self.folded, desk.appearance.language.key()])
         ));
         if a.get("token").is_some() && a["token"] != token {
             return Err("Search changed. Refresh desktop_query_blocks");
         }
         if read && a.get("row").is_none() {
-            if ["offset", "limit", "itemOffset"]
-                .iter()
-                .any(|k| a.get(*k).is_some())
-            {
-                return Err("Choose a query row first");
+            let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = a["limit"].as_u64().unwrap_or(16).clamp(1, 64) as usize;
+            let total = blocks.len();
+            if offset > total {
+                return Err("Offset exceeds query block count");
             }
+            if (offset > 0 || a.get("itemOffset").is_some()) && a["token"] != token {
+                return Err("Supply the token from the first block page");
+            }
+            let (page, next) = record_page(a, offset, total, blocks.into_iter().skip(offset).take(limit))?;
             return Ok(QueryAction::Read(
-                json!({"note":t.n.path,"mode":mode,"token":token,"blocks":blocks,"truncated":self.rows.len()>16,"queryLimit":LIMIT,"pageSize":SIZE}),
+                json!({"note":t.n.path,"mode":mode,"linked":linked,"token":token,"blocks":page,
+                    "total":total,"offset":offset,"nextOffset":next,"truncated":self.rows.len()>total,
+                    "blockLimit":vault::bases::LiveQuery::MAX_BLOCKS,"queryLimit":vault::bases::LiveQuery::MAX_BLOCKS,"pageSize":SIZE}),
             ));
         }
         if a["token"] != token {
@@ -188,10 +203,15 @@ impl Blocks {
         if op != "open" && a.get("separate").is_some() {
             return Err("Only open accepts separate");
         }
-        if !matches!(op, "open" | "preview")
-            && ["path", "group", "hit"].iter().any(|k| a.get(*k).is_some())
+        if !matches!(
+            op,
+            "open" | "right" | "down" | "preview" | "collapse" | "expand" | "nextMatches" | "previousMatches"
+        ) && ["path", "group", "hit"].iter().any(|k| a.get(*k).is_some())
         {
-            return Err("Target requires open or preview");
+            return Err("Unexpected query target");
+        }
+        if op != "sort" && a.get("order").is_some() {
+            return Err("Only sort accepts order");
         }
         if op != "scroll" && a.get("y").is_some() {
             return Err("Only scroll accepts y");
@@ -203,6 +223,9 @@ impl Blocks {
             .as_ref()
             .map_err(|_| "Invalid query block")?;
         let slot = &self.slots[id];
+        if !read && op == "copyQuery" {
+            return Ok(QueryAction::Control(id, ResultControl::CopyQuery));
+        }
         let r = slot.result.as_ref().ok_or("Wait for results")?;
         if read {
             let offset = a["offset"].as_u64().unwrap_or(0) as usize;
@@ -216,14 +239,60 @@ impl Blocks {
                     };
                     json!({"hit":k,"row":h.row,"before":h.before,"matched":h.matched,"after":h.after,"canvas":canvas})
                 }).collect::<Vec<_>>();
-                json!({"group":i,"path":g.path,"canPreview":desk.workspace.page_preview && desk.v.can_preview(&g.path),"count":g.count,"moreLines":g.more_lines,"hits":hits})
+                json!({"group":i,"path":g.path,"canSplit":desk.v.contains_note(&g.path),"foldable":!g.lines.is_empty(),"collapsed":self.collapsed(row,&g.path),"canPreview":desk.workspace.page_preview && desk.previewable_file(&g.path),"count":g.count,"lineOffset":g.line_offset,"previousLines":g.line_offset>0,"moreLines":g.more_lines,"hits":hits})
             });
             let (items, next) = record_page(a, offset, r.groups.len(), groups)?;
             return Ok(QueryAction::Read(
-                json!({"token":token,"block":block,"query":slot.query,"items":items,"nextOffset":next,"total":r.groups.len()}),
+                json!({"token":token,"block":block,"query":slot.query,"explanation":slot.explanation.as_ref().map(|(ru,en)|desk.appearance.language.text(ru,en)),"items":items,"nextOffset":next,"total":r.groups.len()}),
             ));
         }
         match op {
+            "sort" if r.error.is_none() => Ok(QueryAction::Sort(
+                row,
+                Some(serde_json::from_value(a["order"].clone()).map_err(|_| "Invalid sort order")?),
+            )),
+            "bookmark" if r.error.is_none() && desk.workspace.bookmarks_enabled => {
+                Ok(QueryAction::Control(id, ResultControl::Bookmark))
+            }
+            "toggleExplain" if r.error.is_none() => {
+                Ok(QueryAction::Control(id, ResultControl::Explain))
+            }
+            "copyUri" | "copyObsidianUri" if r.error.is_none() => {
+                Ok(QueryAction::Control(id, ResultControl::CopyUri(op == "copyObsidianUri")))
+            }
+            "toggleCopy" | "copyPaths" | "copyLinks" | "copyMarkdown" | "copyNumberedWiki" | "copyNumberedMarkdown" if r.error.is_none() && (op == "toggleCopy" || r.files > 0) => {
+                let format = match op {
+                    "copyPaths" => Some(vault::SearchCopy::Paths),
+                    "copyLinks" => Some(vault::SearchCopy::Wiki),
+                    "copyMarkdown" => Some(vault::SearchCopy::Markdown),
+                    "copyNumberedWiki" => Some(vault::SearchCopy::NumberedWiki),
+                    "copyNumberedMarkdown" => Some(vault::SearchCopy::NumberedMarkdown),
+                    _ => None,
+                };
+                Ok(QueryAction::Control(id, ResultControl::Copy(row, format)))
+            }
+            "toggleContext" if r.error.is_none() => {
+                Ok(QueryAction::Control(id, ResultControl::Context))
+            }
+            "openSearch" if r.error.is_none() => {
+                Ok(QueryAction::Control(id, ResultControl::Sidebar))
+            }
+            "nextMatches" | "previousMatches" if r.error.is_none() => {
+                let i = a["group"].as_u64().ok_or("Missing group")? as usize;
+                if a.get("hit").is_some()
+                    || !r
+                        .groups
+                        .get(i)
+                        .is_some_and(|g| a["path"] == g.path && !self.collapsed(row, &g.path))
+                {
+                    return Err("Supply expanded group and exact path without hit");
+                }
+                Ok(QueryAction::Control(
+                    id,
+                    ResultControl::Excerpts(i, op == "nextMatches"),
+                ))
+            }
+            "toggleSort" if r.error.is_none() => Ok(QueryAction::Sort(row, None)),
             "scroll" => {
                 let scroll = self
                     .scrolls
@@ -232,16 +301,41 @@ impl Blocks {
                 let y = a["y"].as_u64().ok_or("Missing y")?;
                 Ok(QueryAction::Scroll(scroll.clone(), px(y as f32)))
             }
+            "collapse" | "expand" => {
+                if a.get("hit").is_some() {
+                    return Err("Folding requires a file, not a hit");
+                }
+                let i = a["group"].as_u64().ok_or("Missing group")? as usize;
+                let group = r
+                    .groups
+                    .get(i)
+                    .filter(|g| a["path"] == g.path && !g.lines.is_empty())
+                    .ok_or("Check group, path and foldable")?;
+                Ok(QueryAction::Fold(
+                    row,
+                    Some(group.path.clone()),
+                    op == "collapse",
+                ))
+            }
+            "collapseAll" | "expandAll" if r.groups.iter().any(|g| !g.lines.is_empty()) => {
+                Ok(QueryAction::Fold(row, None, op == "collapseAll"))
+            }
             "refresh" => Ok(QueryAction::Page(id, slot.offset)),
             "previous" if slot.offset >= SIZE => Ok(QueryAction::Page(id, slot.offset - SIZE)),
             "next" if slot.offset + SIZE < r.files => Ok(QueryAction::Page(id, slot.offset + SIZE)),
-            "open" | "preview" => {
+            "open" | "right" | "down" | "preview" => {
                 let i = a["group"].as_u64().ok_or("Missing group")? as usize;
                 let group = r
                     .groups
                     .get(i)
                     .filter(|g| a["path"] == g.path)
                     .ok_or("Check group and path")?;
+                if matches!(op, "right" | "down") && !desk.v.contains_note(&group.path) {
+                    return Err("Split requires a Markdown note");
+                }
+                if a.get("hit").is_some() && a["hit"].as_u64().is_none() {
+                    return Err("Expected a nonnegative hit index");
+                }
                 let hit = match a["hit"].as_u64() {
                     Some(k) => Some(group.lines.get(k as usize).ok_or("Unknown hit")?.clone()),
                     None => None,
@@ -256,7 +350,11 @@ impl Blocks {
                 Ok(QueryAction::Open {
                     path: group.path.clone(),
                     hit,
-                    separate: a["separate"] == true,
+                    opening: match op {
+                        "right" | "down" => SearchOpen::Split { down: op == "down" },
+                        _ if a["separate"] == true => SearchOpen::Duplicate,
+                        _ => SearchOpen::Current,
+                    },
                     version: Arc::downgrade(&slot.version),
                 })
             }

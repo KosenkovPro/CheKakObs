@@ -3,6 +3,283 @@ use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub(super) fn display_names(a:&Value)->Result<std::collections::BTreeMap<String,String>,&'static str>{
+    let mut names=std::collections::BTreeMap::new();
+    if let Some(raw)=a.get("displayNamesJson"){
+        let pairs:Vec<(String,String)>=serde_json::from_str(raw.as_str().ok_or("Expected displayNamesJson text")?).map_err(|_|"Expected JSON array of [key, title] pairs")?;
+        for (key,title) in pairs {
+            if names.insert(key,title).is_some(){return Err("Duplicate display name key");}
+        }
+    }
+    Ok(names)
+}
+
+pub(super) fn appearance_settings(style:vault::bases::Appearance)->Value{
+    match style.presentation {
+                        Presentation::Table => Value::Null,
+                        Presentation::Cards {
+                            width,
+                            aspect,
+                            contain,
+                        } => {
+                            json!({"cardWidth":width,"aspectPercent":aspect*100.0,"contain":contain,"image":style.image})
+                        }
+                        Presentation::List {
+                            marker,
+                            indent,
+                            separator,
+                        } => {
+                            json!({"marker":match marker {Marker::Bullet=>"bullets",Marker::Number=>"numbers",Marker::None=>"none"},"indent":indent,"separator":separator})
+                        }
+                    }
+}
+pub(super) fn update_appearance(next:&mut vault::bases::Appearance,a:&Value,params:impl Fn(&[&str])->Result<(),&'static str>)->Result<(),&'static str>{
+    match &mut next.presentation {
+        Presentation::Cards {
+            width,
+            aspect,
+            contain,
+        } => {
+            params(&["cardWidth", "aspectPercent", "contain", "image"])?;
+            if let Some(n) = a["cardWidth"].as_f64() {
+                *width = n as f32;
+            }
+            if let Some(n) = a["aspectPercent"].as_f64() {
+                *aspect = n as f32 / 100.;
+            }
+            if let Some(fit) = a["contain"].as_bool() {
+                *contain = fit;
+            }
+            if let Some(image) = a["image"].as_str() {
+                next.image = image.into();
+            }
+        }
+        Presentation::List {
+            marker,
+            indent,
+            separator,
+        } => {
+            params(&["marker", "indent", "separator"])?;
+            if let Some(m) = a["marker"].as_str() {
+                *marker = match m {
+                    "bullets" => Marker::Bullet,
+                    "numbers" => Marker::Number,
+                    "none" => Marker::None,
+                    _ => return Err("Unknown marker"),
+                };
+            }
+            if let Some(flag) = a["indent"].as_bool() {
+                *indent = flag;
+            }
+            if let Some(sep) = a["separator"].as_str() {
+                *separator = sep.into();
+            }
+        }
+        Presentation::Table => return Err("Choose a cards or list view"),
+    }
+    Ok(())
+}
+
+pub(super) fn update_filters(next:&mut vault::bases::Filters,a:&Value)->Result<(),&'static str>{
+    if a.get("commonJson").is_none() && a.get("localJson").is_none(){
+        return Err("Supply commonJson or localJson");
+    }
+    for (key,value) in [("commonJson",&mut next.common),("localJson",&mut next.local)]{
+        if let Some(raw)=a.get(key){
+            *value=serde_json::from_str(raw.as_str().ok_or("Expected filter JSON text")?).map_err(|_|"Invalid filter JSON")?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn update_grouping(next: &mut vault::bases::Grouping, a: &Value, legacy_zero: bool) -> Result<(), &'static str> {
+    if let Some(property) = a.get("property") {
+        let key = property.as_str().ok_or("Expected a property key")?;
+        if key != next.property {
+            next.property = key.to_owned();
+            next.descending = false;
+            next.order = None;
+        }
+    }
+    if let Some(desc) = a.get("descending") {
+        next.descending = desc.as_bool().ok_or("Expected boolean descending")?;
+    }
+    if let Some(raw) = a.get("orderJson") {
+        next.order = serde_json::from_str(raw.as_str().ok_or("Expected orderJson")?)
+            .map_err(|_| "Expected JSON array or null")?;
+    }
+    let clear = a.get("clearLimit").map(|v| v.as_bool().ok_or("Expected boolean clearLimit")).transpose()?;
+    if clear == Some(true) {
+        if a.get("rowLimit").is_some() {
+            return Err("Omit rowLimit with clearLimit");
+        }
+        next.limit = None;
+    } else if let Some(n) = a.get("rowLimit") {
+        next.limit = Some(
+            n.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or("Expected a nonnegative row limit")?,
+        );
+    }
+    // Older desktop_base_plan clients used zero to remove the limit.
+    if legacy_zero && clear.is_none() && a["rowLimit"].as_u64() == Some(0) {
+        next.limit = None;
+    }
+    if next.property.is_empty() && (next.descending || next.order.is_some()) {
+        return Err("Choose a grouping key before direction or group order");
+    }
+    Ok(())
+}
+
+pub(super) fn summary_page(table:&vault::bases::Table,offset:usize,count:usize)->Value {
+    // Include a group spanning the start of this page and totals at zero on an empty table.
+    if offset >= table.rows.len() && (offset != 0 || !table.rows.is_empty()) {
+        return json!({});
+    }
+    let first=table.summaries.range(..=offset).next_back().map(|(i,_)|*i).unwrap_or(offset);
+    json!(table.summaries.range(first..offset.saturating_add(count.max(1))).collect::<std::collections::BTreeMap<_,_>>())
+}
+
+impl View {
+    pub(super) fn mcp_columns(&self,doc:&Document,a:&Value,mut reply:Value)->Reply{
+        if ["filter","snapshot","formulaName","issuesOnly"].iter().any(|key|a.get(*key).is_some()){
+            return Err("Columns and sorting do not take search options");
+        }
+        let offset=a["offset"].as_u64().unwrap_or(0) as usize;
+        let limit=a["limit"].as_u64().unwrap_or(25) as usize;
+        let sort=a["section"]=="sort";
+        let (columns,dirs)=if sort{
+            doc.sorting_at(&self.index).map_err(|_|"Cannot read saved sorting")?
+        }else{(doc.columns_at(&self.index).map_err(|_|"Cannot read columns")?,Default::default())};
+        let keys=columns.order.iter().enumerate().map(|(i,k)|(Some(i),k))
+            .chain(columns.titles.keys().filter(|k|!columns.order.contains(k)).map(|k|(None,k)));
+        let total=columns.order.len()+columns.titles.keys().filter(|k|!columns.order.contains(k)).count();
+        if offset>total{return Err("Invalid column offset");}
+        let (items,next)=mcp_session::record_page(a,offset,total,keys.skip(offset).take(limit).map(|(position,key)|{
+            let mut row=json!({"key":key,"title":columns.titles[key],"position":position,
+                "customTitle":columns.custom_titles.get(key),"defaultTitle":vault::bases::Columns::default_title(key)});
+            if sort{row["descending"]=json!(dirs.contains(key));}
+            else if let Ok(table)=&doc.table && table.presentation==Presentation::Table
+                && let Some(i)=position && table.column_key(i)==Some(key.as_str()){
+                row["pixels"]=json!(table.widths.get(i));
+            }
+            row
+        }))?;
+        reply["total"]=json!(total);
+        reply["items"]=json!(items);
+        reply["section"]=a["section"].clone();
+        reply["nextOffset"]=json!(next);
+        Ok(reply)
+    }
+
+    pub(super) fn mcp_summaries(&self,doc:&Document,a:&Value,mut reply:Value)->Reply {
+        if ["filter","snapshot","formulaName","issuesOnly"].iter().any(|key|a.get(*key).is_some()){
+            return Err("Summaries do not take search options");
+        }
+        let offset=a["offset"].as_u64().unwrap_or(0) as usize;
+        let limit=a["limit"].as_u64().unwrap_or(25) as usize;
+        if a["section"] == "summaryDefinitions" {
+            let definitions=doc.summary_definitions().map_err(|_|"Cannot read summary definitions")?;
+            let total=definitions.len();
+            if offset>total { return Err("Invalid definition offset"); }
+            let (items,next)=mcp_session::record_page(a,offset,total,definitions.into_iter().skip(offset).take(limit))?;
+            reply["section"]=json!("summaryDefinitions");
+            reply["items"]=json!(items);
+            reply["nextOffset"]=json!(next);
+            reply["totalDefinitions"]=json!(total);
+            return Ok(reply);
+        }
+        let table=doc.table.as_ref().map_err(|_|"Table unavailable")?;
+        let (rules,names)=doc.summary_options_at(self.index).map_err(|_|"Choose a table view")?;
+        let total=table.summaries.len();
+        if offset>total { return Err("Invalid summary offset"); }
+        let records=table.summaries.iter().skip(offset).take(limit).map(|(&start,cells)| {
+            json!({"start":start,"cells":cells,"groupState":self.group_state(table,start)})
+        });
+        let (items,next)=mcp_session::record_page(a,offset,total,records)?;
+        reply["section"]=json!("summaries");
+        reply["items"]=json!(items);
+        reply["nextOffset"]=json!(next);
+        reply["totalSummaries"]=json!(total);
+        reply["columnKeys"]=json!((0..table.headers.len()).map(|i|table.column_key(i)).collect::<Vec<_>>());
+        reply["summary"]=json!({"rules":rules,"definitions":names,"functions":rename::summaries::FUNCTIONS.map(|(k,_)|k)});
+        Ok(reply)
+    }
+
+    pub(super) fn displayed_scroll(&self) -> &ScrollHandle {
+        if self.source || matches!(&self.data, Some(Ok(d)) if d.table.is_err()) {
+            &self.raw_scroll
+        } else {
+            &self.scroll
+        }
+    }
+
+    pub(super) fn group_state(&self, table: &vault::bases::Table, i: usize) -> Value {
+        let Some(range) = table.group_range(i) else { return Value::Null };
+        json!({"start":range.start,"count":range.len(),"collapsed":self.folds.hidden(table, i)})
+    }
+
+    pub(super) fn mcp_views(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
+        let filter = a.get("filter").map_or(Ok(""), |v| v.as_str().ok_or("Expected view filter"))?;
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+        let snapshot = mcp_session::digest_hex(&json!(["views",reply["token"],a["row"],filter]).to_string());
+        if (a.get("snapshot").is_some() || (!filter.is_empty() && (offset > 0 || a.get("itemOffset").is_some())))
+            && a["snapshot"] != snapshot {
+            return Err("View search changed. Restart at offset zero");
+        }
+        let query = find::Query::new(filter);
+        let indices = query.views(doc);
+        let repeated = repeated_views(doc);
+        let total = indices.len();
+        if offset > total {return Err("View offset out of range")}
+        let records = indices.into_iter().skip(offset).take(limit).map(|i| {
+            let name = &doc.views[i];
+            json!({"viewIndex":i,"name":name,"kind":doc.view_kind(i),"duplicateName":repeated.contains(name.as_str()),"active":i==self.index,"matches":query.spans(name)})
+        });
+        let (items,next) = mcp_session::record_page(a,offset,total,records)?;
+        if let Some(fields) = reply.as_object_mut() {fields.remove("views");}
+        reply["section"] = json!("views");
+        reply["snapshot"] = json!(snapshot);
+        reply["viewCount"] = json!(doc.views.len());
+        reply["total"] = json!(total);
+        reply["items"] = json!(items);
+        reply["nextOffset"] = json!(next);
+        Ok(reply)
+    }
+
+    pub(super) fn mcp_rows(&self, doc: &Document, a: &Value, mut reply: Value) -> Reply {
+        let table = doc.table.as_ref().map_err(|_| "Table unavailable")?;
+        let filter = a.get("filter").map_or(Ok(""), |v| v.as_str().ok_or("Expected row filter"))?;
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+        let snapshot = mcp_session::digest_hex(&json!([reply["token"], a["row"], filter]).to_string());
+        if (offset > 0 || a.get("itemOffset").is_some() || a.get("snapshot").is_some())
+            && a["snapshot"] != snapshot {
+            return Err("Row search changed. Restart at offset zero");
+        }
+        let query = find::Query::new(filter);
+        let indices = query.rows(doc);
+        let total = indices.len();
+        if offset > total { return Err("Row offset out of range"); }
+        let records = indices.into_iter().skip(offset).take(limit).map(|index| {
+            let r = &table.rows[index];
+            let mut hits = query.row_hits(r);
+            let more = hits.len() > 64;
+            hits.truncate(64);
+            json!({"index":index,"page":index/PAGE,"path":r.path,"group":r.group,"groupState":self.group_state(table,index),"cells":r.cells,"cellLinks":r.link_cells,"cover":cards::describe_cover(r),"matches":hits,"matchesTruncated":more})
+        });
+        let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+        reply["section"] = json!("rows");
+        reply["snapshot"] = json!(snapshot);
+        reply["headers"] = json!(table.headers);
+        reply["items"] = json!(items);
+        reply["total"] = json!(total);
+        reply["nextOffset"] = json!(next);
+        Ok(reply)
+    }
+}
+
 impl Desk {
     pub(crate) fn mcp_base(
         &mut self,
@@ -12,7 +289,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> Reply {
         let navigate = name == "desktop_base_navigate";
-        if !self.workspace.bases || (navigate && (self.mcp_dialog_open() || self.jump_busy(cx))) {
+        if !self.workspace.bases || (navigate && (self.zoom.is_some() || self.mcp_dialog_open() || self.jump_busy(cx))) {
             return Err("Bases disabled or workspace busy");
         }
         let v = self
@@ -35,10 +312,40 @@ impl Desk {
             return Err("Base changed. Restart desktop_base at offset zero");
         }
         if !navigate {
-            let mut answer = json!({"path":v.path,"revision":revision,"token":token,"viewIndex":v.index,"views":doc.views,
-                "page":v.offset/PAGE,"pageSize":PAGE,"sourceVisible":v.source,"externalChange":v.external.is_some(),
+            let scroll = v.displayed_scroll();
+            let pos = scroll.offset();
+            let max = scroll.max_offset();
+            let mut answer = json!({"path":v.path,"revision":revision,"token":token,"interruptedRange":v.interrupted_range,"propertyHistory":self.property_steps.state(&v.path,doc),"selection":v.range_state(),"linkPanel":v.link_panel(),"viewIndex":v.index,"viewKind":doc.view_kind(v.index),"views":doc.views,"linkName":doc.link_name(),
+                "x":-f32::from(pos.x),"y":-f32::from(pos.y),"maxX":f32::from(max.x),"maxY":f32::from(max.y),
+                "cardLayout":v.card_metrics(),"search":v.search_state(doc),"found":v.found,"hiddenRows":v.folds.hidden_rows,"page":v.offset/PAGE,"pageSize":PAGE,"sourceVisible":v.source,"checking":v.checking,"externalChange":v.external.is_some(),
                 "sort":v.sort.map(|(column,descending)|json!({"column":column,"descending":descending}))});
             if let Some(section) = a.get("section") {
+                if section=="columns" || section=="sort" {
+                    return v.mcp_columns(doc,a,answer);
+                }
+                if section == "summaries" || section == "summaryDefinitions" {
+                    return v.mcp_summaries(doc,a,answer);
+                }
+                if section == "source" {
+                    if ["filter", "snapshot", "formulaName", "issuesOnly"].iter().any(|key| a.get(*key).is_some()) {
+                        return Err("Source does not take search options");
+                    }
+                    if offset > 1 { return Err("Invalid source offset"); }
+                    let (items, next) = mcp_session::record_page(
+                        a, offset, 1, std::iter::once(json!({"source":doc.source})).skip(offset)
+                    )?;
+                    answer["section"] = json!("source");
+                    answer["items"] = json!(items);
+                    answer["nextOffset"] = json!(next);
+                    return Ok(answer);
+                }
+                if section == "rows" || section == "views" {
+                    if a.get("formulaName").is_some() || a.get("issuesOnly").is_some() {
+                        return Err("Formula options require section=formulas");
+                    }
+                    if section == "views" {return v.mcp_views(doc,a,answer)}
+                    return v.mcp_rows(doc, a, answer);
+                }
                 if section != "formulas" {
                     return Err("Unknown base section");
                 }
@@ -122,23 +429,7 @@ impl Desk {
                     answer["summary"] = json!({"rules":rules,"definitions":names});
                 }
                 if let Ok(style) = doc.appearance() {
-                    answer["appearance"] = match style.presentation {
-                        Presentation::Table => Value::Null,
-                        Presentation::Cards {
-                            width,
-                            aspect,
-                            contain,
-                        } => {
-                            json!({"cardWidth":width,"aspectPercent":aspect*100.0,"contain":contain,"image":style.image})
-                        }
-                        Presentation::List {
-                            marker,
-                            indent,
-                            separator,
-                        } => {
-                            json!({"marker":match marker {Marker::Bullet=>"bullets",Marker::Number=>"numbers",Marker::None=>"none"},"indent":indent,"separator":separator})
-                        }
-                    };
+                    answer["appearance"] = appearance_settings(style);
                 }
                 if let Ok(columns) = doc.columns() {
                     answer["columns"] = json!({"keys":columns.order,"titles":columns.titles});
@@ -157,22 +448,11 @@ impl Desk {
                         Presentation::List { .. } => "list",
                     };
                     let records =
-                        t.rows.iter().skip(offset).take(limit).map(
-                            |row| json!({"path":row.path,"group":row.group,"cells":row.cells}),
+                        t.rows.iter().enumerate().skip(offset).take(limit).map(
+                            |(index, row)| json!({"index":index,"path":row.path,"group":row.group,"groupState":v.group_state(t,index),"cells":row.cells,"cellLinks":row.link_cells,"cover":cards::describe_cover(row)}),
                         );
                     let (rows, next) = mcp_session::record_page(a, offset, t.rows.len(), records)?;
-                    // A group can start on the preceding page. Empty tables can
-                    // also carry a summary at zero.
-                    let first = t
-                        .summaries
-                        .range(..=offset)
-                        .next_back()
-                        .map(|(i, _)| *i)
-                        .unwrap_or(offset);
-                    let summaries = t
-                        .summaries
-                        .range(first..offset + rows.len().max(1))
-                        .collect::<std::collections::BTreeMap<_, _>>();
+                    let summaries = summary_page(t,offset,rows.len());
                     answer["table"] = json!({"presentation":kind,"headers":t.headers,"noteKeys":(0..t.headers.len()).map(|i|t.note_key(i)).collect::<Vec<_>>(),"widths":t.widths,"rows":rows,
                         "summaries":summaries,"groupLabel":t.group_label,"skipped":t.skipped,"incompleteYaml":t.incomplete_yaml,
                         "incompleteBacklinks":t.incomplete_backlinks,"total":t.rows.len()});
@@ -181,19 +461,101 @@ impl Desk {
             }
             return Ok(answer);
         }
-        if !v.mcp_idle() || self.v.base_changed(&v.path, revision) {
-            return Err("Base busy or changed on disk");
-        }
-        if ["viewIndex", "page", "sortColumn", "restoreOrder"]
+        if ["searchAction", "viewIndex", "page", "sortColumn", "restoreOrder", "copyViewLink", "copyBlock", "copyTsv", "sourceVisible", "refresh", "openCover", "openRow", "revealRow", "foldGroup", "foldAll", "rangeAction", "linkAction", "x"]
             .iter()
             .filter(|k| a.get(**k).is_some())
             .count()
             != 1
+            || (a.get("searchAction").is_none() && ["filter","resultIndex","resultPath","resultColumn","resultName"].iter().any(|k|a.get(*k).is_some()))
+            || a.get("x").is_some() != a.get("y").is_some()
+            || a.get("coverPath").is_some() != a.get("openCover").is_some()
+            || a.get("rowPath").is_some() != (a.get("openCover").is_some() || a.get("linkAction").is_some() || a.get("openRow").is_some() || a.get("revealRow").is_some() || a.get("foldGroup").is_some())
+            || !super::selection::valid_range_fields(a, a.get("rangeAction").is_some())
+            || !super::cell_links::valid_fields(a, a.get("linkAction").is_some())
+            || a.get("collapsed").is_some() != a.get("foldGroup").is_some()
+            || cx.has_active_drag()
             || (a.get("descending").is_some() && a.get("sortColumn").is_none())
         {
             return Err("Choose one navigation action");
         }
-        if let Some(index) = a["viewIndex"].as_u64() {
+        if let Some(value) = a.get("openCover") {
+            let index=value.as_u64().and_then(|n|usize::try_from(n).ok()).ok_or("Expected absolute row index")?;
+            let weak=Arc::downgrade(&v.generation);
+            self.open_card_cover(None,&weak,index,a["rowPath"].as_str().ok_or("Missing rowPath")?,
+                a["coverPath"].as_str().ok_or("Missing coverPath")?,w,cx)?;
+            return Ok(json!({"dispatched":true,"path":a["coverPath"]}));
+        }
+        if a.get("searchAction").is_some() {
+            return self.mcp_base_search(a,w,cx);
+        }
+        if a.get("refresh").is_some() {
+            if a["refresh"] != true {
+                return Err("Use refresh=true");
+            }
+            let generation = Arc::downgrade(&v.generation);
+            self.refresh_base_view(&generation, cx)?;
+            return Ok(json!({"dispatched":true,"checking":true}));
+        }
+        if !v.mcp_idle() || self.v.base_changed(&v.path, revision) {
+            return Err("Base busy or changed on disk");
+        }
+        if a.get("rangeAction").is_some() {
+            let weak = Arc::downgrade(&v.generation);
+            return self.mcp_range(None, &weak, a, w, cx);
+        }
+        if a.get("linkAction").is_some() {
+            let weak = Arc::downgrade(&v.generation);
+            return self.mcp_cell_links(None, &weak, a, w, cx);
+        }
+        if let Some(value) = a.get("foldAll") {
+            v.set_fold(None, value.as_bool().ok_or("Expected boolean foldAll")?)?;
+        } else if let Some(value) = a.get("openRow").or_else(|| a.get("revealRow")).or_else(|| a.get("foldGroup")) {
+            let index = value.as_u64().ok_or("Expected absolute row index")? as usize;
+            let table = doc.table.as_ref().map_err(|_| "No table")?;
+            let row = table.rows.get(index)
+                .filter(|r| a["rowPath"] == r.path).ok_or("Check row index and exact rowPath")?;
+            if a.get("foldGroup").is_some() {
+                v.set_fold(Some(index), a["collapsed"].as_bool().ok_or("Expected boolean collapsed")?)?;
+            } else if a.get("openRow").is_some() {
+                if v.source || !(v.offset..v.offset + PAGE).contains(&index)
+                    || v.folds.hidden(table, index) {
+                    return Err("Reveal this row first");
+                }
+                let path = row.path.clone();
+                if !self.v.contains_note(&path) && !self.v.is_board(&path) && !self.v.is_base(&path) {
+                    return Err("Unsupported row target");
+                }
+                self.action(Cmd::Open(path), w, cx);
+            } else if !v.reveal_row(index, w, cx) {
+                return Err("Row unavailable");
+            }
+        } else if a.get("x").is_some() {
+            let scroll = v.displayed_scroll();
+            let max = scroll.max_offset();
+            let x = px(a["x"].as_u64().ok_or("Expected x in pixels")? as f32).min(max.x);
+            let y = px(a["y"].as_u64().ok_or("Expected y in pixels")? as f32).min(max.y);
+            scroll.set_offset(point(-x, -y));
+        } else if a.get("copyViewLink").is_some() {
+            if a["copyViewLink"] != true || v.checking {
+                return Err("Use copyViewLink=true after refresh");
+            }
+            return copy_view_link(&self.v, &v.path, doc, self.workspace.links.markdown, cx);
+        } else if a.get("copyTsv").is_some() {
+            if a["copyTsv"] != true || v.checking || v.source {
+                return Err("Use copyTsv=true in a refreshed table");
+            }
+            return copy_result(doc, cx);
+        } else if a.get("copyBlock").is_some() {
+            if a["copyBlock"] != true || v.checking {
+                return Err("Use copyBlock=true after refresh");
+            }
+            let text = vault::base_markdown(&doc.source).map_err(|_| "Review unsupported Base fields before copying as Markdown")?;
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            return Ok(json!({"copied":true}));
+        } else if let Some(value) = a.get("sourceVisible") {
+            v.selection = None;
+            v.source = value.as_bool().ok_or("Expected boolean sourceVisible")?;
+        } else if let Some(index) = a["viewIndex"].as_u64() {
             if index as usize >= doc.views.len() {
                 return Err("Unknown view");
             }
@@ -227,15 +589,22 @@ impl Desk {
 use std::sync::Weak;
 use vault::bases::RenamePlan;
 impl View {
-    pub(super) fn mcp_token(&self, revision: &str) -> String {
+    pub(crate) fn mcp_token(&self, revision: &str) -> String {
         let mut hash = Sha256::new();
         hash.update(self.path.as_bytes());
         hash.update(revision.as_bytes());
+        hash.update(self.folds.version.to_le_bytes());
+        if let Some(stamp) = self.search_stamp() {
+            hash.update(stamp.as_bytes());
+        }
+        hash.update(format!("{:?}/{:?}", self.link_page, self.range_state()));
         hash.update(format!(
-            "{:p}/{}/{:?}",
+            "{:p}/{}/{:?}/{}/{}",
             Arc::as_ptr(&self.generation),
             self.index,
-            self.sort
+            self.sort,
+            self.source,
+            self.offset
         ));
         hash.finalize()
             .iter()
@@ -244,6 +613,9 @@ impl View {
     }
     pub(super) fn mcp_idle(&self) -> bool {
         self.external.is_none()
+            && self.paste.is_none()
+            && self.summary.is_none()
+            && !self.editing_cursor()
             && self.cell.is_none()
             && self.edit.is_none()
             && self.empty.is_none()
@@ -322,8 +694,8 @@ impl Desk {
                 let keys = serde_json::from_value::<Vec<String>>(a["keys"].clone())
                     .map_err(|_| "Missing keys")?;
                 if operation == "columns" {
-                    params(&["keys"])?;
-                    self.v.plan_base_columns(path, doc, &keys)
+                    params(&["keys","displayNamesJson"])?;
+                    self.v.plan_base_columns_and_titles(path,doc,&keys,&display_names(a)?)
                 } else {
                     params(&["keys", "descendingKeys"])?;
                     let descending: std::collections::BTreeSet<String> = a
@@ -341,85 +713,20 @@ impl Desk {
             "filters" => {
                 params(&["commonJson", "localJson"])?;
                 let mut next = doc.filters().map_err(|_| "Cannot load filters")?;
-                for (key, value) in [
-                    ("commonJson", &mut next.common),
-                    ("localJson", &mut next.local),
-                ] {
-                    if let Some(raw) = a[key].as_str() {
-                        *value = serde_json::from_str(raw).map_err(|_| "Invalid filter JSON")?;
-                    }
-                }
+                update_filters(&mut next,a)?;
                 self.v.plan_base_filters(path, doc, &next)
             }
             "grouping" => {
-                params(&["property", "descending", "orderJson", "rowLimit"])?;
+                params(&["property", "descending", "orderJson", "rowLimit", "clearLimit"])?;
                 let mut next = doc.grouping().map_err(|_| "Cannot load grouping")?;
-                if let Some(key) = a["property"].as_str() {
-                    if next.property != key {
-                        next.order = None;
-                        next.descending = false;
-                    }
-                    next.property = key.into();
-                }
-                if let Some(desc) = a["descending"].as_bool() {
-                    next.descending = desc;
-                }
-                if let Some(raw) = a["orderJson"].as_str() {
-                    next.order =
-                        serde_json::from_str(raw).map_err(|_| "Expected JSON array or null")?;
-                }
-                if let Some(n) = a["rowLimit"].as_u64() {
-                    next.limit = (n != 0).then_some(n as usize);
-                }
+                update_grouping(&mut next,a,true)?;
                 self.v.plan_base_grouping(path, doc, &next)
             }
             "appearance" => {
                 let mut next = doc
                     .appearance()
                     .map_err(|_| "Cannot load view appearance")?;
-                match &mut next.presentation {
-                    Presentation::Cards {
-                        width,
-                        aspect,
-                        contain,
-                    } => {
-                        params(&["cardWidth", "aspectPercent", "contain", "image"])?;
-                        if let Some(n) = a["cardWidth"].as_u64() {
-                            *width = n as f32;
-                        }
-                        if let Some(n) = a["aspectPercent"].as_u64() {
-                            *aspect = n as f32 / 100.;
-                        }
-                        if let Some(fit) = a["contain"].as_bool() {
-                            *contain = fit;
-                        }
-                        if let Some(image) = a["image"].as_str() {
-                            next.image = image.into();
-                        }
-                    }
-                    Presentation::List {
-                        marker,
-                        indent,
-                        separator,
-                    } => {
-                        params(&["marker", "indent", "separator"])?;
-                        if let Some(m) = a["marker"].as_str() {
-                            *marker = match m {
-                                "bullets" => Marker::Bullet,
-                                "numbers" => Marker::Number,
-                                "none" => Marker::None,
-                                _ => return Err("Unknown marker"),
-                            };
-                        }
-                        if let Some(flag) = a["indent"].as_bool() {
-                            *indent = flag;
-                        }
-                        if let Some(sep) = a["separator"].as_str() {
-                            *separator = sep.into();
-                        }
-                    }
-                    Presentation::Table => return Err("Choose a cards or list view"),
-                }
+                update_appearance(&mut next,a,params)?;
                 self.v.plan_base_appearance(path, doc, &next)
             }
             "summary" => {
@@ -487,4 +794,18 @@ impl Desk {
         self.status = "База сохранена через MCP".into();
         Ok(())
     }
+}
+
+pub(super) fn copy_view_link(vault: &Vault, path: &str, doc: &Document, markdown: bool, cx: &mut App) -> Reply {
+    let text = vault.clipboard_base_view(path, doc, markdown)
+        .map_err(|_| "Refresh the file and choose a unique, unambiguous named base view")?;
+    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    Ok(json!({"copied":true,"text":text,"markdown":markdown,"baseView":doc.link_name()}))
+}
+
+pub(super) fn copy_result(doc: &Document, cx: &mut App) -> Reply {
+    let table = doc.table.as_ref().map_err(|_| "No table")?;
+    let text = table.clipboard_tsv()?;
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    Ok(json!({"copied":true,"rows":table.rows.len(),"columns":table.headers.len()}))
 }

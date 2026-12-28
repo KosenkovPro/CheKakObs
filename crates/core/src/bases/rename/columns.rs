@@ -12,6 +12,12 @@ pub struct Columns {
 impl Document {
     pub fn columns(&self) -> Result<Columns> {
         let (_, index) = self.origin.as_ref().ok_or("Откройте файл базы")?;
+        self.columns_at(index)
+    }
+    pub fn columns_at(&self, index: &usize) -> Result<Columns> {
+        if self.revision != super::super::position_revision(&self.source, *index) {
+            return Err("Обновите представление базы".into());
+        }
         let def: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
         let view: super::super::View =
             serde_json::from_value(def.views.get(*index).ok_or("Нет представления")?.clone())
@@ -37,6 +43,24 @@ impl Document {
         .into_iter()
         .map(str::to_owned)
         .chain(order.iter().cloned())
+        .chain(def.views.iter().flat_map(|view| {
+            let shown = view["order"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str);
+            let sorted = view["sort"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|rule| rule["property"].as_str());
+            shown
+                .chain(sorted)
+                .chain(view["groupBy"]["property"].as_str())
+                .chain(view["image"].as_str())
+                .filter(|key| !key.trim().is_empty())
+                .map(str::to_owned)
+        }))
         .chain(def.properties.keys().cloned())
         .chain(def.formulas.keys().map(|k| format!("formula.{k}")))
         {
@@ -194,6 +218,37 @@ impl Vault {
         {
             return Err("Обновите базу и выберите поддерживаемое представление".into());
         }
+        Self::update_columns(path, doc, index, keys, titles, rev)
+    }
+
+    pub fn plan_embedded_columns(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        keys: &[String],
+        descending: Option<&BTreeSet<String>>,
+        titles: &BTreeMap<String, String>,
+        route: &[(String, String)],
+    ) -> Result<EmbeddedEdit> {
+        if doc.table.is_err() || doc.origin.as_ref().is_some_and(|(_, i)| *i != index) {
+            return Err("Обновите таблицу".into());
+        }
+        self.plan_embedded_definition(path, doc, route, |target, rev| match descending {
+            Some(_) if !titles.is_empty() => Err("Измените подписи в настройках свойств".into()),
+            Some(dirs) => Self::update_sort(target, doc, &index, keys, dirs, rev),
+            None => Self::update_columns(target, doc, &index, keys, titles, rev),
+        })
+    }
+
+    fn update_columns(
+        path: &str,
+        doc: &Document,
+        index: &usize,
+        keys: &[String],
+        titles: &BTreeMap<String, String>,
+        rev: &String,
+    ) -> Result<RenamePlan> {
         let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
@@ -203,7 +258,7 @@ impl Vault {
         if keys.is_empty() || keys.len() > 64 {
             return Err("Выберите от 1 до 64 свойств".into());
         }
-        let old = doc.columns()?.order;
+        let old = doc.columns_at(index)?.order;
         if old == keys && titles.is_empty() {
             return Err("Список свойств не изменился".into());
         }
@@ -240,6 +295,51 @@ impl Vault {
         if !titles.is_empty() {
             changed =
                 super::titles::update(&changed, &mut expected, titles, &mut before, &mut after)?;
+            // Names belong to the whole definition. Include group labels and
+            // implicit file.name columns, even outside the selected view.
+            let changed_names: BTreeSet<_> = titles
+                .keys()
+                .filter(|k| {
+                    def.properties.get(*k).and_then(|v| v.get("displayName"))
+                        != expected["properties"]
+                            .get(*k)
+                            .and_then(|v| v.get("displayName"))
+                })
+                .map(String::as_str)
+                .collect();
+            if !changed_names.is_empty() {
+                after.push_str("\nПодписи общие для всей базы");
+                for (i, view) in expected["views"]
+                    .as_array()
+                    .ok_or("Нет представлений")?
+                    .iter()
+                    .enumerate()
+                {
+                    let order = view["order"].as_array();
+                    let mut used = BTreeSet::new();
+                    if order.is_none_or(Vec::is_empty) && changed_names.contains("file.name") {
+                        used.insert("file.name");
+                    }
+                    for key in order
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .chain(view["groupBy"]["property"].as_str())
+                    {
+                        if changed_names.contains(key) {
+                            used.insert(key);
+                        }
+                    }
+                    if !used.is_empty() {
+                        after.push_str(&format!(
+                            "\n{} · {} · {}",
+                            i + 1,
+                            view["name"].as_str().unwrap_or("Без названия"),
+                            used.into_iter().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                }
+            }
         }
         let replacement = format!("{}{}", &raw[..raw.len() - src.len()], changed);
         if replacement == *raw {
@@ -253,7 +353,11 @@ impl Vault {
             .map(|k| keys.iter().position(|v| v == k))
             .collect();
         Ok(RenamePlan {
-            remap: (old != keys).then_some(PositionChange::Columns(*index, mapping)),
+            remap: Some(if old != keys {
+                PositionChange::Columns(*index, mapping)
+            } else {
+                PositionChange::Titles
+            }),
             path: path.into(),
             rev: rev.clone(),
             original: raw.clone(),

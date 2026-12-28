@@ -1,14 +1,48 @@
 use super::*;
-use crate::search_panel::{Action, Menu};
+use crate::search_panel::{Action, Tool};
 impl Popout {
-    pub(super) fn option(&mut self, action: Action, cx: &mut Context<Self>) {
+    pub(super) fn option(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
         let s = &mut self.search;
         let old = s.menu.take();
         s.message = None;
         cx.notify();
         match action {
-            Action::Toggle(m) => s.menu = (old != Some(m)).then_some(m),
-            Action::Copy(wiki) => {
+            Action::Toggle(m) => {
+                s.menu = (old != Some(m)).then_some(m);
+                s.menu_cursor = Default::default();
+                s.enter = None;
+            }
+            Action::Operator(op) => {
+                s.enter = None;
+                if let Err(message) = op.insert(&s.input, w, cx) {
+                    s.message = Some(message.into());
+                } else {
+                    self.start_search(0, true, cx);
+                }
+            }
+            Action::CopyUri(obsidian) => {
+                if !s.input.read(cx).is_composing() {
+                    let term = s.input.read(cx).value();
+                    if let Ok((result, lang)) = self.desk.read_with(cx, |d, _| {
+                        (
+                            d.v.search_uri(&term, s.case, obsidian),
+                            d.appearance.language,
+                        )
+                    }) {
+                        s.message = Some(crate::search_panel::copy_uri(result, lang, cx));
+                    }
+                }
+            }
+            Action::CopyQuery => {
+                if !s.input.read(cx).is_composing() {
+                    s.message = Some(crate::search_panel::copy_query(
+                        &s.input.read(cx).value(),
+                        s.case,
+                        cx,
+                    ));
+                }
+            }
+            Action::Copy(format) => {
                 let current = !s.pending
                     && !s.input.read(cx).is_composing()
                     && s.input.read(cx).value().trim() == s.last_query
@@ -18,7 +52,7 @@ impl Popout {
                             s.scope.as_ref().is_some_and(|scope| scope.current(d))
                         })
                         .unwrap_or(false);
-                if current && let Some(text) = s.results.as_ref().and_then(|r| r.copy_text(wiki)) {
+                if current && let Some(text) = s.results.as_ref().and_then(|r| r.copy_formatted(format)) {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     s.message = Some("Результаты скопированы".into());
                 } else {
@@ -60,86 +94,54 @@ impl Popout {
         }
     }
     pub(super) fn search_options(&self, d: &Desk, cx: &Context<Self>) -> Div {
-        let p = &d.workspace.search;
-        let hover = d.selected();
-        let button = |id: usize, text: String, action: Action| {
-            div()
-                .id(("search-settings", id))
-                .role(Role::Button)
-                .cursor_pointer()
-                .px_1()
-                .py_1()
-                .rounded_sm()
-                .hover(move |b| b.bg(hover))
-                .child(text)
-                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-                .on_click(cx.listener(move |v, _, _, cx| v.option(action.clone(), cx)))
-        };
-        let mut controls = div().flex().flex_col().child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(button(
-                    0,
-                    format!("↕ {}", p.order.label()),
-                    Action::Toggle(Menu::Sort),
-                ))
-                .child(
-                    button(1, "⋯".into(), Action::Toggle(Menu::Options))
-                        .aria_label("Настройки поиска"),
-                ),
-        );
-        let Some(menu) = self.search.menu else {
-            return controls;
-        };
-        let mut rows = vec![];
-        match menu {
-            Menu::Sort => {
-                for order in vault::SearchOrder::ALL {
-                    rows.push((order.label(), p.order == order, Action::Order(order)));
-                }
-            }
-            Menu::Options => {
-                let term = self.search.input.read(cx).value().to_string();
-                if d.workspace.bookmarks_enabled && !term.trim().is_empty() {
-                    let saved = d.workspace.targets.contains(&vault::Bookmark::Search {
-                        term,
-                        case_sensitive: self.search.case,
-                    });
-                    rows.push(("Запрос в закладках…", saved, Action::Bookmark));
-                }
-                if !self.search.pending
-                    && self
-                        .search
-                        .results
-                        .as_ref()
-                        .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files)
-                {
-                    rows.push(("Копировать результаты…", false, Action::Toggle(Menu::Copy)));
-                }
-                rows.extend([
-                    ("Объяснить запрос", p.explain, Action::Explain),
-                    ("Свернуть результаты", p.collapsed, Action::Collapse),
-                    ("Больше контекста", p.extended, Action::More),
-                    ("Запоминать запросы", !p.history_off, Action::History),
-                    ("Очистить историю", false, Action::Forget),
-                ]);
-            }
-            Menu::Copy => rows.extend([
-                ("Список [[ссылок]]", false, Action::Copy(true)),
-                ("Пути к файлам", false, Action::Copy(false)),
-            ]),
-        }
-        let mut menu = div().id("search-menu").max_h(px(165.)).overflow_y_scroll();
-        for (i, (label, checked, action)) in rows.into_iter().enumerate() {
-            menu = menu.child(button(
-                i + 2,
-                format!("{}{}", if checked { "✓ " } else { "" }, label),
-                action,
-            ));
-        }
-        controls = controls.child(menu);
-        controls
+        let panel = &self.search;
+        let term = panel.input.read(cx).value();
+        let complete = !panel.pending
+            && term.trim() == panel.last_query
+            && panel
+                .results
+                .as_ref()
+                .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
+        d.search_toolbar(
+            &term,
+            panel.case,
+            panel.menu,
+            complete,
+            &panel.menu_cursor,
+            |button, tool| {
+                button.on_click(cx.listener(move |p, _, w, cx| {
+                    if p.search.input.read(cx).is_composing() {
+                        return;
+                    }
+                    match tool.clone() {
+                        Tool::Option(action) => {
+                            if matches!(action, Action::Toggle(_)) {
+                                p.search.input.update(cx, |q, cx| q.focus(w, cx));
+                            }
+                            p.option(action, w, cx)
+                        }
+                        Tool::Case => {
+                            p.search.menu = None;
+                            p.search.case = !p.search.case;
+                            p.start_search(0, true, cx);
+                            p.search.input.update(cx, |q, cx| q.focus(w, cx));
+                        }
+                        Tool::Clear => {
+                            p.search.menu = None;
+                            p.search.input.update(cx, |q, cx| {
+                                q.set_value("", w, cx);
+                                q.focus(w, cx);
+                            });
+                            p.start_search(0, true, cx);
+                        }
+                        Tool::Refresh => {
+                            p.search.menu = None;
+                            p.start_search(p.search.page, false, cx);
+                        }
+                    }
+                    cx.notify();
+                }))
+            },
+        )
     }
 }

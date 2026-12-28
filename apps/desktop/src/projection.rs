@@ -2,9 +2,9 @@ use super::*;
 use std::ops::Range;
 pub(super) type Parts = Vec<(Range<usize>, Option<char>)>;
 
-/// Both task states occupy the checked box's column, even with font fallback.
+/// Reserve an em for the vector control, independent of symbol font fallback.
 pub(super) fn measure_as(ch: char) -> char {
-    if ch == '☐' { '☑' } else { ch }
+    if matches!(ch, '☐' | '☑') { '\u{2003}' } else { ch }
 }
 
 /// Project a shaped fragment in one pass. Keep UTF-8 indices in the original
@@ -86,6 +86,9 @@ pub(super) fn project(
                     if let Some(ch) = replacement {
                         let symbol = match properties_label {
                             Some(label) if *ch == '⚙' && *r == (1..3) => label.to_owned(),
+                            _ if matches!(ch, '☐' | '☑')
+                                && matches!(line.text.get(r.start-start..r.end-start), Some("[ ]" | "[x]" | "[X]"))
+                                => "\u{2003}".to_owned(),
                             _ => ch.to_string(),
                         };
                         let shape = w.text_system().shape_line(

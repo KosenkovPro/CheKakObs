@@ -70,6 +70,33 @@ impl Desk {
     }
 }
 
+/// Capture the selected mirror or writer in this window. Release the popout
+/// borrow before GPUI handles focus changes, and commit only successful moves.
+pub(crate) fn editor_jump(
+    d: &Desk,
+    editor: &Entity<EditorState>,
+    w: &mut Window,
+    cx: &mut App,
+    apply: impl FnOnce(&mut Window, &mut App) -> chekakobs_mcp::Reply,
+) -> chekakobs_mcp::Reply {
+    let pop = Root::read(w, cx).view().clone().downcast::<Popout>()
+        .map_err(|_| "Editor window closed")?;
+    let origin = pop.read(cx).position(d, w.window_handle(), cx);
+    let mut reply = apply(w, cx)?;
+    reply["historyRecorded"] = serde_json::json!(false);
+    if let Some(old) = origin {
+        let moved = crate::mcp_editor::jump_changed(&old.view, editor, cx);
+        if moved {
+            pop.update(cx, |p, cx| {
+                p.trail.push(old);
+                cx.notify();
+            });
+        }
+        reply["historyRecorded"] = serde_json::json!(moved);
+    }
+    Ok(reply)
+}
+
 impl Trail {
     pub(super) fn relocate(&mut self, old: &str, new: &str) {
         for stop in self.back.iter_mut().chain(&mut self.forward) {
@@ -158,10 +185,27 @@ impl Popout {
         let mut view = t.capture(&t.e, cx);
         view.pinned = t.window_pinned();
         view.reading = Some(reader.is_some());
+        view.reading_folds = reader.and_then(|r| r.scroll.saved_folds());
         view.reading_anchor = reader.and_then(|r| r.scroll.capture(e.text()));
         view.reading_y = reader.map_or(0, |r| f32::from(r.scroll.offset().y).round() as i32);
         view.revision = d.v.buffer_revision(&t.n, &e.value()).ok()?;
         Some(view)
+    }
+
+    pub(super) fn run_linked_command(
+        &mut self,
+        d: &Desk,
+        jump: bool,
+        w: &mut Window,
+        cx: &mut App,
+        run: impl FnOnce(&mut Window, &mut App) -> vault::Result<String>,
+    ) -> vault::Result<String> {
+        let origin = jump.then(|| self.position(d, w.window_handle(), cx)).flatten();
+        let message = run(w, cx)?;
+        if let Some(old) = origin {
+            self.trail.push(old);
+        }
+        Ok(message)
     }
 
     pub(super) fn remember_origin(&mut self, d: &Desk, h: AnyWindowHandle, cx: &App) {
@@ -284,6 +328,7 @@ impl Popout {
                 blanks.fill(false);
                 blanks[slot] = true;
                 if exact {
+                    link.queue_folds(&target.view,cx);
                     groups::restore_editor(&editor, &target.view, cx);
                 }
                 editor.update(cx, |e, cx| e.focus(w, cx));
@@ -317,6 +362,7 @@ impl Popout {
                 tab.popout_selected = tab.e == editor;
             }
             if exact {
+                if let Some(t) = d.tabs.iter().find(|t| t.e == editor) { t.live.queue_folds(&target.view, editor.read(cx)); }
                 groups::restore_editor(&editor, &target.view, cx);
             }
             editor.update(cx, |e, cx| e.focus(w, cx));
@@ -367,13 +413,17 @@ impl Popout {
             ("window-forward", Icon::Forward, Cmd::GoForward)
         };
         let label = hotkeys::Command::lookup(&cmd)
-            .map(|c| c.label(&d.workspace))
+            .map(|c| c.label(&d.workspace, d.appearance.language))
             .unwrap_or_default();
+        let label = match self.trail.stack(back).last() {
+            Some(stop) => format!("{label} · {}", stop.view.path),
+            None => label,
+        };
         let button = div()
             .id(id)
             .role(Role::Button)
             .aria_label(label.clone())
-            .size(px(30.))
+            .size(px(32.))
             .flex_none()
             .flex()
             .items_center()
@@ -420,16 +470,20 @@ impl Popout {
                         d.accent(),
                         cx,
                     );
-                    menu = menu.item(item.on_click(move |_, w, cx| {
+                    menu = menu.item(item.on_click(move |event, w, cx| {
                         let _ = weak.update(cx, |p, cx| {
-                            if p.trail
-                                .stack(back)
-                                .iter()
-                                .rev()
-                                .nth(i)
-                                .is_some_and(|s| expected.ptr_eq(&Rc::downgrade(s)))
+                            if let Some(stop) = p.trail.stack(back).iter().rev().nth(i)
+                                .filter(|s| expected.ptr_eq(&Rc::downgrade(s)))
                             {
-                                p.travel(back, i, w, cx);
+                                if event.modifiers().alt && p.desk.read_with(cx, |d,_| d.workspace.page_preview).unwrap_or(false) {
+                                    let target = stop.point().preview();
+                                    let _ = p.desk.update(cx, |d,cx| {
+                                        d.preview_visit(target, Some(w.window_handle()), w, cx)
+                                    });
+                                    cx.notify();
+                                } else {
+                                    p.travel(back, i, w, cx);
+                                }
                             }
                         });
                     }));
@@ -489,6 +543,12 @@ impl Popout {
             .map_err(|_| "Workspace closed")??;
         match action {
             trail::Action::Read(v) => Ok(v),
+            trail::Action::Preview(target) => {
+                let reply = self.desk.update(cx, |d,cx| d.preview_visit(target, Some(h), w, cx))
+                    .map_err(|_| "Workspace closed")?;
+                cx.notify();
+                reply
+            }
             trail::Action::Go(distance) => Ok(self.travel_result(back, distance, w, cx).reply()),
         }
     }

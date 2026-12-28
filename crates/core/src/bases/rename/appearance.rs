@@ -68,8 +68,14 @@ impl Appearance {
 impl Document {
     pub fn appearance(&self) -> Result<Appearance> {
         let (_, index) = self.origin.as_ref().ok_or("Откройте файл базы")?;
+        self.appearance_at(*index)
+    }
+    pub fn appearance_at(&self, index: usize) -> Result<Appearance> {
+        if self.revision != super::super::position_revision(&self.source, index) {
+            return Err("Обновите представление базы".into());
+        }
         let root: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
-        let selected = root.views.get(*index).ok_or("Нет представления")?;
+        let selected = root.views.get(index).ok_or("Нет представления")?;
         Appearance::from_view(serde_json::from_value(selected.clone()).map_err(err)?)
     }
 }
@@ -86,6 +92,31 @@ impl Vault {
         {
             return Err("Обновите базу и выберите поддерживаемое представление".into());
         }
+        Self::update_appearance(path, doc, index, next, rev)
+    }
+    pub fn plan_embedded_appearance(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        next: &Appearance,
+        route: &[(String, String)],
+    ) -> Result<EmbeddedEdit> {
+        if doc.table.is_err() || doc.origin.as_ref().is_some_and(|(_, i)| *i != index) {
+            return Err("Обновите представление базы".into());
+        }
+        self.plan_embedded_definition(path, doc, route, |target, rev| {
+            Self::update_appearance(target, doc, &index, next, rev)
+        })
+    }
+    fn update_appearance(
+        path: &str,
+        doc: &Document,
+        index: &usize,
+        next: &Appearance,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
         {
@@ -94,7 +125,7 @@ impl Vault {
         let src = raw.strip_prefix('\u{feff}').unwrap_or(raw);
         let mut expected: Value = parse(src)?;
         let extra = fields(&expected);
-        let old = doc.appearance()?;
+        let old = doc.appearance_at(*index)?;
         if std::mem::discriminant(&old.presentation) != std::mem::discriminant(&next.presentation) {
             return Err("Тип представления изменился".into());
         }
@@ -139,7 +170,7 @@ impl Vault {
             return Err("Не удалось сохранить остальные поля YAML".into());
         }
         Ok(RenamePlan {
-            remap: None,
+            remap: Some(PositionChange::FirstPage(*index)),
             path: path.into(),
             rev: rev.clone(),
             original: raw.clone(),

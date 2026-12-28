@@ -5,7 +5,7 @@ use palette::Target;
 use ropey::{LineType, extra::esoterica::ropes_are_instances};
 
 pub(crate) const PAGE: usize = 100;
-const EXCERPTS: usize = 12;
+use crate::sidebar::link_cursor::{self, EXCERPTS};
 
 struct Source {
     id: EntityId,
@@ -34,19 +34,19 @@ mod properties;
 enum Parsed {
     Properties(vault::Result<Vec<vault::properties::Field>>),
     Footnotes(crate::footnotes::rows::Entries),
-    Outline(Vec<vault::Heading>),
+    Outline(Vec<vault::Heading>, [u8; 32]),
     Links(String, Vec<vault::Outgoing>),
 }
 pub(super) struct Index {
     pub(super) input: Entity<InputState>,
-    filters: [Entity<InputState>; 4],
     fields: Option<std::rc::Rc<fields::Snapshot>>,
     notes: crate::footnotes::rows::Entries,
     source: Option<Source>,
     tree: outline::Tree,
     parked: Option<vault::WindowOutline>,
-    reordered: Option<(Rope, vault::SectionOrder)>,
     links: Vec<vault::Outgoing>,
+    link_cursor: link_cursor::Cursor,
+    link_start: usize,
     text: String,
     enter: Option<sidebar::Enter>,
     pending: Option<Task<()>>,
@@ -55,55 +55,129 @@ pub(super) struct Index {
     expanded: Option<(usize, usize)>,
     scroll: ScrollHandle,
 }
-impl Index {
+const REFERENCE_TABS: [RightTab; 4] = [
+    RightTab::Outline,
+    RightTab::Outgoing,
+    RightTab::Footnotes,
+    RightTab::Properties,
+];
+
+pub(super) struct Indices([Index; 4]);
+
+impl Desk {
+    pub(crate) fn translate_window_filters(&self, lang: vault::UiLanguage, w: &mut Window, cx: &mut Context<Self>) {
+        for rail in self.window_mentions.values() {
+            for (index, label) in rail.index.0.iter().zip(Indices::labels(lang)) {
+                index.input.update(cx, |q, cx| q.set_placeholder(label, w, cx));
+            }
+        }
+    }
+}
+
+impl Indices {
+    fn labels(lang: vault::UiLanguage) -> [&'static str; 4] {
+        [
+            lang.text("Найти заголовок", "Find heading"),
+            lang.text("Найти ссылку", "Find link"),
+            lang.text("Найти сноску", "Find footnote"),
+            lang.text("Найти свойство или значение", "Find property or value"),
+        ]
+    }
+
     pub(super) fn new(
         w: &mut Window,
         cx: &mut Context<Desk>,
         filters: [String; 4],
-        parked: Option<vault::WindowOutline>,
+        mut parked: Option<vault::WindowOutline>,
+        lang: vault::UiLanguage,
     ) -> Self {
-        let [headings, links, notes, fields] = filters;
-        let input = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder("Найти заголовок")
-                .default_value(headings)
-        });
-        let alternate = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder("Найти ссылку")
-                .default_value(links)
-        });
-        let footnotes = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder("Найти сноску")
-                .default_value(notes)
-        });
-        let properties = cx.new(|cx| {
-            InputState::new(w, cx)
-                .placeholder("Найти свойство или значение")
-                .default_value(fields)
-        });
-        for field in [&input, &alternate, &footnotes, &properties] {
-            cx.subscribe(field, |d, q, ev: &gpui_component::input::InputEvent, cx| {
-                if matches!(ev, gpui_component::input::InputEvent::Change)
-                    && let Some(r) = d.window_mentions.values_mut().find(|r| r.index.input == q)
-                {
-                    r.index.reset_list();
-                    cx.notify();
-                }
-            })
+        let labels = Self::labels(lang);
+        let mut filters = filters;
+        Self(std::array::from_fn(|i| {
+            let input = cx.new(|cx| {
+                InputState::new(w, cx)
+                    .placeholder(labels[i])
+                    .default_value(std::mem::take(&mut filters[i]))
+            });
+            cx.subscribe(
+                &input,
+                |d, q, ev: &gpui_component::input::InputEvent, cx| {
+                    if matches!(ev, gpui_component::input::InputEvent::Change)
+                        && let Some(index) = d
+                            .window_mentions
+                            .values_mut()
+                            .flat_map(|r| r.index.0.iter_mut())
+                            .find(|index| index.input == q)
+                    {
+                        index.reset_list();
+                        cx.notify();
+                    }
+                },
+            )
             .detach();
-        }
+            Index::new(
+                input,
+                if REFERENCE_TABS[i] == RightTab::Outline {
+                    parked.take()
+                } else {
+                    None
+                },
+            )
+        }))
+    }
+    pub(super) fn filters(&self, cx: &App) -> [String; 4] {
+        self.0
+            .each_ref()
+            .map(|index| index.input.read(cx).value().to_string())
+    }
+    pub(super) fn composing(&self, cx: &App) -> bool {
+        self.0.iter().any(|x| x.input.read(cx).is_composing())
+    }
+    fn matching(&self, token: &Arc<()>) -> Option<RightTab> {
+        REFERENCE_TABS.into_iter().find(|&kind| {
+            self[kind]
+                .source
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.token, token))
+        })
+    }
+}
+impl std::ops::Index<RightTab> for Indices {
+    type Output = Index;
+    fn index(&self, kind: RightTab) -> &Index {
+        &self.0[REFERENCE_TABS
+            .iter()
+            .position(|k| *k == kind)
+            .expect("reference tab")]
+    }
+}
+impl std::ops::IndexMut<RightTab> for Indices {
+    fn index_mut(&mut self, kind: RightTab) -> &mut Index {
+        &mut self.0[REFERENCE_TABS
+            .iter()
+            .position(|k| *k == kind)
+            .expect("reference tab")]
+    }
+}
+impl Rail {
+    pub(super) fn focused_reference(&self, w: &Window, cx: &App) -> Option<RightTab> {
+        REFERENCE_TABS
+            .into_iter()
+            .find(|&kind| self.shows(kind) && self.index[kind].focused(w, cx))
+    }
+}
+impl Index {
+    fn new(input: Entity<InputState>, parked: Option<vault::WindowOutline>) -> Self {
         Self {
-            filters: [input.clone(), alternate, footnotes, properties],
             fields: None,
             input,
             notes: Default::default(),
             source: None,
             tree: Default::default(),
             parked,
-            reordered: None,
             links: vec![],
+            link_cursor: Default::default(),
+            link_start: 0,
             text: String::new(),
             enter: None,
             pending: None,
@@ -113,14 +187,9 @@ impl Index {
             scroll: ScrollHandle::new(),
         }
     }
-    pub(super) fn filters(&self, cx: &App) -> [String; 4] {
-        self.filters
-            .each_ref()
-            .map(|q| q.read(cx).value().to_string())
-    }
     fn active_outline(&self, desk: Option<&Desk>) -> Option<vault::WindowOutline> {
         let s = self.source.as_ref()?;
-        if self.pending.is_some() || s.kind != RightTab::Outline || self.input != self.filters[0] {
+        if self.pending.is_some() || s.kind != RightTab::Outline {
             return None;
         }
         // save_session may have just committed this buffer, before the next render.
@@ -160,21 +229,20 @@ impl Index {
             self.parked = Some(state);
         }
     }
-    pub(super) fn select_filter(&mut self, kind: RightTab) {
-        let key = match kind {
-            RightTab::Outline => 0,
-            RightTab::Outgoing => 1,
-            RightTab::Footnotes => 2,
-            RightTab::Properties => 3,
-            _ => return,
-        };
-        if self.input != self.filters[key] {
-            self.park_outline();
-            self.input = self.filters[key].clone();
-            self.reset_list();
+    fn apply_step(&mut self, step: link_cursor::Step) {
+        if self.link_start != step.start {
+            self.scroll.set_offset(point(px(0.), px(0.)));
         }
+        self.link_start = step.start;
+        self.expanded = step.expanded;
+        self.link_cursor.select(step.selected);
     }
+
     fn reset_list(&mut self) {
+        self.enter = None;
+        self.link_cursor.select(None);
+        self.link_start = 0;
+        self.tree.reset_navigation();
         self.limit = PAGE;
         self.expanded = None;
         self.scroll = ScrollHandle::new();
@@ -190,7 +258,6 @@ impl Index {
         self.notes = Default::default();
         self.fields = None;
         self.tree = Default::default();
-        self.reordered = None;
         self.reset_list();
     }
     pub(super) fn focused(&self, w: &Window, cx: &App) -> bool {
@@ -229,36 +296,38 @@ impl Desk {
         let rail = &self.window_mentions[&key];
         if let Some(p) = rail.suggestions.as_ref()
             && (!rail.visible
-                || rail.kind != RightTab::Outgoing
+                || !rail.shows(RightTab::Outgoing)
                 || !rail.source(self).is_some_and(|t| {
                     p.matches(self, t)
-                        && rail
-                            .index
+                        && rail.index[RightTab::Outgoing]
                             .source
                             .as_ref()
-                            .is_some_and(|s| s.matches(t, rail.kind, cx))
+                            .is_some_and(|s| s.matches(t, RightTab::Outgoing, cx))
                 }))
         {
             self.window_mentions.get_mut(&key).unwrap().suggestions = None;
         }
+        for kind in REFERENCE_TABS {
+            self.sync_reference_tab(w, kind, cx);
+        }
+    }
+
+    fn sync_reference_tab(&mut self, w: &Window, kind: RightTab, cx: &mut Context<Self>) {
+        let h = w.window_handle();
+        let key = h.window_id();
         let rail = &self.window_mentions[&key];
-        let kind = rail.kind;
-        let Some(t) = rail
-            .source(self)
-            .filter(|_| rail.visible && !rail.is_mentions() && rail.kind != RightTab::Tags)
-        else {
-            if rail.index.source.is_some() {
-                self.window_mentions.get_mut(&key).unwrap().index.clear();
+        let Some(t) = rail.source(self).filter(|_| rail.shows(kind)&&!(kind==RightTab::Properties&&rail.catalog.active)) else {
+            if rail.index[kind].source.is_some() {
+                self.window_mentions.get_mut(&key).unwrap().index[kind].clear();
             }
             return;
         };
-        if rail
-            .index
+        if rail.index[kind]
             .source
             .as_ref()
             .is_some_and(|s| s.matches(t, kind, cx))
         {
-            let index = &rail.index;
+            let index = &rail.index[kind];
             if kind == RightTab::Outline
                 && cx.has_active_drag()
                 && outline::dragging(t.e.entity_id(), w, cx)
@@ -270,7 +339,7 @@ impl Desk {
                     .nth(index.limit)
                     .is_some()
             {
-                self.window_mentions.get_mut(&key).unwrap().index.limit += PAGE;
+                self.window_mentions.get_mut(&key).unwrap().index[kind].limit += PAGE;
             }
             return;
         }
@@ -288,13 +357,18 @@ impl Desk {
         let token = Arc::downgrade(&source.token);
         let r = self.window_mentions.get_mut(&key).unwrap();
         r.error = None;
-        let index = &mut r.index;
-        index.select_filter(kind);
+        let index = &mut r.index[kind];
         if !index.source.as_ref().is_some_and(|s| s.id == source.id) {
             index.clear();
             index.subscription = Some(cx.observe(&editor, |_, _, cx| cx.notify()));
         }
         index.enter = None;
+        if matches!(
+            kind,
+            RightTab::Outgoing | RightTab::Footnotes | RightTab::Properties
+        ) {
+            index.reset_list();
+        }
         index.source = Some(source);
         index.expanded = None;
         index.links.clear();
@@ -318,7 +392,7 @@ impl Desk {
                     }
                     let text = text.to_string();
                     if kind == RightTab::Outline {
-                        Parsed::Outline(vault::outline(&text))
+                        Parsed::Outline(vault::outline(&text), vault::outline_digest(&text))
                     } else if kind == RightTab::Footnotes {
                         Parsed::Footnotes(crate::footnotes::rows::parse(&text))
                     } else {
@@ -331,7 +405,7 @@ impl Desk {
                 let Some(r) = d.window_mentions.get_mut(&key) else {
                     return;
                 };
-                let index = &mut r.index;
+                let index = &mut r.index[kind];
                 let Some(s) = index
                     .source
                     .as_ref()
@@ -351,28 +425,20 @@ impl Desk {
                         ))
                     }
                     Parsed::Footnotes(rows) => index.notes = rows,
-                    Parsed::Outline(rows) => {
-                        if let Some((_, order)) = index
-                            .reordered
-                            .take()
-                            .filter(|(text, _)| ropes_are_instances(text, &s.text))
+                    Parsed::Outline(rows, digest) => {
+                        index.tree.install_buffer(rows, digest);
+                        if let Some(saved) = index.parked.take()
+                            && s.saved_outline
+                            && saved.path == s.path
+                            && saved.revision == s.revision
+                            && saved.folded.iter().all(|&i| index.tree.parent(i))
                         {
-                            index.tree.install_reordered(rows, order);
-                        } else {
-                            index.tree.install_buffer(rows);
-                            if let Some(saved) = index.parked.take()
-                                && s.saved_outline
-                                && saved.path == s.path
-                                && saved.revision == s.revision
-                                && saved.folded.iter().all(|&i| index.tree.parent(i))
-                            {
-                                index.tree.folded = saved.folded.into_iter().collect();
-                                index.tree.restore_start(saved.start, saved.follow_paused);
-                                index.limit = saved.limit.max(PAGE);
-                                index
-                                    .scroll
-                                    .set_offset(point(px(0.), -px(saved.scroll_y as f32)));
-                            }
+                            index.tree.folded = saved.folded.into_iter().collect();
+                            index.tree.restore_start(saved.start, saved.follow_paused);
+                            index.limit = saved.limit.max(PAGE);
+                            index
+                                .scroll
+                                .set_offset(point(px(0.), -px(saved.scroll_y as f32)));
                         }
                     }
                     Parsed::Links(text, links) => {
@@ -386,13 +452,13 @@ impl Desk {
                 if let Some(enter) = index.enter.take() {
                     enter.dispatch(cx, move |d, input, duplicate, _, cx| {
                         if d.window_mentions.get(&key).is_some_and(|r| {
-                            r.index.input == *input
-                                && r.index
+                            r.index[kind].input == *input
+                                && r.index[kind]
                                     .source
                                     .as_ref()
                                     .is_some_and(|s| token.ptr_eq(&Arc::downgrade(&s.token)))
                         }) {
-                            d.open_first_reference(h, duplicate, cx);
+                            d.open_first_reference(h, kind, duplicate, false, cx);
                         }
                     });
                 }
@@ -401,23 +467,27 @@ impl Desk {
         }));
     }
 
-    pub(super) fn rail_source(
+    pub(crate) fn rail_source(
         &self,
         h: AnyWindowHandle,
         token: &Arc<()>,
         cx: &App,
     ) -> Option<&Tab> {
         let r = self.window_mentions.get(&h.window_id())?;
-        let source = r.index.source.as_ref()?;
+        let kind = r.index.matching(token)?;
+        let index = &r.index[kind];
+        let source = index.source.as_ref()?;
         let t = r.source(self)?;
         (r.visible
-            && self.rail_enabled(r.kind)
-            && !r.is_mentions()
-            && r.index.pending.is_none()
+            && self.rail_enabled(kind)
+            && r.shows(kind)
+            && index.pending.is_none()
             && Arc::ptr_eq(token, &source.token)
-            && source.matches(t, r.kind, cx)
+            && source.matches(t, kind, cx)
             && !t.e.read(cx).is_composing()
-            && !r.index.input.read(cx).is_composing())
+            && !r.index.composing(cx)
+            && !r.report_composing(cx)
+            && !self.tag_filter_composing(Some(h.window_id()), cx))
         .then_some(t)
     }
     pub(super) fn rail_position(
@@ -500,7 +570,10 @@ impl Desk {
         if self.rail_source(h, token, cx).is_some()
             && let Some(r) = self.window_mentions.get_mut(&h.window_id())
         {
-            apply(&mut r.index);
+            let Some(kind) = r.index.matching(token) else {
+                return;
+            };
+            apply(&mut r.index[kind]);
             cx.notify();
         }
     }
@@ -509,11 +582,13 @@ impl Desk {
         h: AnyWindowHandle,
         host: AnyWindowHandle,
         r: &Rail,
+        kind: RightTab,
         t: &Tab,
         reader: Option<&reader::Reader>,
         cx: &Context<Self>,
     ) -> Div {
-        let index = &r.index;
+        let lang = self.appearance.language;
+        let index = &r.index[kind];
         let mut body = div()
             .flex()
             .flex_col()
@@ -524,15 +599,15 @@ impl Desk {
         let Some(s) = index
             .source
             .as_ref()
-            .filter(|s| index.pending.is_none() && s.matches(t, r.kind, cx))
+            .filter(|s| index.pending.is_none() && s.matches(t, kind, cx))
         else {
-            return body.child("Обновление…");
+            return body.child(lang.text("Обновление…", "Updating…"));
         };
         if let Some(message) = &r.error {
             body = body.child(message.clone());
         }
         let mut list = div()
-            .id(("window-references", r.id()))
+            .id(("window-references", index.input.entity_id()))
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -541,21 +616,45 @@ impl Desk {
         let hover = self.chrome_hover();
         let accent = self.accent();
         let mut count = 0;
-        if r.kind == RightTab::Properties {
+        if matches!(
+            kind,
+            RightTab::Outgoing | RightTab::Footnotes | RightTab::Properties
+        ) && index.link_start > 0
+        {
+            let stamp = s.token.clone();
+            list = list.child(
+                div()
+                    .id("earlier-references")
+                    .py_1()
+                    .cursor_pointer()
+                    .text_color(accent)
+                    .child(lang.text("← Ранее", "← Previous"))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        d.index_action(h, &stamp, cx, |x| {
+                            x.link_start = x.link_start.saturating_sub(x.limit);
+                            x.expanded = None;
+                            x.link_cursor.select(None);
+                            x.scroll.set_offset(point(px(0.), px(0.)));
+                        });
+                    })),
+            );
+        }
+        if kind == RightTab::Properties {
             let (header, rows, total) =
                 self.property_rows(h, index, s, t, reader.is_none(), &query, cx);
             body = body.child(header);
             list = list.children(rows);
-            count = total;
-        } else if r.kind == RightTab::Footnotes {
+            count = total.saturating_sub(index.link_start);
+        } else if kind == RightTab::Footnotes {
             let (buttons, rows, total) =
                 self.footnote_rows(h, index, s, reader.is_none(), &query, cx);
             body = body.child(buttons);
             list = list.children(rows);
-            count = total;
-        } else if r.kind == RightTab::Outline {
+            count = total.saturating_sub(index.link_start);
+        } else if kind == RightTab::Outline {
             let tree = &index.tree;
             let token = s.token.clone();
+            let buffer = !s.saved_outline;
             let writable = query.is_empty()
                 && Target::current(self, h) == Some(Target::Editor(s.id))
                 && t.in_window(h)
@@ -564,7 +663,8 @@ impl Desk {
                 && t.e.read(cx).is_editable()
                 && !t.e.read(cx).is_composing()
                 && reader.is_none_or(|r| !r.loading && r.error.is_none() && r.revision == t.n.rev)
-                && t.e.read(cx).value().as_ref() == t.n.text;
+                && (!buffer || (reader.is_none() && !t.picture_paste.pending()))
+                && buffer == (t.e.read(cx).value().as_ref() != t.n.text);
             if writable {
                 let motion = tree.motion.clone();
                 let scroll = index.scroll.clone();
@@ -577,7 +677,7 @@ impl Desk {
                     }
                 });
             } else if query.is_empty() {
-                body = body.child("Для переноса откройте исходную вкладку и сохраните изменения");
+                body = body.child(lang.text("Для переноса откройте исходную вкладку в режиме редактирования", "Open the original tab in editing mode to move sections"));
             }
             if query.is_empty() && tree.visible("").any(|(i, _)| tree.parent(i)) {
                 body = body.child(
@@ -589,9 +689,9 @@ impl Desk {
                         .cursor_pointer()
                         .hover(move |d| d.bg(hover))
                         .child(if tree.folded.is_empty() {
-                            "Свернуть всё"
+                            lang.text("Свернуть всё", "Collapse all")
                         } else {
-                            "Развернуть всё"
+                            lang.text("Развернуть всё", "Expand all")
                         })
                         .on_click(cx.listener(move |d, _, _, cx| {
                             d.index_action(h, &token, cx, |x| x.tree.toggle(None))
@@ -622,6 +722,7 @@ impl Desk {
             if query.is_empty() {
                 let stamp = s.token.clone();
                 body = body.child(tree.follow_controls(
+                    lang,
                     move |desk, action, cx| {
                         desk.index_action(h, &stamp, cx, |index| {
                             index.tree.follow_action(action, index.limit, &index.scroll)
@@ -629,6 +730,22 @@ impl Desk {
                     },
                     cx,
                 ));
+            }
+            if !query.is_empty() && start > 0 {
+                let stamp = s.token.clone();
+                list = list.child(
+                    div()
+                        .id("earlier-outline-results")
+                        .py_1()
+                        .cursor_pointer()
+                        .text_color(accent)
+                        .child(lang.text("← Ранее", "← Previous"))
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            d.index_action(h, &stamp, cx, |index| {
+                                index.tree.earlier_matches(index.limit, &index.scroll)
+                            })
+                        })),
+                );
             }
             let hover = self.chrome_hover();
             for (i, heading) in tree.visible_from(&query, start).take(index.limit + 1) {
@@ -683,6 +800,7 @@ impl Desk {
                             .id(("go-heading", i))
                             .when(writable, |element| {
                                 let dest = outline::DragHeading {
+                                    buffer,
                                     main: None,
                                     owner: s.id,
                                     revision: t.n.rev.clone(),
@@ -716,7 +834,12 @@ impl Desk {
                             .py_1()
                             .px_1()
                             .rounded_sm()
-                            .when(cursor == Some(i), |d| {
+                            .role(Role::Button)
+                            .aria_label(title.clone())
+                            .when(tree.choice() == Some(i), |d| {
+                                d.bg(self.panel_active()).border_l_2().border_color(accent)
+                            })
+                            .when(tree.choice() != Some(i) && cursor == Some(i), |d| {
                                 d.bg(self.panel_active()).text_color(accent)
                             })
                             .truncate()
@@ -725,14 +848,18 @@ impl Desk {
                             .child(title.clone())
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(format!(
-                                    "{} · строка {}",
+                                    "{} · {} {}",
                                     title,
+                                    lang.text("строка", "line"),
                                     line + 1
                                 ))
                                 .build(w, cx)
                             })
                             .on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
                                 if let Some(t) = d.rail_source(h, &token, cx) {
+                                    if let Some(tree) = d.window_outline_tree(h) {
+                                        tree.clear_choice();
+                                    }
                                     let at =
                                         t.e.read(cx).text().line_to_byte_idx(line, LineType::LF);
                                     d.rail_position(
@@ -745,7 +872,7 @@ impl Desk {
                                     );
                                 }
                             }))
-                            .context_menu(move |menu, _, cx| origin.menu(menu, &desk, line, cx)),
+                            .context_menu(move |menu, w, cx| origin.menu(menu, &desk, line, w, cx)),
                     ),
                 );
             }
@@ -757,9 +884,13 @@ impl Desk {
                         .mt_2()
                         .py_1()
                         .text_color(accent)
-                        .child("ИСХОДЯЩИЕ ССЫЛКИ"),
+                        .child(lang.text("ИСХОДЯЩИЕ ССЫЛКИ", "OUTGOING LINKS")),
                 );
-            for (i, link) in index.outgoing(&query).take(index.limit + 1) {
+            for (i, link) in index
+                .outgoing(&query)
+                .skip(index.link_start)
+                .take(index.limit + 1)
+            {
                 count += 1;
                 if count > index.limit {
                     break;
@@ -771,53 +902,60 @@ impl Desk {
                 let target = link.target.clone();
                 let tip = target.clone();
                 list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .id(("window-expand-link", i))
-                                .role(Role::Button)
-                                .aria_label(format!("Упоминания · {}", label))
-                                .rounded_sm()
-                                .hover(move |d| d.bg(hover))
-                                .p_1()
-                                .cursor_pointer()
-                                .child(if open.is_some() { "▾" } else { "▸" })
-                                .on_click(cx.listener(move |d, _, _, cx| {
-                                    d.index_action(h, &toggle, cx, |x| {
-                                        x.expanded = open.is_none().then_some((i, 0))
+                    index.link_cursor.row(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("window-expand-link", i))
+                                    .role(Role::Button)
+                                    .aria_label(format!("{} · {}", lang.text("Упоминания", "Mentions"), label))
+                                    .rounded_sm()
+                                    .hover(move |d| d.bg(hover))
+                                    .p_1()
+                                    .cursor_pointer()
+                                    .child(if open.is_some() { "▾" } else { "▸" })
+                                    .on_click(cx.listener(move |d, _, _, cx| {
+                                        d.index_action(h, &toggle, cx, |x| {
+                                            x.link_cursor.select(None);
+                                            x.expanded = open.is_none().then_some((i, 0))
+                                        })
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id(("window-follow", i))
+                                    .role(Role::Button)
+                                    .aria_label(format!("{} · {}", lang.text("Перейти", "Go to"), target))
+                                    .rounded_sm()
+                                    .px_1()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .hover(move |d| d.bg(hover))
+                                    .child(label)
+                                    .tooltip(move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(tip.clone())
+                                            .build(w, cx)
                                     })
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id(("window-follow", i))
-                                .role(Role::Button)
-                                .aria_label(format!("Перейти · {}", target))
-                                .rounded_sm()
-                                .px_1()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .py_1()
-                                .cursor_pointer()
-                                .hover(move |d| d.bg(hover))
-                                .child(label)
-                                .tooltip(move |w, cx| {
-                                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
-                                })
-                                .on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
-                                    d.rail_link(h, token.clone(), target.clone(), other(e), cx)
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(self.muted_text())
-                                .child(link.count.to_string()),
-                        ),
+                                    .on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
+                                        d.rail_link(h, token.clone(), target.clone(), other(e), cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(self.muted_text())
+                                    .child(link.count.to_string()),
+                            ),
+                        (i, None),
+                        &index.scroll,
+                        self,
+                    ),
                 );
                 if let Some((_, offset)) = open {
                     let end = (offset + EXCERPTS).min(link.count);
@@ -834,38 +972,49 @@ impl Desk {
                             hit.after
                         );
                         list = list.child(
-                            div()
-                                .id(("window-occurrence", j))
-                                .role(Role::Button)
-                                .aria_label(label.clone())
-                                .ml_3()
-                                .py_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(move |d| d.bg(hover))
-                                .child(label)
-                                .on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
-                                    let Some(r) = d.window_mentions.get(&h.window_id()) else {
-                                        return;
-                                    };
-                                    if let Some(range) = hit.selection_in(&r.index.text) {
-                                        d.rail_position(
-                                            h,
-                                            token.clone(),
-                                            hit.row,
-                                            range,
-                                            other(e),
-                                            cx,
-                                        );
-                                    }
-                                })),
+                            index.link_cursor.row(
+                                div().child(
+                                    div()
+                                        .id(("window-occurrence", j))
+                                        .role(Role::Button)
+                                        .aria_label(label.clone())
+                                        .ml_3()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .hover(move |d| d.bg(hover))
+                                        .child(label)
+                                        .on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
+                                            let Some(r) = d.window_mentions.get(&h.window_id())
+                                            else {
+                                                return;
+                                            };
+                                            if let Some(range) =
+                                                hit.selection_in(&r.index[kind].text)
+                                            {
+                                                d.rail_position(
+                                                    h,
+                                                    token.clone(),
+                                                    hit.row,
+                                                    range,
+                                                    other(e),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                ),
+                                (i, Some(j)),
+                                &index.scroll,
+                                self,
+                            ),
                         );
                     }
                     if link.count > EXCERPTS {
                         let mut pager = div().flex().gap_2().justify_center().child(format!(
-                            "{}–{} из {}",
+                            "{}–{} {} {}",
                             offset + 1,
                             end,
+                            lang.text("из", "of"),
                             link.count
                         ));
                         for (label, to) in [
@@ -883,6 +1032,7 @@ impl Desk {
                                         .hover(move |d| d.bg(hover))
                                         .on_click(cx.listener(move |d, _, _, cx| {
                                             d.index_action(h, &token, cx, |x| {
+                                                x.link_cursor.select(None);
                                                 x.expanded = Some((i, to))
                                             })
                                         })),
@@ -896,15 +1046,15 @@ impl Desk {
         }
         if count == 0 {
             list = list.child(if !query.is_empty() {
-                "Нет совпадений"
-            } else if r.kind == RightTab::Outline {
-                "Нет заголовков"
-            } else if r.kind == RightTab::Properties {
-                "В этой заметке нет свойств"
-            } else if r.kind == RightTab::Footnotes {
-                "В этой заметке нет сносок"
+                lang.text("Нет совпадений", "No matches")
+            } else if kind == RightTab::Outline {
+                lang.text("Нет заголовков", "No headings")
+            } else if kind == RightTab::Properties {
+                lang.text("В этой заметке нет свойств", "No properties in this note")
+            } else if kind == RightTab::Footnotes {
+                lang.text("В этой заметке нет сносок", "No footnotes in this note")
             } else {
-                "Нет ссылок"
+                lang.text("Нет ссылок", "No links")
             });
         } else if count > index.limit {
             let token = s.token.clone();
@@ -914,7 +1064,7 @@ impl Desk {
                     .py_2()
                     .cursor_pointer()
                     .text_color(accent)
-                    .child("Показать ещё")
+                    .child(lang.text("Показать ещё", "Show more"))
                     .on_click(cx.listener(move |d, _, _, cx| {
                         d.index_action(h, &token, cx, |x| x.limit += PAGE)
                     })),
@@ -931,6 +1081,10 @@ impl Popout {
         cx: &mut Context<Self>,
     ) -> bool {
         let h = w.window_handle();
+        if self.desk.read_with(cx,|d,cx|d.catalog_window_focused(w,cx)).unwrap_or(false){
+            let _=self.desk.update(cx,|d,cx|d.catalog_key(e,w,cx));
+            return true
+        }
         if self
             .desk
             .read_with(cx, |d, cx| d.tag_filter_focused(Some(h.window_id()), w, cx))
@@ -944,32 +1098,159 @@ impl Popout {
         let Ok(true) = self.desk.read_with(cx, |d, cx| {
             d.window_mentions
                 .get(&h.window_id())
-                .is_some_and(|r| r.visible && !r.is_mentions() && r.index.focused(w, cx))
+                .is_some_and(|r| r.focused_reference(w, cx).is_some())
         }) else {
             return false;
         };
+        let editing = self.id.is_some_and(|id| !self.readers.contains_key(&id));
         let _ = self.desk.update(cx, |d, cx| {
             let Some(r) = d.window_mentions.get(&h.window_id()) else {
                 return;
             };
-            if r.index.input.read(cx).is_composing() {
+            let Some(kind) = r.focused_reference(w, cx) else {
+                return;
+            };
+            if r.index[kind].input.read(cx).is_composing() {
                 return;
             }
+            if matches!(
+                kind,
+                RightTab::Outgoing | RightTab::Footnotes | RightTab::Properties
+            ) {
+                let index = &r.index[kind];
+                let input = index.input.clone();
+                let empty = input.read(cx).value().is_empty();
+                if let Some(direction) = link_cursor::direction(e, empty) {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    if !cx.has_active_drag()
+                        && let Some(s) = &index.source
+                    {
+                        let stamp = s.token.clone();
+                        let query = index.filter(cx);
+                        d.index_action(h, &stamp, cx, |x| {
+                            x.enter = None;
+                            if kind == RightTab::Properties {
+                                if let Some(fields) =
+                                    x.fields.as_ref().and_then(|s| s.fields.as_ref().ok())
+                                    && let Some(step) = crate::properties::rows::step(
+                                        fields,
+                                        &query,
+                                        &x.link_cursor,
+                                        x.link_start,
+                                        x.limit,
+                                        x.expanded,
+                                        &x.scroll,
+                                        direction,
+                                    )
+                                {
+                                    x.apply_step(step);
+                                }
+                                return;
+                            }
+                            if kind == RightTab::Footnotes {
+                                if let Some(step) = x.notes.step(
+                                    &query,
+                                    &x.link_cursor,
+                                    x.link_start,
+                                    x.limit,
+                                    x.expanded,
+                                    &x.scroll,
+                                    direction,
+                                ) {
+                                    x.apply_step(step);
+                                }
+                                return;
+                            }
+                            let ids = x.outgoing(&query).map(|(i, _)| i).collect::<Vec<_>>();
+                            if let Some(step) = x.link_cursor.step(
+                                &x.links,
+                                &ids,
+                                x.link_start,
+                                x.limit,
+                                x.expanded,
+                                &x.scroll,
+                                direction,
+                            ) {
+                                x.apply_step(step);
+                            }
+                        });
+                    }
+                    return;
+                }
+                if e.keystroke.key == "escape" && !empty {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    input.update(cx, |q, cx| q.set_value("", w, cx));
+                    if let Some(rail) = d.window_mentions.get_mut(&h.window_id()) {
+                        rail.index[kind].reset_list();
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            if kind == RightTab::Outline {
+                let index = &r.index[kind];
+                let input = index.input.clone();
+                if let Some(direction) = outline::direction(e, input.read(cx).value().is_empty()) {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    if !cx.has_active_drag()
+                        && let Some(s) = &index.source
+                    {
+                        let stamp = s.token.clone();
+                        let query = index.filter(cx);
+                        d.index_action(h, &stamp, cx, |index| {
+                            let current = index.tree.keyboard_cursor();
+                            let _ = index.tree.navigate(
+                                &query,
+                                direction,
+                                index.limit,
+                                &index.scroll,
+                                current,
+                            );
+                        });
+                    }
+                    return;
+                }
+                if e.keystroke.key == "escape" && !input.read(cx).value().is_empty() {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    input.update(cx, |q, cx| q.set_value("", w, cx));
+                    d.reset_window_outline_filter(h);
+                    cx.notify();
+                    return;
+                }
+            }
             match e.keystroke.key.as_str() {
-                "escape" => d.focus_window_note(w, cx),
+                "escape" => {
+                    if kind == RightTab::Outline {
+                        r.index[kind].tree.clear_choice();
+                    } else if matches!(
+                        kind,
+                        RightTab::Outgoing | RightTab::Footnotes | RightTab::Properties
+                    ) && let Some(rail) = d.window_mentions.get_mut(&h.window_id())
+                    {
+                        rail.index[kind].enter = None;
+                        rail.index[kind].link_cursor.select(None);
+                        cx.notify();
+                    }
+                    d.focus_window_note(w, cx)
+                }
                 "enter" if !e.is_held => {
                     let duplicate = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
                     d.sync_rail_index(w, cx);
                     let Some(r) = d.window_mentions.get_mut(&h.window_id()) else {
                         return;
                     };
-                    if !r.index.focused(w, cx) {
+                    if !r.index[kind].focused(w, cx) {
                         return;
                     }
-                    if r.index.pending.is_some() {
-                        r.index.enter = Some(sidebar::Enter::new(&r.index.input, duplicate, w, cx));
+                    if r.index[kind].pending.is_some() {
+                        r.index[kind].enter =
+                            Some(sidebar::Enter::new(&r.index[kind].input, duplicate, w, cx));
                     } else {
-                        d.open_first_reference(h, duplicate, cx);
+                        d.open_first_reference(h, kind, duplicate, editing, cx);
                     }
                 }
                 _ => return,
@@ -982,14 +1263,31 @@ impl Popout {
 }
 
 impl Desk {
-    fn open_first_reference(&self, h: AnyWindowHandle, duplicate: bool, cx: &mut Context<Self>) {
+    fn property_rail_writable(&self, h: AnyWindowHandle, s: &Source, cx: &App) -> bool {
+        Target::current(self, h) == Some(Target::Editor(s.id))
+            && self.window_tab(h).is_some_and(|t| {
+                t.in_window(h)
+                    && t.conflict.is_none()
+                    && !t.opening
+                    && t.e.read(cx).is_editable()
+                    && !t.e.read(cx).is_composing()
+            })
+    }
+    fn open_first_reference(
+        &self,
+        h: AnyWindowHandle,
+        kind: RightTab,
+        duplicate: bool,
+        editing: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(r) = self.window_mentions.get(&h.window_id()) else {
             return;
         };
         if self.jump_busy(cx) {
             return;
         }
-        let index = &r.index;
+        let index = &r.index[kind];
         let Some(s) = &index.source else {
             return;
         };
@@ -999,26 +1297,69 @@ impl Desk {
         }
         let q = index.filter(cx);
 
-        if r.kind == RightTab::Outline {
+        if kind == RightTab::Outline {
             if let Some(heading) = index.tree.first_on_page(&q) {
+                index.tree.clear_choice();
                 let at = s.text.line_to_byte_idx(heading.row, LineType::LF);
                 self.rail_position(h, token, heading.row as u32, at..at, duplicate, cx);
             }
-        } else if r.kind == RightTab::Properties {
-            if let Some(row) = index.first_property(&q) {
-                self.property_position(h, s, row, duplicate, cx);
-            }
-        } else if r.kind == RightTab::Footnotes {
-            if let Some(item) = index.notes.first(&q) {
-                let n = &item.note;
-                if duplicate {
-                    self.rail_position(h, token, n.row, n.body.clone(), true, cx);
-                } else {
-                    self.note_position(h, token, n.row, n.body.clone(), true, cx);
+        } else if kind == RightTab::Properties {
+            use crate::properties::rows::{self, Event};
+            let Some(src) = &index.fields else { return };
+            let Ok(fields) = &src.fields else { return };
+            let writable = editing && self.property_rail_writable(h, s, cx);
+            match rows::selected(
+                fields,
+                &q,
+                &index.link_cursor,
+                index.link_start,
+                index.limit,
+                duplicate,
+                writable,
+            ) {
+                Some(Event::Source(row, duplicate)) => {
+                    self.property_position(h, s, row, duplicate, cx)
                 }
+                Some(Event::Edit(key, op)) => {
+                    self.edit_window_property(h, src.clone(), key, op, cx)
+                }
+                _ => {}
             }
-        } else if let Some((_, link)) = index.outgoing(&q).next() {
-            self.rail_link(h, token, link.target.clone(), duplicate, cx);
+        } else if kind == RightTab::Footnotes {
+            use crate::footnotes::rows::Action;
+            match index.notes.action(
+                &q,
+                &index.link_cursor,
+                index.link_start,
+                index.limit,
+                duplicate,
+            ) {
+                Some(Action::Duplicate(row, range)) => {
+                    self.rail_position(h, token, row, range, true, cx)
+                }
+                Some(Action::Jump(row, range, edit)) => {
+                    self.note_position(h, token, row, range, edit, cx)
+                }
+                _ => {}
+            }
+        } else if let Some((i, link)) = index
+            .outgoing(&q)
+            .skip(index.link_start)
+            .take(index.limit)
+            .find(|(i, _)| index.link_cursor.selected.is_none_or(|(id, _)| *i == id))
+        {
+            if let Some((_, Some(j))) = index.link_cursor.selected {
+                if index
+                    .expanded
+                    .is_some_and(|(id, start)| id == i && (start..start + EXCERPTS).contains(&j))
+                    && let Some(hit) = link.location(&index.text, j)
+                    && let Some(range) = hit.selection_in(&index.text)
+                {
+                    self.rail_position(h, token, hit.row, range, duplicate, cx);
+                }
+            } else {
+                self.rail_link(h, token, link.target.clone(), duplicate, cx);
+            }
         }
     }
     pub(crate) fn window_heading_source(
@@ -1029,7 +1370,12 @@ impl Desk {
         cx: &App,
     ) -> Option<&Tab> {
         if !self.workspace.bookmarks_enabled
-            || self.window_mentions.get(&h.window_id())?.kind != RightTab::Outline
+            || self
+                .window_mentions
+                .get(&h.window_id())?
+                .index
+                .matching(token)
+                != Some(RightTab::Outline)
         {
             return None;
         }
@@ -1059,10 +1405,11 @@ impl Desk {
                 || !self
                     .rail_source(h, token, cx)
                     .is_some_and(|t| t.e.entity_id() == source.owner && t.in_window(h))
-                || !self
-                    .window_mentions
-                    .get(window)
-                    .is_some_and(|r| r.kind == RightTab::Outline && r.index.filter(cx).is_empty())
+                || !self.window_mentions.get(window).is_some_and(|r| {
+                    r.shows(RightTab::Outline)
+                        && r.index.matching(token) == Some(RightTab::Outline)
+                        && r.index[RightTab::Outline].filter(cx).is_empty()
+                })
             {
                 return Err(
                     "Перенос отменён · выберите заголовок того же уровня в исходной заметке".into(),
@@ -1076,6 +1423,18 @@ impl Desk {
             let id = source.owner;
             view.read(cx)
                 .section_ready(self, id, *reading, &source.revision, w, cx)?;
+            if source.buffer {
+                if *reading {
+                    return Err("Для переноса откройте редактор".into());
+                }
+                self.move_draft_section(source, dest.row, w, cx)?;
+                view.update(cx, |p, cx| {
+                    p.card_history = None;
+                    p.format_error = None;
+                    cx.notify();
+                });
+                return Ok(());
+            }
             let step = self.move_section_for(id, &source.revision, source.row, dest.row, w, cx)?;
             self.reveal_window_section(id, &step, w, cx);
             view.update(cx, |p, cx| {
@@ -1098,6 +1457,20 @@ impl Desk {
         moved
     }
 
+    pub(crate) fn record_window_section(
+        &mut self,
+        window: AnyWindowHandle,
+        id: EntityId,
+        change: outline::Transition,
+    ) {
+        if let Some(rail) = self.window_mentions.get_mut(&window.window_id()) {
+            let index = &mut rail.index[RightTab::Outline];
+            if index.source.as_ref().is_some_and(|s| s.id == id) {
+                index.tree.record_section(change);
+            }
+        }
+    }
+
     fn reveal_window_section(
         &mut self,
         id: EntityId,
@@ -1111,13 +1484,6 @@ impl Desk {
         let editor = t.e.clone();
         let text = editor.read(cx).text().clone();
         let row = step.destination;
-        if let Some(r) = self.window_mentions.get_mut(&w.window_handle().window_id())
-            && r.kind == RightTab::Outline
-            && r.index.source.as_ref().is_some_and(|s| s.id == id)
-            && r.index.pending.is_none()
-        {
-            r.index.reordered = Some((text.clone(), step.order));
-        }
         let at = text.line_to_byte_idx(row, LineType::LF);
         editor.update(cx, |e, cx| {
             groups::reveal_selection(e, &(at..at), cx);
@@ -1234,9 +1600,9 @@ impl Desk {
         let rail = self
             .window_mentions
             .get(&h.window_id())
-            .filter(|r| r.kind == RightTab::Outline)
+            .filter(|r| r.shows(RightTab::Outline))
             .ok_or("Open Outline in the requested window")?;
-        let index = &rail.index;
+        let index = &rail.index[RightTab::Outline];
         let s = index.source.as_ref().ok_or("Wait for headings")?;
         let t = self
             .rail_source(h, &s.token, cx)
@@ -1266,14 +1632,21 @@ impl Desk {
             dirty_hash: (!saved).then(|| crate::mcp_session::digest_hex(&s.text.to_string())),
         })
     }
+    // Programmatic set_value suppresses the input Change subscription.
+    pub(crate) fn reset_window_outline_filter(&mut self, h: AnyWindowHandle) {
+        if let Some(rail) = self.window_mentions.get_mut(&h.window_id()) {
+            rail.index[RightTab::Outline].reset_list();
+        }
+    }
+
     pub(crate) fn window_outline_tree(&self, h: AnyWindowHandle) -> Option<&outline::Tree> {
-        Some(&self.window_mentions.get(&h.window_id())?.index.tree)
+        Some(&self.window_mentions.get(&h.window_id())?.index[RightTab::Outline].tree)
     }
     pub(crate) fn window_outline_parts(
         &mut self,
         h: AnyWindowHandle,
     ) -> Option<(&mut outline::Tree, &mut usize)> {
-        let index = &mut self.window_mentions.get_mut(&h.window_id())?.index;
+        let index = &mut self.window_mentions.get_mut(&h.window_id())?.index[RightTab::Outline];
         Some((&mut index.tree, &mut index.limit))
     }
     pub(crate) fn window_outline_go(
@@ -1287,8 +1660,14 @@ impl Desk {
         let s = self
             .window_mentions
             .get(&h.window_id())
-            .and_then(|r| r.index.source.as_ref())
+            .filter(|r| {
+                r.shows(RightTab::Outline) && r.index.matching(&token) == Some(RightTab::Outline)
+            })
+            .and_then(|r| r.index[RightTab::Outline].source.as_ref())
             .ok_or("Outline closed")?;
+        if let Some(tree) = self.window_outline_tree(h) {
+            tree.clear_choice();
+        }
         let at = s.text.line_to_byte_idx(row, LineType::LF);
         self.rail_position(h, token, row as u32, at..at, duplicate, cx);
         Ok(())
@@ -1309,9 +1688,9 @@ impl Desk {
 impl Desk {
     pub(super) fn suggestion_source(&self, h: AnyWindowHandle, cx: &App) -> Option<Arc<()>> {
         let r = self.window_mentions.get(&h.window_id())?;
-        let source = r.index.source.as_ref()?;
+        let source = r.index[RightTab::Outgoing].source.as_ref()?;
         let t = self.rail_source(h, &source.token, cx)?;
-        (r.kind == RightTab::Outgoing && t.e.read(cx).value().as_ref() == t.n.text)
+        (r.shows(RightTab::Outgoing) && t.e.read(cx).value().as_ref() == t.n.text)
             .then(|| source.token.clone())
     }
     pub(crate) fn window_references(
@@ -1329,12 +1708,48 @@ impl Desk {
             return Err(WAIT);
         }
         let r = self.window_mentions.get(&h.window_id()).ok_or(WAIT)?;
-        let index = &r.index;
+        let kind = match a.get("panel") {
+            Some(p) if p == "properties" => RightTab::Properties,
+            Some(p) if p == "footnotes" => RightTab::Footnotes,
+            Some(p) if p == "outgoing" => RightTab::Outgoing,
+            Some(_) => return Err("Unknown reference panel"),
+            None => [Some(r.kind), r.companion]
+                .into_iter()
+                .flatten()
+                .find(|k| {
+                    matches!(
+                        k,
+                        RightTab::Footnotes | RightTab::Outgoing | RightTab::Properties
+                    )
+                })
+                .ok_or("Open footnotes, properties or outgoing in the requested window")?,
+        };
+        if !r.shows(kind)||kind==RightTab::Properties&&r.catalog.active {
+            return Err("Requested reference panel is hidden");
+        }
+        let index = &r.index[kind];
         let source = index.source.as_ref().ok_or(WAIT)?;
         let token = source.token.clone();
         let t = self.rail_source(h, &token, cx).ok_or(WAIT)?;
         let indices;
-        let data = match r.kind {
+        let data = match kind {
+            RightTab::Properties => {
+                let fields = index
+                    .fields
+                    .as_ref()
+                    .ok_or(WAIT)?
+                    .fields
+                    .as_ref()
+                    .map_err(|_| "Cannot display YAML properties")?;
+                indices = crate::properties::rows::indices(fields, &index.filter(cx));
+                Data::Properties(
+                    fields,
+                    &indices,
+                    super::selected_note(self, w, cx, source.id, false)
+                        && self.property_rail_writable(h, source, cx)
+                        && !fields.iter().any(|f| f.read_only),
+                )
+            }
             RightTab::Footnotes => Data::Notes(&index.notes),
             RightTab::Outgoing => {
                 indices = index
@@ -1343,7 +1758,7 @@ impl Desk {
                     .collect::<Vec<_>>();
                 Data::Links(&index.text, &index.links, &indices)
             }
-            _ => return Err("Open footnotes or outgoing in the requested window"),
+            _ => return Err("Open footnotes, properties or outgoing in the requested window"),
         };
         let panel = refs::Panel {
             active: self.window_tab(h).map(|t| t.e.entity_id()),
@@ -1352,22 +1767,46 @@ impl Desk {
             input: &index.input,
             scroll: &index.scroll,
             pinned: r.pinned_to(source.id),
-            start: 0,
+            cursor: Some(&index.link_cursor),
+            start: index.link_start,
             limit: index.limit,
             paged: false,
             expanded: index.expanded,
             data,
         };
-        match session.dispatch(panel, name, a, w, cx)? {
-            Effect::Done(reply) => return Ok(reply),
+        match session.dispatch(panel, self.appearance.language, name, a, w, cx)? {
+            Effect::Done(reply) => {
+                if name == "desktop_reference_control" && a["operation"] == "filter" {
+                    self.index_action(h, &token, cx, |x| x.reset_list());
+                }
+                return Ok(reply);
+            }
+            Effect::Property(event) => {
+                use crate::properties::rows::Event;
+                match event {
+                    Event::Source(row, duplicate) => {
+                        self.property_position(h, source, row, duplicate, cx)
+                    }
+                    Event::Edit(key, op) => {
+                        self.edit_window_property(h, index.fields.clone().ok_or(WAIT)?, key, op, cx)
+                    }
+                    Event::Page(i, to) => self.index_action(h, &token, cx, |x| {
+                        x.link_cursor.select(None);
+                        x.expanded = Some((i, to));
+                    }),
+                }
+            }
+            Effect::Navigate(step) => self.index_action(h, &token, cx, |x| x.apply_step(step)),
             Effect::Pin(on) => self.window_reference_pin(h, on.then_some(source.id), cx),
             Effect::More => self.index_action(h, &token, cx, |x| x.limit += PAGE),
-            Effect::Details(i, start) => {
-                self.index_action(h, &token, cx, |x| x.expanded = start.map(|j| (i, j)))
-            }
-            Effect::Note(Action::Page(i, to)) => {
-                self.index_action(h, &token, cx, |x| x.expanded = Some((i, to)))
-            }
+            Effect::Details(i, start) => self.index_action(h, &token, cx, |x| {
+                x.link_cursor.select(None);
+                x.expanded = start.map(|j| (i, j));
+            }),
+            Effect::Note(Action::Page(i, to)) => self.index_action(h, &token, cx, |x| {
+                x.link_cursor.select(None);
+                x.expanded = Some((i, to))
+            }),
             Effect::Note(Action::Jump(row, range, edit)) => {
                 self.note_position(h, token, row, range, edit, cx)
             }

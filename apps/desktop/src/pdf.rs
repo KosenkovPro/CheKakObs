@@ -101,8 +101,8 @@ impl InlineHost {
                         let _ = parent.update(cx, |_, main, cx| {
                             let _ = desk.update(cx, |s, cx| {
                                 if slot.valid(s, cx) && slot.target().as_ref() == Some(&target) {
-                                    s.open_pdf(target, main, cx);
                                     main.activate_window();
+                                    s.open_pdf(target, main, cx);
                                 }
                             });
                         });
@@ -176,7 +176,47 @@ impl InlineHost {
 type Key = (String, u32, bool);
 type Stamp = Option<(u64, std::time::SystemTime)>;
 const META_LIMIT: usize = 512 * 1024;
+#[derive(Clone, PartialEq, Eq)]
+enum Highlight {
+    Link([u32; 4]),
+    Manual(vault::PdfTextSelection),
+}
+struct PreviewText {
+    layer: vault::PdfText,
+    lines: std::cell::RefCell<std::collections::VecDeque<(Highlight, Vec<[f32; 4]>)>>,
+}
+impl PreviewText {
+    // The layer belongs to one immutable page in the stamped bitmap cache.
+    fn highlight(&self, key: Highlight, page: u32, stamp: Stamp) -> Vec<[f32; 4]> {
+        let mut cache = self.lines.borrow_mut();
+        if let Some((_, lines)) = cache.iter().find(|(k, _)| k == &key) {
+            return lines.clone();
+        }
+        let range = match &key {
+            Highlight::Link(points) => self.layer.imported_selection(*points),
+            Highlight::Manual(saved) => saved
+                .restore_page(page, &self.layer, stamp)
+                .map(|h| h.range),
+        };
+        let mut lines = Vec::new();
+        if let Some(range) = range {
+            for rect in self.layer.rects(range) {
+                if lines.len() == 512 {
+                    lines.clear();
+                    break;
+                }
+                lines.push(rect.map(|x| f32::from(x) / 65535.));
+            }
+        }
+        if cache.len() >= 64 {
+            cache.pop_front();
+        }
+        cache.push_back((key, lines.clone()));
+        lines
+    }
+}
 struct Page {
+    preview_text: Option<PreviewText>,
     annotations: Vec<vault::PdfAnnotation>,
     geometry: Option<vault::PdfGeometry>,
     image: Arc<RenderImage>,
@@ -185,6 +225,7 @@ struct Page {
     height: u32,
 }
 struct Cached {
+    requested_text: bool,
     requested_geometry: bool,
     stamp: Stamp,
     result: vault::Result<Page>,
@@ -217,11 +258,15 @@ const PAGE_LIMIT: usize = 6;
 // pane needs at most PAGE_LIMIT distinct candidates for the shared cache.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct PreviewQueue {
+    text_pages: std::collections::BTreeSet<Key>,
     visible: Vec<PdfTarget>,
     nearby: Vec<PdfTarget>,
 }
 impl PreviewQueue {
     pub(crate) fn add(&mut self, t: &PdfTarget, visible: bool) -> bool {
+        if t.selection().is_some() {
+            self.text_pages.insert(key(t));
+        }
         if let Some(old) = self
             .visible
             .iter_mut()
@@ -445,6 +490,18 @@ pub(super) fn worker(mode: &str) -> std::io::Result<()> {
                 Ok((body, count))
             })
             .unwrap_or_else(|e| (e.into_bytes(), 0))
+    } else if mode == "--pdf-render-stdio"
+        && std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--text-page"))
+    {
+        vault::pdf_text_page(bytes, u32::from_le_bytes(page))
+            .and_then(|(layers, count)| {
+                let body = serde_json::to_vec(&layers).map_err(|e| e.to_string())?;
+                if body.len() > 4 << 20 {
+                    return Err("Слишком большой текстовый слой страницы".into());
+                }
+                Ok((body, count))
+            })
+            .unwrap_or_else(|e| (e.into_bytes(), 0))
     } else if page == [0; 4] {
         vault::pdf_text(std::mem::take(&mut bytes))
             .and_then(|pages| {
@@ -614,7 +671,9 @@ pub(super) fn hover_page(
     }
     let (image, width, height) = pictures::pdf_image(&png)?;
     Ok(preview::Content {
+        base: None,
         lines: vec![],
+        pages: Default::default(),
         path: t.path,
         text: format!("Стр. {} из {count}", t.page),
         picture: Some((image, [width, height])),
@@ -624,6 +683,7 @@ fn render(
     v: &Vault,
     k: &Key,
     requested_geometry: bool,
+    requested_text: bool,
     cancel: impl Fn() -> bool,
 ) -> vault::Result<Page> {
     let bytes = v.pdf_bytes(&k.0)?;
@@ -637,7 +697,7 @@ fn render(
         } else {
             &["--pdf-render-stdio"]
         },
-        cancel,
+        &cancel,
     )?;
     let (geometry, annotations, png) = if !requested_geometry {
         (None, Vec::new(), body.as_slice())
@@ -661,7 +721,25 @@ fn render(
         }
     };
     let (image, width, height) = pictures::pdf_image(png)?;
+    // A missing or corrupt layer must not prevent displaying the bitmap.
+    let preview_text = if requested_text && !cancel() {
+        isolated_until(&bytes, k.1, &["--pdf-render-stdio", "--text-page"], cancel)
+            .ok()
+            .filter(|(body, n)| *n == count && body.len() <= 4 << 20)
+            .and_then(|(body, _)| {
+                serde_json::from_slice::<Vec<vault::PdfText>>(&body)
+                    .ok()?
+                    .pop()
+            })
+            .map(|layer| PreviewText {
+                layer,
+                lines: Default::default(),
+            })
+    } else {
+        None
+    };
     Ok(Page {
+        preview_text,
         annotations,
         geometry,
         image,
@@ -679,6 +757,19 @@ impl Pdf {
         let p = self.scroll.offset();
         [p.x, p.y].map(|v| (-f32::from(v)).round() as u16)
     }
+    fn saved_region(&self) -> Option<vault::PdfRegion> {
+        let t = self.active.as_ref()?;
+        let rect = self.region.as_ref()?.selected()?;
+        if let Some(page) = self.cache.get(&key(t)) {
+            return vault::PdfRegion::capture(rect, page.stamp);
+        }
+        // A layout may be captured again before the first page render finishes.
+        self.tabs
+            .iter()
+            .find(|tab| tab.active && tab.path == t.path && tab.page == t.page)
+            .and_then(|tab| tab.region.clone())
+    }
+
     pub(super) fn states(&self) -> Vec<vault::PdfState> {
         let mut tabs = self.tabs.clone();
         if let Some(t) = &self.active
@@ -687,10 +778,14 @@ impl Pdf {
             tab.page = t.page;
             tab.zoom = self.zoom;
             tab.scroll = self.position();
+            tab.region = self.saved_region();
+            tab.text_selection = self.find.as_ref().and_then(|f| f.manual.clone());
         }
         tabs
     }
     pub(super) fn leave(&mut self) {
+        let region = self.saved_region();
+        let text_selection = self.find.as_ref().and_then(|f| f.manual.clone());
         self.region = None;
         self.browse_annotations = false;
         self.find = None;
@@ -702,6 +797,8 @@ impl Pdf {
             tab.page = t.page;
             tab.zoom = self.zoom;
             tab.scroll = position;
+            tab.region = region;
+            tab.text_selection = text_selection;
             tab.active = false;
         }
     }
@@ -712,9 +809,33 @@ impl Pdf {
         self.cache.get(&key(t))?.result.as_ref().ok()
     }
     pub(super) fn inactive_page(&self, t: &PdfTarget, state: &vault::PdfState) -> AnyElement {
-        let Some(page) = self.get(t).filter(|_| state.zoom > 0) else {
-            return self.content(t, false);
+        let stamp = self.cache.get(&key(t)).and_then(|c| c.stamp);
+        let target = state.target(stamp);
+        let Some(page) = self.get(&target) else {
+            return self.content(&target, false);
         };
+        let rect = state.region.as_ref().and_then(|r| r.restore(stamp));
+        let content = div()
+            .size_full()
+            .relative()
+            .child(self.paint_page(
+                &target,
+                false,
+                false,
+                Self::preview_highlight(&target, Some(state)),
+            ))
+            .when_some(rect, |d, rect| {
+                let ratio = page.width as f32 / page.height.max(1) as f32;
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(region::layer(ratio, Some(rect), None)),
+                )
+            });
+        if state.zoom == 0 {
+            return content.into_any_element();
+        }
         let scale = 0.5 + 0.25 * state.zoom as f32;
         let [x, y] = state.scroll;
         div()
@@ -728,7 +849,7 @@ impl Pdf {
                     .top(px(-f32::from(y)))
                     .w(px(page.width as f32 * scale))
                     .h(px(page.height as f32 * scale))
-                    .child(self.content(t, false)),
+                    .child(content),
             )
             .into_any_element()
     }
@@ -736,9 +857,35 @@ impl Pdf {
         self.page_content(t, enlarged, false)
     }
     pub(super) fn page_content(&self, t: &PdfTarget, enlarged: bool, crop: bool) -> AnyElement {
-        match self.cache.get(&key(t)).map(|c| &c.result) {
+        self.paint_page(t, enlarged, crop, Self::preview_highlight(t, None))
+    }
+    fn preview_highlight(t: &PdfTarget, state: Option<&vault::PdfState>) -> Option<Highlight> {
+        if let Some(saved) = state.and_then(|s| s.text_selection.as_ref()) {
+            return (saved.page() == t.page).then(|| Highlight::Manual(saved.clone()));
+        }
+        t.selection().map(Highlight::Link)
+    }
+    fn paint_page(
+        &self,
+        t: &PdfTarget,
+        enlarged: bool,
+        crop: bool,
+        highlight: Option<Highlight>,
+    ) -> AnyElement {
+        let cached = self.cache.get(&key(t));
+        match cached.map(|c| &c.result) {
             Some(Ok(p)) => {
-                if t.needs_geometry() {
+                let manual = matches!(highlight, Some(Highlight::Manual(_)));
+                let selection = if manual || !t.needs_geometry() {
+                    highlight
+                        .and_then(|s| {
+                            Some(p.preview_text.as_ref()?.highlight(s, t.page, cached?.stamp))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if t.needs_geometry() || !selection.is_empty() {
                     let annotation = t
                         .annotation()
                         .and_then(|id| p.annotations.iter().find(|a| a.id == id));
@@ -752,9 +899,12 @@ impl Pdf {
                         .unwrap_or(0xffc42b)
                         << 8)
                         | 0x66;
+                    let selection_tint = if manual { 0x569bff88 } else { tint };
                     // Keep the surrounding page visible for annotation links.
                     let crop = crop && t.area().is_some();
-                    let Some([l, top, r, bottom]) = projected else {
+                    let Some([l, top, r, bottom]) =
+                        projected.or_else(|| selection.first().copied())
+                    else {
                         if crop {
                             return div()
                                 .p_3()
@@ -771,7 +921,10 @@ impl Pdf {
                     let limit = t.width;
                     let lines = annotation
                         .filter(|a| t.area().is_none() && !a.lines.is_empty())
-                        .map_or_else(|| vec![[l, top, r, bottom]], |a| a.lines.clone());
+                        .map_or_else(
+                            || projected.into_iter().collect::<Vec<_>>(),
+                            |a| a.lines.clone(),
+                        );
                     return canvas(
                         |_, _, _| (),
                         move |bounds, _, w, _| {
@@ -807,12 +960,16 @@ impl Pdf {
                                 let _ =
                                     w.paint_image(clip, dest, Default::default(), image, 0, false);
                                 if !crop {
-                                    for [l, top, r, bottom] in lines {
+                                    for ([l, top, r, bottom], color) in lines
+                                        .into_iter()
+                                        .map(|r| (r, tint))
+                                        .chain(selection.into_iter().map(|r| (r, selection_tint)))
+                                    {
                                         let rect = Bounds::new(
                                             dest.origin + point(width * l, height * top),
                                             size(width * (r - l), height * (bottom - top)),
                                         );
-                                        w.paint_quad(fill(rect, rgba(tint)));
+                                        w.paint_quad(fill(rect, rgba(color)));
                                     }
                                 }
                             });
@@ -838,12 +995,91 @@ impl Pdf {
 }
 impl Desk {
     pub(super) fn open_pdf(&mut self, target: PdfTarget, w: &mut Window, cx: &mut Context<Self>) {
+        self.follow_pdf(target, false, w, cx)
+    }
+
+    pub(super) fn follow_pdf(
+        &mut self,
+        target: PdfTarget,
+        separate: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(host) = &self.file_host {
-            host.route(Cmd::Open(target.path), cx);
+            if host.path == target.path {
+                self.show_pdf(target, false, w, cx);
+            } else {
+                host.with_owner(
+                    move |d, main, cx| {
+                        if !d.mcp_dialog_open() && !d.jump_busy(cx) {
+                            main.activate_window();
+                            d.follow_pdf(target, separate, main, cx);
+                        }
+                    },
+                    cx,
+                );
+            }
             return;
         }
-        self.show_pdf(target, false, w, cx)
+        if !self.guard_file_edit(cx)
+            || self.move_progress.is_some()
+            || self.v.local_media(&target.path) != Some(vault::LocalMedia::Pdf)
+        {
+            return;
+        }
+        if let Some(link) = self.files_out.get(&target.path) {
+            let opened = link.window.update(cx, |_, win, cx| {
+                link.view.update(cx, |child, cx| {
+                    if child.mcp_dialog_open() || child.jump_busy(cx) {
+                        return false;
+                    }
+                    child.show_pdf(target, false, win, cx);
+                    win.activate_window();
+                    true
+                })
+            });
+            if !matches!(opened, Ok(true)) {
+                self.status = "Окно PDF занято или закрыто".into();
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(request) = self.file_openings.get(&target.path) {
+            request.set(Some(target));
+            return;
+        }
+        if !separate {
+            self.show_pdf(target, false, w, cx);
+            return;
+        }
+        if !self.sync(w, cx) {
+            return;
+        }
+        // Keep the source card visible. The new window needs a backing tab
+        // just like a PDF detached from the existing tab strip.
+        let path = target.path.clone();
+        let new_tab = !self.pdf.tabs.iter().any(|tab| tab.path == path);
+        if new_tab {
+            self.pdf.tabs.push(vault::PdfState {
+                path: path.clone(),
+                page: target.page,
+                zoom: 0,
+                scroll: [0; 2],
+                active: false,
+                region: None,
+                text_selection: None,
+                link: vault::PdfLink::capture(&target, self.v.pdf_stamp(&path)),
+            });
+        }
+        self.detach_file(path.clone(), None, w, cx);
+        if let Some(request) = self.file_openings.get(&path) {
+            request.set(Some(target));
+        } else if new_tab {
+            self.pdf.tabs.retain(|tab| tab.path != path);
+        }
+        cx.notify();
     }
+
     pub(super) fn select_pdf(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         self.show_pdf(PdfTarget::new(path), true, w, cx)
     }
@@ -873,7 +1109,7 @@ impl Desk {
         }
         cx.notify()
     }
-    fn show_pdf(
+    pub(super) fn show_pdf(
         &mut self,
         mut target: PdfTarget,
         resume: bool,
@@ -890,17 +1126,64 @@ impl Desk {
         self.leave_graph();
         self.leave_board();
         self.pdf.scroll = ScrollHandle::new();
+        let stamp = self.v.pdf_stamp(&target.path);
+        // Same path and page do not imply the same PDF. Do not let a queued
+        // render for the previous view invalidate a freshly restored fragment.
+        if self.pdf.busy {
+            self.pdf.generation = Arc::new(());
+            self.pdf.busy = false;
+        }
+        self.pdf.cache.retain(|k, page| {
+            if k.0 != target.path || page.stamp == stamp {
+                return true;
+            }
+            if let Ok(p) = &page.result {
+                cx.drop_image(p.image.clone(), None);
+            }
+            false
+        });
+        let mut changed = false;
+        let mut manual = None;
         if let Some(tab) = self.pdf.tabs.iter_mut().find(|tab| tab.path == target.path) {
             tab.active = true;
             if resume {
-                target.page = tab.page;
+                if tab.link.as_ref().is_some_and(|link| !link.matches(stamp)) {
+                    tab.link = None;
+                    changed = true;
+                }
+                if let Some(region) = &tab.region {
+                    self.pdf.region = region.restore(stamp).map(region::Region::from_rect);
+                    if self.pdf.region.is_none() {
+                        tab.region = None;
+                        changed = true;
+                    }
+                }
+                if let Some(selection) = tab.text_selection.take() {
+                    if selection.matches(stamp) {
+                        manual = Some(selection);
+                    } else {
+                        changed = true;
+                    }
+                }
+                target = tab.target(stamp);
                 let [x, y] = tab.scroll.map(|v| px(-f32::from(v)));
-                self.pdf.scroll.set_offset(point(x, y))
+                self.pdf.scroll.set_offset(point(x, y));
+            } else {
+                tab.region = None;
+                tab.text_selection = None;
+                tab.link = vault::PdfLink::capture(&target, stamp);
             }
-            self.pdf.zoom = if target.needs_geometry() { 0 } else { tab.zoom };
+            self.pdf.zoom = if !resume && target.needs_geometry() {
+                0
+            } else {
+                tab.zoom
+            };
         } else {
             self.pdf.tabs.push(vault::PdfState {
                 path: target.path.clone(),
+                region: None,
+                text_selection: None,
+                link: vault::PdfLink::capture(&target, stamp),
                 page: target.page,
                 zoom: 0,
                 scroll: [0; 2],
@@ -909,14 +1192,16 @@ impl Desk {
             self.pdf.zoom = 0;
         }
         self.visit_document(&target.path);
-        let imported = target.selection().map(|points| (target.page, points));
-        self.pdf.browse_annotations = target.annotation().is_some();
+        let imported = target.selection;
+        self.pdf.browse_annotations = target.annotation.is_some();
         self.pdf.active = Some(target);
         self.pdf.message.clear();
         self.pdf.digits.clear();
         self.view_focus.focus(w, cx);
-        if imported.is_some() {
-            self.open_text_layer(imported, w, cx);
+        if (imported.is_some() || manual.is_some()) && self.pdf.region.is_none() {
+            self.open_text_layer(imported, manual, w, cx);
+        } else if changed {
+            self.pdf.message = "PDF изменился. Страница открыта без сохранённого фрагмента".into();
         }
         cx.notify()
     }
@@ -964,6 +1249,30 @@ impl Desk {
                             link
                         }
                     })
+            }
+            ("selection-link" | "selection-embed", _) => {
+                let f = self
+                    .pdf
+                    .find
+                    .as_ref()
+                    .ok_or("Выделите текст или найдите фрагмент")?;
+                let stamp = self.v.pdf_stamp(&t.path);
+                if stamp.is_none() || f.stale(stamp) {
+                    return Err("Документ изменился. Выберите текст заново".into());
+                }
+                let [i, a, j, b] = f
+                    .selection_points(page)
+                    .ok_or("Не удалось определить границы текста. Используйте ссылку на область")?;
+                let tab = self.tabs.get(self.active).ok_or("Откройте заметку")?;
+                let fragment = format!("#page={page}&selection={i},{a},{j},{b}");
+                let link =
+                    self.v
+                        .new_link(&tab.n.path, &t.path, &fragment, None, self.workspace.links)?;
+                Ok(if key == "selection-embed" {
+                    format!("!{link}")
+                } else {
+                    link
+                })
             }
             ("copy-text", Some(text)) => Ok(text.to_string()),
             ("quote", Some(text)) => {
@@ -1022,6 +1331,30 @@ impl Desk {
                 self.view_focus.focus(w, cx);
             }
             "find" => self.find_pdf(w, cx),
+            "reveal-selection" | "clear-selection" => {
+                let Some(f) = self
+                    .pdf
+                    .find
+                    .as_mut()
+                    .filter(|f| f.selection_page().is_some())
+                else {
+                    return;
+                };
+                let stamp = self.v.pdf_stamp(&t.path);
+                if stamp.is_none() || f.stale(stamp) {
+                    self.pdf.message = "PDF изменился. Откройте текстовый слой заново".into();
+                    cx.notify();
+                    return;
+                }
+                let target = self.pdf.active.as_mut().unwrap();
+                let clear = key == "clear-selection";
+                f.selection_action(target, clear);
+                if clear && let Some(tab) = self.pdf.tabs.iter_mut().find(|t| t.active) {
+                    tab.link = vault::PdfLink::capture(target, stamp);
+                    tab.text_selection = None;
+                }
+                self.view_focus.focus(w, cx);
+            }
             "close-find" => {
                 self.pdf.find = None;
                 self.view_focus.focus(w, cx);
@@ -1034,7 +1367,8 @@ impl Desk {
                     );
                 }
             }
-            "copy-text" | "quote" | "copy" | "area" | "region-link" | "region-embed" => {
+            "copy-text" | "quote" | "copy" | "selection-link" | "selection-embed" | "area"
+            | "region-link" | "region-embed" => {
                 let result = self.pdf_copy(key);
                 self.pdf.message = match result {
                     Ok(link) => {
@@ -1139,6 +1473,10 @@ impl Desk {
         );
         queue_readers(&mut keys, queues.iter().map(|q| q.visible.iter()));
         queue_readers(&mut keys, queues.iter().map(|q| q.nearby.iter()));
+        let mut text_pages = queues
+            .iter()
+            .flat_map(|q| q.text_pages.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
         let mut geometry = std::collections::BTreeSet::new();
         if let Some(t) = &self.pdf.active
             && (t.needs_geometry()
@@ -1153,10 +1491,13 @@ impl Desk {
             .iter()
             .chain(self.grid.branches.iter().map(|(_, p)| p))
         {
-            if let Some(pane_file::Preview::Pdf(t, _)) = &pane.file
-                && t.needs_geometry()
-            {
-                geometry.insert(key(t));
+            if let Some(pane_file::Preview::Pdf(t, state)) = &pane.file {
+                if Pdf::preview_highlight(t, Some(state)).is_some() {
+                    text_pages.insert(key(t));
+                }
+                if t.needs_geometry() {
+                    geometry.insert(key(t));
+                }
             }
         }
         for t in queues
@@ -1183,7 +1524,10 @@ impl Desk {
             .pdf
             .cache
             .iter()
-            .filter(|(k, c)| c.requested_geometry || !geometry.contains(*k))
+            .filter(|(k, c)| {
+                (c.requested_geometry || !geometry.contains(*k))
+                    && (c.requested_text || !text_pages.contains(*k))
+            })
             .map(|(k, c)| (k.clone(), c.stamp))
             .collect::<BTreeMap<_, _>>();
         if !refresh && known.len() == keys.len() {
@@ -1199,17 +1543,20 @@ impl Desk {
                 let stamp = vault.pdf_stamp(&k.0);
                 if known.get(&k) != Some(&stamp) {
                     let requested_geometry = geometry.contains(&k);
+                    let requested_text = text_pages.contains(&k);
                     if work.strong_count() == 0 {
                         return None;
                     }
-                    let result =
-                        render(&vault, &k, requested_geometry, || work.strong_count() == 0);
+                    let result = render(&vault, &k, requested_geometry, requested_text, || {
+                        work.strong_count() == 0
+                    });
                     if vault.pdf_stamp(&k.0) != stamp {
                         return None;
                     }
                     return Some((
                         k,
                         Cached {
+                            requested_text,
                             stamp,
                             result,
                             requested_geometry,
@@ -1226,6 +1573,36 @@ impl Desk {
                     return;
                 }
                 s.pdf.busy = false;
+                if let Some((k, entry)) = &entry
+                    && let Some(tab) = s.pdf.tabs.iter_mut().find(|tab| tab.path == k.0)
+                    && tab
+                        .region
+                        .as_ref()
+                        .is_some_and(|r| r.restore(entry.stamp).is_none())
+                {
+                    tab.region = None;
+                    if tab.active {
+                        s.pdf.region = None;
+                        s.pdf.message = "PDF изменился. Выберите область заново".into();
+                    }
+                }
+                if let Some((k, entry)) = &entry
+                    && let Some(tab) = s.pdf.tabs.iter_mut().find(|tab| tab.path == k.0)
+                    && tab
+                        .link
+                        .as_ref()
+                        .is_some_and(|link| !link.matches(entry.stamp))
+                {
+                    tab.link = None;
+                    if let Some(target) = s.pdf.active.as_mut().filter(|t| t.path == k.0) {
+                        let page = target.page;
+                        *target = PdfTarget::new(k.0.clone());
+                        target.page = page;
+                        s.pdf.find = None;
+                        s.pdf.browse_annotations = false;
+                        s.pdf.message = "PDF изменился. Подсветка фрагмента снята".into();
+                    }
+                }
                 if let Some((k, entry)) = &entry
                     && s.pdf.region.is_some()
                     && s.pdf.active.as_ref().is_some_and(|t| key(t) == *k)
@@ -1542,7 +1919,7 @@ impl Desk {
                                             .w(px(p.width as f32 * scale))
                                             .h(px(p.height as f32 * scale));
                                     }
-                                    paper = paper.child(self.pdf.content(t, false));
+                                    paper = paper.child(self.pdf.paint_page(t, false, false, None));
                                     if let Some(region) = &self.pdf.region {
                                         paper = paper.child(
                                             region.overlay(p.width as f32 / p.height as f32, cx),

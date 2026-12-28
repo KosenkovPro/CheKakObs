@@ -36,7 +36,7 @@ impl Desk {
     ) -> vault::Result<()> {
         let id = cx.entity_id();
         if let Some(host) = &self.file_host {
-            let owner = host.canvas_owner(cx).ok_or("Основное окно закрыто")?;
+            let owner = host.owner_desk(cx).ok_or("Основное окно закрыто")?;
             owner.update(cx, |desk, cx| {
                 if !desk
                     .files_out

@@ -417,23 +417,6 @@ impl Desk {
         };
         (!tab.opening).then_some(tab)
     }
-    fn sync_recording_note(
-        &mut self,
-        id: EntityId,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.finish_periodic(cx) {
-            return false;
-        }
-        let skip = self
-            .tabs
-            .iter()
-            .map(|t| t.e.entity_id())
-            .filter(|other| *other != id)
-            .collect::<Vec<_>>();
-        self.sync_except(&skip, w, cx)
-    }
     pub(super) fn record_in(
         &mut self,
         c: Cmd,
@@ -475,7 +458,7 @@ impl Desk {
                     || !t.e.read(cx).is_editable()
                     || self.move_progress.is_some()
                     || self.review.is_some()
-                    || !self.sync_recording_note(id, w, cx)
+                    || !self.sync_one_note(id, w, cx)
                 {
                     return Err("Сначала завершите ввод и сохраните заметку".into());
                 }
@@ -524,7 +507,7 @@ impl Desk {
                 {
                     return Err("Проверьте изменения заметки и повторите сохранение записи".into());
                 }
-                if !self.sync_recording_note(id, w, cx) {
+                if !self.sync_one_note(id, w, cx) {
                     return Err("Разрешите конфликт и сохраните запись".into());
                 }
                 let t = self
@@ -665,7 +648,7 @@ impl Desk {
         if expected.host.is_none() {
             self.focus_document(w, cx);
         }
-        let saved = self.sync_recording_note(expected.editor, w, cx);
+        let saved = self.sync_one_note(expected.editor, w, cx);
         self.refresh(cx);
         self.status = if saved {
             format!("{file} · Ctrl+Z отменяет вставку ссылки")

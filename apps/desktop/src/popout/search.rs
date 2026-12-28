@@ -16,13 +16,25 @@ const PAGE: usize = vault::WindowSearch::PAGE;
 pub(crate) fn snapshot_search(h: AnyWindowHandle, cx: &mut App) -> Option<vault::WindowSearch> {
     h.update(cx, |_, w, cx| {
         let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
-        let p = &view.read(cx).search;
+        let window = view.read(cx);
+        let p = &window.search;
         let query = p.input.read(cx).value().to_string();
-        if !p.visible && query.is_empty() {
+        let file_folds = window.files.snapshot_folds();
+        if !window.files.visible
+            && file_folds.is_empty()
+            && !window.marks
+            && !p.visible
+            && query.is_empty()
+            && p.width.is_none()
+        {
             return None;
         }
         let current = query.trim() == p.last_query && !p.last_query.is_empty();
         let mut state = vault::WindowSearch {
+            width: p.width,
+            bookmarks_visible: window.marks,
+            files_visible: window.files.visible,
+            file_folds,
             position: current.then(|| p.position()).flatten(),
             exceptions: if current {
                 p.groups.exceptions.clone()
@@ -62,7 +74,8 @@ impl Scope {
 }
 pub(super) struct Panel {
     pub(super) input: Entity<InputState>,
-    visible: bool,
+    pub(super) visible: bool,
+    pub(super) width: Option<u16>,
     generation: u64,
     last_query: String,
     case: bool,
@@ -76,13 +89,15 @@ pub(super) struct Panel {
     waiting: bool,
     groups: groups::Groups,
     menu: Option<search_panel::Menu>,
+    menu_cursor: search_panel::MenuCursor,
+    suggestions: search_panel::Suggestions,
     results: Option<vault::Results>,
     message: Option<String>,
     pending: bool,
     restore_selection: bool,
     position: Option<vault::SearchPosition>,
     history: Option<history::Pending>,
-    enter: Option<sidebar::Enter<(Target, Option<u64>, bool)>>,
+    enter: Option<sidebar::Enter<(Target, Option<u64>, search_panel::SearchOpen)>>,
 }
 impl Drop for Panel {
     fn drop(&mut self) {
@@ -123,6 +138,7 @@ impl Panel {
             input,
             generation: 0,
             visible: saved.as_ref().is_some_and(|s| s.visible),
+            width: saved.as_ref().and_then(|s|s.width).map(|n|n.clamp(160,600)),
             last_query,
             case: saved.as_ref().is_some_and(|s| s.case_sensitive),
             scope: None,
@@ -139,6 +155,8 @@ impl Panel {
             enter: None,
             groups,
             menu: None,
+            menu_cursor: Default::default(),
+            suggestions: Default::default(),
             results: None,
             message: None,
             pending: false,
@@ -161,6 +179,7 @@ impl Panel {
         self.results = None;
         self.groups.clear();
         self.menu = None;
+        self.suggestions = Default::default();
         self.message = None;
     }
     fn position(&self) -> Option<vault::SearchPosition> {
@@ -262,8 +281,18 @@ impl Popout {
         if self.search.visible {
             self.hide_search(w, cx);
         }
+        if self.files.visible {
+            self.hide_files(w, cx);
+        }
+        self.last_left = Some("bookmarks");
         self.marks = !self.marks;
         cx.notify();
+    }
+
+    pub(super) fn search_in_tree_folder(&mut self,query:String,case:bool,w:&mut Window,cx:&mut Context<Self>){
+        let end=query.len();
+        self.saved_search(query,case,w,cx);
+        self.search.input.update(cx,|field,cx| field.set_selected_range(end..end,cx));
     }
 
     pub(super) fn saved_search(
@@ -276,6 +305,7 @@ impl Popout {
         if self.search.input.read(cx).is_composing() {
             return;
         }
+        self.files.visible = false;
         self.marks = false;
         self.search.visible = true;
         self.search.case = case;
@@ -289,6 +319,7 @@ impl Popout {
     }
 
     pub(super) fn open_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.files.visible = false;
         self.marks = false;
         let h = w.window_handle();
         let Ok((case, selected)) = self.desk.read_with(cx, |d, cx| {
@@ -299,21 +330,14 @@ impl Popout {
                 Some(Target::Blank(i)) => d.linked_tab(h, i).and_then(|l| l.editor()),
                 _ => None,
             };
-            let selected = editor.and_then(|editor| {
-                let e = editor.read(cx);
-                let r = e.selected_range();
-                if !e.focus_handle(cx).is_focused(w)
-                    || e.is_composing()
-                    || e.selections().len() != 1
-                    || r.is_empty()
-                    || r.len() > 4096
-                {
-                    return None;
-                }
-                e.value()
-                    .get(r)
-                    .filter(|s| !s.contains(['\n', '\r']))
-                    .map(str::to_owned)
+            let selected = editor
+                .filter(|editor|editor.read(cx).focus_handle(cx).is_focused(w))
+                .and_then(|editor|search_panel::selected_query(&editor,false,cx).map(|s|s.query));
+            let selected = selected.or_else(|| {
+                let Target::Editor(id) = Target::current(d,h)? else {return None};
+                let reader = self.readers.get(&id)?;
+                if !reader.focus.is_focused(w) || !reader.current_for(d.window_tab(h)?,cx) {return None;}
+                self.reader_selection.query(&reader.sources,&reader.rows,&d.selection_hidden(&reader.rows))
             });
             (d.case_sensitive, selected)
         }) else {
@@ -323,7 +347,7 @@ impl Popout {
             self.search.case = case;
         }
         self.clear_preview(w, cx);
-        let selected = selected.filter(|_| !self.search.visible);
+        let changed = selected.as_ref().is_some_and(|text| text.trim() != self.search.last_query);
         self.search.visible = true;
         self.search.input.update(cx, |q, cx| {
             if let Some(text) = selected
@@ -334,14 +358,14 @@ impl Popout {
             q.focus(w, cx);
             q.select_all(w, cx);
         });
-        if self.search.scope.is_none() {
+        if changed || self.search.scope.is_none() {
             let changed = self.search.input.read(cx).value().trim() != self.search.last_query;
             self.start_search(if changed { 0 } else { self.search.page }, changed, cx);
         }
         cx.notify();
     }
 
-    fn hide_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn hide_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.search.input.read(cx).is_composing() {
             return;
         }
@@ -353,6 +377,7 @@ impl Popout {
                 .item(self.search.selected)
                 .map(|(path, h)| search_panel::Anchor::new(path, h));
         }
+        self.last_left = Some("search");
         self.search.visible = false;
         self.search.stop();
         self.close_palette(w, cx);
@@ -525,9 +550,38 @@ impl Popout {
         }
         let key = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control || e.keystroke.modifiers.platform;
+        if self.search.menu.is_some() || e.keystroke.modifiers.alt {
+            use search_panel::MenuKey;
+            let s = &self.search;
+            let term = s.input.read(cx).value();
+            let complete = !s.pending && term.trim() == s.last_query && s.results.as_ref()
+                .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
+            if let Ok(Some(key)) = self.desk.read_with(cx, |d, _| {
+                d.search_menu_key(e, &term, s.case, s.menu, complete, &s.menu_cursor)
+            }) {
+                w.prevent_default();
+                cx.stop_propagation();
+                match key {
+                    MenuKey::Close => self.search.menu = None,
+                    MenuKey::Select(index, action) => self.search.menu_cursor.select(index, action),
+                    MenuKey::Run(action) => self.option(action, w, cx),
+                    MenuKey::Ignore => {}
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        if self.search.menu.is_none() && self.search.input.read(cx).value().trim().is_empty()
+            && let Ok(rows) = self.desk.read_with(cx, |d,_|d.search_suggestion_rows())
+            && let Some(pick) = self.search.suggestions.key(e,&rows)
+        {
+            w.prevent_default();
+            cx.stop_propagation();
+            self.pick_search_suggestion(pick,w,cx);
+            return true;
+        }
         let n = self.search.len();
         match key {
-            "escape" if self.search.menu.take().is_some() => cx.notify(),
             "escape" => self.hide_search(w, cx),
             "enter" if self.search.turning_group().is_some() => {}
             "enter" if !e.is_held => {
@@ -540,13 +594,13 @@ impl Popout {
                     if let Some((target, serial)) = self.search_target(w.window_handle(), cx) {
                         self.search.enter = Some(sidebar::Enter::new(
                             &self.search.input,
-                            (target, serial, ctrl),
+                            (target, serial, search_panel::SearchOpen::from_modifiers(e.keystroke.modifiers)),
                             w,
                             cx,
                         ));
                     }
                 } else {
-                    self.activate_result(self.search.selected, ctrl, w, cx);
+                    self.activate_result(self.search.selected, search_panel::SearchOpen::from_modifiers(e.keystroke.modifiers), w, cx);
                 }
             }
             "pageup" | "pagedown" if ctrl && e.keystroke.modifiers.shift => {
@@ -648,16 +702,16 @@ impl Popout {
     fn activate_result(
         &mut self,
         i: usize,
-        duplicate: bool,
+        opening: search_panel::SearchOpen,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_search_item(i, duplicate, false, w, cx)
+        self.open_search_item(i, opening, false, w, cx)
     }
     fn open_search_item(
         &mut self,
         i: usize,
-        duplicate: bool,
+        opening: search_panel::SearchOpen,
         header: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
@@ -675,7 +729,7 @@ impl Popout {
         let h = w.window_handle();
         let owner = self.owner;
         let desk = self.desk.clone();
-        let Ok(Some((target, serial, task))) = desk.read_with(cx, |d, cx| {
+        let Ok(Some((target, serial, task, group))) = desk.read_with(cx, |d, cx| {
             if !self.search.scope.as_ref()?.current(d)
                 || d.jump_busy(cx)
                 || self.search.input.read(cx).is_composing()
@@ -691,7 +745,9 @@ impl Popout {
                 .as_ref()
                 .filter(|_| d.v.contains_note(&path))
                 .map(|hit| WindowHit::start(d, path.clone(), hit.clone(), cx));
-            Some((target, serial, task))
+            let group = matches!(opening, search_panel::SearchOpen::Split { .. })
+                .then(|| Arc::downgrade(&d.main_links[0].group));
+            Some((target, serial, task, group))
         }) else {
             return;
         };
@@ -703,6 +759,7 @@ impl Popout {
         self.search.input.update(cx, |q, cx| q.focus(w, cx));
         cx.notify();
         let jump = Jump {
+            group,
             h,
             target,
             serial,
@@ -710,7 +767,7 @@ impl Popout {
             header,
             path,
             hit,
-            duplicate,
+            opening,
         };
         cx.spawn(async move |this, cx| {
             let checked = match task {
@@ -739,6 +796,7 @@ impl Popout {
 // Verify both the originating tab and the displayed row after the worker finishes.
 // A slot index can be reused by an unrelated linked view.
 struct Jump {
+    group: Option<Weak<()>>,
     h: AnyWindowHandle,
     target: Target,
     serial: Option<u64>,
@@ -746,12 +804,13 @@ struct Jump {
     header: bool,
     path: String,
     hit: Option<vault::SearchHit>,
-    duplicate: bool,
+    opening: search_panel::SearchOpen,
 }
 impl Jump {
     fn current(&self, this: &WeakEntity<Popout>, d: &Desk, cx: &mut App) -> bool {
         let h = self.h;
-        if !d.has_window(h)
+        if self.group.as_ref().is_some_and(|group| !group.ptr_eq(&Arc::downgrade(&d.main_links[0].group)))
+            || !d.has_window(h)
             || !d.workspace.search_enabled
             || d.jump_busy(cx)
             || d.rename.is_some()
@@ -792,10 +851,18 @@ impl Jump {
             h,
             path,
             hit,
-            duplicate,
+            opening,
             ..
         } = self;
-        open_result(d, h, path, hit, checked, duplicate, true, main, cx)
+        if let search_panel::SearchOpen::Split { down } = opening && d.v.contains_note(&path) {
+            if hit.is_some() && checked.is_none() {
+                return Err("Результат поиска изменился".into());
+            }
+            d.split_search_result(&path, down, checked, main, cx)?;
+            main.activate_window();
+            return Ok(());
+        }
+        open_result(d, h, path, hit, checked, opening != search_panel::SearchOpen::Current, true, main, cx)
     }
 }
 
@@ -940,6 +1007,7 @@ impl Desk {
 
 impl Popout {
     pub(super) fn search_view(&self, d: &Desk, cx: &Context<Self>) -> Option<Div> {
+        let lang = d.appearance.language;
         let panel = &self.search;
         if !panel.visible {
             return None;
@@ -951,15 +1019,15 @@ impl Popout {
             error.to_string()
         } else if let Some(r) = r {
             format!(
-                "{}Совпадений {} · Файлов {}",
-                if panel.pending { "Поиск…  " } else { "" },
-                r.total,
-                r.files
+                "{}{} {} · {} {}",
+                if panel.pending { lang.text("Поиск…  ", "Searching…  ") } else { "" },
+                lang.text("Совпадений", "Matches"), r.total,
+                lang.text("Файлов", "Files"), r.files
             )
         } else if panel.pending {
-            "Поиск…".into()
+            lang.text("Поиск…", "Searching…").into()
         } else {
-            "Введите запрос".into()
+            lang.text("Введите запрос", "Enter a query").into()
         };
         let button = move |id: &'static str, label: &'static str| {
             div()
@@ -978,8 +1046,7 @@ impl Popout {
             .flex_col()
             .min_h_0()
             .min_w_0()
-            .w(px(288.))
-            .max_w(relative(0.43))
+            .w_full()
             .bg(d.panel())
             .p_2()
             .gap_1()
@@ -989,44 +1056,26 @@ impl Popout {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().text_color(accent).child("ПОИСК"))
-                    .child(
-                        button("search-case", "Aa")
-                            .aria_label("Учитывать регистр")
-                            .when(panel.case, |b| b.bg(hover).text_color(accent))
-                            .on_click(cx.listener(|p, _, w, cx| {
-                                p.search.case = !p.search.case;
-                                p.start_search(0, true, cx);
-                                p.search.input.update(cx, |q, cx| q.focus(w, cx));
-                            })),
-                    )
-                    .child(
-                        button("search-clear", "⌫")
-                            .aria_label("Очистить запрос")
-                            .on_click(cx.listener(|p, _, w, cx| {
-                                p.search.input.update(cx, |q, cx| {
-                                    q.set_value("", w, cx);
-                                    q.focus(w, cx);
-                                });
-                                p.start_search(0, true, cx);
-                            })),
-                    )
-                    .child(
-                        button("search-refresh", "↻")
-                            .aria_label("Повторить поиск")
-                            .on_click(
-                                cx.listener(|p, _, _, cx| p.start_search(p.search.page, false, cx)),
-                            ),
-                    )
+                    .child(div().flex_1().text_color(accent).child(lang.text("ПОИСК", "SEARCH")))
                     .child(
                         button("search-close", "×")
-                            .aria_label("Закрыть поиск")
+                            .aria_label(lang.text("Закрыть поиск", "Close search"))
                             .on_click(cx.listener(|p, _, w, cx| p.hide_search(w, cx))),
                     ),
             )
             .child(Input::new(&panel.input))
             .child(self.search_options(d, cx))
-            .child(div().py_1().child(info));
+            .child(div().flex().items_center().gap_1()
+                .child(div().min_w_0().flex_1().py_1().child(info))
+                .when(!panel.pending && r.is_some_and(|r|r.files > 0 && r.files == r.paths.len()), |b| {
+                    b.child(d.search_copy_button(panel.menu == Some(search_panel::Menu::Copy))
+                        .on_click(cx.listener(|p,_,w,cx| {
+                            if !p.search.input.read(cx).is_composing() {
+                                p.search.input.update(cx, |q,cx|q.focus(w,cx));
+                                p.option(search_panel::Action::Toggle(search_panel::Menu::Copy),w,cx);
+                            }
+                        })))
+                }));
         if panel.input.read(cx).value().trim().is_empty() && panel.menu.is_none() {
             body = body.child(self.search_suggestions(d, cx));
         }
@@ -1038,7 +1087,7 @@ impl Popout {
                     .id("search-explain")
                     .max_h(px(92.))
                     .overflow_y_scroll()
-                    .child(r.explanation.clone()),
+                    .child(r.explanation_in(d.appearance.language).to_owned()),
             );
         }
         if let Some(message) = &panel.message {
@@ -1054,7 +1103,7 @@ impl Popout {
                 list(
                     panel.groups.scroll.clone(),
                     cx.processor(move |p, i: usize, _, cx| {
-                        p.result_row(i, hover, accent, marker, cx)
+                        p.result_row(lang, i, hover, accent, marker, cx)
                     }),
                 )
                 .flex_1()
@@ -1070,13 +1119,13 @@ impl Popout {
                     .justify_between()
                     .child(
                         button("search-prev", "←")
-                            .aria_label("Назад")
+                            .aria_label(lang.text("Назад", "Previous"))
                             .on_click(cx.listener(|p, _, _, cx| p.search_page_by(false, cx))),
                     )
-                    .child(format!("Страница {}", panel.page / PAGE + 1))
+                    .child(format!("{} {}", lang.text("Страница", "Page"), panel.page / PAGE + 1))
                     .child(
                         button("search-next", "→")
-                            .aria_label("Далее")
+                            .aria_label(lang.text("Далее", "Next"))
                             .on_click(cx.listener(|p, _, _, cx| p.search_page_by(true, cx))),
                     ),
             );
@@ -1123,13 +1172,16 @@ impl Popout {
     ) {
         self.try_search_tag(name, toggle, w, cx);
     }
-    fn try_search_tag(
+    pub(super) fn try_search_tag(
         &mut self,
         name: &str,
         toggle: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.try_property_or_tag_search(name,toggle,None,w,cx)
+    }
+    pub(super) fn try_property_or_tag_search(&mut self,name:&str,toggle:bool,property_query:Option<String>,w:&mut Window,cx:&mut Context<Self>)->bool{
         let h = w.window_handle();
         if self.search.input.read(cx).is_composing()
             || self.blank.input.read(cx).is_composing()
@@ -1165,11 +1217,14 @@ impl Popout {
             self.format_error = None;
         }
         let raw = self.search.input.read(cx).value();
-        let term = crate::tags::tag_query(&raw, name, toggle);
+        let term = if let Some(query)=property_query{query}else{
+            crate::tags::tag_query(&raw, name, toggle)
+        };
         if !self.search.visible && raw.is_empty() {
             self.search.case = case;
         }
         self.clear_preview(w, cx);
+        self.files.visible = false;
         self.marks = false;
         self.search.visible = true;
         self.search.input.update(cx, |q, cx| {
@@ -1235,5 +1290,97 @@ impl Popout {
                 Ok(serde_json::json!({"dispatched":true,"tag":tag}))
             }
         }
+    }
+}
+
+impl Desk {
+    pub(crate) fn validate_catalog_slot(
+        &self, i: usize, source: Option<EntityId>, w: &Window, cx: &App,
+    ) -> Result<(), &'static str> {
+        if self.mcp_dialog_open() || !selected_link_editor(self, w, cx, i) {
+            return Err("Focus the requested tab and finish input first");
+        }
+        let link = self.linked_tab(w.window_handle(), i);
+        if link.as_ref().map(|l| l.source) != source {
+            return Err("Tab changed. Refresh desktop_views");
+        }
+        if let Some(link) = link {
+            self.linked_input(&link, cx).map_err(|_| "Finish linked input first")?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn defer_catalog_action(
+        &self,
+        w: &Window,
+        query: Option<String>,
+        path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let h = w.window_handle();
+        let Some(target) = Target::current(self, h) else {
+            return;
+        };
+        let slot = match target {
+            Target::Blank(i) => Some((i, linked::SlotIdentity::detached(self, h, i))),
+            Target::Editor(_) => None,
+        };
+        let stamp = self.vault_session.clone();
+        let Some(token) = self.sidebar.catalog.ready_token() else {
+            return;
+        };
+        let desk = cx.weak_entity();
+        let active = w.is_window_active();
+        let focus = w.focused(cx);
+        cx.defer(move |cx| {
+            let host = h
+                .update(cx, |_, w, cx| {
+                    if (active && !w.is_window_active()) || focus != w.focused(cx) {
+                        return None;
+                    }
+                    let view = Root::read(w, cx).view().clone().downcast::<Popout>().ok()?;
+                    if !desk
+                        .read_with(cx, |d, cx| {
+                            Arc::ptr_eq(&stamp, &d.vault_session)
+                                && d.sidebar.catalog.current(&token)
+                                && slot.as_ref().is_none_or(|(i, expected)| {
+                                    *expected == linked::SlotIdentity::detached(d, h, *i)
+                                })
+                                && !d.mcp_dialog_open()
+                                && !d.jump_busy(cx)
+                                && Target::current(d, h) == Some(target)
+                                && d.window_mentions.get(&h.window_id()).is_some_and(|r| {
+                                    r.shows(RightTab::Properties) && r.catalog.active
+                                })
+                        })
+                        .ok()?
+                    {
+                        return None;
+                    }
+                    if let Some(term) = query {
+                        view.update(cx, |p, cx| {
+                            p.try_property_or_tag_search("", false, Some(term), w, cx)
+                        });
+                        return None;
+                    }
+                    Some(view.read(cx).owner)
+                })
+                .ok()
+                .flatten();
+            if let (Some(host), Some(path)) = (host, path) {
+                let _ = host.update(cx, |_, main, cx| {
+                    let _ = desk.update(cx, |d, cx| {
+                        if !d.v.contains_note(&path) || d.mcp_dialog_open() {
+                            return;
+                        }
+                        let result = open_result(d, h, path, None, None, false, false, main, cx);
+                        if let Some(r) = d.window_mentions.get_mut(&h.window_id()) {
+                            r.error = result.err();
+                        }
+                        cx.notify();
+                    });
+                });
+            }
+        });
     }
 }

@@ -1,8 +1,9 @@
 use super::*;
 use vault::bases::{Appearance, Marker, Presentation, Table};
 
-pub(super) struct Editor {
+pub(in crate::bases) struct Editor {
     initial: Appearance,
+    handles: [FocusHandle; 2],
     pub text: String,
     width: Entity<InputState>,
     aspect: Entity<InputState>,
@@ -42,15 +43,54 @@ impl Editor {
             }
             Presentation::Table => return Err("Выберите список или карточки".into()),
         };
+        let width = cx.new(|cx| InputState::new(w, cx).default_value(width.to_string()));
+        let aspect = cx.new(|cx| InputState::new(w, cx).default_value(aspect.to_string()));
         Ok(Self {
+            handles: [
+                width.read(cx).focus_handle(cx),
+                aspect.read(cx).focus_handle(cx),
+            ],
             initial,
             text,
-            width: cx.new(|cx| InputState::new(w, cx).default_value(width.to_string())),
-            aspect: cx.new(|cx| InputState::new(w, cx).default_value(aspect.to_string())),
+            width,
+            aspect,
             contain,
             marker,
             indent,
         })
+    }
+    pub fn focused(&self, w: &Window) -> bool {
+        self.handles.iter().any(|h| h.is_focused(w))
+    }
+    pub fn inputs(&self) -> [Entity<InputState>; 2] {
+        [self.width.clone(), self.aspect.clone()]
+    }
+    pub fn change(
+        &mut self,
+        input: &Entity<InputState>,
+        action: Action,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) {
+        let a = self;
+        match &action {
+            Action::Fit(v) => a.contain = *v,
+            Action::Marker(v) => a.marker = v.clone(),
+            Action::Indent(v) => a.indent = *v,
+            Action::Input(v) => input.update(cx, |field, cx| field.set_value(v.clone(), w, cx)),
+            Action::Aspect(v) => a.aspect.update(cx, |field, cx| field.set_value(*v, w, cx)),
+            Action::Defaults => {
+                a.width
+                    .update(cx, |field, cx| field.set_value("200", w, cx));
+                a.aspect.update(cx, |field, cx| field.set_value("1", w, cx));
+                a.contain = false;
+                a.marker = Marker::Bullet;
+                a.indent = true;
+                input.update(cx, |field, cx| {
+                    field.set_value(if a.cards() { "" } else { ", " }, w, cx)
+                });
+            }
+        }
     }
     pub fn composing(&self, cx: &App) -> bool {
         self.width.read(cx).is_composing() || self.aspect.read(cx).is_composing()
@@ -95,7 +135,7 @@ impl Editor {
     }
 }
 #[derive(Clone)]
-enum Action {
+pub(in crate::bases) enum Action {
     Fit(bool),
     Marker(Marker),
     Indent(bool),
@@ -111,9 +151,41 @@ impl Desk {
         cols: &vault::bases::Columns,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let stage = edit.stage.clone();
+        self.appearance_controls(
+            &edit.input,
+            &edit.scroll,
+            a,
+            cols,
+            cx,
+            move |s, action, w, cx| {
+                let Some(e) = s.base.as_mut().and_then(|v| v.edit.as_mut()) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&stage, &e.stage) || e.plan.is_some() || e.composing(cx) {
+                    return;
+                }
+                let Some(a) = &mut e.appearance else { return };
+                a.change(&e.input, action, w, cx);
+                e.stage = Arc::new(());
+                e.error = None;
+                cx.notify()
+            },
+        )
+    }
+
+    pub(in crate::bases) fn appearance_controls(
+        &self,
+        input: &Entity<InputState>,
+        scroll: &ScrollHandle,
+        a: &Editor,
+        cols: &vault::bases::Columns,
+        cx: &Context<Self>,
+        handler: impl Fn(&mut Desk, Action, &mut Window, &mut Context<Desk>) + Clone + 'static,
+    ) -> AnyElement {
         let tint = self.selected();
         let button = |id: usize, label: String, active: bool, action: Action| {
-            let stage = edit.stage.clone();
+            let handle = handler.clone();
             div()
                 .id(("base-look", id))
                 .role(Role::Button)
@@ -126,48 +198,18 @@ impl Desk {
                 .when(active, |d| d.bg(tint))
                 .child(label)
                 .on_click(cx.listener(move |s, _, w, cx| {
-                    let Some(e) = s.base.as_mut().and_then(|v| v.edit.as_mut()) else {
-                        return;
-                    };
-                    if !Arc::ptr_eq(&stage, &e.stage) || e.plan.is_some() || e.composing(cx) {
-                        return;
-                    }
-                    let Some(a) = &mut e.appearance else { return };
-                    match &action {
-                        Action::Fit(v) => a.contain = *v,
-                        Action::Marker(v) => a.marker = v.clone(),
-                        Action::Indent(v) => a.indent = *v,
-                        Action::Input(v) => e
-                            .input
-                            .update(cx, |field, cx| field.set_value(v.clone(), w, cx)),
-                        Action::Aspect(v) => {
-                            a.aspect.update(cx, |field, cx| field.set_value(*v, w, cx))
-                        }
-                        Action::Defaults => {
-                            a.width
-                                .update(cx, |field, cx| field.set_value("200", w, cx));
-                            a.aspect.update(cx, |field, cx| field.set_value("1", w, cx));
-                            a.contain = false;
-                            a.marker = Marker::Bullet;
-                            a.indent = true;
-                            e.input.update(cx, |field, cx| {
-                                field.set_value(if a.cards() { "" } else { ", " }, w, cx)
-                            });
-                        }
-                    }
-                    e.stage = Arc::new(());
-                    e.error = None;
-                    cx.notify()
+                    cx.stop_propagation();
+                    handle(s, action.clone(), w, cx);
                 }))
         };
         let row = || div().flex().flex_wrap().gap_1().items_center();
         let mut form = div().flex().flex_col().gap_2();
         if a.cards() {
-            let query = edit.input.read(cx).value();
+            let query = input.read(cx).value();
             let needle = query.trim().to_lowercase();
             let mut list = div()
                 .id("cover-properties")
-                .track_scroll(&edit.scroll)
+                .track_scroll(scroll)
                 .max_h(px(105.))
                 .overflow_y_scroll();
             for (i, (key, label)) in cols
@@ -230,9 +272,10 @@ impl Desk {
             .min_h_0()
             .overflow_y_scroll()
             .child(form.child(button(15, "По умолчанию".into(), false, Action::Defaults)))
+            .into_any_element()
     }
 }
-pub(super) struct Sample {
+pub(crate) struct Sample {
     layout: Presentation,
     fields: Vec<(String, String)>,
     cover: Option<Cover>,

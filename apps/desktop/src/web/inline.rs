@@ -48,6 +48,32 @@ pub(super) struct Player<A = Anchor> {
 }
 
 impl Desk {
+    // Distinguish repeated embeds of the same fragment, even across windows.
+    pub(crate) fn embed_player_rows(
+        &self,
+        editor: EntityId,
+        reader: Option<&Arc<vault::ReadingSources>>,
+        cx: &App,
+    ) -> (Option<(usize, String)>, Option<usize>) {
+        let local = |anchor: &Anchor| {
+            let same = match (&anchor.editor, reader) {
+                (Some(attachment), None) => attachment.editor_id() == editor,
+                (None, Some(page)) => anchor.generation.ptr_eq(&Arc::downgrade(page))
+                    && self.live_views().any(|v| v.target == anchor.pane && v.e.entity_id() == editor),
+                _ => false,
+            };
+            (same && anchor.valid(self, cx)).then_some(anchor.row)
+        };
+        let video = self.web.inline.as_ref()
+            .and_then(|p| Some((local(&p.anchor)?, p.page.player_id.to_string())))
+            .or_else(|| self.web.windows.values().find_map(|p| {
+                Some((p.anchor.player_row(editor, reader, self, cx)?, p.page.player_id.to_string()))
+            }));
+        let audio = self.audio.anchor.as_ref().and_then(local)
+            .or_else(|| self.audio.window.as_ref()?.player_row(editor, reader, self, cx));
+        (video, audio)
+    }
+
     pub(crate) fn play_inline(
         &mut self,
         anchor: Anchor,
@@ -104,6 +130,7 @@ impl Desk {
                 .truncate()
                 .child(format!("{label}{}", time.fragment())),
         );
+        bar = bar.children(player.page.timestamp_button(cx.weak_entity()));
         for (id, label, expand) in [
             ("expand-video", "Во вкладку", true),
             ("close-video", "Закрыть", false),

@@ -13,12 +13,23 @@ pub(crate) fn action<'a>(a: &'a Value, path: &str, token: &str) -> Result<&'a st
         a,
         match op {
             "search" => &["view", "query", "caseSensitive", "wholeWord"],
+            "goTo" => &["view", "matchNumber"],
+            "selectAll" => &["view", "expectedCount"],
             "replace" | "replaceAll" => &["view", "replacement", "expectedCount"],
             _ => &["view"],
         },
     )?;
     Ok(op)
 }
+pub(crate) fn match_index(a: &Value, total: usize) -> Result<usize, &'static str> {
+    a["matchNumber"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=total).contains(n))
+        .map(|n| n - 1)
+        .ok_or("Choose a one-based matchNumber within the current total")
+}
+
 pub(crate) fn query(a: &Value) -> Result<&str, &'static str> {
     a["query"]
         .as_str()
@@ -29,11 +40,39 @@ pub(crate) fn query(a: &Value) -> Result<&str, &'static str> {
 impl Desk {
     pub(crate) fn mcp_find(
         &mut self,
+        split: Option<PaneTarget>,
         name: &str,
         a: &Value,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
+        if let Some(target) = split {
+            if self.mcp_dialog_open() || cx.has_active_drag() {
+                return Err("Finish current operation first");
+            }
+            let pane = target.pane(self).ok_or("Reading pane changed")?;
+            let tab = self
+                .tabs
+                .iter()
+                .find(|t| t.n.path == pane.state.selected && !t.opening)
+                .ok_or("Note unavailable")?;
+            if !pane.state.reading {
+                return self.find_in_buffer(tab, &pane.mirror, name, a, w, cx);
+            }
+            let generation = pane
+                .embeds
+                .media_ready(tab, cx)
+                .then(|| Arc::as_ptr(&pane.embeds.sources) as usize);
+            return self.mcp_reading_find(
+                pane.mirror.entity_id(),
+                &tab.n.path.clone(),
+                generation,
+                name,
+                a,
+                w,
+                cx,
+            );
+        }
         if self.graph.is_none()
             && let Some(link) = self.selected_link(false)
         {
@@ -48,7 +87,19 @@ impl Desk {
             .filter(|t| !t.opening)
             .ok_or("Note unavailable")?;
         if self.preview() {
-            return self.mcp_reading_find(tab.e.entity_id(), &tab.n.path.clone(), name, a, w, cx);
+            let generation = self
+                .embeds
+                .media_ready(tab, cx)
+                .then(|| Arc::as_ptr(&self.embeds.sources) as usize);
+            return self.mcp_reading_find(
+                tab.e.entity_id(),
+                &tab.n.path.clone(),
+                generation,
+                name,
+                a,
+                w,
+                cx,
+            );
         }
         self.editor_find(tab, name, a, w, cx)
     }
@@ -131,8 +182,26 @@ impl Desk {
         );
         if name == "desktop_find" {
             let range = current.and_then(|i| ranges.get(i));
+            let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+            if offset > total || ((offset != 0 || a.get("token").is_some()) && a["token"] != token)
+            {
+                return Err("Refresh desktop_find and use the same token for pagination");
+            }
+            let limit = a["limit"].as_u64().unwrap_or(25).clamp(1, 100) as usize;
+            let end = (offset + limit).min(total);
+            let text = state.text();
+            let items = ranges[offset..end].iter().enumerate().map(|(i, hit)| {
+                let row = text.byte_to_line_idx(hit.start, ropey::LineType::LF);
+                let line_start = text.line_to_byte_idx(row, ropey::LineType::LF);
+                let start = text.byte_to_char_idx(hit.start);
+                json!({"matchNumber":offset+i+1,"line":row+1,"column":start-text.byte_to_char_idx(line_start)+1,
+                    "start":start,"end":text.byte_to_char_idx(hit.end),"startByte":hit.start,"endByte":hit.end})
+            }).collect::<Vec<_>>();
             return Ok(
-                json!({"path":path,"token":token,"mode":"editor","linked":linked,"query":session.query,"caseSensitive":sensitive,"wholeWord":whole,"replaceable":writable,"total":total,"current":current.map(|i|i+1),"start":range.map(|r|state.text().byte_to_char_idx(r.start)),"end":range.map(|r|state.text().byte_to_char_idx(r.end))}),
+                json!({"path":path,"token":token,"mode":"editor","linked":linked,
+                "query":session.query,"caseSensitive":sensitive,"wholeWord":whole,"replaceable":writable,
+                "total":total,"current":current.map(|i|i+1),"start":range.map(|r|text.byte_to_char_idx(r.start)),
+                "end":range.map(|r|text.byte_to_char_idx(r.end)),"items":items,"nextOffset":(end<total).then_some(end)}),
             );
         }
         let op = action(a, path, &token)?;
@@ -147,6 +216,46 @@ impl Desk {
                         cx,
                     );
                 });
+            }
+            "selectCurrent" | "selectAll" => {
+                let primary = current.ok_or("No matches")?;
+                let all = op == "selectAll";
+                if all && (a["expectedCount"].as_u64() != Some(total as u64) || total > 4096) {
+                    return Err("Use expectedCount equal to total, up to 4096 matches");
+                }
+                if all && ranges.windows(2).any(|p| p[0].end >= p[1].start) {
+                    return Err("Adjacent matches would merge. Use selectCurrent instead");
+                }
+                let mut selections = vec![(ranges[primary].clone(), false)];
+                if all {
+                    selections.extend(
+                        ranges
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| *i != primary)
+                            .map(|(_, r)| (r.clone(), false)),
+                    );
+                }
+                if selections
+                    .iter()
+                    .any(|(r, _)| r.start < state.visible_start() || r.is_empty())
+                {
+                    return Err("Cannot select hidden or empty matches");
+                }
+                let selected = selections.len();
+                editor.update(cx, |field, cx| {
+                    field.close_search(cx);
+                    groups::reveal_selections(field, selections.iter().map(|(r, _)| r), cx);
+                    field.focus(w, cx);
+                    field.set_selections(selections, cx);
+                });
+                w.refresh();
+                return Ok(json!({"selected":selected,"primaryMatch":primary+1}));
+            }
+            "goTo" => {
+                let index = match_index(a, total)?;
+                let start = ranges[index].start;
+                editor.update(cx, |field, cx| field.reveal_search_from(start, cx));
             }
             "reveal" => {
                 if total == 0 {

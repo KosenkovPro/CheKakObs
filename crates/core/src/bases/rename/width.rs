@@ -46,6 +46,40 @@ impl Vault {
         {
             return Err("Обновите базу и выберите таблицу".into());
         }
+        Self::update_width(path, doc, index, column, pixels, rev)
+    }
+    pub fn plan_embedded_width(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        column: usize,
+        pixels: Option<u16>,
+        route: &[(String, String)],
+    ) -> Result<EmbeddedEdit> {
+        if doc.revision != super::super::position_revision(&doc.source, index)
+            || index >= doc.views.len()
+            || doc.origin.as_ref().is_some_and(|(_, i)| *i != index)
+        {
+            return Err("Обновите представление базы".into());
+        }
+        self.plan_embedded_definition(path, doc, route, |target, rev| {
+            Self::update_width(target, doc, &index, column, pixels, rev)
+        })
+    }
+    fn update_width(
+        path: &str,
+        doc: &Document,
+        index: &usize,
+        column: usize,
+        pixels: Option<u16>,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
+        let table = doc.table.as_ref().map_err(Clone::clone)?;
+        if table.presentation != Presentation::Table {
+            return Err("Выберите таблицу".into());
+        }
         let key = table.column_key(column).ok_or("Столбец недоступен")?;
         if pixels.is_some_and(|p| !(48..=4096).contains(&p)) {
             return Err("Ширина от 48 до 4096 пикселей".into());
@@ -148,7 +182,7 @@ impl Vault {
             return Err("Не удалось сохранить остальные поля YAML".into());
         }
         Ok(RenamePlan {
-            remap: None,
+            remap: Some(PositionChange::Width(column)),
             path: path.into(),
             rev: rev.clone(),
             original: raw.clone(),

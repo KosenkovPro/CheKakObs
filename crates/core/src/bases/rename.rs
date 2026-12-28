@@ -8,7 +8,10 @@ mod columns;
 mod filters;
 mod formula_name;
 mod formulas;
+pub use formulas::{EmbeddedEdit, FormulaChange};
 mod grouping;
+mod history;
+pub use history::{BaseLinkCheck, BaseSnapshot};
 mod titles;
 pub use grouping::Grouping;
 mod patch;
@@ -25,20 +28,45 @@ struct Names {
 }
 #[derive(Deserialize)]
 struct Named {
-    name: serde_saphyr::Spanned<String>,
+    #[serde(default)]
+    name: Option<serde_saphyr::Spanned<String>>,
+    #[serde(default, rename = "type")]
+    kind: Option<serde_saphyr::Spanned<String>>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ViewChange<'a> {
+    Add {
+        name: &'a str,
+        kind: Option<&'a str>,
+    },
+    Rename(&'a str),
+    Move(usize),
+    Remove,
 }
 
 enum PositionChange {
+    Added,
+    AssignedName,
+    Rename,
+    Restore(BaseSnapshot, history::RestoreViews),
     Columns(usize, Vec<Option<usize>>),
     FormulaViews(Vec<usize>),
     FormulaColumns(std::collections::BTreeMap<usize, Vec<Option<usize>>>),
     Sort(usize),
     FirstPage(usize),
+    Width(usize),
+    Titles,
+    Filters {
+        index: usize,
+        common: bool,
+    },
     Views {
         from: usize,
         to: usize,
     },
     Remove {
+        name: String,
         index: usize,
         fallback: usize,
         bytes: std::ops::Range<usize>,
@@ -67,15 +95,28 @@ impl RenamePlan {
         if state.path != self.path {
             return;
         }
+        if matches!(&self.remap, Some(PositionChange::Rename))
+            && state.view_name.as_ref() == Some(&self.old)
+        {
+            state.view_name = super::valid_saved_name(&self.new).then(|| self.new.clone());
+        }
+        if let Some(PositionChange::Restore(_, views)) = &self.remap {
+            state.view_name = None;
+            state.view = views.positions.get(state.view).copied().unwrap_or(0);
+            state.position = None;
+            return;
+        }
         let old_index = state.view;
         if let Some(PositionChange::Views { from, to }) = &self.remap {
             state.view = reorder::new_index(old_index, *from, *to);
         }
         if let Some(PositionChange::Remove {
-            index, fallback, ..
+            name, index, fallback, ..
         }) = &self.remap
         {
-            if old_index == *index {
+            // A closed tab may have missed an external reorder.
+            if state.view_name.as_ref().map_or(old_index == *index, |n| n == name) {
+                state.view_name = None;
                 state.view = *fallback;
                 state.position = None;
                 return;
@@ -87,8 +128,10 @@ impl RenamePlan {
         if let Some(pos) = &mut state.position
             && pos.revision == super::position_revision(&self.original, old_index)
         {
-            if let Some(PositionChange::FirstPage(index)) = &self.remap
-                && *index == state.view
+            if matches!(
+                &self.remap,
+                Some(PositionChange::Filters { common: true, .. })
+            ) || matches!(&self.remap,Some(PositionChange::FirstPage(index) | PositionChange::Filters { index, .. }) if *index == state.view)
             {
                 pos.page = 0;
                 pos.scroll = [0; 2];
@@ -341,18 +384,34 @@ fn append_view(raw: &str, create: CreateView<'_>, name: &str, added: &Value) -> 
             let range = block_item(source, &items, end, index)?;
             let from = range.start;
             let item = &source[range];
-            let (prefix, _, suffix) = title_parts(source, index).ok_or(unsupported)?;
-            let first = prefix.len().checked_sub(from).ok_or(unsupported)?;
-            let last = (source.len() - suffix.len())
-                .checked_sub(from)
-                .ok_or(unsupported)?;
-            let token = item.get(first..last).ok_or(unsupported)?;
-            if token.contains(['\n', '\r']) || token.starts_with(['&', '*', '!', '|', '>']) {
-                return Err(unsupported.into());
+            if let Some((prefix, _, suffix)) = title_parts(source, index) {
+                let first = prefix.len().checked_sub(from).ok_or(unsupported)?;
+                let last = (source.len() - suffix.len())
+                    .checked_sub(from)
+                    .ok_or(unsupported)?;
+                let token = item.get(first..last).ok_or(unsupported)?;
+                if token.contains(['\n', '\r']) || token.starts_with(['&', '*', '!', '|', '>']) {
+                    return Err(unsupported.into());
+                }
+                let mut row = item.to_owned();
+                row.replace_range(first..last, &quoted);
+                row
+            } else {
+                // Add a name to a temporary copy. Only the new sequence item
+                // is appended, keeping the unnamed original byte-for-byte.
+                let renamed = patch::patch(
+                    "name",
+                    source,
+                    Some(index),
+                    &Value::Null,
+                    &Value::String(name.into()),
+                )?;
+                let ViewLayout::Block { items, end, .. } = view_layout(&renamed)? else {
+                    return Err(unsupported.into());
+                };
+                let range = block_item(&renamed, &items, end, index)?;
+                renamed[range].to_owned()
             }
-            let mut row = item.to_owned();
-            row.replace_range(first..last, &quoted);
-            row
         }
     };
     if source[..end].ends_with('\n') {
@@ -368,7 +427,7 @@ fn append_view(raw: &str, create: CreateView<'_>, name: &str, added: &Value) -> 
 fn title_parts(raw: &str, index: usize) -> Option<(&str, String, &str)> {
     let source = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let names: Names = parse(source).ok()?;
-    let field = &names.views.get(index)?.name;
+    let field = names.views.get(index)?.name.as_ref()?;
     let span = field.defined.span();
     let start = raw.len() - source.len() + span.byte_offset()? as usize;
     let end = start + span.byte_len()? as usize;
@@ -378,6 +437,41 @@ fn title_parts(raw: &str, index: usize) -> Option<(&str, String, &str)> {
     Some((raw.get(..start)?, field.value.clone(), raw.get(end..)?))
 }
 
+pub struct PreviousName {
+    source: String,
+    rev: String,
+    index: usize,
+}
+
+impl Document {
+    pub fn previous_name_request(&self) -> Option<PreviousName> {
+        let (rev, index) = self.origin.as_ref()?;
+        self.table.as_ref().ok()?;
+        Some(PreviousName {
+            source: self.source.clone(),
+            rev: rev.clone(),
+            index: *index,
+        })
+    }
+}
+
+impl PreviousName {
+    pub fn plan(
+        self,
+        vault: &Vault,
+        path: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<RenamePlan> {
+        let name = vault
+            .find_previous_base_name(path, self.index, &self.source, &cancelled)?
+            .ok_or("Нет подходящего снимка для этого представления")?;
+        if cancelled() || vault.base_changed(path, &self.rev) {
+            return Err("Поиск отменён или база изменилась".into());
+        }
+        vault.plan_named_view(path, &self.source, &self.rev, self.index, &name, None)
+    }
+}
+
 impl Vault {
     /// Only offer a title. The caller must still prepare and review a fresh rename.
     pub fn previous_base_name(
@@ -385,6 +479,16 @@ impl Vault {
         path: &str,
         index: usize,
         current: &str,
+    ) -> Result<Option<String>> {
+        self.find_previous_base_name(path, index, current, || false)
+    }
+
+    fn find_previous_base_name(
+        &self,
+        path: &str,
+        index: usize,
+        current: &str,
+        cancelled: impl Fn() -> bool,
     ) -> Result<Option<String>> {
         use std::{fs, io::Read};
         if !self.is_base(path) || !self.snapshots_enabled() {
@@ -400,6 +504,7 @@ impl Vault {
         };
         let mut files = fs::read_dir(&dir)
             .map_err(err)?
+            .take_while(|_| !cancelled())
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
@@ -409,9 +514,15 @@ impl Vault {
                 Some((e.metadata().ok()?.modified().ok()?, p))
             })
             .collect::<Vec<_>>();
+        if cancelled() {
+            return Err("Поиск отменён".into());
+        }
         files.sort_unstable_by(|a, b| b.cmp(a));
         let mut budget = 16 * 1024 * 1024;
         for (_, file) in files.into_iter().take(64) {
+            if cancelled() {
+                return Err("Поиск отменён".into());
+            }
             if budget < 1_048_577 {
                 break;
             }
@@ -483,12 +594,74 @@ impl Vault {
         create: Option<CreateView<'_>>,
     ) -> Result<RenamePlan> {
         let (rev, index) = doc.origin.as_ref().ok_or("Нужен файл базы")?;
-        if !self.is_base(path)
-            || self.revision(path, doc.source.as_bytes()) != *rev
-            || doc.table.is_err()
-        {
+        if doc.table.is_err() {
+            return Err("Выберите поддерживаемое представление".into());
+        }
+        self.plan_named_view(path, &doc.source, rev, *index, name, create)
+    }
+
+    fn plan_named_view(
+        &self,
+        path: &str,
+        raw: &str,
+        rev: &str,
+        index: usize,
+        name: &str,
+        create: Option<CreateView<'_>>,
+    ) -> Result<RenamePlan> {
+        if !self.is_base(path) || self.revision(path, raw.as_bytes()) != rev {
             return Err("Обновите базу и выберите поддерживаемое представление".into());
         }
+        Self::named_view_update(path, raw, rev, index, name, create)
+    }
+
+    pub fn plan_embedded_add_view(
+        &self,
+        path: &str,
+        doc: &Document,
+        index: usize,
+        name: &str,
+        kind: Option<&str>,
+        route: &[(String, String)],
+    ) -> Result<EmbeddedEdit> {
+        if doc.table.is_err()
+            || doc.revision != super::position_revision(&doc.source, index)
+            || index >= doc.views.len()
+            || doc.origin.as_ref().is_some_and(|(_, i)| *i != index)
+        {
+            return Err("Обновите представление базы".into());
+        }
+        let create = match kind {
+            Some(kind @ ("table" | "list" | "cards")) => CreateView::Empty(kind),
+            Some(_) => return Err("Неизвестный тип представления".into()),
+            None => CreateView::Duplicate(index),
+        };
+        self.plan_embedded_definition(path, doc, route, |target, rev| {
+            let mut plan =
+                Self::named_view_update(target, &doc.source, rev, index, name, Some(create))?;
+            plan.old = format!("Представлений · {}", doc.views.len());
+            let description = match create {
+                CreateView::Empty("table") => "Таблица".into(),
+                CreateView::Empty("list") => "Список".into(),
+                CreateView::Empty(_) => "Карточки".into(),
+                CreateView::Duplicate(i) => {
+                    format!("Копия представления {} · {}", i + 1, doc.views[i])
+                }
+            };
+            plan.new = format!("{} · {} · {description}", doc.views.len() + 1, plan.new);
+            plan.remap = Some(PositionChange::Added);
+            Ok(plan)
+        })
+    }
+
+    fn named_view_update(
+        path: &str,
+        raw: &str,
+        rev: &str,
+        index: usize,
+        name: &str,
+        create: Option<CreateView<'_>>,
+    ) -> Result<RenamePlan> {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 128 || name.chars().any(|c| {
             c.is_control()
@@ -496,7 +669,6 @@ impl Vault {
         }) {
             return Err("Укажите имя до 128 символов в одну строку".into());
         }
-        let raw = &doc.source;
         let normalized = raw.replace("\r\n", "\n");
         if normalized.contains(['\0', '\r'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
@@ -513,7 +685,8 @@ impl Vault {
             if names
                 .views
                 .iter()
-                .any(|v| v.name.value.trim().to_lowercase() == name.to_lowercase())
+                .filter_map(|v| v.name.as_ref())
+                .any(|n| n.value.trim().to_lowercase() == name.to_lowercase())
             {
                 return Err("Нужно новое уникальное имя".into());
             }
@@ -546,23 +719,75 @@ impl Vault {
             return Ok(RenamePlan {
                 remap: None,
                 path: path.into(),
-                rev: rev.clone(),
-                original: raw.clone(),
+                rev: rev.to_owned(),
+                original: raw.to_owned(),
                 old: String::new(),
                 new: name.into(),
                 replacement,
                 extra,
             });
         }
-        let field = &names.views.get(*index).ok_or("Нет представления")?.name;
-        if names.views.iter().any(|v| {
-            v.name.value.to_lowercase() == name.to_lowercase() && v.name.value != field.value
-        }) || names
+        if names.views.get(index).is_some_and(|v| v.name.is_none()) {
+            let unsupported = "Нельзя однозначно добавить имя в этом YAML";
+            let view = &expected["views"][index];
+            if !view.is_object() || view.get("name").is_some() {
+                return Err(unsupported.into());
+            }
+            if names
+                .views
+                .iter()
+                .filter_map(|v| v.name.as_ref())
+                .any(|n| n.value.trim().to_lowercase() == name.to_lowercase())
+            {
+                return Err("Нужно новое уникальное имя".into());
+            }
+            let next = Value::String(name.into());
+            let changed = match view_layout(source)? {
+                ViewLayout::Block { .. } => {
+                    patch::patch("name", source, Some(index), &Value::Null, &next)?
+                }
+                ViewLayout::Flow { begin, end } => {
+                    let items = reorder::flow_items(source, begin, end)?;
+                    if items.len() != names.views.len() {
+                        return Err(unsupported.into());
+                    }
+                    let mut out = source.to_owned();
+                    out.insert_str(items[index].start + 1, &format!("\"name\": {next}, "));
+                    out
+                }
+            };
+            expected["views"][index]["name"] = next;
+            let replacement = format!("{}{}", &raw[..raw.len() - source.len()], changed);
+            if replacement.len() > 1_048_576 || parse::<Value>(&changed)? != expected {
+                return Err(unsupported.into());
+            }
+            return Ok(RenamePlan {
+                remap: Some(PositionChange::AssignedName),
+                path: path.into(),
+                rev: rev.to_owned(),
+                original: raw.to_owned(),
+                old: format!("{} · Без названия", index + 1),
+                new: name.into(),
+                replacement,
+                extra: fields(&expected),
+            });
+        }
+        let field = names
+            .views
+            .get(index)
+            .and_then(|v| v.name.as_ref())
+            .ok_or("Нет имени представления")?;
+        if names
             .views
             .iter()
-            .filter(|v| v.name.value == field.value)
-            .count()
-            != 1
+            .filter_map(|v| v.name.as_ref())
+            .any(|n| n.value.to_lowercase() == name.to_lowercase() && n.value != field.value)
+            || names
+                .views
+                .iter()
+                .filter(|v| v.name.as_ref().is_some_and(|n| n.value == field.value))
+                .count()
+                != 1
             || name == field.value
         {
             return Err("Нужно новое уникальное имя".into());
@@ -576,13 +801,13 @@ impl Vault {
             || token.starts_with(['&', '*', '!', '|', '>'])
             || token.trim() != token
             || parse::<Value>(token)? != Value::String(field.value.clone())
-            || expected["views"][*index]["name"] != field.value
+            || expected["views"][index]["name"] != field.value
         {
             return Err(unsupported.into());
         }
         let extra = fields(&expected);
-        expected["views"][*index]["name"] = name.into();
-        let mut replacement = raw.clone();
+        expected["views"][index]["name"] = name.into();
+        let mut replacement = raw.to_owned();
         let offset = raw.len() - source.len();
         replacement.replace_range(
             offset + start..offset + end,
@@ -595,10 +820,10 @@ impl Vault {
             return Err(unsupported.into());
         }
         Ok(RenamePlan {
-            remap: None,
+            remap: Some(PositionChange::Rename),
             path: path.into(),
-            rev: rev.clone(),
-            original: raw.clone(),
+            rev: rev.to_owned(),
+            original: raw.to_owned(),
             old: field.value.clone(),
             new: name.into(),
             replacement,
@@ -614,8 +839,21 @@ impl Vault {
             &plan.path,
             &plan.rev,
             None,
-            crate::DocumentKind::Base,
-            |_| Ok(plan.replacement.clone()),
+            if plan.restored_source().is_some() {
+                crate::DocumentKind::RestoreBase
+            } else {
+                crate::DocumentKind::Base
+            },
+            |current| {
+                if let Some(PositionChange::Restore(snapshot, _)) = &plan.remap {
+                    if current != plan.original
+                        || self.read_base_snapshot(&plan.path, snapshot)? != plan.replacement
+                    {
+                        return Err("Версия изменилась. Откройте историю заново".into());
+                    }
+                }
+                Ok(plan.replacement.clone())
+            },
         )
         .map(|_| ())
     }

@@ -1,5 +1,8 @@
+#[path = "live_card_table.rs"]
+mod table;
 use super::*;
 use crate::reading::source::Action as SourceAction;
+use crate::reading::colors;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
@@ -18,6 +21,7 @@ enum Item {
     Link(usize),
     Marker(usize),
     Source,
+    Text { block: usize, line: usize, start: usize, end: usize, clipped: Pixels },
     Edit,
     MediaContext,
     Cell(usize),
@@ -27,10 +31,15 @@ enum Item {
 type Images = std::collections::HashMap<vault::LiveAsset, live_media::Tile>;
 type Placed = (Bounds<Pixels>, live_media::Tile);
 struct Block {
+    tasks: Vec<(Bounds<Pixels>, bool)>,
+    table_bands: Vec<table::Band>,
+    table_rules: Vec<(Bounds<Pixels>, Rgba)>,
     code_bands: Vec<Bounds<Pixels>>,
     rules: Vec<Bounds<Pixels>>,
-    panels: Vec<(Bounds<Pixels>, Rgba)>,
+    dividers: Vec<Bounds<Pixels>>,
+    panels: Vec<(Bounds<Pixels>, Rgba, colors::CalloutBorder)>,
     images: Vec<Placed>,
+    icons: Vec<(Bounds<Pixels>, vault::theme_colors::CalloutIcon, Rgba)>,
     regions: Vec<Region>,
     height: Pixels,
     lines: Vec<(Point<Pixels>, WrappedLine, Pixels)>,
@@ -56,7 +65,10 @@ impl Target {
                 .table
                 .as_ref()
                 .map(|t| (t.original.source.clone(), t.raw.clone())),
-            code: line.code.as_ref().map(|c| c.contents.clone()),
+            code: match action {
+                SourceAction::CopyFormula(i) => Some(crate::reading::source::card_formulas(line).nth(i)?.source.clone()),
+                _ => line.code.as_ref().map(|c| c.contents.clone()),
+            },
             kind: Destination::Source(*row, action),
         })
     }
@@ -91,6 +103,7 @@ pub(super) enum Action {
         from: usize,
         to: usize,
     },
+    Picture(String),
     Task(vault::Task),
     Marker(Target, bool),
     Link(String, String, Modifiers),
@@ -113,11 +126,15 @@ fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
     let links = row
         .links
         .iter()
-        .map(|link| (link.range.clone(), link_style));
+        .map(|link| (link.range.clone(), HighlightStyle {
+            color: Some(colors::link(light,&link.target,rgb(if light {0x6034a0}else{0xc4a7ff})).into()),
+            ..link_style
+        }));
     let markers = row.markers.iter().map(|m| {
         let style = if matches!(m.kind, vault::LiveMarkerKind::Tag(_)) {
             HighlightStyle {
-                background_color: Some(rgba(if light { 0x8866dd22 } else { 0xb899ff33 }).into()),
+                color: colors::get(light,"--tag-color").map(Into::into).or(link_style.color),
+                background_color: Some(colors::color(light,"--tag-background",rgba(if light { 0x8866dd22 } else { 0xb899ff33 })).into()),
                 underline: None,
                 ..link_style
             }
@@ -140,6 +157,7 @@ fn runs(row: &vault::LiveRow, base: TextStyle, light: bool) -> Vec<TextRun> {
     if start < row.text.len() {
         runs.push(base.to_run(row.text.len() - start));
     }
+    reading::inline_code::apply(&mut runs, &row.formats, row.text.len());
     runs
 }
 
@@ -292,6 +310,8 @@ type Source = (Arc<vault::LiveNotes>, usize, usize);
 #[derive(Default)]
 pub(super) struct Cards {
     pub pictures: live_media::PictureHits,
+    has_tasks: Cell<bool>,
+    pub(crate) hover_surface: Cell<Option<HitboxId>>,
     source: RefCell<Vec<Source>>,
     images: RefCell<Images>,
     #[cfg(test)]
@@ -299,16 +319,23 @@ pub(super) struct Cards {
     hits: RefCell<Vec<Region>>,
     held: RefCell<Option<(Point<Pixels>, Modifiers, Region)>>,
     light: Cell<bool>,
+    guides: Cell<bool>,
+    palette_version: Cell<u64>,
     ready: Cell<bool>,
     blocks: RefCell<BTreeMap<usize, Vec<Block>>>,
     #[cfg(test)]
     pub(super) painted: Cell<bool>,
 }
 impl Cards {
+    pub(super) fn has_task_boxes(&self) -> bool {
+        self.has_tasks.get()
+    }
+
     pub(super) fn replace(
         &self,
         source: Vec<Source>,
         light: bool,
+        guides: bool,
         cache: &figures::Cache,
         pictures: &pictures::Cache,
     ) -> bool {
@@ -335,7 +362,8 @@ impl Cards {
             && images
                 .iter()
                 .all(|(f, t)| current.get(f).is_some_and(|c| t.image.ptr_eq(&c.image)))
-            && self.light.get() == light
+            && self.light.get() == light && self.guides.get() == guides
+            && self.palette_version.get()==colors::version()
             && old.len() == source.len()
             && old
                 .iter()
@@ -347,6 +375,8 @@ impl Cards {
         self.hits.borrow_mut().clear();
         self.held.borrow_mut().take();
         self.light.set(light);
+        self.guides.set(guides);
+        self.palette_version.set(colors::version());
         *current = images;
         *old = source;
         self.ready.set(false);
@@ -357,7 +387,7 @@ impl Cards {
     pub(super) fn prepare(&self, resized: bool, width: Pixels, lh: Pixels, w: &mut Window) -> bool {
         #[cfg(test)]
         self.painted_images.set(0);
-        self.pictures.areas.borrow_mut().clear();
+        self.pictures.clear();
         // A prepaint can move or clip a spacer without changing its measured size.
         self.hits.borrow_mut().clear();
         if self.ready.replace(true) && !resized {
@@ -365,15 +395,21 @@ impl Cards {
         }
         let mut blocks = self.blocks.borrow_mut();
         blocks.clear();
+        self.has_tasks.set(false);
         let style = w.text_style();
         let light = self.light.get();
         for (page, index, sheet) in self.source.borrow().iter() {
             let card = &page.cards[*index];
             let mut y = px(6.);
             let mut placed = vec![];
+            let mut icons = vec![];
             let mut panels = vec![];
+            let mut tasks = Vec::new();
+            let mut table_bands=vec![];
+            let mut table_rules=vec![];
             let mut code_bands = vec![];
             let mut rules = vec![];
+            let mut dividers = vec![];
             let mut lines = vec![];
             let mut regions = vec![];
             let controls = |w: &Window,
@@ -439,24 +475,45 @@ impl Cards {
                 y + lh + px(4.)
             };
             y = controls(w, y, &mut lines, &mut regions);
-            for (relative, row) in card.page_rows(*sheet).iter().enumerate() {
+            let rows = card.page_rows(*sheet);
+            let mut columns = table::Columns::default();
+            for (relative, row) in rows.iter().enumerate() {
                 let row_index = card.page_start(*sheet) + relative;
                 let lh = if row.heading {
                     if !row.continuation {
                         y += px(5.);
                     }
-                    lh * (reading::lists::heading_size(row.heading_level) / 16.)
+                    lh * reading::lists::heading_scale(row.heading_level)
                 } else {
                     lh
                 };
                 let layout = row.layout;
                 let list_indent = layout.list_depth.saturating_sub(1).min(12) as f32 * 18.;
-                let mut x = px(12. + row.depth as f32 * 10. + list_indent).min(width * 0.4);
+                let plain_indent = lh * (layout.indent_columns.unwrap_or(0).min(48) as f32 * 0.29);
+                let mut x = (px(12. + row.depth as f32 * 10. + list_indent) + plain_indent).min(width * 0.4);
                 let top = y;
                 let quote_start = rules.len();
+                if self.guides.get() {
+                    let origin = px(12. + row.depth as f32 * 10.);
+                    let mut columns = layout.plain_guides;
+                    while columns != 0 {
+                        let at = columns.trailing_zeros();
+                        columns &= columns - 1;
+                        let left = origin + lh * (0.32 + at as f32 * 0.29);
+                        if left < x {
+                            rules.push(Bounds::new(point(left, top), size(px(1.), px(0.))));
+                        }
+                    }
+                    for level in 0..layout.list_depth.saturating_sub(1).min(12) {
+                        let left = origin + px(18. * level as f32) + lh * 0.86;
+                        if left < x {
+                            rules.push(Bounds::new(point(left, top), size(px(1.), px(0.))));
+                        }
+                    }
+                }
                 let quotes = layout
                     .quotes
-                    .saturating_sub(row.callout.map_or(0, |p| p.level + 1));
+                    .saturating_sub(row.callout.as_ref().map_or(0, |p| p.level + 1));
                 for _ in 0..quotes.min(8) {
                     if x >= width * 0.48 {
                         break;
@@ -466,17 +523,28 @@ impl Cards {
                 }
                 let quote_end = rules.len();
                 let mut title = None;
-                if let Some(panel) = row.callout {
+                let mut inset_right = px(0.);
+                let mut inset_bottom = px(0.);
+                if let Some(panel) = &row.callout {
                     x = (x + px(14.) * panel.level.min(8) as f32).min(width * 0.4);
-                    let color = reading::callout_color(panel.kind, light);
+                    let color = reading::callout_color(panel.kind, &panel.identifier, light);
+                    let same = |index:usize| rows.get(index)
+                        .and_then(|r| r.callout.as_ref())
+                        .is_some_and(|other| other.same_block(panel));
+                    let border = colors::callout_border(light, &panel.identifier, color, f32::from(lh)*0.6)
+                        .row(relative==0 || !same(relative-1), !same(relative+1));
                     panels.push((
                         Bounds::new(
                             point(x, top),
                             size((width - x - px(4.)).max(px(0.)), px(0.)),
                         ),
                         color,
+                        border,
                     ));
-                    x += px(9.);
+                    y += px(border.widths[0]);
+                    inset_right = px(border.widths[1]);
+                    inset_bottom = px(border.widths[2]);
+                    x += px(9.).max(px(border.widths[3]+3.));
                     if panel.header {
                         title = Some(color);
                         if !row.continuation {
@@ -485,11 +553,16 @@ impl Cards {
                                 Some(false) => " ▾",
                                 None => "",
                             };
-                            let label = format!("{}{}", vault::callout_icon(panel.kind), arrow);
+                            let icon_start = x;
+                            let side = lh * 0.66;
+                            let asset = colors::callout_icon(light, &panel.identifier, panel.kind);
+                            icons.push((Bounds::new(point(x, y+(lh-side)*0.5),size(side,side)),asset,color));
+                            x += side + px(5.);
+                            let label = arrow.to_owned();
                             let mut icon = style.clone();
                             icon.color = color.into();
                             let run = icon.to_run(label.len());
-                            if let Ok(shaped) = w.text_system().shape_text(
+                            if !arrow.is_empty() && let Ok(shaped) = w.text_system().shape_text(
                                 label.into(),
                                 lh * 0.61,
                                 &[run],
@@ -498,15 +571,13 @@ impl Cards {
                             ) {
                                 for l in shaped {
                                     let span = l.size(lh).width + px(6.);
-                                    if !arrow.is_empty() {
-                                        regions.push(Region {
-                                            area: Bounds::new(point(x, y), size(span, lh)),
-                                            page: Arc::downgrade(page),
-                                            card: *index,
-                                            row: row_index,
-                                            item: Item::Fold,
-                                        });
-                                    }
+                                    regions.push(Region {
+                                        area: Bounds::new(point(icon_start, y), size(x-icon_start+span, lh)),
+                                        page: Arc::downgrade(page),
+                                        card: *index,
+                                        row: row_index,
+                                        item: Item::Fold,
+                                    });
                                     lines.push((point(x, y), l, lh));
                                     x += span;
                                 }
@@ -514,9 +585,13 @@ impl Cards {
                         }
                     }
                 }
-                if layout.list_depth > 0 || row.heading {
+                if layout.list_depth > 0 || layout.indent_columns.is_some() || row.heading {
                     let mut style = style.clone();
-                    style.color = rgb(if light { 0x656571 } else { 0xaaaab4 }).into();
+                    style.color = if layout.list_depth > 0 {
+                        colors::list_marker(light, card.collapsed(row_index).unwrap_or(false)).into()
+                    } else {
+                        rgb(if light { 0x656571 } else { 0xaaaab4 }).into()
+                    };
                     let shape = |text: String| {
                         let run = style.to_run(text.len());
                         w.text_system()
@@ -542,7 +617,7 @@ impl Cards {
                         }
                     }
                     x += fold_width;
-                    if !row.heading && row.task.is_none() {
+                    if layout.list_depth > 0 && !row.heading && row.task.is_none() {
                         let marker = reading::lists::marker_label(layout);
                         let mut span = lh * 0.9;
                         if !marker.is_empty()
@@ -554,20 +629,32 @@ impl Cards {
                         x += span;
                     }
                 }
-                let finish_panel = |panels: &mut Vec<(Bounds<Pixels>, Rgba)>,
+                let width = (width - inset_right).max(px(0.));
+                let finish_panel = |panels: &mut Vec<(Bounds<Pixels>, Rgba, colors::CalloutBorder)>,
                                     rules: &mut Vec<Bounds<Pixels>>,
                                     bottom: Pixels| {
                     for bar in &mut rules[quote_start..quote_end] {
                         bar.size.height = bottom - top;
                     }
                     if row.callout.is_some()
-                        && let Some((area, _)) = panels.last_mut()
+                        && let Some((area, _, _)) = panels.last_mut()
                     {
                         area.size.height = bottom - top;
                     }
                 };
-                let gutter = if row.source.is_some() && width >= lh * 4. {
+                let top = top + row.callout.as_ref().and_then(|_| panels.last())
+                    .map_or(px(0.), |(_, _, border)| px(border.widths[0]));
+                // A standalone image consumes the whole row. Keep its source
+                // control beside the image even in narrow split panes.
+                let media_only = matches!(row.assets.as_slice(), [(span, asset)]
+                    if span.start == 0 && span.end == row.text.len()
+                        && !matches!(asset, vault::LiveAsset::Formula(f) if f.kind == vault::FigureKind::Inline));
+                let gutter = if row.source.is_none() {
+                    px(0.)
+                } else if width >= lh * 4. {
                     lh
+                } else if media_only && width - x - px(8.) >= lh * 1.8 {
+                    lh * 0.8
                 } else {
                     px(0.)
                 };
@@ -686,21 +773,52 @@ impl Cards {
                         regions.push(region(item, x, right - x));
                     }
                 };
-                if layout.rule || (row.text.is_empty() && row.code.is_none()) {
+                if layout.rule || (row.text.is_empty() && row.code.is_none() && row.table.is_none())
+                {
                     if layout.rule {
-                        rules.push(Bounds::new(point(x, y + lh * 0.5), size(available, px(1.))));
+                        dividers.push(Bounds::new(point(x, y + lh * 0.5), size(available, px(1.))));
                     }
                     y += lh;
+                    y += inset_bottom;
                     finish_panel(&mut panels, &mut rules, y);
                     source_hits(&mut regions, y, true);
                     continue;
                 }
                 let images = self.images.borrow();
-                if let [(r, f)] = row.assets.as_slice()
-                    && !matches!(f,vault::LiveAsset::Formula(fig) if fig.kind==vault::FigureKind::Inline)
-                    && r.start == 0
-                    && r.end == row.text.len()
-                    && let Some(tile) = images.get(f)
+                if let Some(table) = &row.table {
+                    let anchor = Region {
+                        area: Bounds::new(point(x, y), size(available, lh)),
+                        page: Arc::downgrade(page),
+                        card: *index,
+                        row: row_index,
+                        item: Item::Cell(0),
+                    };
+                    if relative >= columns.end {
+                        columns =
+                            table::Columns::measure(rows, relative, table, lh, &style, light, w);
+                    }
+                    y = table::layout(
+                        row,
+                        table,
+                        &columns,
+                        anchor,
+                        light,
+                        &style,
+                        &images,
+                        w,
+                        &mut lines,
+                        &mut regions,
+                        &mut placed,
+                        &mut table_rules,
+                        &mut table_bands,
+                    );
+                    y += inset_bottom;
+                    finish_panel(&mut panels, &mut rules, y);
+                    source_hits(&mut regions, y, true);
+                    continue;
+                }
+                if media_only
+                    && let Some(tile) = images.get(&row.assets[0].1)
                 {
                     let scale = (f32::from(available) / tile.width)
                         .min(1.)
@@ -708,8 +826,9 @@ impl Cards {
                     let sz = size(px(tile.width * scale), px(tile.height * scale));
                     let dest = Bounds::new(point(x + (available - sz.width) / 2., y + px(3.)), sz);
                     placed.push((dest, tile.clone()));
-                    y += sz.height + px(6.);
+                    y += (sz.height + px(6.)).max(gutter);
                     finish_code(&mut code_bands, &mut y);
+                    y += inset_bottom;
                     finish_panel(&mut panels, &mut rules, y);
                     source_hits(&mut regions, y, false);
                     continue;
@@ -722,8 +841,17 @@ impl Cards {
                     (false, false) => 0xd2d0d7,
                 })
                 .into();
+                if row.heading {
+                    run.color=colors::heading(light,row.heading_level,run.color.into()).into();
+                } else if let Some(color)=colors::get(light,"--text-normal") {
+                    run.color=color.into();
+                }
+                if row.code.is_some() && let Some(color)=colors::get(light,"--code-normal") {
+                    run.color=color.into();
+                }
                 if row.task.as_ref().is_some_and(|task| task.done) {
-                    run.color = rgb(if light { 0x6a6a73 } else { 0x9b9ba6 }).into();
+                    run.color = colors::completed_task(light).into();
+                    if let Some(strike) = colors::task_strike(light) { run.strikethrough = Some(strike); }
                 }
                 if let Some(color) = title {
                     run.color = color.into();
@@ -736,19 +864,30 @@ impl Cards {
                 }
                 if row.code.is_some() && row.text.trim().is_empty() {
                     finish_code(&mut code_bands, &mut y);
+                    y += inset_bottom;
                     finish_panel(&mut panels, &mut rules, y);
                     source_hits(&mut regions, y, true);
                     continue;
                 }
                 let runs = runs(row, run, light);
+                let mut display = row.text.clone();
+                let vector = row.task.as_ref().filter(|_| display.starts_with(['☐', '☑']));
+                if vector.is_some() {
+                    // Both symbols and the em space occupy exactly three UTF-8 bytes.
+                    display.replace_range(0.."☐".len(), "\u{2003}");
+                }
                 if let Ok(shaped) = w.text_system().shape_text(
-                    row.text.clone().into(),
+                    display.into(),
                     lh * 0.6,
                     &runs,
                     Some(available),
                     None,
                 ) {
                     if row.task.is_some() && !shaped.is_empty() {
+                        if let Some(task) = vector {
+                            self.has_tasks.set(true);
+                            tasks.push((Bounds::new(point(x, y), size(lh * 0.6, lh)), task.done));
+                        }
                         regions.push(Region {
                             area: Bounds::new(point(x - px(3.), y), size(lh * 0.8, lh)),
                             page: Arc::downgrade(page),
@@ -778,11 +917,37 @@ impl Cards {
                                 item,
                             });
                         }
+                        // Register wrapped text after links and markers but before
+                        // the row fallback. Keep the shaped line for glyph hit testing.
+                        if row.source.is_some() && !row.source_map.is_empty() && l.len() == row.text.len() {
+                            let mut start = 0;
+                            let mut top = y;
+                            for end in l.wrap_boundaries().iter()
+                                .map(|b| l.runs()[b.run_ix].glyphs[b.glyph_ix].index)
+                                .chain([l.len()])
+                            {
+                                let span = l.unwrapped_layout.x_for_index(end) - l.unwrapped_layout.x_for_index(start);
+                                if span > px(0.) && start < end {
+                                    regions.push(Region {
+                                        area: Bounds::new(point(x, top), size(span.min(available), lh)),
+                                        page: Arc::downgrade(page),
+                                        card: *index, row: row_index,
+                                        item: Item::Text {
+                                            block: blocks.get(&card.line).map_or(0, Vec::len),
+                                            line: lines.len(), start, end, clipped: px(0.),
+                                        },
+                                    });
+                                }
+                                top += lh;
+                                start = end;
+                            }
+                        }
                         let h = l.size(lh).height;
                         lines.push((point(x, y), l, lh));
                         y += h;
                     }
                     finish_code(&mut code_bands, &mut y);
+                    y += inset_bottom;
                     finish_panel(&mut panels, &mut rules, y);
                     source_hits(&mut regions, y, true);
                 }
@@ -793,8 +958,13 @@ impl Cards {
             blocks.entry(card.line).or_default().push(Block {
                 panels,
                 rules,
+                dividers,
                 code_bands,
+                tasks,
+                table_bands,
+                table_rules,
                 images: placed,
+                icons,
                 regions,
                 height: y + px(6.),
                 lines,
@@ -912,7 +1082,7 @@ impl Cards {
         if hit.item == Item::MediaContext {
             return false;
         }
-        if matches!(hit.item, Item::Source | Item::Cell(_)) {
+        if matches!(hit.item, Item::Source | Item::Text { .. } | Item::Cell(_)) {
             if ev.modifiers != Modifiers::default() {
                 return false;
             }
@@ -959,7 +1129,7 @@ impl Cards {
         let action = match down.item {
             Item::MediaContext => return None,
             Item::Cell(column) => {
-                let action = reading::source::cell_action(row.table.as_ref()?, column)?;
+                let action = reading::source::cell_action(row.table.as_ref()?, column, false)?;
                 Action::Marker(Target::source(row, action)?, false)
             }
             Item::CopyCode => Action::Marker(Target::source(row, SourceAction::CopyCode)?, false),
@@ -977,6 +1147,19 @@ impl Cards {
             Item::Link(i) => {
                 let link = &row.links[i];
                 Action::Link(link.from.clone(), link.target.clone(), modifiers)
+            }
+            Item::Text { block, line, start, end, clipped } => {
+                let blocks = self.blocks.borrow();
+                let shaped = &blocks.get(&page.cards[down.card].line)?.get(block)?.lines.get(line)?.1;
+                let layout = &shaped.unwrapped_layout;
+                let x = point.x - down.area.left() + clipped + layout.x_for_index(start);
+                let mut byte = layout.closest_index_for_x(x).clamp(start, end);
+                if byte == end {
+                    byte = row.text.get(start..end)?.char_indices().next_back()?.0 + start;
+                }
+                let action = row.literal_cursor(byte)
+                    .map(|(at,ch)|SourceAction::Literal(at,ch)).unwrap_or(SourceAction::Jump);
+                Action::Marker(Target::source(row, action)?, false)
             }
             Item::Edit | Item::Source => {
                 Action::Marker(Target::source(row, SourceAction::Jump)?, false)
@@ -1020,27 +1203,54 @@ impl Cards {
                     Bounds::new(at, size(px(3.), block.height)),
                     rgb(if light { 0x8364b2 } else { 0x9476c6 }),
                 ));
-                for (relative, color) in &block.panels {
+                for (relative, color, border) in &block.panels {
                     let origin = at + relative.origin;
                     w.paint_quad(fill(
                         Bounds::new(origin, relative.size),
                         Rgba { a: 0.105, ..*color },
                     ));
+                    border.paint(Bounds::new(origin, relative.size), w);
+                }
+                for divider in &block.dividers {
                     w.paint_quad(fill(
-                        Bounds::new(origin, size(px(3.), relative.size.height)),
-                        *color,
+                        Bounds::new(at + divider.origin, divider.size),
+                        reading::rule_color(light),
                     ));
                 }
                 for rule in &block.rules {
                     w.paint_quad(fill(
                         Bounds::new(at + rule.origin, rule.size),
-                        rgb(if light { 0xb4a8cc } else { 0x685b80 }),
+                        if rule.size.width == px(1.) {
+                            colors::color(light, "--indentation-guide-color", rgba(if light { 0x00000022 } else { 0xffffff24 }))
+                        } else {
+                            rgb(if light { 0xb4a8cc } else { 0x685b80 })
+                        },
                     ));
+                }
+                let mut rows = crate::live::hover_regions::Rows::default();
+                for band in &block.table_bands {
+                    if band.hover.is_some() {
+                        let area = Bounds::new(at + band.area.origin, band.area.size);
+                        rows.add(band.row, area.intersect(&w.content_mask().bounds));
+                    }
+                }
+                let hovered = rows.watch(self.hover_surface.get(), w);
+                for band in &block.table_bands {
+                    let color = if hovered == Some(band.row) { band.hover.or(band.base) } else { band.base };
+                    if let Some(color) = color {
+                        let rect = band.area;
+                        let origin = at + rect.origin + point(px(1.), px(1.));
+                        let inner = size((rect.size.width - px(1.)).max(px(0.)), (rect.size.height - px(2.)).max(px(0.)));
+                        w.paint_quad(fill(Bounds::new(origin, inner), color));
+                    }
+                }
+                for (rect, color) in &block.table_rules {
+                    w.paint_quad(fill(Bounds::new(at + rect.origin, rect.size), *color));
                 }
                 for band in &block.code_bands {
                     w.paint_quad(fill(
                         Bounds::new(at + band.origin, band.size),
-                        rgb(if light { 0xebeaf1 } else { 0x1e1e23 }),
+                        colors::color(light,"--code-background",rgb(if light { 0xebeaf1 } else { 0x1e1e23 })),
                     ));
                 }
                 for (offset, shaped, height) in &block.lines {
@@ -1052,6 +1262,22 @@ impl Cards {
                         w,
                         cx,
                     );
+                }
+                let mut checks = crate::live::hover_regions::Rows::default();
+                for (i, (area, _)) in block.tasks.iter().enumerate() {
+                    let rect = Bounds::new(at + area.origin, area.size);
+                    checks.add(i, rect.intersect(&w.content_mask().bounds));
+                }
+                let hovered = checks.watch(self.hover_surface.get(), w);
+                for (i, (area, done)) in block.tasks.iter().enumerate() {
+                    let rect = Bounds::new(at + area.origin, area.size);
+                    reading::task_box::paint(rect, light, *done, hovered == Some(i), f32::from(lh) * 0.6, w);
+                }
+                for (relative, icon, color) in &block.icons {
+                    let dest=Bounds::new(at+relative.origin,relative.size);
+                    if let Some(image)=reading::callout_icons::image_for(icon,*color) {
+                        let _=w.paint_image(bounds,dest,Default::default(),image,0,false);
+                    }
                 }
                 for (relative, tile) in &block.images {
                     let dest = Bounds::new(at + relative.origin, relative.size);
@@ -1067,11 +1293,15 @@ impl Cards {
                 for region in &block.regions {
                     let mut visible = region.clone();
                     visible.area.origin += at;
+                    let left = visible.area.left();
                     visible.area = visible.area.intersect(&w.content_mask().bounds);
+                    if let Item::Text { clipped, .. } = &mut visible.item {
+                        *clipped = visible.area.left() - left;
+                    }
                     if visible.area.size.width > px(0.) && visible.area.size.height > px(0.) {
                         if !matches!(
                             visible.item,
-                            Item::Source | Item::MediaContext | Item::Cell(_)
+                            Item::Source | Item::Text { .. } | Item::MediaContext | Item::Cell(_) | Item::Task
                         ) && visible.area.contains(&w.mouse_position())
                         {
                             w.paint_quad(fill(visible.area, rgba(0x9e81ef44)).corner_radii(px(3.)));
@@ -1125,6 +1355,7 @@ mod tests {
     #[test]
     fn link_style_composes_with_markdown_in_both_themes() {
         let row = vault::LiveRow {
+            source_map: vec![],
             table: None,
             source: None,
             code: None,

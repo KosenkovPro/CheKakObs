@@ -1,6 +1,12 @@
 use super::*;
 use file_window::FileState;
 
+impl Tab {
+    pub(super) fn survives_close_others(&self, keep: &str) -> bool {
+        self.pinned || self.popout.is_some() || self.n.path == keep
+    }
+}
+
 pub(super) enum Preview {
     Board(Box<board::View>),
     Base(Box<bases::View>),
@@ -57,17 +63,59 @@ impl Desk {
         }
         self.action(Cmd::Open(path), w, cx);
     }
-    pub(super) fn close_group_files(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn keep_file_tab(&self, path: &str, keep: &str) -> bool {
+        path == keep
+            || self.main_links[0].file_pins.contains(path)
+            || self.files_out.contains_key(path)
+    }
+    pub(super) fn surviving_file_slots(&self, keep: &str) -> Vec<(String, usize)> {
+        let notes = self.group_tabs();
+        let row = self.file_row(notes.len());
+        let mut rank = 0;
+        let mut files = vec![];
+        for &id in row.order.iter() {
+            if let Some(t) = notes.get(id) {
+                rank += usize::from(t.survives_close_others(keep));
+            } else if let Some(i) = row.file(id) {
+                let path = row.files[i].0;
+                if self.keep_file_tab(path, keep) {
+                    files.push((path.to_owned(), rank));
+                }
+            } else if let Some(i) = id.checked_sub(row.blank_start()) {
+                rank += usize::from(
+                    self.main_links[0]
+                        .links
+                        .get(&i)
+                        .is_some_and(|l| l.pinned.get()),
+                );
+            }
+        }
+        files
+    }
+    pub(super) fn close_group_files(&mut self, keep: Option<&str>, files: Vec<(String, usize)>) {
         use file_window::FileState;
-        self.leave_board();
-        self.leave_base();
+        if keep.is_none() {
+            self.leave_board();
+            self.leave_base();
+        }
+        let pins = &self.main_links[0].file_pins;
         if let Some(p) = &mut self.split {
             for view in std::mem::take(&mut p.state.shared) {
-                view.put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
+                if Some(view.path()) == keep
+                    || pins.contains(view.path())
+                    || self.files_out.contains_key(view.path())
+                {
+                    p.state.shared.push(view);
+                } else {
+                    view.put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
+                }
             }
         }
         let outside = |path: &str| {
-            self.grid.file(path).is_some()
+            Some(path) == keep
+                || pins.contains(path)
+                || self.files_out.contains_key(path)
+                || self.grid.file(path).is_some()
                 || self
                     .split
                     .as_ref()
@@ -77,16 +125,7 @@ impl Desk {
         self.boards.retain(|v| outside(&v.path));
         self.bases.retain(|v| outside(&v.path));
         self.pdf.tabs.retain(|v| outside(&v.path));
-        self.file_slots.clear();
-        let closed = self
-            .files_out
-            .keys()
-            .filter(|p| !outside(p))
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in closed {
-            self.dismiss_file_window(&path, cx);
-        }
+        self.file_slots = files;
     }
     pub(super) fn close_shared(
         &mut self,
@@ -137,8 +176,7 @@ impl Desk {
             }
             vault::FileView::Base(state) => Preview::Base(Box::new(self.load_base(state, cx))),
             vault::FileView::Pdf(state) => {
-                let mut target = vault::PdfTarget::new(path.to_owned());
-                target.page = state.page;
+                let target = state.target(self.v.pdf_stamp(path));
                 Preview::Pdf(target, state.clone())
             }
         }

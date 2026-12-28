@@ -3,12 +3,7 @@ use crate::popout::palette::Target;
 use gpui_component::menu::PopupMenu;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy)]
-enum Side {
-    Others,
-    Left,
-    Right,
-}
+use crate::tab_search::Side;
 
 #[derive(PartialEq, Eq)]
 struct Strip(Vec<(Target, bool)>, Vec<linked::SlotIdentity>);
@@ -48,11 +43,7 @@ impl Strip {
             .enumerate()
             .filter_map(move |(pos, (target, pinned))| {
                 let pivot = pivot?;
-                let include = match side {
-                    Side::Others => pos != pivot,
-                    Side::Left => pos < pivot,
-                    Side::Right => pos > pivot,
-                };
+                let include = side.includes(pos, pivot);
                 (include && !pinned).then_some((pos, target))
             })
     }
@@ -72,16 +63,13 @@ pub(in crate::popout) fn menu(
     anchor: Target,
     cx: &App,
 ) -> PopupMenu {
-    let Ok(Ok(strip)) = weak.read_with(cx, |p, cx| {
-        p.desk.read_with(cx, |d, _| Rc::new(Strip::capture(d, h)))
+    let Ok(Ok((strip, labels))) = weak.read_with(cx, |p, cx| {
+        p.desk
+            .read_with(cx, |d, _| (Rc::new(Strip::capture(d, h)), Side::labels(d)))
     }) else {
         return menu;
     };
-    for (side, label) in [
-        (Side::Others, "Закрыть другие вкладки"),
-        (Side::Left, "Закрыть вкладки слева"),
-        (Side::Right, "Закрыть вкладки справа"),
-    ] {
+    for (side, label) in labels {
         let count = strip.targets(anchor, side).count();
         if count == 0 {
             continue;
@@ -107,6 +95,46 @@ impl Popout {
         cx: &mut Context<Self>,
     ) {
         self.close_group(anchor, Side::Others, None, w, cx)
+    }
+
+    pub(crate) fn mcp_close_neighbors(
+        &mut self,
+        args: &serde_json::Value,
+        views: &mut tab_search::Views,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        use tab_search::WindowTab;
+        let (side, preview) = Side::request(args)?;
+        let h = w.window_handle();
+        let owner = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = owner.read(cx);
+        let anchor = match views.close_window_target(d, args, h)? {
+            WindowTab::Editor(id) => Target::Editor(id),
+            WindowTab::Blank(index) => Target::Blank(index),
+            _ => return Err("Choose an editor window tab"),
+        };
+        let strip = Strip::capture(d, h);
+        let count = strip.targets(anchor, side).count();
+        if !preview && count > 0 {
+            tab_search::Views::guard_tabs(d, cx)?;
+            if d.window_tabs(h).iter().any(|t| t.e.read(cx).is_composing())
+                || d.window_rows.get(&h.window_id()).is_some_and(|r| {
+                    r.links
+                        .values()
+                        .any(|l| l.editor().is_some_and(|e| e.read(cx).is_composing()))
+                })
+            {
+                return Err("Finish composing text first");
+            }
+            self.close_group(anchor, side, Some(&strip), w, cx);
+            if Strip::capture(owner.read(cx), h).0.len() + count != strip.0.len() {
+                return Err("Could not close the selected tabs. Refresh desktop_views");
+            }
+        }
+        Ok(
+            serde_json::json!({"preview":preview,"count":count,"closed":if preview{0}else{count},"stopped":null}),
+        )
     }
 
     fn close_group(

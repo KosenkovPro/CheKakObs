@@ -5,6 +5,8 @@ use std::io::Read;
 pub struct Picture {
     pub path: String,
     pub size: Option<(u32, Option<u32>)>,
+    /// Source note and outer Markdown destination for a linked image.
+    pub link: Option<(String, String)>,
 }
 
 pub(super) fn dimensions(raw: &str) -> Option<(u32, Option<u32>)> {
@@ -179,6 +181,45 @@ impl Vault {
         Some(Ok(path.clone()))
     }
 
+    /// Local pictures inside one link, with source ranges including the '!'.
+    pub fn caption_pictures(
+        &self,
+        from: &str,
+        raw: &str,
+        target: &str,
+        resolve: impl Fn(usize, &str) -> Option<String>,
+        span: &std::ops::Range<usize>,
+        row: Option<&MarkdownRow>,
+    ) -> Vec<(std::ops::Range<usize>, Picture)> {
+        if span.len() != raw.len() {
+            return Vec::new();
+        }
+        let images = graph::linked_images(raw);
+        if images.is_empty() || row.is_some_and(|row| !row.contains_span(span)) {
+            return Vec::new();
+        }
+        // The enclosing destination may be defined elsewhere in the note.
+        // Use the same resolved address as the text in the caption.
+        if crate::markup::link_caption(raw, target).is_none() {
+            return Vec::new();
+        }
+        images
+            .into_iter()
+            .filter_map(|(inner, address)| {
+                let r = inner.start - 1..inner.end;
+                let source = span.start + r.start..span.start + r.end;
+                let resolved;
+                let spelling = if address.is_none() {
+                    resolved = resolve(source.start, &raw[r])?;
+                    &resolved
+                } else { &raw[r] };
+                let mut pic = self.picture_at(from, spelling, &source, row)?.ok()?;
+                pic.link = Some((from.to_owned(), target.to_owned()));
+                Some((source, pic))
+            })
+            .collect()
+    }
+
     /// A table escapes pipe separators in wiki sizes and Markdown alt text.
     /// Only unescape after confirming the full embed belongs to one cell.
     pub fn picture_at(
@@ -188,6 +229,21 @@ impl Vault {
         span: &std::ops::Range<usize>,
         row: Option<&MarkdownRow>,
     ) -> Option<Result<Picture>> {
+        if let Some((inner, _, _)) = graph::linked_image(raw) {
+            let (whole, _, target) = graph::visible_links(raw, raw).next()?;
+            if whole != (0..raw.len()) {
+                return None;
+            }
+            crate::markup::link_caption(raw, target)?;
+            return self
+                .picture_at(from, &raw[inner.start - 1..inner.end], span, row)
+                .map(|result| {
+                    result.map(|mut picture| {
+                        picture.link = Some((from.to_owned(), target.to_owned()));
+                        picture
+                    })
+                });
+        }
         if let Some(row) = row {
             if !row.contains_span(span) {
                 return None;
@@ -232,7 +288,7 @@ impl Vault {
         }
         Some(
             path.unwrap_or_else(|| Err(format!("Изображение недоступно · {name}")))
-                .map(|path| Picture { path, size }),
+                .map(|path| Picture { path, size, link: None }),
         )
     }
 

@@ -4,6 +4,33 @@ use gpui_component::menu::PopupMenu;
 use std::rc::Rc;
 use trail::Outcome;
 
+pub(crate) struct BlockQuery {
+    pub query: String,
+    pub message: String,
+}
+
+pub(crate) enum FragmentJump {
+    Line(u32),
+    Choose(BlockQuery),
+}
+
+pub(crate) fn fragment_destination(text: &str, link: &str, lang: vault::UiLanguage) -> vault::Result<FragmentJump> {
+    let resolution = vault::resolve_fragment(text, link);
+    if let vault::FragmentResolution::DuplicateBlock(rows) = &resolution
+        && let Some(marker) = rows.first().and_then(|&row| text.lines().nth(row))
+            .and_then(|line| line.split_whitespace().next_back())
+    {
+        let reason = resolution.into_range(lang).unwrap_err();
+        return Ok(FragmentJump::Choose(BlockQuery {
+            query: format!("id:{marker}"),
+            message: format!("{reason} · {link}"),
+        }));
+    }
+    resolution.into_range(lang)
+        .map(|rows| FragmentJump::Line(rows.start as u32))
+        .map_err(|reason| format!("{reason} · {link}"))
+}
+
 struct VisitMenu {
     pane: PaneTarget,
     owner: EntityId,
@@ -60,6 +87,15 @@ impl VisitMenu {
     }
 }
 
+pub(super) fn next_visit(desk: &Desk, pane: PaneTarget, back: bool) -> Option<&str> {
+    let entries = if pane == PaneTarget::Active {
+        if back { &desk.back } else { &desk.ahead }
+    } else {
+        VisitMenu::source(desk, pane, back)?.1
+    };
+    entries.last().map(|visit| visit.path())
+}
+
 pub(super) fn visit_menu(
     mut menu: PopupMenu,
     desk: &WeakEntity<Desk>,
@@ -75,7 +111,7 @@ pub(super) fn visit_menu(
         return menu;
     };
     if entries.is_empty() {
-        return menu.label("Нет переходов");
+        return menu.label(s.appearance.language.text("Нет переходов", "No history"));
     }
     let snapshot = Rc::new(VisitMenu {
         pane,
@@ -100,8 +136,20 @@ pub(super) fn visit_menu(
                 s.accent(),
                 cx,
             )
-            .on_click(move |_, w, cx| {
-                let _ = desk.update(cx, |s, cx| choice.choose(s, distance, w, cx));
+            .on_click(move |event, w, cx| {
+                let _ = desk.update(cx, |s, cx| {
+                    if event.modifiers().alt && s.workspace.page_preview {
+                        if VisitMenu::source(s, choice.pane, choice.back)
+                            == Some((choice.owner, choice.entries.as_slice()))
+                            && let Some(entry) = choice.entries.iter().rev().nth(distance)
+                        {
+                            let target = trail::Point::from_visit(entry).preview();
+                            let _ = s.preview_visit(target, None, w, cx);
+                        }
+                    } else {
+                        choice.choose(s, distance, w, cx);
+                    }
+                });
             }),
         );
     }
@@ -125,12 +173,17 @@ pub(crate) fn visit_item(
     }
 
     let mut snippet = String::new();
-    if let Some((line, text)) = previews.line(point, cx) {
-        label.push_str(&format!(" · стр. {line}"));
-        snippet = text;
+    let lang = previews.language();
+    let reading = point.view.is_some_and(|v| v.reading == Some(true));
+    if let Some(location) = previews.line(point, cx) {
+        label.push_str(&format!(" · {} {}", lang.text("стр.", "Ln"), location.line));
+        if !reading {
+            label.push_str(&format!(":{}", location.column_utf16));
+        }
+        snippet = location.snippet;
     }
-    if point.view.is_some_and(|v| v.reading == Some(true)) {
-        label.push_str(" · чтение")
+    if reading {
+        label.push_str(lang.text(" · чтение", " · reading"))
     }
 
     let full = format!("{path}{label}");
@@ -140,6 +193,9 @@ pub(crate) fn visit_item(
         format!("{full}\n{snippet}")
     };
 
+    let hint = if previews.preview_enabled() {
+        format!("{hint}\n{}", previews.preview_hint())
+    } else { hint };
     let accessible = hint.clone();
     PopupMenuItem::element(move |_, _| {
         let hint = hint.clone();
@@ -191,6 +247,23 @@ pub(crate) fn visit_item(
 }
 
 impl Cmd {
+    pub(crate) fn property_link(from: String, link: vault::properties::PropertyLink, m: Modifiers) -> Self {
+        if let Some(date) = link.daily {
+            if link.kind == vault::FileKind::MissingNote {
+                return Self::PrepareDaily(date,link.path);
+            }
+            return if m.control || m.platform {
+                if m.alt && m.shift {Self::FollowWindow(link.path,String::new())}
+                else {Self::FollowBeside(link.path,String::new())}
+            } else {Self::Follow(link.path,String::new())};
+        }
+        if link.kind == vault::FileKind::MissingNote {
+            Self::PrepareMissingNote(from, link.target, link.path)
+        } else {
+            Self::clicked_link(from, link.target, m, false)
+        }
+    }
+
     pub(super) fn clicked_link(from: String, target: String, m: Modifiers, editing: bool) -> Self {
         if m.control || m.platform {
             if m.alt && m.shift {
@@ -230,29 +303,21 @@ impl Desk {
         } else {
             None
         }
-        .and_then(|editor| {
-            let e = editor.read(cx);
-            let range = e.selected_range();
-            if e.focus_handle(cx).is_focused(w)
-                && !e.is_composing()
-                && e.selections().len() == 1
-                && !range.is_empty()
-                && range.len() <= 4096
-            {
-                return e
-                    .value()
-                    .get(range)
-                    .filter(|s| !s.contains(['\n', '\r']))
-                    .map(str::to_owned);
-            }
-            None
-        });
+        .filter(|editor|editor.read(cx).focus_handle(cx).is_focused(w))
+        .and_then(|editor| search_panel::selected_query(&editor,false,cx).map(|s|s.query));
         let parked = self
             .parked_query
             .take()
             .filter(|_| self.q.read(cx).value().is_empty());
         self.search_open = true;
-        let selected = selected.or(parked);
+        let selected = selected.or_else(|| {
+            if matches!(c, Cmd::Search) && self.preview() && !self.special_view() && self.graph.is_none()
+                && self.view_focus.is_focused(w) && self.tabs.get(self.active).is_some_and(|t|
+                    t.reading && t.popout.is_none() && self.embeds.media_ready(t,cx))
+            {
+                self.reader_selection.query(&self.embeds.sources,&self.page,&self.selection_hidden(&self.page))
+            } else {None}
+        }).or(parked);
         self.bookmarks = false;
         self.left = true;
         self.q.update(cx, |q, cx| {
@@ -399,14 +464,21 @@ impl Desk {
         })
         .detach()
     }
-    pub(super) fn visit(&self, cx: &App) -> Option<vault::Visit> {
-        if let Some(link) = self.selected_link(false) {
+    pub(super) fn editor_visit(&self, target: PaneTarget, cx: &App) -> Option<vault::Visit> {
+        if let Some(link) = self.pane_link(target) {
             let mut view = self.duplicate_view(link.source, Some(link), cx)?;
             view.pinned = link.pinned.get();
             return Some(vault::Visit::Linked {
                 linked: link.visit_id,
                 view: Box::new(view),
             });
+        }
+        if target != PaneTarget::Active {
+            let (tab, pane) = self.split_note(target, cx).ok()?;
+            let saved = pane.state.other.iter().find(|v| v.path == tab.n.path)?;
+            let mut view = Self::capture_pane_note(tab, pane, saved.pinned, cx);
+            view.revision = self.v.buffer_revision(&tab.n, &pane.mirror.read(cx).value()).ok()?;
+            return Some(vault::Visit::At(Box::new(view)));
         }
         if self.empty_index().is_some() {
             return None;
@@ -426,6 +498,10 @@ impl Desk {
         let mut view = t.capture(&t.e, cx);
         view.revision = self.v.buffer_revision(&t.n, &editor.value()).ok()?;
         Some(vault::Visit::At(Box::new(view)))
+    }
+
+    pub(super) fn visit(&self, cx: &App) -> Option<vault::Visit> {
+        self.editor_visit(PaneTarget::Active, cx)
     }
 
     pub(super) fn at_note(&self, path: &str) -> bool {
@@ -451,9 +527,8 @@ impl Desk {
         }
         if self.preview() {
             let scroll = &t.reading_scroll;
-            let (top, dy) = scroll.logical_scroll_top();
             if !force_edit
-                && dy == px(0.)
+                && let Some(top) = scroll.at_body_row()
                 && self
                     .page
                     .get(top)
@@ -627,8 +702,7 @@ impl Desk {
         if editor.is_composing() {
             return;
         }
-        let Some(row) = vault::fragment_row(&editor.value(), &link) else {
-            self.status = format!("Фрагмент не найден · {link}");
+        let Some(row) = self.main_fragment_row(t.e.entity_id(), &editor.value(), &link, w, cx) else {
             return;
         };
         if local && remember {
@@ -714,6 +788,9 @@ impl Desk {
             }
             if previous_mode != t.reading {
                 self.reload_page(cx);
+            } else if t.reading {
+                t.reading_scroll.install_folds(&self.embeds.sources, &self.embeds.root_revision, &mut self.page);
+                if let Some(find) = &self.reader_find { find.invalidate_layout(); }
             }
             self.focus_document(w, cx);
             outcome = Outcome::Position(true);
@@ -826,6 +903,7 @@ impl Desk {
         let destination = copy.path.clone();
         t.local_saves = Default::default();
         t.n = copy;
+        self.wiki.pairs.remove(&t.e.entity_id());
         t.conflict = None;
         let reviewing = self.review.take().is_some();
         if mirrored && merge {
@@ -835,22 +913,27 @@ impl Desk {
             self.history = None;
             self.park_backlinks(cx);
             self.task_trail = Default::default();
-            self.wiki = Default::default();
+            self.wiki.popup = None;
+            self.wiki.dirty = None;
         }
         self.refresh_after_copy(&original, &destination, cx);
-        self.build_graph(true, cx);
+        self.refresh_visible_graphs(cx);
         self.refresh(cx);
         if reviewing {
             self.focus_document(w, cx);
         }
     }
     pub(super) fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        self.daily_pending = false;
         if self.history_press.suppress_repeat(e) || self.move_progress.is_some() {
             cx.stop_propagation();
             w.prevent_default();
             return;
         }
         if self.review.is_some() {
+            if self.alternate_key(e, w, cx) {
+                return;
+            }
             cx.stop_propagation();
             w.prevent_default();
             if e.keystroke.key == "escape" {
@@ -909,6 +992,10 @@ impl Desk {
             }
             return;
         }
+        if self.range_key_focused(e, w, false) {
+            // Let the focused table handle the key during bubbling.
+            return;
+        }
         if self.card_edit_key(e, w, cx) || self.base_edit_key(e, w, cx) {
             return;
         }
@@ -923,6 +1010,10 @@ impl Desk {
         if self.graph_color_key(e, w, cx) {
             return;
         }
+        if let Some(i)=self.active_web_reader()
+            && !self.web_obscured() && !self.mcp_dialog_open()
+            && self.web_find_key(i,e,self.view_focus.is_focused(w),w,cx)
+        {return;}
         if self.rename.is_none()
             && self.mark_edit.is_none()
             && !self.tab_menu
@@ -936,6 +1027,13 @@ impl Desk {
                 _ => false,
             }
         {
+            let split = self.split_readers().find(|(_,p)|p.selection_focus.is_focused(w)).map(|(target,_)|target);
+            if let Some(target) = split {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held {self.start_split_find(target,w,cx);}
+                return;
+            }
             // Search the focused copy without transferring the writer or its selection.
             if let Some(target) = self.focused_link_target(w, cx)
                 && let Some(link) = self.pane_link(target)
@@ -967,6 +1065,8 @@ impl Desk {
                 return;
             }
         }
+        if self.rename.is_none() && self.mark_edit.is_none() && !self.tab_menu && self.review.is_none()
+            && reading::find::Host::find_key(self,e,w,cx) {return;}
         if self.rename.is_none()
             && self.mark_edit.is_none()
             && !self.tab_menu
@@ -975,9 +1075,6 @@ impl Desk {
             && self.graph.is_none()
             && self.review.is_none()
         {
-            if reading::find::Host::find_key(self, e, w, cx) {
-                return;
-            }
             if hotkeys::chord(&e.keystroke).as_deref() == Some("Ctrl+F")
                 && self.resolve_shortcut("Ctrl+F").is_none()
             {
@@ -1042,6 +1139,15 @@ impl Desk {
             if r.input.read(cx).is_composing() {
                 return;
             }
+            if r.plan.is_some() && matches!(k.key.as_str(), "pageup" | "pagedown") {
+                let file = k.modifiers.control || k.modifiers.platform;
+                if !file || !e.is_held {
+                    self.turn_rename_page(k.key.as_str()=="pagedown",file,cx);
+                }
+                cx.stop_propagation();
+                w.prevent_default();
+                return;
+            }
             let action = match k.key.as_str() {
                 "escape" => Some(Cmd::Cancel),
                 "enter"
@@ -1069,6 +1175,33 @@ impl Desk {
             }
             return;
         }
+        if self.move_log.is_some()
+            && self.view_focus.is_focused(w)
+            && matches!(k.key.as_str(), "pageup" | "pagedown")
+            && !self.jump_busy(cx)
+        {
+            let file = k.modifiers.control || k.modifiers.platform;
+            if !file || !e.is_held {
+                self.turn_undo_page(k.key.as_str()=="pagedown",file,cx);
+            }
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if self.pinned_preview_key(None, k, cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if matches!(k.key.as_str(), "escape" | "enter" | "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end")
+            && self.backlinks.iter()
+                .chain(self.sidebar.companion_links.iter().map(|(_, p)| p))
+                .chain(self.linked_backlinks.iter().map(|l| &l.panel))
+                .chain(self.tabs.iter().filter_map(|t| t.footer.as_ref()))
+                .any(|p| p.show_filter && p.filter.read(cx).focus_handle(cx).is_focused(w))
+        {
+            return;
+        }
         if self.outgoing_key(e, w, cx) {
             return;
         }
@@ -1078,15 +1211,28 @@ impl Desk {
         if self.tag_filter_key(None, e, w, cx) || self.footnote_key(e, w, cx) {
             return;
         }
-        if let Some(q) = &self.outline_panel
+        if let Some(q) = self.outline_input()
             && q.read(cx).focus_handle(cx).is_focused(w)
         {
+            if !q.read(cx).is_composing()
+                && let Some(direction) = outline::direction(e, q.read(cx).value().is_empty())
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                self.navigate_outline(direction, w, cx);
+                return;
+            }
             if !q.read(cx).is_composing() && matches!(k.key.as_str(), "enter" | "escape") {
                 cx.stop_propagation();
                 w.prevent_default();
                 if !e.is_held {
+                    if k.key == "escape" && let Some(t) = self.panel_note(RightTab::Outline) {
+                        t.outline.clear_choice();
+                    }
                     if k.key == "escape" && !q.read(cx).value().is_empty() {
                         q.update(cx, |q, cx| q.set_value("", w, cx));
+                    } else if k.key == "escape" && self.companion_kind() == Some(RightTab::Outline) {
+                        self.focus_document(w, cx)
                     } else if k.key == "escape" {
                         self.action(Cmd::Outline, w, cx)
                     } else {
@@ -1151,8 +1297,27 @@ impl Desk {
             return;
         }
         if let Some(target) = self.focused_link_target(w, cx)
+            && let Some(cmd) = hotkeys::chord(k).and_then(|key| self.resolve_shortcut(&key))
+            && editor_menu::linked_action(&cmd)
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            if !e.is_held && self.module_available(&cmd)
+                && let Some(link) = self.pane_link(target)
+            {
+                if target == PaneTarget::Active {
+                    self.action(cmd, w, cx);
+                } else {
+                    self.status = self.linked_editor_action(link, &cmd, w, cx).unwrap_or_else(|e| e);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if let Some(target) = self.focused_link_target(w, cx)
             && let Some(
                 cmd @ (Cmd::Read
+                | Cmd::Palette
                 | Cmd::CursorLink(_)
                 | Cmd::CursorTag(_)
                 | Cmd::Close
@@ -1162,7 +1327,7 @@ impl Desk {
                 | Cmd::Menu
                 | Cmd::Pin
                 | Cmd::LinkedBacklinks
-                | Cmd::CopyUri
+                | Cmd::CopyUri | Cmd::CopyObsidianUri
                 | Cmd::CopyNoteLink
                 | Cmd::CopyVaultPath
                 | Cmd::CopyPath
@@ -1207,6 +1372,31 @@ impl Desk {
         if self.wiki.popup.is_none() && self.start_slash(e, w, cx) {
             return;
         }
+        if self.view_focus.is_focused(w) && !self.web_obscured() && !self.mcp_dialog_open()
+            && let Some(i)=self.web.active
+            && let Some(page)=self.web.items.get_mut(i)
+            && page.host.is_none() && page.reader_key(e,cx)
+        {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
+        if !self.mcp_dialog_open() && self.split_selection_key(e,w,cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return;
+        }
+        if self.view_focus.is_focused(w) && self.preview() && !self.special_view() && self.graph.is_none()
+            && self.tabs.get(self.active).is_some_and(|t|t.reading && t.popout.is_none() && self.embeds.media_ready(t,cx))
+            && let Some(command)=self.reader_selection.shortcut(e,&self.embeds.sources)
+        {
+            if !e.is_held || command.repeats() { self.reading_selection_command(command, cx); }
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return;
+        }
         if self.main_search_key(e, w, cx) {
             return;
         }
@@ -1214,8 +1404,8 @@ impl Desk {
         if !focused
             && let Some(view) = &mut self.board
             && view.nudge_preview().is_none()
-            && k.modifiers.shift
-            && matches!(k.key.as_str(), "1" | "!")
+            && !k.modifiers.control && !k.modifiers.platform && !k.modifiers.alt
+            && ((k.modifiers.shift && k.key == "1") || k.key == "!")
         {
             cx.stop_propagation();
             w.prevent_default();
@@ -1273,21 +1463,34 @@ impl Desk {
                     | Cmd::Callout(_)
                     | Cmd::ToggleComment
                     | Cmd::ToggleFence
+                    | Cmd::InsertMath(_)
+                    | Cmd::InsertMermaid
+                    | Cmd::InsertQuery
+                    | Cmd::InsertBaseBlock
                     | Cmd::CopyBlockLink(_)
                     | Cmd::CursorLink(_)
                     | Cmd::CursorTag(_)
                     | Cmd::PastePicture
-                    | Cmd::PasteText(_)
+                    | Cmd::PasteText(_) | Cmd::PasteHtml
                     | Cmd::ResizeImage(_)
                     | Cmd::ToggleEmbed
                     | Cmd::EditCaption
                     | Cmd::EditLink
                     | Cmd::RemoveLink
+                    | Cmd::Occurrence(_)
+                    | Cmd::CursorVertical(_)
+                    | Cmd::CycleCursor(_)
                     | Cmd::ReorderLines(_)
+                    | Cmd::LineClipboard(_)
+                    | Cmd::PasteLines
+                    | Cmd::LocalLinkHistory(_)
                     | Cmd::ListEdit(_)
                     | Cmd::Section(_)
                     | Cmd::Surround(_)
                     | Cmd::CodeLanguage
+                    | Cmd::CopySection
+                    | Cmd::CopyCodeBlock
+                    | Cmd::SelectCodeBlock
                     | Cmd::InsertFootnote(_)
                     | Cmd::Format(_)
                     | Cmd::Lines(_)

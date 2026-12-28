@@ -22,6 +22,7 @@ pub(super) struct NotePath {
     origin: Origin,
     path: Arc<str>,
     files: bool,
+    language: vault::UiLanguage,
     hover: Rgba,
     muted: Rgba,
 }
@@ -32,7 +33,9 @@ enum Action {
     EditTitle,
     Move,
     LocalGraph,
+    LocalGraphWindow,
     Uri,
+    ObsidianUri,
     Relative,
     Link,
     ToggleWidth,
@@ -87,6 +90,7 @@ impl NotePath {
             origin,
             path: path.into(),
             files: s.workspace.files_enabled,
+            language: s.appearance.language,
             hover: s.chrome_hover(),
             muted: s.muted_text(),
         }
@@ -143,6 +147,7 @@ impl NotePath {
             Cmd::CopyPath
                 | Cmd::OpenExternal
                 | Cmd::CopyUri
+                | Cmd::CopyObsidianUri
                 | Cmd::CopyVaultPath
                 | Cmd::CopyNoteLink
                 | Cmd::Reveal
@@ -150,6 +155,7 @@ impl NotePath {
                 | Cmd::Rename
                 | Cmd::MoveCurrent
                 | Cmd::Graph(true)
+                | Cmd::LocalGraphWindow
                 | Cmd::ToggleWidth
                 | Cmd::ToggleTitle
                 | Cmd::ToggleHeader
@@ -161,6 +167,7 @@ impl NotePath {
             Cmd::CopyPath => Action::Absolute,
             Cmd::OpenExternal => Action::External,
             Cmd::CopyUri => Action::Uri,
+            Cmd::CopyObsidianUri => Action::ObsidianUri,
             Cmd::CopyVaultPath => Action::Relative,
             Cmd::CopyNoteLink => Action::Link,
             Cmd::Reveal => Action::System,
@@ -168,6 +175,7 @@ impl NotePath {
             Cmd::Rename => Action::Rename,
             Cmd::MoveCurrent => Action::Move,
             Cmd::Graph(true) => Action::LocalGraph,
+            Cmd::LocalGraphWindow => Action::LocalGraphWindow,
             Cmd::ToggleTitle => Action::ToggleTitle,
             Cmd::ToggleWidth => Action::ToggleWidth,
             Cmd::ToggleHeader => Action::ToggleHeader,
@@ -195,6 +203,19 @@ impl NotePath {
                             return;
                         }
                         s.reveal_tree_path(self.path[..end].to_owned(), w, cx);
+                    }
+                    Action::LocalGraphWindow => {
+                        let (source, selected) = match self.origin {
+                            Origin::Window { child, editor, visit, .. } => {
+                                let active = s.selected_window_note(child)
+                                    .is_some_and(|(t, id)| t.e.entity_id() == editor && visit == id);
+                                (Some(child), active)
+                            }
+                            Origin::Group(target) | Origin::Linked(target, ..) => (None, target == PaneTarget::Active),
+                        };
+                        if let Err(message) = s.local_graph_window_at(source, self.path.to_string(), selected, w, cx) {
+                            s.status = message.into();
+                        }
                     }
                     Action::LocalGraph => {
                         if !s.workspace.graph {
@@ -237,7 +258,8 @@ impl NotePath {
                             s.status = e;
                         }
                     }
-                    Action::Uri => s.copy_uri(&self.path, cx),
+                    Action::Uri => s.copy_uri(&self.path, false, cx),
+                    Action::ObsidianUri => s.copy_uri(&self.path, true, cx),
                     Action::Link | Action::Relative => {
                         s.copy_note_reference(&self.path, matches!(action, Action::Link), cx);
                     }
@@ -295,6 +317,7 @@ impl NotePath {
     fn title_button(&self, large: bool) -> impl IntoElement {
         let target = self.clone();
         let menu_target = self.clone();
+        let lang = self.language;
         let tip = if large && matches!(self.origin, Origin::Group(_)) {
             format!("{}\nИзменить имя · Правая кнопка — меню заметки", self.path)
         } else {
@@ -329,22 +352,23 @@ impl NotePath {
             })
             .context_menu(move |mut menu, _, _| {
                 for (title, action) in [
-                    ("Переименовать или переместить…", Action::Rename),
+                    (lang.text("Переименовать или переместить…", "Rename or move…"), Action::Rename),
                     (
-                        "Показать в дереве файлов",
+                        lang.text("Показать в дереве файлов", "Reveal in file explorer"),
                         Action::Reveal(menu_target.path.len()),
                     ),
-                    ("Открыть во внешней программе", Action::External),
-                    ("Показать в проводнике", Action::System),
-                    ("Скопировать ссылку на заметку", Action::Link),
-                    ("Скопировать URI CheKakObs", Action::Uri),
-                    ("Сменить ширину текста", Action::ToggleWidth),
+                    (lang.text("Открыть во внешней программе", "Open in default app"), Action::External),
+                    (lang.text("Показать в проводнике", "Show in system file manager"), Action::System),
+                    (lang.text("Скопировать ссылку на заметку", "Copy note link"), Action::Link),
+                    (lang.text("Скопировать URI CheKakObs", "Copy CheKakObs URI"), Action::Uri),
+                    (lang.text("Скопировать URI Obsidian", "Copy Obsidian URI"), Action::ObsidianUri),
+                    (lang.text("Сменить ширину текста", "Toggle readable line length"), Action::ToggleWidth),
                     (
-                        "Показать или скрыть заголовок в заметке",
+                        lang.text("Показать или скрыть заголовок в заметке", "Toggle inline title"),
                         Action::ToggleTitle,
                     ),
-                    ("Скопировать путь от корня хранилища", Action::Relative),
-                    ("Скопировать полный путь", Action::Absolute),
+                    (lang.text("Скопировать путь от корня хранилища", "Copy vault-relative path"), Action::Relative),
+                    (lang.text("Скопировать полный путь", "Copy absolute path"), Action::Absolute),
                 ] {
                     if !menu_target.files && matches!(action, Action::Reveal(_)) {
                         continue;
@@ -385,7 +409,7 @@ impl NotePath {
                 .child(s.tool(4130, Icon::Confirm, Cmd::PlanMove, cx))
                 .child(s.tool(4131, Icon::Close, Cmd::Cancel, cx));
         }
-        row.child(self.title_button(true))
+        row.when_some(reading::colors::get(s.appearance.light,"--inline-title-color"),|el,c|el.text_color(c)).child(self.title_button(true))
     }
     pub(super) fn trail(&self) -> Stateful<Div> {
         let folders: Vec<_> = self.path.match_indices('/').map(|(i, _)| i + 1).collect();
@@ -406,7 +430,7 @@ impl NotePath {
                     .ghost()
                     .w(px(26.))
                     .label("…")
-                    .tooltip("Все родительские папки")
+                    .tooltip(self.language.text("Все родительские папки", "All parent folders"))
                     .dropdown_menu(move |mut menu, _, _| {
                         for (i, _) in target.path.match_indices('/') {
                             let folder = target.clone();
@@ -466,8 +490,12 @@ impl NotePath {
 
 impl Desk {
     pub(super) fn copy_note_reference(&mut self, path: &str, link: bool, cx: &mut Context<Self>) {
+        self.try_copy_note_reference(path, link, cx);
+    }
+
+    pub(super) fn try_copy_note_reference(&mut self, path: &str, link: bool, cx: &mut Context<Self>) -> bool {
         if !self.v.contains_note(path) {
-            return;
+            return false;
         }
         let value = if link {
             self.v.clipboard_link(path, self.workspace.links.markdown)
@@ -483,8 +511,12 @@ impl Desk {
                     "Путь от корня хранилища скопирован"
                 }
                 .into();
+                true
             }
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.status = e;
+                false
+            }
         }
     }
 }

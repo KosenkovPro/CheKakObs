@@ -1,6 +1,7 @@
 use super::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+mod relocate;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,9 +66,57 @@ impl OutlineState {
             && self.folded.last().is_none_or(|&i| i < u32::MAX as usize)
     }
 }
+/// Only source line numbers and a digest of the displayed Markdown are
+/// persisted. Bounds must be confirmed against a newly parsed candidate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorFolds {
+    pub digest: [u8; 32],
+    // Zero-based header, exclusive end, collapsed. Explicitly open entries
+    // are needed for callouts and property headers collapsed by default.
+    pub ranges: Vec<(u32, u32, bool)>,
+}
+
+impl EditorFolds {
+    pub const MAX: usize = 65_536;
+    pub fn valid(&self) -> bool {
+        self.ranges.len() <= Self::MAX
+            && self.ranges.windows(2).all(|p| p[0].0 < p[1].0)
+            && self.ranges.iter().all(|&(a, b, _)| b.saturating_sub(a) > 1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadingFolds {
+    pub digest: [u8; 32],
+    // In rendered candidate order, bit 0 is a block and bit 1 a callout.
+    pub states: Vec<u8>,
+}
+impl ReadingFolds {
+    pub fn valid(&self) -> bool {
+        !self.states.is_empty() && self.states.len() <= EditorFolds::MAX
+            && self.states.iter().all(|&bits| bits <= 3)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetachedReading {
+    pub y: i32,
+    pub anchor: Option<(usize, u32)>,
+    pub folds: Option<ReadingFolds>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_reading: Option<DetachedReading>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading_folds: Option<ReadingFolds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_folds: Option<EditorFolds>,
     /// Shared by every mirror of the canonical editor, keyed by its revision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<OutlineState>,
@@ -101,6 +150,14 @@ pub struct View {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GraphState {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tab_pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_note: bool,
+    /// None tracks focus, zero binds the main window. Other values are one-based
+    /// leader slots in tabs followed by the standalone blank windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_editor: Option<usize>,
     pub active: bool,
     pub options: graph::Options,
     pub sections: [bool; 4],
@@ -114,10 +171,20 @@ pub struct GraphState {
     pub thickness: f32,
     pub fade: f32,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphWindowState {
+    pub graph: GraphState,
+    pub panel: bool,
+    pub placement: Option<Placement>,
+}
+
 impl GraphState {
     pub(crate) fn valid(&self) -> bool {
         let o = &self.options;
-        self.groups.len() <= graph::Group::LIMIT
+        (!self.follow_note || o.local.is_some())
+            && (self.follow_editor.is_none() || self.follow_note)
+            && self.groups.len() <= graph::Group::LIMIT
             && self.groups.iter().all(|g| g.color <= 0xffffff)
             && o.valid_pins()
             && o.local.as_deref().is_none_or(note_path)
@@ -208,12 +275,18 @@ impl BoardState {
 }
 impl BaseState {
     fn valid_view(&self) -> bool {
-        self.view < 128 && self.position.as_ref().is_none_or(bases::Position::valid)
+        self.view < 128
+            && self.view_name.as_deref().is_none_or(bases::valid_saved_name)
+            && self.position.as_ref().is_none_or(bases::Position::valid)
     }
 }
 impl PdfState {
     fn valid_view(&self) -> bool {
-        (0..=5).contains(&self.zoom)
+        self.link.as_ref().is_none_or(crate::PdfLink::valid)
+            && self.region.as_ref().is_none_or(crate::PdfRegion::valid)
+            && self.text_selection.as_ref().is_none_or(crate::PdfTextSelection::valid)
+            && !(self.region.is_some() && self.text_selection.is_some())
+            && (0..=5).contains(&self.zoom)
             && self.page > 0
             && self
                 .scroll
@@ -230,6 +303,19 @@ pub struct GroupGrid {
     pub branches: Vec<(usize, Split)>,
 }
 impl GroupGrid {
+    /// Each cut inserts a new slot immediately after its parent. Keep a linked
+    /// order while building the list so deeply nested layouts stay linear.
+    pub fn visual_slots<T>(branches: &[(usize, T)]) -> Vec<usize> {
+        let mut next = vec![Some(1), None];
+        for (parent, _) in branches {
+            if *parent >= next.len() { return Vec::new(); }
+            let slot = next.len();
+            next.push(next[*parent]);
+            next[*parent] = Some(slot);
+        }
+        std::iter::successors(Some(0), |&i| next[i]).collect()
+    }
+
     fn valid(&self, l: &Layout) -> bool {
         let n = self.branches.len() + 2;
         if l.split.is_none()
@@ -271,6 +357,9 @@ impl GroupGrid {
                         && v.window.is_none()
                         && v.window_order.is_none()
                         && v.window_tab.is_none()
+                        && v.detached_reading.is_none()
+                        && v.reading_folds.as_ref().is_none_or(ReadingFolds::valid)
+                        && v.editor_folds.as_ref().is_none_or(EditorFolds::valid)
                         && v.scroll_anchor.is_none_or(|(_, part)| part < 10_000)
                         && v.selections.iter().all(|(a, b, _)| a <= b)
                 })
@@ -309,8 +398,8 @@ impl Split {
                     || layout.boards.iter().any(|b| b.active)
                     || layout.bases.iter().any(|b| b.active)
                     || layout.pdfs.iter().any(|p| p.active)
-                    || ((!layout.empty_tabs.is_empty() || !layout.file_slots.is_empty())
-                        && layout.graph.as_ref().is_some_and(|g| g.active))
+                    || layout.graph.as_ref().is_some_and(|g| g.active)
+                    || layout.has_foreground_page()
             } else {
                 layout
                     .tabs
@@ -340,6 +429,9 @@ impl Split {
                     && v.window_tab.is_none()
                     && v.window_order.is_none()
                     && v.window.is_none()
+                    && v.detached_reading.is_none()
+                    && v.reading_folds.as_ref().is_none_or(ReadingFolds::valid)
+                    && v.editor_folds.as_ref().is_none_or(EditorFolds::valid)
                     && v.scroll_anchor.is_none_or(|(_, part)| part < 10_000)
                     && v.selections.iter().all(|(a, b, _)| a <= b)
             })
@@ -366,9 +458,8 @@ impl Split {
         }
     }
 
-    pub fn rename(&mut self, old: &str, new: &str) {
-        for path in self
-            .current
+    fn paths_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.current
             .iter_mut()
             .chain(
                 self.back
@@ -381,7 +472,10 @@ impl Split {
             .chain(self.shared.iter_mut().map(FileView::path_mut))
             .chain(std::iter::once(&mut self.selected))
             .chain(self.other.iter_mut().map(|v| &mut v.path))
-        {
+    }
+
+    pub fn rename(&mut self, old: &str, new: &str) {
+        for path in self.paths_mut() {
             if let Some(next) = crate::relocated(path, old, new) {
                 *path = next;
             }
@@ -392,6 +486,8 @@ impl Split {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BaseState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<bases::Position>,
     pub path: String,
@@ -411,6 +507,12 @@ pub struct BoardState {
 #[serde(deny_unknown_fields)]
 pub struct PdfState {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<crate::PdfLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<crate::PdfRegion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_selection: Option<crate::PdfTextSelection>,
     pub page: u32,
     pub zoom: i32,
     #[serde(default, skip_serializing_if = "zero_scroll")]
@@ -464,10 +566,30 @@ pub struct WindowBacklinks {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowPanel {
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub catalog_active:bool,
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub catalog_by_count:bool,
+    #[serde(default, skip_serializing_if="String::is_empty")]
+    pub catalog_filter:String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<RightTab>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub docked: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<WindowTags>,
     #[serde(default)]
     pub backlink_options: WindowBacklinks,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mention_options: Option<WindowBacklinks>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mention_filter: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_mention_filter: bool,
     pub kind: RightTab,
     pub visible: bool,
     pub pin: Option<String>,
@@ -482,14 +604,19 @@ impl WindowPanel {
         query.len() <= 4096 && !query.chars().any(char::is_control)
     }
     fn valid(&self, sources: &BTreeMap<&str, &str>) -> bool {
-        self.kind != RightTab::History
+        self.navigation_percent.is_none_or(|p| (20..=80).contains(&p))
+            && self.docked.iter().all(|key| matches!(key.as_str(),
+                "properties" | "outline" | "backlinks" | "outgoing" | "mentions" | "tags" | "footnotes" | "history"))
+            && self.width.is_none_or(|n| (160..=600).contains(&n))
             && self.tags.as_ref().is_none_or(WindowTags::valid)
             && self
                 .pin
                 .as_ref()
                 .is_none_or(|p| sources.contains_key(p.as_str()))
+            && Self::filter_valid(&self.catalog_filter)
             && self.filters.iter().all(|q| Self::filter_valid(q))
             && Self::filter_valid(&self.backlinks)
+            && Self::filter_valid(&self.mention_filter)
             && self.outline.as_ref().is_none_or(|o| {
                 sources.get(o.path.as_str()).copied() == Some(o.revision.as_str())
                     && self.pin.as_ref().is_none_or(|p| p == &o.path)
@@ -505,6 +632,14 @@ impl WindowPanel {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowSearch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bookmarks_visible: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_visible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_folds: Vec<String>,
     pub query: String,
     pub visible: bool,
     pub case_sensitive: bool,
@@ -540,8 +675,24 @@ impl MainSearch {
 }
 impl WindowSearch {
     pub const PAGE: usize = 200;
+    pub const MAX_FOLDS: usize = 4096;
+    pub const MAX_FOLD_BYTES: usize = 65536;
+    pub fn valid_fold(path: &str) -> bool {
+        path.strip_suffix('/')
+            .is_some_and(SearchPosition::valid_path)
+    }
     pub fn valid(&self) -> bool {
         WindowPanel::filter_valid(&self.query)
+            && self.file_folds.len() <= Self::MAX_FOLDS
+            && self.file_folds.windows(2).all(|p| p[0] < p[1])
+            && self.file_folds.iter().all(|p| Self::valid_fold(p))
+            && self.file_folds.iter().map(String::len).sum::<usize>() <= Self::MAX_FOLD_BYTES
+            && self.width.is_none_or(|n| (160..=600).contains(&n))
+            && [self.visible, self.bookmarks_visible, self.files_visible]
+                .into_iter()
+                .filter(|v| *v)
+                .count()
+                <= 1
             && self.offset <= 10_000_000
             && self.offset % Self::PAGE == 0
             && self.selected <= 1_000_000
@@ -561,21 +712,40 @@ impl WindowSearch {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MainPanel {
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub catalog_active:bool,
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    pub catalog_by_count:bool,
+    #[serde(default, skip_serializing_if="String::is_empty")]
+    pub catalog_filter:String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companion: Option<RightTab>,
     pub outgoing: String,
     pub properties: String,
     pub footnotes: String,
     pub backlinks: String,
     pub show_filter: bool,
     pub backlink_options: WindowBacklinks,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mention_options: Option<WindowBacklinks>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mention_filter: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_mention_filter: bool,
     pub tags: Option<WindowTags>,
 }
 impl MainPanel {
     fn valid(&self) -> bool {
+        if !matches!(self.companion, None | Some(RightTab::Outline | RightTab::Tags | RightTab::Footnotes | RightTab::Outgoing | RightTab::Properties | RightTab::Backlinks | RightTab::Mentions | RightTab::History)) {
+            return false;
+        }
         [
             &self.outgoing,
             &self.properties,
+            &self.catalog_filter,
             &self.footnotes,
             &self.backlinks,
+            &self.mention_filter,
         ]
         .iter()
         .all(|q| WindowPanel::filter_valid(q))
@@ -605,6 +775,16 @@ impl QuickTab {
             && self.path.as_deref().is_none_or(SearchPosition::valid_path)
     }
     pub fn relocate(&mut self, old: &str, new: &str) {
+        if old.ends_with('/') && new.ends_with('/') {
+            let scope = crate::quick::SwitcherQuery::parse(&self.query);
+            if let Some(folder) = scope.folder.as_deref().filter(|s| !s.is_empty())
+                && let Some(moved) = crate::relocated(&format!("{folder}/"), old, new)
+                && let Some(query) = scope.with_folder(&moved)
+                && WindowPanel::filter_valid(&query)
+            {
+                self.query = query;
+            }
+        }
         if let Some(path) = self
             .path
             .as_deref()
@@ -628,6 +808,8 @@ impl QuickTab {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BlankWindow {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stacked: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub quick_tabs: BTreeMap<usize, QuickTab>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -671,9 +853,75 @@ impl MediaWindowState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LinkedSizes {
+    pub width: Option<u16>,
+    pub group_height: Option<u16>,
+    pub window_height: Option<u16>,
+}
+impl LinkedSizes {
+    pub const WIDTH: std::ops::RangeInclusive<u16> = 160..=720;
+    pub const HEIGHT: std::ops::RangeInclusive<u16> = 150..=800;
+    fn valid(&self) -> bool {
+        self.width.is_none_or(|v| Self::WIDTH.contains(&v))
+            && [self.group_height, self.window_height].into_iter().flatten().all(|v| Self::HEIGHT.contains(&v))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadingSearch {
+    pub query: String,
+    pub sensitive: bool,
+    pub whole: bool,
+    pub selected: usize,
+}
+
+impl ReadingSearch {
+    pub fn valid(&self) -> bool {
+        WindowPanel::filter_valid(&self.query) && self.selected <= 100_000_000
+    }
+}
+
+/// Only explicitly remembered page destinations. Restoring a layout never loads them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageState {
+    pub group: usize,
+    pub selected: bool,
+    pub pinned: bool,
+    pub target: String,
+    /// None for HTTP(S), Some (including the empty fragment) for local video.
+    pub video_time: Option<String>,
+}
+
+impl PageState {
+    pub fn valid(&self, groups: usize) -> bool {
+        if !(1..=groups).contains(&self.group) { return false; }
+        match &self.video_time {
+            None => crate::web::address(&self.target).is_ok_and(|url| url == self.target),
+            Some(fragment) => {
+                SearchPosition::valid_path(&self.target)
+                    && matches!(Vault::indexed_media_kind(&self.target), Some(LocalMedia::Video))
+                    && fragment.len() <= 64
+                    && MediaTime::parse(&format!("video{fragment}")).is_ok_and(|t| t.fragment() == *fragment)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageState>,
+    /// 0 is the main pane, 1 the secondary pane, then branches in storage order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_reading_searches: BTreeMap<usize, ReadingSearch>,
+    /// Keyed by the selected detached tab's index in tabs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub window_reading_searches: BTreeMap<usize, ReadingSearch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<GroupGrid>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -690,6 +938,8 @@ pub struct Layout {
     pub window_blanks: BTreeMap<usize, Vec<bool>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub window_slots: BTreeMap<usize, EmptySlots>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub window_stacked: BTreeSet<usize>,
     /// Selected canonical tab index -> pathless slot -> linked note and position.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub window_mirrors: BTreeMap<usize, BTreeMap<usize, Visit>>,
@@ -703,6 +953,9 @@ pub struct Layout {
     /// 0 is the active group, 1 the secondary group, then grid branches in order.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub group_quick_tabs: BTreeMap<usize, BTreeMap<usize, QuickTab>>,
+    /// Pinned Canvas, Bases and PDF tabs, indexed like group_quick_tabs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub group_file_pins: BTreeMap<usize, BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "MainPanel::empty")]
     pub main_panel: MainPanel,
     /// Closed editor sources still displayed by one or more mirrors. No note text.
@@ -727,6 +980,9 @@ pub struct Layout {
     /// Backlink tabs in activation order. The last target is visible.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_backlinks: Vec<String>,
+    /// Per-note width in logical pixels and heights in thousandths of the parent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub linked_sizes: BTreeMap<String, LinkedSizes>,
     /// Group slots for docked backlink tabs. Unlisted tabs use the right column.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub linked_slots: BTreeMap<String, usize>,
@@ -751,6 +1007,22 @@ pub struct Layout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<Split>,
     pub graph: Option<GraphState>,
+    /// One-based visual group of a background graph. The foreground
+    /// graph always belongs to the layout's selected group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_group: Option<usize>,
+    /// Zero-based insertion point for the primary graph in the tab list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_slot: Option<usize>,
+    /// One-based visual group and state for each additional parked graph.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_graphs: Vec<(usize, GraphState)>,
+    /// Graphs selected in unfocused panes. Zero denotes the primary graph,
+    /// positive numbers identify one-based entries of extra_graphs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub peer_graphs: BTreeSet<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub graph_windows: Vec<GraphWindowState>,
     /// One active flag per pathless tab. These are never note paths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub empty_tabs: Vec<bool>,
@@ -762,6 +1034,8 @@ pub struct Layout {
     pub left: bool,
     pub right: bool,
     pub widths: [u16; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navigation_percent: Option<u8>,
     pub bookmarks: bool,
     pub history: bool,
     pub backlinks: bool,
@@ -791,6 +1065,20 @@ pub enum RightTab {
 }
 
 impl Layout {
+    /// One-based visual number, shared by graph tabs and saved web pages.
+    pub fn active_group(&self) -> usize {
+        let role = usize::from(self.split.as_ref().is_some_and(|s| s.second_active));
+        self.grid.as_ref().and_then(|grid| {
+            GroupGrid::visual_slots(&grid.branches).into_iter()
+                .position(|slot| grid.order.get(slot) == Some(&role))
+        }).unwrap_or(role) + 1
+    }
+
+    pub fn has_foreground_page(&self) -> bool {
+        let group = self.active_group();
+        self.pages.iter().any(|p| p.selected && p.group == group)
+    }
+
     pub fn shows_search(&self) -> bool {
         self.search_open
             .unwrap_or(self.search_focus || !self.query.is_empty())
@@ -807,6 +1095,7 @@ impl Default for Layout {
             right_tab: None,
             link_pin: None,
             linked_backlinks: Vec::new(),
+            linked_sizes: BTreeMap::new(),
             linked_slots: BTreeMap::new(),
             linked_windows: BTreeMap::new(),
             footnote_pin: None,
@@ -818,6 +1107,12 @@ impl Default for Layout {
             pdfs: vec![],
             bases: vec![],
             graph: None,
+            pages: Vec::new(),
+            graph_group: None,
+            graph_slot: None,
+            extra_graphs: Vec::new(),
+            peer_graphs: BTreeSet::new(),
+            graph_windows: Vec::new(),
             empty_tabs: vec![],
             empty_slots: Default::default(),
             file_slots: Vec::new(),
@@ -826,11 +1121,15 @@ impl Default for Layout {
             blank_windows: Vec::new(),
             window_blanks: Default::default(),
             window_slots: Default::default(),
+            window_stacked: Default::default(),
             window_mirrors: Default::default(),
             window_panels: Default::default(),
+            group_reading_searches: Default::default(),
+            window_reading_searches: Default::default(),
             window_searches: Default::default(),
             window_quick_tabs: Default::default(),
             group_quick_tabs: Default::default(),
+            group_file_pins: Default::default(),
             main_panel: Default::default(),
             mirror_sources: Default::default(),
             window_pins: Default::default(),
@@ -844,6 +1143,7 @@ impl Default for Layout {
             left: true,
             right: true,
             widths: [235, 224],
+            navigation_percent: None,
             bookmarks: false,
             history: false,
             backlinks: false,
@@ -923,6 +1223,9 @@ impl Visit {
                         && v.window_tab.is_none()
                         && v.window_order.is_none()
                         && v.selections.iter().all(|(a, b, _)| a <= b)
+                        && v.detached_reading.is_none()
+                        && v.reading_folds.as_ref().is_none_or(ReadingFolds::valid)
+                        && v.editor_folds.as_ref().is_none_or(EditorFolds::valid)
                         && v.scroll_anchor.is_none_or(|(_, part)| part < 10_000)
                 }
             }
@@ -1191,6 +1494,39 @@ impl Layouts {
                         *i < slots && q.valid() && !mirrors.is_some_and(|m| m.contains_key(i))
                     })
                 };
+            for (&group, search) in &layout.group_reading_searches {
+                let present = match group {
+                    0 => layout.tabs.get(layout.active).is_some(),
+                    1 => layout.split.as_ref().is_some_and(|p| p.reading),
+                    i => layout.grid.as_ref().and_then(|g|g.branches.get(i-2)).is_some_and(|(_,p)|p.reading),
+                };
+                if !present || !search.valid() {
+                    return Err("Недопустимый поиск в группе чтения".into());
+                }
+            }
+            for (&index, search) in &layout.window_reading_searches {
+                if !search.valid() || !layout.tabs.get(index).is_some_and(|t|t.detached && t.window_tab.unwrap_or(index)==index) {
+                    return Err("Недопустимый поиск в окне чтения".into());
+                }
+            }
+            for (&group, pins) in &layout.group_file_pins {
+                let slots = match group {
+                    0 => Some(&layout.file_slots),
+                    1 => layout.split.as_ref().map(|s| &s.file_slots),
+                    i => layout
+                        .grid
+                        .as_ref()
+                        .and_then(|g| g.branches.get(i - 2))
+                        .map(|(_, s)| &s.file_slots),
+                }
+                .ok_or("Группа закреплённых файлов не найдена")?;
+                if pins.is_empty()
+                    || pins.len() > slots.len()
+                    || slots.iter().filter(|(p, _)| pins.contains(p)).count() != pins.len()
+                {
+                    return Err("Закреплённый файл отсутствует в группе".into());
+                }
+            }
             for (&group, quick) in &layout.group_quick_tabs {
                 let valid = match group {
                     0 => valid_quick(quick, layout.empty_tabs.len(), Some(&layout.main_mirrors)),
@@ -1238,6 +1574,11 @@ impl Layouts {
                     .any(|w| w.search.as_ref().is_some_and(|s| !s.valid()))
             {
                 return Err("Недопустимые параметры поиска или фильтров раскладки".into());
+            }
+            if layout.window_stacked.iter().any(|&leader| {
+                !layout.tabs.get(leader).is_some_and(|t|t.detached && t.window_tab==Some(leader))
+            }) {
+                return Err("Недопустимая группа стопки вкладок окна".into());
             }
             if layout.window_panels.iter().any(|(&leader, panel)| {
                 !layout
@@ -1323,6 +1664,68 @@ impl Layouts {
             }) {
                 return Err("Недопустимые пустые вкладки отдельного окна".into());
             }
+            for graph in layout
+                .graph
+                .iter()
+                .chain(layout.extra_graphs.iter().map(|(_, g)| g))
+                .chain(layout.graph_windows.iter().map(|g| &g.graph))
+            {
+                if let Some(slot) = graph.follow_editor.and_then(|id| id.checked_sub(1)) {
+                    let valid = match layout.tabs.get(slot) {
+                        Some(t) => t.detached && t.window_tab.unwrap_or(slot) == slot,
+                        None => slot - layout.tabs.len() < layout.blank_windows.len(),
+                    };
+                    if !valid {
+                        return Err("Не найдено окно редактора для локального графа".into());
+                    }
+                }
+            }
+            let groups = if layout.split.is_none() { 1 } else {
+                layout.grid.as_ref().map_or(2, |g| g.order.len())
+            };
+            let mut selected_pages = BTreeSet::new();
+            if layout.pages.len() > 64 || layout.pages.iter().any(|page| {
+                !page.valid(groups) || (page.selected && !selected_pages.insert(page.group))
+            }) {
+                return Err("Недопустимое состояние веб-вкладок или видео".into());
+            }
+            if layout.graph_slot.is_some_and(|i| i > layout.extra_graphs.len())
+                || (!layout.extra_graphs.is_empty() && layout.graph.is_none())
+                || layout.extra_graphs.iter().any(|(group, graph)| {
+                    *group == 0 || *group > groups || graph.active || !graph.valid()
+                })
+            {
+                return Err("Недопустимое состояние вкладок графа".into());
+            }
+            if active && selected_pages.contains(&layout.active_group()) {
+                return Err("Несколько активных вкладок в основной группе".into());
+            }
+            let mut selected_groups = selected_pages;
+            for &slot in &layout.peer_graphs {
+                let owner = if slot == 0 {
+                    layout.graph_group
+                } else {
+                    layout.extra_graphs.get(slot - 1).map(|(group, _)| *group)
+                };
+                if layout.split.is_none() || !owner.is_some_and(|group| selected_groups.insert(group)) {
+                    return Err("Недопустимый выбор графа в соседней группе".into());
+                }
+            }
+            if layout.graph_windows.iter().any(|item| {
+                !item.graph.active
+                    || !item.graph.valid()
+                    || item.placement.as_ref().is_some_and(|p| !p.valid())
+            }) {
+                return Err("Недопустимое состояние отдельного окна графа".into());
+            }
+            if layout.graph_group.is_some_and(|group| {
+                layout.split.is_none()
+                    || layout.graph.as_ref().is_none_or(|g| g.active)
+                    || group == 0
+                    || group > layout.grid.as_ref().map_or(2, |g| g.order.len())
+            }) {
+                return Err("Недопустимая группа фоновой вкладки графа".into());
+            }
             if layout.grid.as_ref().is_some_and(|g| !g.valid(layout)) {
                 return Err("Недопустимая структура групп вкладок".into());
             }
@@ -1331,6 +1734,7 @@ impl Layouts {
                 || layout.linked_backlinks.iter().any(|path| {
                     !linked.insert(path) || !layout.tabs.iter().any(|t| t.path == *path)
                 })
+                || layout.linked_sizes.iter().any(|(path, sizes)| !linked.contains(path) || !sizes.valid())
                 || layout.linked_windows.iter().any(|(path, anchor)| {
                     !linked.contains(path)
                         || layout.linked_slots.contains_key(path)
@@ -1359,6 +1763,7 @@ impl Layouts {
                 || layout.active >= layout.tabs.len().max(1)
                 || layout.split.as_ref().is_some_and(|s| !s.valid(layout))
                 || layout.graph.as_ref().is_some_and(|g| !g.valid())
+                || layout.navigation_percent.is_some_and(|p| !(20..=80).contains(&p))
                 || layout.widths.iter().any(|w| !(160..=600).contains(w))
                 || layout.tabs.iter().any(|t| {
                     t.outline
@@ -1381,6 +1786,10 @@ impl Layouts {
                         })
                         || !note_path(&t.path)
                         || !paths.insert(&t.path)
+                        || t.detached_reading.as_ref().is_some_and(|r| !t.detached
+                            || r.y > 0 || r.folds.as_ref().is_some_and(|f| !f.valid()))
+                        || t.reading_folds.as_ref().is_some_and(|f| !f.valid())
+                        || t.editor_folds.as_ref().is_some_and(|f| !f.valid())
                         || t.scroll_anchor.is_some_and(|(_, part)| part >= 10_000)
                         || t.selections.iter().any(|(start, end, _)| start > end)
                 })
@@ -1480,6 +1889,9 @@ mod tests {
             pinned: false,
             selections: vec![(0, 1, false)],
             scroll: (0, -21),
+            detached_reading: None,
+            reading_folds: None,
+            editor_folds: None,
             scroll_anchor: None,
             reading_y: 0,
             reading_anchor: None,
@@ -1598,6 +2010,7 @@ mod tests {
         }
         let mut files = layout.clone();
         files.bases.push(BaseState {
+            view_name: None,
             position: None,
             path: "A.base".into(),
             view: 0,
@@ -1667,12 +2080,14 @@ mod tests {
         pair.empty_tabs.clear();
         pair.bases = vec![
             BaseState {
+                view_name: None,
                 position: None,
                 path: "A.base".into(),
                 view: 0,
                 active: true,
             },
             BaseState {
+                view_name: None,
                 position: None,
                 path: "B.base".into(),
                 view: 0,
@@ -1753,6 +2168,9 @@ mod tests {
         assert!(old.get("pdfs").is_none());
         let mut layout: Layout = serde_json::from_value(old).unwrap();
         let a = PdfState {
+            text_selection: None,
+            region: None,
+            link: None,
             path: "Книги/A.PDF".into(),
             page: 24,
             zoom: 5,
@@ -1760,6 +2178,9 @@ mod tests {
             active: true,
         };
         let b = PdfState {
+            text_selection: None,
+            region: None,
+            link: None,
             path: "B.pdf".into(),
             page: 1,
             zoom: 0,
@@ -1956,6 +2377,9 @@ mod tests {
                 revision: "123".into(),
                 selections: vec![(0, 2, true)],
                 scroll: (0, -21),
+                detached_reading: None,
+                reading_folds: None,
+                editor_folds: None,
                 scroll_anchor: None,
                 reading_y: -92,
                 reading_anchor: Some((1, 5)),
@@ -2042,6 +2466,7 @@ mod tests {
         for tabs in [vec![], vec![false], vec![true, true]] {
             let mut invalid = group.clone();
             invalid.blank_windows.push(BlankWindow {
+                stacked: false,
                 quick_tabs: Default::default(),
                 search: None,
                 panel: None,
@@ -2053,6 +2478,7 @@ mod tests {
             assert!(data.validate().is_err());
         }
         group.blank_windows.push(BlankWindow {
+            stacked: false,
             quick_tabs: Default::default(),
             search: None,
             panel: None,

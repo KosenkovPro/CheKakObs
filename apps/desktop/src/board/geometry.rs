@@ -10,18 +10,34 @@ fn anchors(origin: i32, extent: u32) -> [i32; 3] {
 }
 pub(super) struct Gesture {
     targets: [Vec<i32>; 2],
-    guides: [Option<i32>; 2],
+    pub(super) guides: [Option<i32>; 2],
+    pub(super) start: Option<Point<Pixels>>,
     draft: vault::board::CardDraft,
     duplicate: bool,
     scale: f32,
+    viewport: (Size<Pixels>, Point<Pixels>, Point<Pixels>),
     resize: bool,
     options: Options,
     original: Geometry,
     current: Geometry,
 }
+impl Gesture {
+    pub(super) fn kind(&self) -> &'static str {
+        if self.duplicate {
+            "duplicate"
+        } else if self.resize {
+            "resize"
+        } else if self.start.is_some() {
+            "drag"
+        } else {
+            "nudge"
+        }
+    }
+}
+
 impl View {
-    // A keyboard preview uses the same geometry and group membership as drag.
-    // No pointer is down, so only an explicit review can consume it.
+    // A keyboard or agent preview has no pointer down. Only an explicit review
+    // can consume it.
     pub(crate) fn nudge_preview(&self) -> Option<(&vault::board::CardDraft, Geometry)> {
         if self.drag.is_some() {
             return None;
@@ -29,11 +45,23 @@ impl View {
         self.gesture.as_ref().map(|g| (&g.draft, g.current))
     }
 
+    pub(super) fn compatible_preview(&self, options: Options) -> bool {
+        self.gesture.as_ref().is_none_or(|g| {
+            g.start.is_none()
+                || (g.scale == self.scale()
+                    && g.viewport == (self.bounds.get().size, self.center, self.pan)
+                    && g.options.snap == options.snap
+                    && g.options.spacing == options.spacing
+                    && g.options.objects == options.objects)
+        })
+    }
+
     pub(super) fn nudge(&mut self, dx: i32, dy: i32, options: Options) -> bool {
         if self.read_only
             || self.external.is_some()
             || self.options_open
-            || self.selected_edge.is_some()
+            || (self.selected_edge.is_some() && self.gesture.is_none())
+            || !self.compatible_preview(options)
             || self.drag.is_some()
         {
             return false;
@@ -51,10 +79,12 @@ impl View {
             let original = draft.geometry();
             self.gesture = Some(Gesture {
                 targets: Default::default(),
+                start: None,
                 guides: [None; 2],
                 draft,
                 duplicate: false,
                 scale: self.scale(),
+                viewport: (self.bounds.get().size, self.center, self.pan),
                 resize: false,
                 options,
                 original,
@@ -65,6 +95,16 @@ impl View {
         let Some(g) = self.gesture.as_mut() else {
             return false;
         };
+        g.guides = [None; 2];
+        if g.resize {
+            let adjust = |size: u32, original: u32, step: i32| {
+                size.saturating_add_signed(step)
+                    .clamp(32.min(original), 1_000_000)
+            };
+            g.current.width = adjust(g.current.width, g.original.width, dx);
+            g.current.height = adjust(g.current.height, g.original.height, dy);
+            return true;
+        }
         let x = g.current.x - g.original.x + dx;
         let y = g.current.y - g.original.y + dy;
         g.current = g.draft.moved(x, y);
@@ -89,30 +129,29 @@ impl View {
         if self.read_only || e.modifiers.shift {
             return;
         }
-        let Some(n) = self
-            .data
-            .nodes
-            .iter()
-            .rev()
-            .find(|n| self.screen(n).contains(&local))
-        else {
-            return;
-        };
-        let r = self.screen(n);
-        let resize = !e.modifiers.alt
-            && r.size.width >= px(32.)
-            && r.size.height >= px(32.)
-            && local.x >= r.right() - px(14.)
-            && local.y >= r.bottom() - px(14.);
+        self.gesture = self.drag_at(local, e.modifiers.alt, options);
+    }
+
+    pub(super) fn resize_handle(r: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+        (r.size.width >= px(32.) && r.size.height >= px(32.)).then(|| {
+            Bounds::new(
+                point(r.right() - px(14.), r.bottom() - px(14.)),
+                size(px(14.), px(14.)),
+            )
+        })
+    }
+
+    fn drag_at(&self, local: Point<Pixels>, duplicate: bool, options: Options) -> Option<Gesture> {
+        let n = &self.data.nodes[self.layer_at(local, false)?];
+        let resize = !duplicate
+            && Self::resize_handle(self.screen(n)).is_some_and(|handle| handle.contains(&local));
         let original = Geometry::from(n);
         let draft = if resize {
             self.data.geometry_draft(&self.path, &n.id)
         } else {
             self.data.selection_draft(&self.path, &n.id, &self.multi)
         };
-        let Some(draft) = draft else {
-            return;
-        };
+        let draft = draft?;
         let mut targets = [Vec::new(), Vec::new()];
         if options.objects {
             let area = self.bounds.get().size;
@@ -136,18 +175,72 @@ impl View {
                 t.dedup();
             }
         }
-        self.gesture = Some(Gesture {
+        Some(Gesture {
             targets,
+            start: Some(local),
             guides: [None; 2],
             draft,
-            duplicate: e.modifiers.alt,
+            duplicate,
             scale: self.scale(),
+            viewport: (self.bounds.get().size, self.center, self.pan),
             resize,
             options,
             original,
             current: original,
-        });
+        })
     }
+
+    pub(super) fn preview_drag(
+        &mut self,
+        start: Point<Pixels>,
+        end: Point<Pixels>,
+        id: &str,
+        kind: &str,
+        options: Options,
+    ) -> Result<(), &'static str> {
+        if self.read_only || !self.mcp_idle() {
+            return Err("Canvas busy or locked. Cancel an existing preview first");
+        }
+        if self.marked_label_at(start).is_some() || self.wire_at(start, false).is_some() {
+            return Err("A label or connection handle occupies the starting point");
+        }
+        let g = self
+            .drag_at(start, kind == "duplicate", options)
+            .ok_or("Start on a visible card")?;
+        if g.draft.id() != id {
+            return Err("Another card is at the start point");
+        }
+        if g.resize != (kind == "resize") {
+            return Err("Start resize on the bottom right handle, drag elsewhere");
+        }
+        self.gesture = Some(g);
+        self.hot_node = None;
+        self.update_drag(end - start);
+        Ok(())
+    }
+
+    pub(super) fn adjust_drag(
+        &mut self,
+        end: Point<Pixels>,
+        options: Options,
+    ) -> Result<(), &'static str> {
+        let g = self
+            .gesture
+            .as_ref()
+            .filter(|_| {
+                self.drag.is_none()
+                    && !self.read_only
+                    && self.external.is_none()
+                    && self.compatible_preview(options)
+            })
+            .ok_or(
+                "No compatible drag preview. Cancel and restart after viewport or option changes",
+            )?;
+        let start = g.start.ok_or("Not a drag preview")?;
+        self.update_drag(end - start);
+        Ok(())
+    }
+
     pub(super) fn update_drag(&mut self, delta: Point<Pixels>) {
         let Some(g) = &mut self.gesture else { return };
         let d = |distance: Pixels| (f32::from(distance) / g.scale).round() as i32;

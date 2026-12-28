@@ -1,5 +1,32 @@
 use super::*;
 mod cursor;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchOpen {
+    Current,
+    Duplicate,
+    Split { down: bool },
+}
+
+impl SearchOpen {
+    pub(crate) fn from_modifiers(m: Modifiers) -> Self {
+        if !m.control && !m.platform {
+            Self::Current
+        } else if m.alt {
+            Self::Split { down: m.shift }
+        } else {
+            Self::Duplicate
+        }
+    }
+}
+mod selection;
+pub(crate) use selection::selected_query;
+mod operators;
+pub(crate) use operators::{Operator, select_text};
+mod suggestions;
+pub(crate) use self::suggestions::{Pick, Suggestions, Suggestion};
+mod toolbar;
+pub(crate) use toolbar::{Tool, MenuCursor, MenuKey};
 pub(crate) mod mcp;
 pub(crate) use cursor::Anchor;
 use std::time::{Duration, Instant};
@@ -9,17 +36,21 @@ use vault::{SearchOrder, SearchPreferences};
 pub(super) struct Panel {
     cursor: cursor::Cursor,
     menu: Option<Menu>,
+    menu_cursor: MenuCursor,
+    suggestions: Suggestions,
     due: Option<Instant>,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Menu {
     Sort,
+    Operators,
     Options,
     Copy,
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Action {
     Toggle(Menu),
+    Operator(Operator),
     Order(SearchOrder),
     Explain,
     Collapse,
@@ -30,8 +61,38 @@ pub(super) enum Action {
     ForgetOne(String),
     Bookmark,
     Recent(String),
-    Copy(bool),
+    Copy(vault::SearchCopy),
+    CopyQuery,
+    CopyUri(bool),
 }
+
+pub(super) fn uri_options(lang: vault::UiLanguage) -> [(&'static str, bool, Action); 2] {
+    [
+        (lang.text("URI поиска CheKakObs", "CheKakObs search URI"), false, Action::CopyUri(false)),
+        (lang.text("URI поиска Obsidian", "Obsidian search URI"), false, Action::CopyUri(true)),
+    ]
+}
+
+pub(super) fn copy_uri(result: Result<String, String>, lang: vault::UiLanguage, cx: &mut App) -> String {
+    match result {
+        Ok(text) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            lang.text("URI поиска скопирован", "Search URI copied").into()
+        }
+        Err(message) => message,
+    }
+}
+
+pub(super) fn copy_query(term: &str, case: bool, cx: &mut App) -> String {
+    match vault::query_markdown(term, case) {
+        Ok(text) => {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            "Блок поиска скопирован".into()
+        }
+        Err(message) => message,
+    }
+}
+
 impl Desk {
     fn save_search(&mut self, settings: SearchPreferences) -> bool {
         if self.workspace.search == settings {
@@ -64,6 +125,7 @@ impl Desk {
     }
     pub(super) fn poll_recent(&mut self, term: &str, cx: &mut Context<Self>) {
         if term != self.term {
+            self.search_panel.suggestions = Default::default();
             self.search_panel.menu = None;
             self.search_panel.due = (!term.is_empty() && !self.workspace.search.history_off)
                 .then(|| Instant::now() + Duration::from_secs(2));
@@ -80,8 +142,20 @@ impl Desk {
         let p = &self.workspace.search;
         match action {
             Toggle(m) => {
+                self.search_panel.menu_cursor = MenuCursor::default();
                 self.search_panel.menu = (menu != Some(m)).then_some(m);
+                if self.search_panel.menu.is_some() {
+                    self.search_panel.cursor.cancel();
+                    self.q.update(cx, |q, cx| q.focus(w, cx));
+                }
                 return;
+            }
+            Operator(op) => {
+                self.search_panel.cursor.cancel();
+                if let Err(message) = op.insert(&self.q, w, cx) {
+                    self.status = message.into();
+                }
+                cx.notify();
             }
             Order(_) | Explain | Collapse | FoldAll(_) | More => {
                 self.search_display(action, cx);
@@ -106,12 +180,27 @@ impl Desk {
                 }
                 return;
             }
-            Copy(wiki) => {
+            CopyUri(obsidian) => {
+                if !self.q.read(cx).is_composing() {
+                    let result = self.v.search_uri(&self.q.read(cx).value(), self.case_sensitive, obsidian);
+                    self.status = copy_uri(result, self.appearance.language, cx);
+                    cx.notify();
+                }
+            }
+            CopyQuery => {
+                if !self.q.read(cx).is_composing() {
+                    self.status = copy_query(&self.q.read(cx).value(), self.case_sensitive, cx);
+                    cx.notify();
+                }
+            }
+            Copy(format) => {
                 if self.q.read(cx).value().as_ref() == self.term
-                    && let Some(text) = self.results.as_ref().and_then(|r| r.copy_text(wiki))
+                    && let Some(text) = self.results.as_ref().and_then(|r| r.copy_formatted(format))
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.status = "Результаты скопированы".into()
+                    self.status = self.appearance.language.text("Результаты скопированы", "Results copied").into()
+                } else {
+                    self.status = self.appearance.language.text("Обновите поиск для копирования", "Refresh search before copying").into()
                 }
                 return;
             }
@@ -160,11 +249,12 @@ impl Desk {
         }
     }
     pub(crate) fn forget_query_button(&self, index: usize, query: &str) -> Stateful<Div> {
+        let lang = self.appearance.language;
         let hover = self.selected();
         div()
             .id(("forget-recent-query", index))
             .role(Role::Button)
-            .aria_label(format!("Убрать из истории поиска · {query}"))
+            .aria_label(format!("{} · {query}", lang.text("Убрать из истории поиска", "Remove from search history")))
             .flex_none()
             .px_2()
             .py_1()
@@ -173,169 +263,36 @@ impl Desk {
             .hover(move |d| d.bg(hover))
             .child("×")
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-            .tooltip(|w, cx| {
-                gpui_component::tooltip::Tooltip::new("Убрать из истории поиска").build(w, cx)
+            .tooltip(move |w, cx| {
+                gpui_component::tooltip::Tooltip::new(lang.text("Убрать из истории поиска", "Remove from search history")).build(w, cx)
             })
     }
-    pub(super) fn recent_view(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut list = div()
-            .id("recent-search")
-            .max_h(px(210.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .text_xs();
-        let p = &self.workspace.search;
-        if !p.history_off && !p.recent.is_empty() {
-            list = list.child(
-                div()
-                    .py_2()
-                    .text_color(self.accent())
-                    .child("Недавние запросы"),
-            );
-            for (i, text) in p.recent.iter().enumerate() {
-                let query = text.clone();
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().min_w_0().flex_1().overflow_hidden().child(self.btn(
-                            94500 + i,
-                            text.clone(),
-                            Cmd::SearchPanel(Action::Recent(text.clone())),
-                            cx,
-                        )))
-                        .child(self.forget_query_button(i, text).on_click(cx.listener(
-                            move |d, _, w, cx| {
-                                d.panel_action(Action::ForgetOne(query.clone()), w, cx);
-                                cx.notify();
-                            },
-                        ))),
-                )
-            }
-            list = list.child(self.btn(
-                94530,
-                "Очистить историю".into(),
-                Cmd::SearchPanel(Action::Forget),
-                cx,
-            ))
-        }
-        if self.workspace.bookmarks_enabled
-            && self
-                .workspace
-                .targets
-                .iter()
-                .any(|b| matches!(b, vault::Bookmark::Search { .. }))
-        {
-            list = list.child(
-                div()
-                    .py_2()
-                    .text_color(self.accent())
-                    .child("Запросы в закладках"),
-            );
-            for (i, row) in self.workspace.mark_rows().into_iter().enumerate() {
-                if let vault::MarkItem::Target(mark @ vault::Bookmark::Search { .. }) = row.item {
-                    let vault::Bookmark::Search {
-                        term,
-                        case_sensitive,
-                    } = &mark
-                    else {
-                        continue;
-                    };
-                    let label = if row.title.is_empty() {
-                        term.clone()
-                    } else {
-                        row.title
-                    };
-                    let label = if *case_sensitive {
-                        format!("Aa · {label}")
-                    } else {
-                        label
-                    };
-                    list = list.child(self.btn(94531 + i, label, Cmd::VisitMark(mark), cx));
-                }
-            }
-        }
-        list
-    }
     pub(super) fn search_controls(&self, cx: &Context<Self>) -> impl IntoElement {
-        use self::Action::*;
-        let p = &self.workspace.search;
-        let mut controls = div()
-            .flex()
-            .flex_col()
-            .text_xs()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .child(self.btn(
-                        27,
-                        if self.case_sensitive { "✓ Aa" } else { "Aa" }.into(),
-                        Cmd::Case,
-                        cx,
-                    ))
-                    .child(self.btn(28, "Очистить".into(), Cmd::Clear, cx))
-                    .child(self.btn(
-                        94300,
-                        "⋯".into(),
-                        Cmd::SearchPanel(Toggle(Menu::Options)),
-                        cx,
-                    )),
-            )
-            .child(self.btn(
-                94301,
-                format!("↕ {}", p.order.label()),
-                Cmd::SearchPanel(Toggle(Menu::Sort)),
-                cx,
-            ));
-        let can_copy = self.results.as_ref().is_some_and(|r| !r.paths.is_empty());
-        let mut rows = Vec::new();
-        match self.search_panel.menu {
-            Some(Menu::Sort) => {
-                for order in SearchOrder::ALL {
-                    rows.push((order.label(), p.order == order, Order(order)))
+        let term = self.q.read(cx).value();
+        let complete = term.as_ref() == self.term && self.results.as_ref()
+            .is_some_and(|r| !r.paths.is_empty() && r.paths.len() == r.files);
+        self.search_toolbar(&term, self.case_sensitive, self.search_panel.menu, complete, &self.search_panel.menu_cursor, |button, tool| {
+            button.on_click(cx.listener(move |s, _, w, cx| {
+                if s.q.read(cx).is_composing() { return; }
+                match tool.clone() {
+                    Tool::Option(action) => s.action(Cmd::SearchPanel(action), w, cx),
+                    Tool::Clear => {
+                        s.action(Cmd::Clear, w, cx);
+                        s.search_open = true;
+                    }
+                    Tool::Case => {
+                        s.search_panel.menu = None;
+                        s.action(Cmd::Case, w, cx);
+                        s.q.update(cx, |q, cx| q.focus(w, cx));
+                    }
+                    Tool::Refresh => {
+                        s.search_panel.menu = None;
+                        s.refresh(cx);
+                    }
                 }
-            }
-            Some(Menu::Options) => {
-                if self.workspace.bookmarks_enabled {
-                    rows.push((
-                        "Запрос в закладках",
-                        self.workspace.targets.contains(&vault::Bookmark::Search {
-                            term: self.term.clone(),
-                            case_sensitive: self.case_sensitive,
-                        }),
-                        Bookmark,
-                    ));
-                }
-                if can_copy {
-                    rows.push(("Копировать результаты…", false, Toggle(Menu::Copy)))
-                }
-                rows.extend([
-                    ("Объяснить запрос", p.explain, Explain),
-                    ("Свернуть результаты", p.collapsed, Collapse),
-                    ("Больше контекста", p.extended, More),
-                    ("Запоминать запросы", !p.history_off, History),
-                    ("Очистить историю", false, Forget),
-                ]);
-            }
-            Some(Menu::Copy) if can_copy => rows.extend([
-                ("Список [[ссылок]]", false, Copy(true)),
-                ("Пути к файлам", false, Copy(false)),
-            ]),
-            _ => {}
-        }
-        for (i, (label, checked, action)) in rows.into_iter().enumerate() {
-            controls = controls.child(self.btn(
-                94310 + i,
-                format!("{}{}", if checked { "✓ " } else { "" }, label),
-                Cmd::SearchPanel(action),
-                cx,
-            ))
-        }
-        controls
+                cx.notify();
+            }))
+        })
     }
 }
 
@@ -369,6 +326,7 @@ pub(crate) fn path_label(
 }
 
 pub(crate) fn excerpt_controls<T: 'static>(
+    lang: vault::UiLanguage,
     group: &vault::SearchGroup,
     id: usize,
     loading: bool,
@@ -377,7 +335,7 @@ pub(crate) fn excerpt_controls<T: 'static>(
 ) -> Div {
     let mut bar = div().flex().flex_none().items_center().text_xs();
     if loading {
-        return bar.px_1().child("Загрузка…");
+        return bar.px_1().child(lang.text("Загрузка…", "Loading…"));
     }
     for forward in [false, true] {
         let enabled = if forward {
@@ -389,9 +347,9 @@ pub(crate) fn excerpt_controls<T: 'static>(
             continue;
         }
         let hint = if forward {
-            "Следующие совпадения в файле · Ctrl+Shift+PageDown"
+            lang.text("Следующие совпадения в файле · Ctrl+Shift+PageDown", "Next matches in file · Ctrl+Shift+PageDown")
         } else {
-            "Предыдущие совпадения в файле · Ctrl+Shift+PageUp"
+            lang.text("Предыдущие совпадения в файле · Ctrl+Shift+PageUp", "Previous matches in file · Ctrl+Shift+PageUp")
         };
         let turn = turn.clone();
         let label = if forward { "›" } else { "‹" };
@@ -410,7 +368,7 @@ pub(crate) fn excerpt_controls<T: 'static>(
                 .child(label)
                 .tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(format!(
-                        "{hint} · показаны {start}–{end}"
+                        "{hint} · {} {start}–{end}", lang.text("показаны", "showing")
                     ))
                     .build(w, cx)
                 })

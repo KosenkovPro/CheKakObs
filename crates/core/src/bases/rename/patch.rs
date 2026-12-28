@@ -52,8 +52,12 @@ pub(super) fn patch(
     let mut insertion = None;
     if let Some(i) = index {
         let names: Names = parse(source)?;
-        let name = &names.views.get(i).ok_or(UNSAFE)?.name;
-        let anchor = name.defined.span().byte_offset().ok_or(UNSAFE)? as usize;
+        let view = names.views.get(i).ok_or(UNSAFE)?;
+        let (anchor_key, field_span) = match &view.name {
+            Some(name) => ("name", name),
+            None => ("type", view.kind.as_ref().ok_or(UNSAFE)?),
+        };
+        let anchor = field_span.defined.span().byte_offset().ok_or(UNSAFE)? as usize;
         let row = offsets
             .iter()
             .rposition(|(p, _, _)| *p <= anchor)
@@ -65,7 +69,7 @@ pub(super) fn patch(
             .trim_start_matches(' ');
         if !key
             .split_once(':')
-            .is_some_and(|(k, _)| matches!(k.trim_end(), "name" | "'name'" | "\"name\""))
+            .is_some_and(|(k, _)| k.trim_end().trim_matches(['\'', '"']) == anchor_key)
         {
             return Err(UNSAFE.into());
         }

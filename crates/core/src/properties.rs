@@ -4,14 +4,21 @@ use jiff::civil::Date;
 use std::ops::Range;
 mod batch;
 mod catalog;
+mod suggestions;
+pub use suggestions::ValueSuggestions;
 mod usage;
 pub use batch::PropertyRename;
 mod changes;
+pub mod type_import;
+mod merge;
+mod links;
+pub use links::PropertyLink;
+pub(crate) use merge::merge_header;
 mod located;
 mod read;
 mod reorder;
 pub use catalog::{Catalog, CatalogKey, preview_fields};
-pub use changes::{Action, Format, change};
+pub use changes::{Action, Format, change, change_staged};
 pub use changes::{fill_blank, removal};
 pub(crate) use located::{Node as LocatedNode, located_fields};
 pub use read::property_values;
@@ -46,6 +53,68 @@ pub struct Value {
     pub(crate) span: Range<usize>,
     quote: Option<char>,
 }
+/// Offsets in the original YAML header, excluding scalar quotes.
+/// Most values need only an offset. An escape changes the correspondence.
+pub struct ScalarSource {
+    start: usize,
+    end: usize,
+    escaped: Option<Vec<usize>>,
+}
+
+impl ScalarSource {
+    pub fn range(&self, decoded: Range<usize>) -> Option<Range<usize>> {
+        let offset = |i: usize| match &self.escaped {
+            Some(map) => map.get(i).copied().filter(|&n| n >= self.start),
+            None => self.start.checked_add(i).filter(|&n| n <= self.end),
+        };
+        let range = offset(decoded.start)?..offset(decoded.end)?;
+        (!range.is_empty()).then_some(range)
+    }
+}
+
+impl Value {
+    /// Use the same header passed to fields() and UTF-8 boundaries in self.text.
+    pub fn source_boundaries(&self, source: &str) -> Option<ScalarSource> {
+        let scalar = source.get(self.span.clone())?;
+        let raw = match self.quote {
+            Some(q) => scalar.strip_prefix(q)?.strip_suffix(q)?,
+            None => scalar,
+        };
+        let base = self.span.start + usize::from(self.quote.is_some());
+        let end = base + raw.len();
+        if raw == self.text {
+            return Some(ScalarSource { start: base, end, escaped: None });
+        }
+        let mut offsets = vec![0; self.text.len() + 1];
+        let mut pos = 0;
+        for (byte, ch) in self.text.char_indices() {
+            offsets[byte] = base + pos;
+            let rest = raw.get(pos..)?;
+            let width = match self.quote {
+                Some('\'') if rest.starts_with("''") && ch == '\'' => 2,
+                Some('"') if rest.starts_with('\\') => {
+                    let len = if rest.starts_with("\\u") {
+                        if ch.len_utf16() == 2 {12} else {6}
+                    } else {2};
+                    let escape = rest.get(..len)?;
+                    let decoded = serde_json::from_str::<String>(&format!("\"{escape}\"")).ok()?;
+                    if !decoded.chars().eq([ch]) {return None}
+                    len
+                }
+                _ if rest.starts_with(ch) => ch.len_utf8(),
+                _ => return None,
+            };
+            pos += width;
+        }
+        offsets[self.text.len()] = base + pos;
+        (pos == raw.len()).then_some(ScalarSource {
+            start: base,
+            end,
+            escaped: Some(offsets),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Text,
@@ -53,6 +122,61 @@ pub enum Kind {
     Boolean,
     Date,
     DateTime,
+}
+
+// The search parser limits input in bytes, including punctuation and escapes.
+fn query_size(key: &str, value: Option<&str>) -> Option<usize> {
+    fn quoted_size(text: &str) -> Option<usize> {
+        if text.len() > 4096 || text.chars().any(char::is_control) {
+            return None;
+        }
+        Some(2 + text.len() + text.matches(['\\', '"']).count())
+    }
+    if key.is_empty() {
+        return None;
+    }
+    let mut size = 2 + quoted_size(key)?;
+    if let Some(text) = value {
+        size += 1 + quoted_size(text)?;
+    }
+    (size <= 4096).then_some(size)
+}
+
+pub fn searchable(key: &str, value: Option<&str>) -> bool {
+    query_size(key, value).is_some()
+}
+
+/// Literal predicates never interpret values as regex, null or operators.
+pub fn search_query(key: &str, value: Option<&str>) -> Option<String> {
+    fn quote(out: &mut String, text: &str) {
+        out.push('"');
+        for c in text.chars() {
+            if matches!(c, '\\' | '"') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+    }
+    let mut query = String::with_capacity(query_size(key, value)?);
+    query.push('[');
+    quote(&mut query, key);
+    if let Some(text) = value {
+        query.push(':');
+        quote(&mut query, text);
+    }
+    query.push(']');
+    Some(query)
+}
+
+impl Field {
+    pub fn search_query(&self, item: Option<usize>) -> Option<String> {
+        let value = match item {
+            Some(i) => Some(self.values.get(i)?.text.as_str()),
+            None => None,
+        };
+        search_query(&self.key, value)
+    }
 }
 
 fn kind(s: &str) -> Kind {

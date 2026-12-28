@@ -2,14 +2,19 @@ use super::*;
 use std::ops::Range;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LiveCallout {
+    pub identifier: Arc<str>,
     pub kind: &'static str,
     pub level: usize,
     pub header: bool,
     id: usize,
     parent: Option<usize>,
     initial: Option<bool>,
+}
+
+impl LiveCallout {
+    pub fn same_block(&self,other:&Self)->bool { self.id==other.id }
 }
 
 #[derive(Clone)]
@@ -57,6 +62,41 @@ impl LiveCard {
         &self.rows[self.page_start(page)..self.page_start(page.saturating_add(1))]
     }
 
+    /// Follow the first visible source line across a paragraph reflow. The
+    /// same note can be embedded multiple times inside one card.
+    pub fn reflow_page(&self, previous: &Self, page: usize) -> Option<usize> {
+        let start = previous.page_start(page);
+        let offset = previous
+            .page_rows(page)
+            .iter()
+            .position(|row| row.source.is_some())?;
+        let anchor = start + offset;
+        let (origin, line) = previous.rows[anchor].source.as_ref()?;
+        let contains = |row: &LiveRow| {
+            row.source.as_ref().is_some_and(|(source, first)| {
+                source.path == origin.path
+                    && source.revision == origin.revision
+                    && *first <= *line
+                    && *line <= row.layout.last_source_row.unwrap_or(*first)
+            })
+        };
+        let begins = |card: &Self, i: usize| {
+            let row = &card.rows[i];
+            contains(row) && (i == 0 || !row.continuation || !contains(&card.rows[i - 1]))
+        };
+        let mut starts = (0..=anchor).filter(|&i| begins(previous, i));
+        let offset = anchor - starts.next_back()?;
+        let index = (0..self.rows.len())
+            .filter(|&i| begins(self, i))
+            .nth(starts.count())?;
+        let extra = self.rows[index + 1..]
+            .iter()
+            .take(offset)
+            .take_while(|r| r.continuation && contains(r))
+            .count();
+        self.row_page(index + extra)
+    }
+
     pub fn collapsed(&self, row: usize) -> Option<bool> {
         let r = self.rows.get(row)?;
         if r.continuation {
@@ -74,12 +114,14 @@ impl LiveCard {
             let (kind, level, initial) = if row.layout.fold_end.is_some() {
                 if row.heading {
                     ("heading", row.heading_level, false)
+                } else if let Some(columns) = row.layout.indent_columns {
+                    ("indent", columns, false)
                 } else {
                     ("list", row.layout.list_depth, false)
                 }
             } else {
-                let c = row.callout?;
-                (c.kind, c.level, c.initial?)
+                let c = row.callout.as_ref()?;
+                (c.identifier.as_ref(), c.level, c.initial?)
             };
             Some((
                 row.render_index,
@@ -105,7 +147,7 @@ impl LiveCard {
             {
                 continue;
             }
-            if let Some(panel) = row.callout {
+            if let Some(panel) = &row.callout {
                 if panel.parent.is_some_and(|id| hidden.contains(&id)) {
                     if panel.header {
                         hidden.insert(panel.id);
@@ -146,7 +188,7 @@ impl LiveCard {
         }
     }
 
-    fn append(&mut self, mut row: LiveRow) {
+    fn append(&mut self, mut row: LiveRow, mut joined: Vec<(usize, u32)>) {
         // Render quote and list markers in their own gutter. Rebase all
         // interactive UTF-8 ranges before pagination splits the display text.
         let skip = std::mem::take(&mut row.layout.prefix_bytes);
@@ -158,6 +200,16 @@ impl LiveCard {
             && row.formats.iter().all(|(r, _)| r.start >= skip)
         {
             row.text.drain(..skip);
+            row.source_map.retain_mut(|(span, source)| {
+                if span.end <= skip { return false; }
+                *source += skip.saturating_sub(span.start);
+                span.start = span.start.saturating_sub(skip);
+                span.end -= skip;
+                true
+            });
+            for (byte, _) in &mut joined {
+                *byte = byte.saturating_sub(skip);
+            }
             for range in row
                 .links
                 .iter_mut()
@@ -173,10 +225,11 @@ impl LiveCard {
         if row.layout.fold_end.is_some() {
             self.folds.insert(row.render_index, false);
         }
-        self.rows.extend(Self::split(row).into_iter().map(Arc::new));
+        self.rows
+            .extend(Self::split(row, &joined).into_iter().map(Arc::new));
     }
 
-    fn split(mut row: LiveRow) -> Vec<LiveRow> {
+    fn split(mut row: LiveRow, joined: &[(usize, u32)]) -> Vec<LiveRow> {
         // The Markdown reader already bounds table rows to 8192 source bytes.
         // Splitting one would invalidate cell offsets and column alignment.
         if row.table.is_some() {
@@ -189,28 +242,42 @@ impl LiveCard {
         let mut parts = Vec::with_capacity(starts.len());
         for (i, &start) in starts.iter().enumerate() {
             let end = starts.get(i + 1).copied().unwrap_or(row.text.len());
+            // A page may start midway through a joined paragraph. Keep source
+            // actions anchored to the first physical line on this fragment.
+            let source_at = |byte: usize| {
+                let n = joined.partition_point(|(start, _)| *start <= byte);
+                n.checked_sub(1).map(|i| joined[i].1)
+            };
+            let mut layout = row.layout;
+            if !joined.is_empty() {
+                layout.last_source_row = source_at(end.saturating_sub(1));
+            }
             parts.push(LiveRow {
                 table: None,
                 render_index: row.render_index,
                 heading_level: row.heading_level,
                 layout: if i == 0 {
-                    row.layout
+                    layout
                 } else {
                     ReadingLayout {
                         marker: None,
                         fold_end: None,
-                        ..row.layout
+                        ..layout
                     }
                 },
                 text: row.text[start..end].to_owned(),
-                source: row.source.clone(),
+                source_map: Vec::new(),
+                source: row
+                    .source
+                    .as_ref()
+                    .map(|(origin, first)| (origin.clone(), source_at(start).unwrap_or(*first))),
                 code: row.code.clone().map(|mut code| {
                     code.offset += start;
                     code.first &= i == 0;
                     code.last &= i + 1 == starts.len();
                     code
                 }),
-                callout: row.callout,
+                callout: row.callout.clone(),
                 continuation: i != 0,
                 task: row.task.take(),
                 heading: row.heading,
@@ -241,6 +308,17 @@ impl LiveCard {
         for (mut range, asset) in row.assets {
             let i = rebase(&mut range);
             parts[i].assets.push((range, asset));
+        }
+        for (span, source) in row.source_map {
+            for i in index(span.start)..parts.len() {
+                let base = starts[i];
+                if base >= span.end { break; }
+                let left = span.start.max(base);
+                let right = span.end.min(base + parts[i].text.len());
+                if left < right {
+                    parts[i].source_map.push((left - base..right - base, source + (left - span.start)));
+                }
+            }
         }
         // Formatting may span pages. Never duplicate a task or an interactive span.
         for (range, style) in row.formats {
@@ -325,6 +403,20 @@ impl LiveNotes {
 }
 
 impl LiveRow {
+    /// Literal positions never cross Markdown delimiters or synthetic spaces.
+    pub fn literal_cursor(&self, byte: usize) -> Option<(usize, char)> {
+        use unicode_segmentation::UnicodeSegmentation;
+        if !self.text.is_char_boundary(byte) || byte == self.text.len() {
+            return None;
+        }
+        let start = self.text.grapheme_indices(true)
+            .take_while(|(at, _)| *at <= byte).last()?.0;
+        let i = self.source_map.partition_point(|(range, _)| range.end <= start);
+        let (range, source) = self.source_map.get(i)?;
+        if !range.contains(&start) || !range.contains(&byte) { return None; }
+        Some((source + (start - range.start), self.text[start..].chars().next()?))
+    }
+
     // All offsets remain UTF-8 bytes. Page size is a soft limit for atomic captions
     // and figures, including graphemes crossing the end of a formatted span.
     fn parts(&self) -> Vec<usize> {
@@ -433,6 +525,8 @@ impl LiveCode {
 
 #[derive(Default)]
 pub struct LiveRow {
+    /// UTF-8 ranges copied literally from the owning note, relative to this page.
+    pub source_map: Vec<(Range<usize>, usize)>,
     pub table: Option<Arc<ReadingRow>>,
     /// Index in the unfiltered reading projection, shared by continuations.
     pub render_index: usize,
@@ -440,7 +534,7 @@ pub struct LiveRow {
     pub heading_level: usize,
     pub code: Option<LiveCode>,
     pub callout: Option<LiveCallout>,
-    /// Physical Markdown line, shared by all display fragments of the line.
+    /// First physical Markdown line. The final row of a joined paragraph is in layout.last_source_row.
     pub source: Option<(std::sync::Arc<ReadingOrigin>, u32)>,
     pub continuation: bool,
     pub markers: Vec<LiveMarker>,
@@ -499,7 +593,11 @@ impl Vault {
                 break;
             }
         }
-        let mut sources = ReadingSources::default();
+        let mut sources = ReadingSources {
+            strict_line_breaks: buffers.strict_line_breaks,
+            folding: buffers.folding,
+            ..Default::default()
+        };
         let mut cards = Vec::<LiveCard>::new();
         if anchors.is_empty() {
             return LiveNotes {
@@ -532,6 +630,14 @@ impl Vault {
             &mut rows,
             &mut documents,
         );
+        let mut joined = BTreeMap::<usize, Vec<(usize, u32)>>::new();
+        let rows = if buffers.strict_line_breaks || rows.iter().any(|r| r.layout.code_break.is_some()) {
+            crate::reading_layout::paragraphs(rows, |index, byte, line| {
+                joined.entry(index).or_default().push((byte, line));
+            })
+        } else {
+            rows
+        };
         documents.notes.remove(path);
         sources.drafts = documents.drafts;
         for (p, n) in documents.notes {
@@ -607,6 +713,9 @@ impl Vault {
             }
             // The replacement for U+FFFC above has the same UTF-8 length.
             let mut assets = vec![];
+            let source_map = if diagram.is_none() && row.picture.is_none() && row.table.is_none() {
+                row.source_map
+            } else { Vec::new() };
             if let Some(pic) = row.picture {
                 assets.push((0..value.len(), LiveAsset::Picture(pic)));
             }
@@ -622,6 +731,9 @@ impl Vault {
                 }
                 match span {
                     Inline::Picture(pic) => {
+                        if let Some((from,target)) = &pic.link {
+                            links.push(LiveLink { range: range.clone(), from: from.clone(), target: target.clone() });
+                        }
                         assets.push((range, LiveAsset::Picture(pic)));
                         continue;
                     }
@@ -675,20 +787,21 @@ impl Vault {
                 .into_iter()
                 .filter(|(r, _)| !r.is_empty() && value.get(r.clone()).is_some())
                 .collect();
-            let parent = row.parent_callout.and_then(|p| panels.get(&p).copied());
+            let parent = row.parent_callout.and_then(|p| panels.get(&p).cloned());
             let callout = if let Some(header) = row.callout {
                 if let Some(collapsed) = header.fold {
                     card.folds.insert(id, collapsed);
                 }
                 let panel = LiveCallout {
                     kind: header.kind,
+                    identifier: header.identifier,
                     initial: header.fold,
-                    level: parent.map_or(0, |p| p.level + 1),
+                    level: parent.as_ref().map_or(0, |p| p.level + 1),
                     header: true,
                     id,
                     parent: parent.map(|p| p.id),
                 };
-                panels.insert(id, panel);
+                panels.insert(id, panel.clone());
                 Some(panel)
             } else {
                 parent.map(|p| LiveCallout {
@@ -697,28 +810,32 @@ impl Vault {
                     ..p
                 })
             };
-            card.append(LiveRow {
-                table: row.table.map(Arc::new),
-                render_index: id,
-                heading_level: row.heading_level,
-                layout: row.layout,
-                code,
-                callout,
-                source: if row.embed_warning || row.depth == 0 {
-                    None
-                } else {
-                    row.origin.map(|origin| (origin, row.source_row))
+            card.append(
+                LiveRow {
+                    render_index: id,
+                    source_map,
+                    table: row.table.map(Arc::new),
+                    heading_level: row.heading_level,
+                    layout: row.layout,
+                    code,
+                    callout,
+                    source: if row.embed_warning || row.depth == 0 {
+                        None
+                    } else {
+                        row.origin.map(|origin| (origin, row.source_row))
+                    },
+                    continuation: false,
+                    markers,
+                    assets,
+                    formats,
+                    links,
+                    task: row.task,
+                    text: value,
+                    heading: row.heading,
+                    depth: row.depth.saturating_sub(1),
                 },
-                continuation: false,
-                markers,
-                assets,
-                formats,
-                links,
-                task: row.task,
-                text: value,
-                heading: row.heading,
-                depth: row.depth.saturating_sub(1),
-            });
+                joined.remove(&id).unwrap_or_default(),
+            );
         }
         cards.retain(|c| !c.rows.is_empty());
         for card in &mut cards {
@@ -734,6 +851,34 @@ impl Vault {
             cards: cards.into_iter().map(Arc::new).collect(),
         }
     }
+}
+
+#[test]
+fn literal_card_offsets_follow_markdown_and_continuations() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = "![[B]]";
+    let source = format!("# Начало\n\n> **Же\u{301}**\n\n{}\n\n~~~rust\nlet имя = 1;\n~~~", "я".repeat(LiveCard::PAGE_TEXT + 2));
+    std::fs::write(dir.path().join("A.md"), root).unwrap();
+    std::fs::write(dir.path().join("B.md"), &source).unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    let notes = v.live_notes("A.md", root.into(), &[(0, 0..root.len(), root.into())]);
+    let rows = &notes.cards[0].rows;
+    let quote = rows.iter().find(|r| r.text.contains('Ж')).unwrap();
+    let accent = quote.text.find('\u{301}').unwrap();
+    assert_eq!(quote.literal_cursor(accent), Some((source.find("е\u{301}").unwrap(), 'е')));
+    assert_eq!(quote.literal_cursor(accent + 1), None);
+    assert_eq!(quote.literal_cursor(quote.text.len()), None);
+    let code = rows.iter().find(|r| r.text.contains("имя")).unwrap();
+    assert_eq!(code.literal_cursor(code.text.find("имя").unwrap()), Some((source.find("имя").unwrap(), 'и')));
+    let mut offset = source.find("яя").unwrap();
+    let mut parts = 0;
+    for row in rows.iter().filter(|r| r.text.starts_with("яя")) {
+        assert_eq!(row.literal_cursor(0), Some((offset, 'я')));
+        offset += row.text.len();
+        parts += 1;
+    }
+    assert!(parts > 1);
+    assert_eq!(offset, source.find("яя").unwrap() + (LiveCard::PAGE_TEXT + 2) * "я".len());
 }
 
 #[test]

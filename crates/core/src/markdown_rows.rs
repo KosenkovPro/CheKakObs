@@ -149,7 +149,7 @@ pub fn table_spans(
             }
         }
         if row.row == row.header {
-            extra.push((row.source.clone(), LiveStyle::Heading));
+            extra.push((row.source.clone(), LiveStyle::TableHeader));
         }
         let mut escape = false;
         for (i, b) in src[row.source.clone()].bytes().enumerate() {
@@ -191,6 +191,15 @@ pub fn adjacent_cell(
     selection: Range<usize>,
     back: bool,
 ) -> Option<Range<usize>> {
+    cell_content(src, adjacent_cell_range(rows, selection, back)?)
+}
+
+/// Raw cell offsets for editors that only materialize the destination slice.
+pub fn adjacent_cell_range(
+    rows: &[MarkdownRow],
+    selection: Range<usize>,
+    back: bool,
+) -> Option<Range<usize>> {
     let i = rows.partition_point(|r| r.source.end < selection.start);
     let row = rows.get(i)?;
     if row.divider() || selection.start < row.source.start || selection.end > row.source.end {
@@ -219,7 +228,7 @@ pub fn adjacent_cell(
             next.cells.first()?.clone()
         }
     };
-    cell_content(src, target)
+    Some(target)
 }
 
 pub(crate) fn render(
@@ -256,6 +265,7 @@ pub(crate) fn render(
         let base = line.text.len();
         line.text.push_str(&out.text);
         let shift = |r: Range<usize>| base + r.start..base + r.end;
+        line.source_map.extend(out.source_map.into_iter().map(|(r,at)|(shift(r),at)));
         line.spans
             .extend(out.spans.into_iter().map(|(r, a)| (shift(r), a)));
         line.formats

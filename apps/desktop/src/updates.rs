@@ -2,7 +2,7 @@
 use semver::Version;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path, sync::Arc, time::Duration};
+use std::{fs::File, io::Read, path::Path, time::Duration};
 use vault::Result;
 
 pub const TARGET: &str = env!("CK_BUILD_TARGET");
@@ -323,19 +323,22 @@ impl Report {
     }
 }
 
-pub fn check(preview: bool) -> Result<Report> {
+pub(crate) fn http_agent(https_only: bool) -> ureq::Agent {
     use ureq::tls::{TlsConfig, TlsProvider};
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .build();
-    let agent = ureq::Agent::config_builder()
-        .https_only(true)
+    ureq::Agent::config_builder()
+        .https_only(https_only)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(15)))
         .tls_config(tls)
         .build()
-        .new_agent();
+        .new_agent()
+}
+
+pub fn check(preview: bool) -> Result<Report> {
+    let agent = http_agent(true);
     let mut response = agent
         .get(API)
         .header("User-Agent", "CheKakObs-Update-Check")

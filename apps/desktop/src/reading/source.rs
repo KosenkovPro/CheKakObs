@@ -1,12 +1,22 @@
 use super::*;
+pub(crate) mod table;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Action {
+    Page(selection::Command),
+    Find,
     Jump,
+    Literal(usize, char),
+    OpenSelection,
+    Selected(usize, usize),
+    SelectedCells(usize, usize),
     Cell(usize, usize),
+    CopyCell(usize, usize),
+    TablePart(usize, usize, vault::TableCopy, bool),
     CalloutType,
     CodeLanguage,
     CopyCode,
+    CopyFormula(usize),
     Select,
     Copy,
     Reveal,
@@ -15,9 +25,39 @@ pub(crate) enum Action {
     Bookmark,
 }
 
-pub(crate) fn cell_action(table: &vault::ReadingRow, column: usize) -> Option<Action> {
+pub(crate) fn formulas(line: &vault::ReadingLine) -> impl Iterator<Item = &vault::Figure> {
+    line.spans.iter().filter_map(|(_, span)| match span {
+        vault::Inline::Formula(f) if f.kind != vault::FigureKind::Mermaid => Some(f),
+        _ => None,
+    })
+}
+
+pub(crate) fn card_formulas(line: &vault::LiveRow) -> impl Iterator<Item = &vault::Figure> {
+    line.assets.iter().filter_map(|(_, asset)| match asset {
+        vault::LiveAsset::Formula(f) if f.kind != vault::FigureKind::Mermaid => Some(f),
+        _ => None,
+    })
+}
+
+pub(crate) fn cell_label(column: usize, text: &str) -> String {
+    let mut chars = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let mut title: String = chars.by_ref().take(56).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    if title.trim().is_empty() {
+        title = "Пустая ячейка".into();
+    }
+    format!("{} · {}", column + 1, title)
+}
+
+pub(crate) fn cell_action(table: &vault::ReadingRow, column: usize, copy: bool) -> Option<Action> {
     let cell = table.original.cells.get(column)?;
-    Some(Action::Cell(cell.start, cell.end))
+    Some(if copy {
+        Action::CopyCell(cell.start, cell.end)
+    } else {
+        Action::Cell(cell.start, cell.end)
+    })
 }
 
 pub(crate) fn commands(
@@ -76,6 +116,7 @@ pub(crate) struct Target {
     pub(crate) origin: Arc<vault::ReadingOrigin>,
     pub(crate) row: u32,
     code: Option<Arc<str>>,
+    formulas: Vec<Arc<str>>,
     pub(crate) table: Option<(std::ops::Range<usize>, Arc<str>)>,
 }
 
@@ -89,6 +130,7 @@ impl Target {
             origin: line.origin.clone()?,
             row: line.source_row,
             code: line.code.as_ref().map(|c| c.info.contents.clone()),
+            formulas: formulas(line).map(|f| f.source.clone()).collect(),
             table: line
                 .table
                 .as_ref()
@@ -120,6 +162,24 @@ impl Desk {
                         .is_some_and(|g| target.page.ptr_eq(&Arc::downgrade(g)))
                 {
                     s.status = "Страница изменилась. Повторите действие в режиме чтения".into();
+                } else if action == Action::OpenSelection {
+                    if let Err(message) = s.open_reader_selection(pane, w, cx) {
+                        s.status = message;
+                    }
+                } else if action == Action::Find {
+                    if pane == PaneTarget::Active {
+                        s.start_reader_find(w,cx);
+                    } else {
+                        s.start_split_find(pane,w,cx);
+                    }
+                } else if let Action::Page(command) = action {
+                    if pane == PaneTarget::Active && !s.special_view() && s.graph.is_none() {
+                        s.reading_selection_command(command, cx);
+                        s.view_focus.focus(w,cx);
+                    } else if pane != PaneTarget::Active {
+                        s.split_selection_command(pane,command,cx);
+                        s.selection_focus(pane).focus(w,cx);
+                    }
                 } else if let Err(message) =
                     s.resolve_reader_action(Location::Pane(pane), target, action, w, cx)
                 {
@@ -129,11 +189,19 @@ impl Desk {
             });
         };
         let row = if let Some(table) = &line.table {
+            let (page, embeds) = if let Some(other) = pane.pane(self) {
+                (&other.page, &other.embeds)
+            } else {
+                (&self.page, &self.embeds)
+            };
             row.child(self.table_row(
                 table,
+                embeds.tables.columns(self, page, i, table, cx),
                 i,
-                |range| self.inline_flow(line, range, pane, cx),
+                |range| self.inline_flow(i,line, range, pane, cx),
                 run.clone(),
+                |j,cell| self.page_selection(pane).0.bind_cell(cell,&embeds.sources,table,i,j,self.selection_focus(pane),
+                        self.accent().opacity(0.28),move |s|s.selection_for(pane),cx),
             ))
         } else {
             row
@@ -141,13 +209,25 @@ impl Desk {
         if !enabled {
             return row.into_any_element();
         }
-        self.source_menu(row, line, run)
+        let (selection,sources)=self.page_selection(pane);
+        let selected=Some(selection.active(sources));
+        let owner = cx.weak_entity();
+        let page = Arc::downgrade(sources);
+        self.source_menu(row, line, i, selected, move |cx| {
+            owner.read_with(cx, |desk, cx| {
+                desk.generation(pane).is_some_and(|p| page.ptr_eq(&Arc::downgrade(p)))
+                    && desk.reader_selection_target(pane, cx).is_some()
+            }).unwrap_or(false)
+        }, run)
     }
 
     pub(crate) fn source_menu(
         &self,
         row: Stateful<Div>,
         line: &vault::ReadingLine,
+        row_index: usize,
+        selected: Option<bool>,
+        can_open: impl Fn(&App) -> bool + 'static,
         run: impl Fn(Action, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
         let run = std::rc::Rc::new(run);
@@ -173,7 +253,153 @@ impl Desk {
         let callout = line.callout.is_some() || line.parent_callout.is_some();
         let bookmarks = self.workspace.bookmarks_enabled;
         let files = self.workspace.files_enabled;
-        row.context_menu(move |mut menu, _, _| {
+        let complete = line.table.as_ref().is_some_and(|t| t.original.complete());
+        let cells = line.table.as_ref().map(|table| {
+            table
+                .cells
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let target = &table.original.cells[i];
+                    (
+                        cell_label(i, line.text.get(r.clone()).unwrap_or_default()),
+                        target.start,
+                        target.end,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let math: Vec<_> = formulas(line)
+            .enumerate()
+            .map(|(i, f)| cell_label(i, &f.source))
+            .collect();
+        let lang=self.appearance.language;
+        row.context_menu(move |mut menu, w, cx| {
+            if let Some(active)=selected {
+                use selection::Command;
+                if active && can_open(cx) {
+                    let edit = run.clone();
+                    menu = menu.item(PopupMenuItem::new(lang.text("Открыть выделение в редакторе","Open selection in editor"))
+                        .on_click(move |_,w,cx|edit(Action::OpenSelection,w,cx)));
+                }
+                let find = run.clone();
+                menu=menu.item(PopupMenuItem::new(lang.text("Найти в заметке","Find in note"))
+                    .on_click(move |_,w,cx|find(Action::Find,w,cx)));
+                for (command,label,enabled) in [
+                    (Command::Copy,lang.text("Копировать выделение","Copy selection"),active),
+                    (Command::All,lang.text("Выделить всё","Select all"),true),
+                    (Command::Reveal(false),lang.text("Показать начало выделения","Show selection start"),active),
+                    (Command::Reveal(true),lang.text("Показать конец выделения","Show selection end"),active),
+                    (Command::Clear,lang.text("Снять выделение","Clear selection"),active),
+                ] {
+                    if enabled {
+                        let run=run.clone();
+                        menu=menu.item(PopupMenuItem::new(label)
+                            .on_click(move |_,w,cx|run(Action::Page(command),w,cx)));
+                    }
+                }
+                menu=menu.separator();
+            }
+            if !math.is_empty() {
+                let math = math.clone();
+                let run = run.clone();
+                menu = menu.submenu("Копировать LaTeX", w, cx, move |mut sub, _, _| {
+                    sub = sub.max_h(px(420.)).scrollable(true);
+                    for (i, label) in math.iter().enumerate() {
+                        let run = run.clone();
+                        sub = sub.item(PopupMenuItem::new(label.clone())
+                            .on_click(move |_, w, cx| run(Action::CopyFormula(i), w, cx)));
+                    }
+                    sub
+                });
+            }
+            if let Some(cells) = &cells {
+                use selection::{Command, TablePart};
+                if complete && let Some(&(_, start, end)) = cells.first() {
+                    for copy in [false, true] {
+                        let choices = cells.clone();
+                        let run = run.clone();
+                        menu = menu.submenu(table::title(lang, copy), w, cx, move |mut sub, w, cx| {
+                            for (_, scope, _) in table::PARTS.into_iter().filter(|p| p.2 == copy) {
+                                let run = run.clone();
+                                let label = table::label(lang, scope);
+                                if scope == vault::TableCopy::Column {
+                                    let choices = choices.clone();
+                                    sub = sub.submenu(label, w, cx, move |mut cols, _, _| {
+                                        cols = cols.max_h(px(420.)).scrollable(true);
+                                        for (name, a, b) in &choices {
+                                            let run = run.clone();
+                                            let action = Action::TablePart(*a, *b, scope, copy);
+                                            cols = cols.item(PopupMenuItem::new(name.clone())
+                                                .on_click(move |_, w, cx| run(action, w, cx)));
+                                        }
+                                        cols
+                                    });
+                                } else {
+                                    sub = sub.item(PopupMenuItem::new(label).on_click(move |_, w, cx|
+                                        run(Action::TablePart(start, end, scope, copy), w, cx)));
+                                }
+                            }
+                            sub
+                        });
+                    }
+                }
+                let choices = cells.clone();
+                let select = run.clone();
+                menu = menu.submenu(lang.text("Выделить в таблице", "Select in table"), w, cx, move |mut sub, w, cx| {
+                    for (title, part) in [
+                        (lang.text("Строку", "Row"), TablePart::Row),
+                        (lang.text("Всю таблицу", "Entire table"), TablePart::Table),
+                    ] {
+                        let select = select.clone();
+                        sub = sub.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                            select(Action::Page(Command::Table(row_index, part)), w, cx)
+                        }));
+                    }
+                    for (title, column) in [
+                        (lang.text("Ячейку", "Cell"), false),
+                        (lang.text("Столбец", "Column"), true),
+                    ] {
+                        let choices = choices.clone();
+                        let select = select.clone();
+                        sub = sub.submenu(title, w, cx, move |mut items, _, _| {
+                            items = items.max_h(px(420.)).scrollable(true);
+                            for (x, (label, _, _)) in choices.iter().enumerate() {
+                                let select = select.clone();
+                                let part = if column { TablePart::Column(x) } else { TablePart::Cell(x) };
+                                items = items.item(PopupMenuItem::new(label.clone()).on_click(move |_, w, cx| {
+                                    select(Action::Page(Command::Table(row_index, part)), w, cx)
+                                }));
+                            }
+                            items
+                        });
+                    }
+                    sub
+                });
+                for (title, copy) in [
+                    (lang.text("Выделить ячейку в редакторе", "Select cell in editor"), false),
+                    (lang.text("Копировать Markdown ячейки", "Copy cell Markdown"), true),
+                ] {
+                    let cells = cells.clone();
+                    let run = run.clone();
+                    menu = menu.submenu(title, w, cx, move |mut sub, _, _| {
+                        sub = sub.max_h(px(420.)).scrollable(true);
+                        for (label, start, end) in &cells {
+                            let action = if copy {
+                                Action::CopyCell(*start, *end)
+                            } else {
+                                Action::Cell(*start, *end)
+                            };
+                            let run = run.clone();
+                            sub = sub.item(
+                                PopupMenuItem::new(label.clone())
+                                    .on_click(move |_, w, cx| run(action, w, cx)),
+                            );
+                        }
+                        sub
+                    });
+                }
+            }
             for (_, title, action) in commands(code, callout, bookmarks, files) {
                 let run = run.clone();
                 menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
@@ -185,6 +411,36 @@ impl Desk {
         .into_any_element()
     }
 
+    fn reader_selection_target(&self, pane: PaneTarget, cx: &App) -> Option<(Target, Action)> {
+        let (rows, embeds, tab) = match pane {
+            PaneTarget::Active if self.preview() && !self.special_view() && self.graph.is_none() =>
+                (&self.page, &self.embeds, self.tabs.get(self.active)?),
+            PaneTarget::Active => return None,
+            _ => {
+                let p = pane.pane(self).filter(|p| p.state.reading)?;
+                let tab = self.tabs.iter().find(|t| t.n.path == p.state.selected)?;
+                (&p.page, &p.embeds, tab)
+            }
+        };
+        if tab.opening || tab.conflict.is_some() || !embeds.media_ready(tab, cx) {
+            return None;
+        }
+        let (selection, page) = self.page_selection(pane);
+        selection.editor_target(page, rows, &self.selection_hidden(rows))
+    }
+
+    pub(super) fn open_reader_selection(
+        &mut self,
+        pane: PaneTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let (target, action) = self.reader_selection_target(pane, cx)
+            .ok_or(self.appearance.language.text("Выделите непрерывный текст без скрытой разметки или ячейки одной полной таблицы",
+                "Select continuous text without hidden markup or cells in one complete table"))?;
+        self.resolve_reader_action(Location::Pane(pane), &target, action, w, cx)
+    }
+
     pub(crate) fn resolve_reader_action(
         &mut self,
         location: Location,
@@ -193,12 +449,41 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
+        if let Action::Selected(anchor, head) | Action::SelectedCells(anchor, head) = action {
+            let stale = self.appearance.language.text("Выделение или источник изменились", "Selection or source changed");
+            if target.origin.revision.is_empty() || target.page.upgrade().is_none() {
+                return Err(stale.into());
+            }
+            self.card_source_action(location, &target.origin, target.row, None, None, action, w, cx)?;
+            // Cross-window navigation shares the same editor entity. Preserve
+            // the active end only after the requested selection was installed.
+            let range = anchor.min(head)..anchor.max(head);
+            let tab = self.tabs.iter().find(|t| t.n.path == target.origin.path).ok_or(stale)?;
+            let field = tab.e.read(cx);
+            if field.is_composing() || field.selected_range() != range || field.selection_summary().0 != 1 {
+                return Err(stale.into());
+            }
+            if field.is_selection_reversed() != (anchor > head) {
+                tab.e.update(cx, |e, cx| e.set_selected_range_with_direction(range, anchor > head, cx));
+            }
+            return Ok(());
+        }
+        if matches!(action, Action::TablePart(..)) {
+            if target.origin.revision.is_empty() || target.page.upgrade().is_none() {
+                return Err("Страница изменилась".into());
+            }
+            return self.card_source_action(location, &target.origin, target.row,
+                target.table.as_ref(), None, action, w, cx);
+        }
         self.resolve_source_action(
             location,
             &target.origin,
             target.row,
             target.table.as_ref(),
-            target.code.as_deref(),
+            match action {
+                Action::CopyFormula(i) => target.formulas.get(i).map(AsRef::as_ref),
+                _ => target.code.as_deref(),
+            },
             action,
             w,
             cx,
@@ -216,17 +501,6 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
-        // The editor may still contain the old revision while a filesystem
-        // notification is queued. Do not navigate using stale line numbers.
-        if self.tabs.iter().any(|t| {
-            t.n.path == origin.path
-                && (t.opening
-                    || t.conflict.is_some()
-                    || t.e.read(cx).is_composing()
-                    || self.v.changed(&t.n.path, &t.n.rev))
-        }) {
-            return Err("Источник вставки изменился".into());
-        }
         // The root of Live Preview is an immutable editor snapshot, including
         // unsaved self-embeds. Its page identity was checked by the caller.
         let root;
@@ -239,6 +513,7 @@ impl Desk {
             .filter(|t| t.n.path == origin.path)
             .ok_or("Источник вставки изменился")?;
             root = vault::ReadingOrigin {
+                base_path: None,
                 path: origin.path.clone(),
                 revision: self.v.buffer_revision(&t.n, &t.e.read(cx).value())?,
             };
@@ -273,11 +548,18 @@ impl Desk {
             return Ok(());
         }
         let mut prepared = None;
-        let (text, rev, detached) = if let Some(t) = self.tabs.iter().find(|t| t.n.path == *path) {
-            if t.opening {
+        // A linked view can outlive the original tab. Its editor still owns
+        // the text used to calculate source offsets, even for copy actions.
+        let parked = self.linked_sources.values().find(|t| t.n.path == *path);
+        let mut parked_dirty = false;
+        let (text, rev, detached) = if let Some(t) = self.tabs.iter().find(|t| t.n.path == *path).or(parked) {
+            if t.opening || t.conflict.is_some() || t.e.read(cx).is_composing()
+                || self.v.changed(path, &t.n.rev)
+            {
                 return Err(stale.into());
             }
             let text = t.e.read(cx).value().to_string();
+            parked_dirty = parked.is_some() && text != t.n.text;
             let rev = self.v.buffer_revision(&t.n, &text)?;
             (text, rev, t.popout.map(|h| (h, t.e.entity_id())))
         } else {
@@ -290,10 +572,14 @@ impl Desk {
         if rev != origin.revision {
             return Err(stale.into());
         }
-        if matches!(action, Action::CopyCode) {
+        if matches!(action, Action::CopyCode | Action::CopyFormula(_)) {
             let code = code.ok_or(stale)?.to_owned();
             cx.write_to_clipboard(ClipboardItem::new_string(code));
-            self.status = "Код скопирован".into();
+            self.status = if matches!(action, Action::CopyFormula(_)) {
+                "Формула LaTeX скопирована"
+            } else {
+                "Код скопирован"
+            }.into();
             cx.notify();
             return Ok(());
         }
@@ -321,7 +607,28 @@ impl Desk {
             return Ok(());
         }
         let mut row = source_row;
-        let range = if let Action::Cell(start, end) = action {
+        let range = if let Action::SelectedCells(anchor, head) = action {
+            let span = anchor.min(head)..anchor.max(head);
+            if vault::table_selection(&text, span.clone(), vault::TableCopy::Range)? != span {
+                return Err(stale.into());
+            }
+            span
+        } else if let Action::Selected(anchor, head) = action {
+            let (start, end) = (anchor.min(head), anchor.max(head));
+            if start >= end || text.get(start..end).is_none() {
+                return Err(stale.into());
+            }
+            row = text[..start].bytes().filter(|b| *b == b'\n').count() as u32;
+            start..end
+        } else if let Action::Literal(at, expected) = action {
+            if text.get(at..).and_then(|s| s.chars().next()) != Some(expected) {
+                return Err(stale.into());
+            }
+            row = text[..at].bytes().filter(|b| *b == b'\n').count() as u32;
+            at..at
+        } else if let Action::Cell(start, end) | Action::CopyCell(start, end)
+            | Action::TablePart(start, end, _, _) = action
+        {
             let (source, raw) = table.ok_or(stale)?;
             if start < source.start
                 || end > source.end
@@ -329,7 +636,34 @@ impl Desk {
             {
                 return Err(stale.into());
             }
-            vault::cell_content(&text, start..end).ok_or(stale)?
+            let content = vault::cell_content(&text, start..end).ok_or(stale)?;
+            if matches!(action, Action::CopyCell(..)) {
+                if content.is_empty() {
+                    return Err("Пустая ячейка. Буфер обмена не изменён".into());
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(text[content].to_owned()));
+                self.status = "Markdown ячейки скопирован".into();
+                cx.notify();
+                return Ok(());
+            }
+            if let Action::TablePart(_, _, scope, copy) = action {
+                if copy {
+                    let tsv = vault::copy_table_part(&text, content, scope)?;
+                    if tsv.len() > 4 * 1024 * 1024 {
+                        return Err("Размер TSV превышает 4 МиБ".into());
+                    }
+                    crate::live_table::write_cells(tsv, cx);
+                    self.status = self.appearance.language.text(
+                        "Данные таблицы скопированы", "Table data copied").into();
+                    cx.notify();
+                    return Ok(());
+                }
+                let span = vault::table_selection(&text, content, scope)?;
+                row = text[..span.start].bytes().filter(|b| *b == b'\n').count() as u32;
+                span
+            } else {
+                content
+            }
         } else if matches!(
             action,
             Action::Jump | Action::CalloutType | Action::CodeLanguage
@@ -368,6 +702,13 @@ impl Desk {
             row = text[..range.start].bytes().filter(|b| *b == b'\n').count() as u32;
             range
         };
+        // Resuming a parked tab installs a fresh disk snapshot.
+        if parked_dirty {
+            return Err(self.appearance.language.text(
+                "Сохраните связанную заметку перед переходом",
+                "Save the linked note before navigating",
+            ).into());
+        }
         if let Some((window, id)) = detached {
             self.select_window_source(window, id, (row, range), cx);
             return Ok(());
@@ -389,7 +730,7 @@ impl Desk {
         if self.at_note(path) {
             self.remember_jump(row, true, cx);
             self.action(Cmd::Jump(row), w, cx);
-            if (!range.is_empty() || matches!(action, Action::CodeLanguage | Action::Cell(..)))
+            if (!range.is_empty() || matches!(action, Action::CodeLanguage | Action::Cell(..) | Action::TablePart(..) | Action::SelectedCells(..) | Action::Literal(..)))
                 && self.at_note(path)
             {
                 self.tabs[self.active].e.update(cx, |e, cx| {

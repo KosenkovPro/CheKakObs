@@ -2,13 +2,13 @@ use super::*;
 use serde_json::{Value, json};
 use vault::bases::Filters;
 
-pub(super) struct Editor {
+pub(in crate::bases) struct Editor {
     pub data: Filters,
     common: bool,
     selected: Vec<usize>,
 }
 #[derive(Clone)]
-enum Op {
+pub(in crate::bases) enum Op {
     Scope(bool),
     Select(Vec<usize>),
     Edit,
@@ -92,7 +92,12 @@ impl Editor {
             &self.data.local
         }
     }
-    fn apply(&mut self, op: Op, input: &str) -> vault::Result<Option<String>> {
+    pub fn apply(&mut self, op: Op, input: &str) -> vault::Result<Option<String>> {
+        if !input.trim().is_empty() && matches!(op,Op::Scope(scope) if scope!=self.common) {
+            return Err(
+                "Примените введённое выражение или очистите поле перед сменой раздела".into(),
+            );
+        }
         let mut next = self.root().clone();
         let node = at(&mut next, &self.selected).ok_or("Выберите условие")?;
         match op {
@@ -193,9 +198,20 @@ impl Desk {
         cx.notify();
     }
     pub(super) fn filters_form(&self, edit: &Edit, editor: &Editor, cx: &Context<Self>) -> Div {
+        let stage = edit.stage.clone();
+        self.filter_controls(editor, cx, move |s, op, w, cx| {
+            s.filter_action(&stage, op, w, cx)
+        })
+    }
+    pub(in crate::bases) fn filter_controls(
+        &self,
+        editor: &Editor,
+        cx: &Context<Self>,
+        handler: impl Fn(&mut Desk, Op, &mut Window, &mut Context<Desk>) + Clone + 'static,
+    ) -> Div {
         let tint = self.selected();
         let action = |id: usize, label: String, active: bool, op: Op| {
-            let stage = edit.stage.clone();
+            let handle = handler.clone();
             div()
                 .id(("base-filter", id))
                 .role(Role::Button)
@@ -207,9 +223,10 @@ impl Desk {
                 .hover(move |d| d.bg(tint))
                 .when(active, |d| d.bg(tint))
                 .child(label)
-                .on_click(
-                    cx.listener(move |s, _, w, cx| s.filter_action(&stage, op.clone(), w, cx)),
-                )
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    handle(s, op.clone(), w, cx)
+                }))
         };
         let mut flat = Vec::new();
         rows(editor.root(), &mut vec![], &mut flat);

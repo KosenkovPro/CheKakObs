@@ -116,11 +116,12 @@ impl Desk {
             .buffer_revision(&t.n, &editor.read(cx).value())
             .is_ok_and(|r| r == view.revision);
         if slot == self.empty_tabs.len() {
-            self.main_links[0].insert_link(slot, Some(link));
+            self.main_links[0].insert_link(slot, Some(link.clone()));
             self.empty_tabs.push(false);
         }
         self.show_empty(Some(slot), w, cx);
         if exact {
+            link.queue_folds(&view,cx);
             groups::restore_editor(&editor, &view, cx);
         } else {
             self.status = format!("Заметка изменилась · прежняя позиция пропущена · {path}");
@@ -392,11 +393,10 @@ impl Desk {
                 return true;
             }
         };
-        let e = editor.read(cx);
-        let Some(row) = vault::fragment_row(&e.value(), dest) else {
-            self.status = format!("Фрагмент не найден · {dest}");
+        let Some(row) = self.main_fragment_row(editor.entity_id(), &editor.read(cx).value(), dest, w, cx) else {
             return true;
         };
+        let e = editor.read(cx);
         let lf = ropey::LineType::LF;
         if row as usize > e.text().byte_to_line_idx(e.text().len(), lf) {
             return true;
@@ -462,18 +462,20 @@ impl Desk {
         target: PaneTarget,
         cx: &Context<Self>,
     ) -> Div {
+        let lang = self.appearance.language;
         let breadcrumb = note_path::NotePath::linked(self, target, link, cx);
         let source = link.source;
         let expected = Rc::downgrade(link);
         let edit = expected.clone();
         let writer = expected.clone();
+        let edit_here = lang.text("Редактировать здесь", "Edit here");
         let label = hotkeys::Command::lookup(&Cmd::Read)
-            .map(|cmd| cmd.label(&self.workspace))
-            .unwrap_or_default();
+            .map(|cmd| cmd.view_label(&self.workspace, lang, hotkeys::CommandView::linked(link.pinned.get())))
+            .unwrap_or_else(|| edit_here.into());
         let pin = if link.pinned.get() {
-            "Открепить"
+            lang.text("Открепить вкладку", "Unpin tab")
         } else {
-            "Закрепить"
+            lang.text("Закрепить вкладку", "Pin tab")
         };
         let mut body = div().flex().flex_col().flex_1().min_h_0().min_w_0().child(
             div()
@@ -496,15 +498,15 @@ impl Desk {
                             .truncate()
                             .text_xs()
                             .text_color(self.muted_text())
-                            .child("Сохранённая версия · редактор закрыт"),
+                            .child(lang.text("Сохранённая версия · редактор закрыт", "Saved version · editor closed")),
                     )
                 })
                 .child(
                     self.link_tool(
                         ("main-link-edit", link.visit_id),
                         Icon::New,
-                        "Редактировать здесь",
-                        format!("Редактировать здесь · {label}"),
+                        edit_here,
+                        label,
                     )
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.pane_link(target)
@@ -535,8 +537,8 @@ impl Desk {
                     self.link_tool(
                         ("main-link-writer", link.visit_id),
                         Icon::SwitchEditor,
-                        "К редактору",
-                        "К редактору".into(),
+                        lang.text("К редактору", "Back to editor"),
+                        lang.text("К редактору", "Back to editor").into(),
                     )
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if s.pane_link(target)
@@ -556,7 +558,7 @@ impl Desk {
             );
         }
         let Some(editor) = link.editor() else {
-            return body.child("Источник связанного вида недоступен");
+            return body.child(lang.text("Источник связанного вида недоступен", "Linked note source unavailable"));
         };
         let pointer = Rc::downgrade(link);
         let mirror = editor.clone();
@@ -568,14 +570,85 @@ impl Desk {
                 .justify_center()
                 .px_3()
                 .child(
-                    div()
+                    link.editor_container(cx.weak_entity(), cx.listener(move |s, command, w, cx| {
+                        let Some(link) = s.pane_link(target).cloned() else { return };
+                        let result = s.mirror_card_command(&link, command, cx).and_then(|jump| {
+                            if let Some(jump) = jump { s.main_card_jump(target, &link, jump, w, cx)?; }
+                            Ok(())
+                        });
+                        if let Err(message) = result { s.status = message.into(); cx.notify(); }
+                    }))
                         .size_full()
                         .id(("linked-note-body", link.visit_id))
+                        .on_mouse_move(cx.listener(move |s, ev: &MouseMoveEvent, _, cx| {
+                            if let Some(link) = s.pane_link(target).cloned() {
+                                s.hover_mirror_card(&link, None, ev, cx);
+                            }
+                        }))
+                        .capture_any_mouse_down(cx.listener(move |s, ev: &MouseDownEvent, w, cx| {
+                            if let Some(link)=s.pane_link(target) { link.press_marker(s,ev,cx); }
+                            if s.pane_link(target).is_some_and(|l| l.press_media(s,ev,cx) || l.press_task(s,ev,cx) || l.cards().is_some_and(|cards|cards.press(ev))) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                            }
+                        }))
+                        .capture_any_mouse_up(cx.listener(move |s, ev: &MouseUpEvent, w, cx| {
+                            let Some(link) = s.pane_link(target).cloned() else { return };
+                            if let Some(press) = link.release_media(s, ev, cx) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                s.activate_media(target, press, w, cx);
+                                return;
+                            }
+                            if let Some(task) = link.release_task(ev,cx) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                s.main_mirror_task(target,task,w,cx);
+                                return;
+                            }
+                            if let Some(visit) = link.release_visual(s, ev, cx) {
+                                cx.stop_propagation();
+                                w.prevent_default();
+                                s.main_mirror_marker(target, visit, w, cx);
+                                return;
+                            }
+                            let Some((page, action)) = link.cards().and_then(|cards| cards.release(ev)) else { return };
+                            cx.stop_propagation();
+                            w.prevent_default();
+                            let result = s.mirror_card_click(&link, page, action, cx).and_then(|cmd| {
+                                if let Some(cmd) = cmd { s.main_card_jump(target, &link, cmd, w, cx)?; }
+                                Ok(())
+                            });
+                            if let Err(message) = result { s.status = message.into(); cx.notify(); }
+                        }))
+                        .on_action(cx.listener(move |s, action: &editor_menu::PaneCommand, w, cx| {
+                            s.run_pane_menu(target, action, w, cx);
+                        }))
+                        .on_action(cx.listener(move |s, action: &popout::linked::Correction, w, cx| {
+                            s.correct_pane_word(target, action, w, cx);
+                        }))
+                        .on_action(cx.listener(move |s, action: &editor_menu::Run, w, cx| {
+                            let Some(link) = s.pane_link(target) else { return };
+                            let origin = (target == PaneTarget::Active && action.heading_jump())
+                                .then(|| s.visit(cx)).flatten();
+                            let result = s.run_link_menu(link, action, w, cx);
+                            if let Some(old) = origin && result.is_ok() {
+                                s.back.push(old);
+                                s.ahead.clear();
+                            }
+                            s.status = result.unwrap_or_else(|e| e);
+                            cx.notify();
+                        }))
                         .on_click(cx.listener(move |s, event: &ClickEvent, w, cx| {
                             if !s
                                 .pane_link(target)
                                 .is_some_and(|l| pointer.ptr_eq(&Rc::downgrade(l)))
                             {
+                                return;
+                            }
+                            if let Some(visit)=s.pane_link(target).and_then(|l|l.take_marker(event)) {
+                                cx.stop_propagation();
+                                s.main_mirror_marker(target,visit,w,cx);
                                 return;
                             }
                             let Some(click) = Self::linked_click(&mirror, event, cx) else {
@@ -587,16 +660,21 @@ impl Desk {
                         .when(self.workspace.readable, |d| {
                             d.max_w(px(self.workspace.readable_width() as f32))
                         })
+                        .when(self.appearance.font_wheel, |d| d.relative().child(crate::font_wheel::capture(cx.weak_entity(), None)))
                         .child(
                             Editor::new(&editor)
+                                .context_menu(editor_menu::linked_menu(cx.weak_entity(), link.source, editor.downgrade(), lang))
                                 .readonly(true)
                                 .size_full()
                                 .appearance(false)
                                 .bordered(false)
                                 .font_family(crate::fonts::note(self.appearance.mono))
                                 .text_size(px(self.appearance.font as f32))
-                                .aria_label("Связанная заметка · только чтение"),
-                        ),
+                                .aria_label(lang.text("Связанная заметка · только чтение", "Linked note · read only")),
+                        ).relative()
+                        .children(link.table_layer(cx.weak_entity(), lang, None))
+                        .child(Desk::mirror_property_layer(Rc::downgrade(link), cx.weak_entity(),
+                            cx.listener(move |s, jump, w, cx| { s.follow_mirror_property(target, jump, w, cx); }))),
                 ),
         )
     }
@@ -614,7 +692,7 @@ impl Desk {
         visual
     }
 
-    pub(super) fn keep_pinned_links(&mut self, cx: &App) {
+    pub(super) fn keep_pinned_links(&mut self, keep: &str, cx: &App) {
         for i in (0..self.empty_tabs.len()).rev() {
             if self.main_links[0]
                 .links
@@ -630,7 +708,7 @@ impl Desk {
         let mut removed = Vec::new();
         let tabs = self.group_tabs();
         for (i, t) in tabs.iter().enumerate() {
-            if !t.pinned && t.e != self.tabs[self.active].e {
+            if !t.survives_close_others(keep) {
                 removed.push(i);
             }
         }
@@ -640,7 +718,6 @@ impl Desk {
         }
         self.empty_slots.retain_notes(remaining);
     }
-
     pub(super) fn snapshot_main_links(
         &self,
         row: &tabs::WindowRow,

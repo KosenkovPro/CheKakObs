@@ -1,4 +1,5 @@
 use super::*;
+use crate::sidebar::link_cursor::{self, Cursor, Step};
 use ropey::extra::esoterica::ropes_are_instances;
 use rows::{Action, Entries};
 
@@ -20,9 +21,29 @@ struct Snapshot {
     pending: Option<Task<()>>,
     _watch: Subscription,
     rows: Entries,
+    cursor: Cursor,
+    start: usize,
     limit: usize,
     expanded: Option<(usize, usize)>,
     scroll: ScrollHandle,
+}
+impl Snapshot {
+    fn reset_list(&mut self) {
+        self.enter = None;
+        self.limit = PAGE;
+        self.cursor.select(None);
+        self.start = 0;
+        self.expanded = None;
+        self.scroll = ScrollHandle::new();
+    }
+    fn apply_step(&mut self, step: Step) {
+        if self.start != step.start {
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        self.start = step.start;
+        self.expanded = step.expanded;
+        self.cursor.select(step.selected);
+    }
 }
 impl List {
     pub(super) fn parsed(&self, t: &Tab, cx: &App) -> Option<Arc<Vec<rows::Entry>>> {
@@ -43,7 +64,7 @@ impl Desk {
     fn footnote_source(&self) -> Option<(&Tab, Entity<EditorState>)> {
         if !self.workspace.footnotes
             || !self.sidebar_visible()
-            || self.right_tab() != RightTab::Footnotes
+            || !self.inspector_shows(RightTab::Footnotes)
         {
             return None;
         }
@@ -72,7 +93,7 @@ impl Desk {
         if list.input.is_none() {
             let input = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder("Найти сноску")
+                    .placeholder(self.appearance.language.text("Найти сноску", "Find footnote"))
                     .default_value(self.sidebar.saved.footnotes.clone())
             });
             cx.subscribe(
@@ -84,9 +105,7 @@ impl Desk {
                             return;
                         }
                         if let Some(s) = &mut list.current {
-                            s.limit = PAGE;
-                            s.expanded = None;
-                            s.scroll = ScrollHandle::new();
+                            s.reset_list();
                         }
                         cx.notify();
                     }
@@ -162,6 +181,8 @@ impl Desk {
             pending: Some(pending),
             _watch: cx.observe(&editor, |_, _, cx| cx.notify()),
             rows: Entries::default(),
+            start: 0,
+            cursor: Default::default(),
             limit: previous.as_ref().map_or(PAGE, |s| s.limit),
             expanded: None,
             scroll: previous.map_or_else(ScrollHandle::new, |s| s.scroll),
@@ -194,6 +215,7 @@ impl Desk {
                 return;
             };
             if let Action::Page(i, to) = action {
+                s.cursor.select(None);
                 s.expanded = Some((i, to));
                 cx.notify();
                 return;
@@ -243,14 +265,10 @@ impl Desk {
     ) {
         let query = input.read(cx).value().trim().to_lowercase();
         let hit = self.footnote_list.borrow().current.as_ref().and_then(|s| {
-            let note = &s.rows.first(&query)?.note;
             Some((
                 s.token.clone(),
-                if duplicate {
-                    Action::Duplicate(note.row, note.body.clone())
-                } else {
-                    Action::Jump(note.row, note.body.clone(), true)
-                },
+                s.rows
+                    .action(&query, &s.cursor, s.start, s.limit, duplicate)?,
             ))
         });
         if let Some((token, action)) = hit {
@@ -272,8 +290,37 @@ impl Desk {
         if input.read(cx).is_composing() {
             return true;
         }
+        if let Some(direction) = link_cursor::direction(e, input.read(cx).value().is_empty()) {
+            cx.stop_propagation();
+            w.prevent_default();
+            self.sync_footnotes(w, cx);
+            let query = input.read(cx).value().trim().to_lowercase();
+            if !cx.has_active_drag()
+                && let Some(s) = self.footnote_list.borrow_mut().current.as_mut()
+            {
+                s.enter = None;
+                if s.pending.is_none()
+                    && let Some(step) = s.rows.step(
+                        &query, &s.cursor, s.start, s.limit, s.expanded, &s.scroll, direction,
+                    )
+                {
+                    s.apply_step(step);
+                    cx.notify();
+                }
+            }
+            return true;
+        }
         match e.keystroke.key.as_str() {
             "escape" if !e.is_held => {
+                if let Some(s) = self.footnote_list.borrow_mut().current.as_mut() {
+                    if input.read(cx).value().is_empty() {
+                        s.cursor.select(None);
+                        s.enter = None;
+                    } else {
+                        s.reset_list();
+                    }
+                    cx.notify();
+                }
                 if input.read(cx).value().is_empty() {
                     self.focus_document(w, cx);
                 } else {
@@ -309,11 +356,12 @@ impl Desk {
         true
     }
     pub(crate) fn footnote_view(&self, t: &Tab, cx: &Context<Self>) -> (Div, Div, ScrollHandle) {
+        let lang = self.appearance.language;
         let list = self.footnote_list.borrow();
         let mut header = div().flex().flex_col().gap_1().px_2();
         let mut body = div().flex().flex_col().gap_2();
         let (Some(q), Some(s)) = (&list.input, &list.current) else {
-            return (header, body.child("Загрузка…"), ScrollHandle::new());
+            return (header, body.child(lang.text("Загрузка…", "Loading…")), ScrollHandle::new());
         };
         header = header.child(Input::new(q));
         if s.pending.is_some()
@@ -321,24 +369,27 @@ impl Desk {
                 .footnote_source()
                 .is_some_and(|(t, e)| s.matches(t, &e, cx))
         {
-            return (header, body.child("Обновление…"), s.scroll.clone());
+            return (header, body.child(lang.text("Обновление…", "Updating…")), s.scroll.clone());
         }
         let query = q.read(cx).value().trim().to_lowercase();
         let token = s.token.clone();
         let (rows, count) = self.render_footnotes(
             &s.rows,
+            &s.cursor,
+            &s.scroll,
+            s.start,
             s.limit,
             s.expanded,
             &query,
             move |d, a, w, cx| d.footnote_action(&token, a, w, cx),
             cx,
         );
-        let mut controls = div().flex().flex_wrap().gap_1().child(self.btn(
-            156000,
-            format!("Сноски · {count}   ×"),
-            Cmd::Footnotes,
-            cx,
-        ));
+        let mut controls = div().flex().flex_wrap().gap_1();
+        controls = if self.right_tab() == RightTab::Footnotes {
+            controls.child(self.btn(156000, format!("{} · {count}   ×", lang.text("Сноски", "Footnotes")), Cmd::Footnotes, cx))
+        } else {
+            controls.child(div().text_xs().child(format!("{} · {count}", lang.text("Сноски", "Footnotes"))))
+        };
         if !self.special_view()
             && !self.preview()
             && t.conflict.is_none()
@@ -349,8 +400,8 @@ impl Desk {
                 .is_some_and(|active| active.e.entity_id() == s.owner)
         {
             for (key, label, inline) in [
-                ("insert-note", "+ Сноска", false),
-                ("insert-inline", "+ Встроенная", true),
+                ("insert-note", lang.text("+ Сноска", "+ Footnote"), false),
+                ("insert-inline", lang.text("+ Встроенная", "+ Inline"), true),
             ] {
                 let token = s.token.clone();
                 let hover = self.selected();
@@ -397,14 +448,42 @@ impl Desk {
                 );
             }
         }
+        if s.start > 0 {
+            let token = s.token.clone();
+            body = body.child(
+                div()
+                    .id("earlier-footnotes")
+                    .role(Role::Button)
+                    .py_1()
+                    .cursor_pointer()
+                    .text_color(self.accent())
+                    .child(lang.text("← Ранее", "← Previous"))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        if let Some(s) = d
+                            .footnote_list
+                            .borrow_mut()
+                            .current
+                            .as_mut()
+                            .filter(|s| Arc::ptr_eq(&s.token, &token))
+                        {
+                            s.apply_step(Step {
+                                start: s.start.saturating_sub(s.limit),
+                                expanded: None,
+                                selected: None,
+                            });
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
         body = body.children(rows);
         if count == 0 {
             body = body.child(if query.is_empty() {
-                "В этой заметке нет сносок"
+                lang.text("В этой заметке нет сносок", "No footnotes in this note")
             } else {
-                "Нет совпадений"
+                lang.text("Нет совпадений", "No matches")
             });
-        } else if count > s.limit {
+        } else if count > s.start + s.limit {
             let token = s.token.clone();
             body = body.child(
                 div()
@@ -413,7 +492,7 @@ impl Desk {
                     .py_2()
                     .cursor_pointer()
                     .text_color(self.accent())
-                    .child("Показать ещё")
+                    .child(lang.text("Показать ещё", "Show more"))
                     .on_click(cx.listener(move |d, _, _, cx| {
                         if let Some(s) = d
                             .footnote_list
@@ -463,16 +542,34 @@ impl Desk {
                 input: list.input.as_ref().ok_or(WAIT)?,
                 scroll: &s.scroll,
                 pinned: self.panel_path(RightTab::Footnotes).is_some(),
-                start: 0,
+                start: s.start,
                 limit: s.limit,
                 paged: false,
                 expanded: s.expanded,
+                cursor: Some(&s.cursor),
                 data: Data::Notes(&s.rows),
             };
-            (s.token.clone(), session.dispatch(p, name, a, w, cx)?)
+            (s.token.clone(), session.dispatch(p, self.appearance.language, name, a, w, cx)?)
         };
         match action {
-            Effect::Done(reply) => return Ok(reply),
+            Effect::Done(reply) => {
+                if name == "desktop_reference_control" && a["operation"] == "filter" {
+                    self.footnote_list
+                        .borrow_mut()
+                        .current
+                        .as_mut()
+                        .ok_or(WAIT)?
+                        .reset_list();
+                }
+                return Ok(reply);
+            }
+            Effect::Navigate(step) => self
+                .footnote_list
+                .borrow_mut()
+                .current
+                .as_mut()
+                .ok_or(WAIT)?
+                .apply_step(step),
             Effect::Note(action) => self.footnote_action(&token, action, w, cx),
             Effect::More => {
                 self.footnote_list

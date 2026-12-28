@@ -2,6 +2,7 @@ use std::ops::Range;
 
 #[derive(Clone, Debug)]
 pub struct Callout {
+    pub identifier: std::sync::Arc<str>,
     pub kind: &'static str,
     pub fold: Option<bool>, // true when collapsed
 }
@@ -24,7 +25,7 @@ pub fn callout_icon(kind: &str) -> char {
     }
 }
 
-fn kind(id: &str) -> &'static str {
+pub fn kind(id: &str) -> &'static str {
     match id {
         "abstract" | "summary" | "tldr" => "abstract",
         "info" => "info",
@@ -123,6 +124,7 @@ impl Quotes {
         q.prefix = line.len() - title.len();
         q.header = Some(Callout {
             kind: kind(&id),
+            identifier: id.into(),
             fold,
         });
         self.stack.push((level, index));
@@ -172,15 +174,11 @@ pub fn wrap_callout(
 
 /// Resolve each active caret to the innermost callout via the same stack
 /// used by reading and Live Preview. Only the ID or fold flag is replaced.
-pub fn edit_callouts(
+fn markers(
     source: &str,
     selections: &[(Range<usize>, bool)],
-    action: &str,
-) -> crate::Result<crate::FormatEdit> {
+) -> crate::Result<Vec<(Range<usize>, Range<usize>)>> {
     use std::collections::{BTreeMap, BTreeSet};
-    if !matches!(action, "+" | "-" | "" | "select") && kind(action) != action {
-        return Err("Неизвестный тип выноски".into());
-    }
     let body = crate::properties::body(source);
     let base = source.len() - body.len();
     let mut carets = BTreeSet::new();
@@ -244,10 +242,64 @@ pub fn edit_callouts(
     if targets.is_empty() || !carets.is_empty() {
         return Err(outside.into());
     }
+    targets
+        .into_iter()
+        .map(|at| headers.remove(&at).ok_or_else(|| outside.into()))
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct CalloutContext {
+    pub count: usize,
+    /// Common visual type, resolving aliases and custom fallback as in reading.
+    pub kind: Option<&'static str>,
+    /// None means mixed. Fixed callouts use an empty flag.
+    pub flag: Option<&'static str>,
+}
+
+pub fn callout_context(
+    source: &str,
+    selections: &[(Range<usize>, bool)],
+) -> Option<CalloutContext> {
+    let targets = markers(source, selections).ok()?;
+    let count = targets.len();
+    let mut values = targets.into_iter().map(|(id, flag)| {
+        let name = kind(&source[id].to_ascii_lowercase());
+        let flag = match &source[flag] {
+            "+" => "+",
+            "-" => "-",
+            _ => "",
+        };
+        (name, flag)
+    });
+    let (first, flag) = values.next()?;
+    let mut result = CalloutContext {
+        count,
+        kind: Some(first),
+        flag: Some(flag),
+    };
+    for (name, mode) in values {
+        if first != name {
+            result.kind = None;
+        }
+        if flag != mode {
+            result.flag = None;
+        }
+    }
+    Some(result)
+}
+
+pub fn edit_callouts(
+    source: &str,
+    selections: &[(Range<usize>, bool)],
+    action: &str,
+) -> crate::Result<crate::FormatEdit> {
+    if !matches!(action, "+" | "-" | "" | "select") && kind(action) != action {
+        return Err("Неизвестный тип выноски".into());
+    }
     let mut changes = Vec::new();
     let mut ids = Vec::new();
-    for at in targets {
-        let (id, flag) = headers.remove(&at).ok_or(outside)?;
+    for (id, flag) in markers(source, selections)? {
         if action == "select" {
             ids.push((id, false));
             continue;

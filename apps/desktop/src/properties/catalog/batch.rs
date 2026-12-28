@@ -6,8 +6,9 @@ pub(super) struct Batch {
     source: Arc<Catalog>,
     review: mcp::Review,
     index: Option<usize>,
-    input: Entity<InputState>,
+    pub(super) input: Entity<InputState>,
     generation: Arc<()>,
+    draft_name: String,
     plan: Option<Arc<PropertyRename>>,
     usage: vault::bases::PropertyUsage,
     error: Option<String>,
@@ -33,6 +34,46 @@ fn dependency_lines(usage: &vault::bases::PropertyUsage) -> impl Iterator<Item =
         )
 }
 
+impl Batch {
+    fn dependency_count(&self) -> usize {
+        self.usage.matches.len() + self.usage.searches.len() + self.usage.incomplete.len()
+    }
+    fn impact_report(&self) -> Option<String> {
+        let index = self.index?;
+        let selected = self.plan.as_ref()?;
+        if self.dependency_count() == 0 {
+            return None;
+        }
+        let mut report = format!("{} → {}\n", self.source.keys[index].name, selected.target());
+        for line in dependency_lines(&self.usage) {
+            report.push_str(&line);
+            report.push('\n');
+        }
+        if self.usage.omitted > 0 {
+            report.push_str(&format!("За пределами отчёта · {}", self.usage.omitted));
+        }
+        Some(report)
+    }
+    fn sync_name(&mut self, cx: &App) {
+        let current = self.input.read(cx).value();
+        if self.draft_name != current.as_ref() {
+            self.draft_name = current.to_string();
+            self.reset_preview();
+        }
+    }
+
+    fn reset_preview(&mut self) {
+        self.review = Default::default();
+        self.plan = None;
+        self.usage = Default::default();
+        self.generation = Arc::new(());
+        self.preparing = false;
+        self.error = None;
+        self.limit = PAGE;
+        self.usage_limit = PAGE;
+        self.scroll = ScrollHandle::new();
+    }
+}
 impl Desk {
     pub(super) fn begin_batch(
         &mut self,
@@ -41,8 +82,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let owner = self.catalog_owner(w);
         let p = &mut self.sidebar.catalog;
-        if p.writing() {
+        if p.batch.is_some() || p.writing() || p.watch.is_none() {
             return;
         }
         let Some(Ok(source)) = &p.data else { return };
@@ -59,7 +101,7 @@ impl Desk {
         let input = cx.new(|cx| {
             InputState::new(w, cx)
                 .placeholder("Новое имя")
-                .default_value(initial)
+                .default_value(initial.clone())
         });
         cx.subscribe(
             &input,
@@ -70,22 +112,20 @@ impl Desk {
                     && !b.writing
                     && b.index.is_some()
                 {
-                    b.review = Default::default();
-                    b.plan = None;
-                    b.generation = Arc::new(());
-                    b.preparing = false;
-                    b.error = None;
+                    b.sync_name(cx);
                     cx.notify();
                 }
             },
         )
         .detach();
+        p.batch_owner = owner;
         p.batch = Some(Batch {
             review: Default::default(),
             source: source.clone(),
             index,
             input: input.clone(),
             generation: Arc::new(()),
+            draft_name: initial,
             plan,
             usage: Default::default(),
             error: None,
@@ -121,7 +161,7 @@ impl Desk {
             if !e.is_held && !b.writing {
                 if e.keystroke.key == "escape" {
                     self.sidebar.catalog.batch = None;
-                    self.focus_document(w, cx);
+                    self.focus_catalog_source(w, cx);
                     cx.notify();
                 } else if b.plan.is_none() {
                     self.preview_batch(cx);
@@ -142,14 +182,8 @@ impl Desk {
             return;
         }
         let target = b.input.read(cx).value().to_string();
-        b.generation = Arc::new(());
-        b.error = None;
-        b.plan = None;
-        b.review = Default::default();
+        b.reset_preview();
         b.preparing = true;
-        b.limit = PAGE;
-        b.usage_limit = PAGE;
-        b.scroll = ScrollHandle::new();
         let id = Arc::downgrade(&b.generation);
         let cancel = id.clone();
         let v = self.v.clone();
@@ -359,7 +393,7 @@ impl Desk {
                 };
                 header = header.child(div().text_xs().child(format!(
                     "Тип по умолчанию «{}» · {from} → {to}",
-                    type_label(kind)
+                    type_label(kind, self.appearance.language)
                 )));
             }
             if !undo {
@@ -394,22 +428,9 @@ impl Desk {
                                 if !b.plan.as_ref().is_some_and(|p| Arc::ptr_eq(p, &selected)) {
                                     return;
                                 }
-                                let Some(index) = b.index else { return };
-                                let mut report = format!(
-                                    "{} → {}\n",
-                                    b.source.keys[index].name,
-                                    selected.target()
-                                );
-                                for line in dependency_lines(&b.usage) {
-                                    report.push_str(&line);
-                                    report.push('\n');
-                                }
-                                if b.usage.omitted > 0 {
-                                    report.push_str(&format!(
-                                        "За пределами отчёта · {}",
-                                        b.usage.omitted
-                                    ));
-                                }
+                                let Some(report) = b.impact_report() else {
+                                    return;
+                                };
                                 cx.write_to_clipboard(ClipboardItem::new_string(report));
                                 s.status = "Отчёт о зависимостях скопирован".into();
                                 cx.notify();

@@ -25,3 +25,11 @@ CheKakObs adds replace_exact_edit in input/base/state.rs to submit an exact code
 
 CheKakObs uses Unicode case-insensitive literal matching in input/editor/search.rs, retaining original byte offsets and whole-word boundaries.
 The editor also exposes reveal_search_from for resuming navigation after a checked replacement.
+
+CheKakObs adds exact selection edit preflight in input/base/state.rs and optional weak transaction keys in state.rs and undo_manager.rs. The editor can identify and replay the next marked step after a companion file edit succeeds. Dropping a history branch releases its keys.
+
+TextDecoration.line_scale in src/input/editor/decorations.rs sets a logical line font percentage. The default retains the editor font size. The font spans shared by src/input/base/element.rs and src/input/editor/display_map/text_wrapper.rs carry that scale through soft wrapping, shaping and hit testing. For scaled lines with hidden delimiters the wrapper measures visible text with its font spans and converts breaks back to original byte offsets. Row height stays uniform.
+
+Локальные изменения input/base/state.rs и element.rs добавляют необязательный источник цветов документа note_colors и отрисовку текущей строки по высоте раскладки независимо от видимости номеров в редакторе заметки.
+
+Через note_colors редактор получает отдельные цвета фона и активной строки поля нумерации, текущего и остальных номеров, а также фона активной строки текста.

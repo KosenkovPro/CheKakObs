@@ -15,9 +15,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.remember_marker(id, at);
-        self.reveal_footnote(id, body, w, cx);
+        self.reveal_editor_range(id, body, w, cx);
     }
-    pub(super) fn reveal_footnote(
+    pub(super) fn reveal_editor_range(
         &self,
         id: EntityId,
         range: std::ops::Range<usize>,
@@ -48,7 +48,7 @@ impl Desk {
         self.outline_panel = None;
         self.drafts = None;
         self.trash = None;
-        self.history = None;
+        self.close_primary_history();
         self.footnote_panel = show;
         self.right = true;
         cx.notify();
@@ -76,7 +76,7 @@ impl Desk {
             return;
         }
         t.reading = false;
-        self.reveal_footnote(id, body, w, cx);
+        self.reveal_editor_range(id, body, w, cx);
         cx.notify();
     }
     pub(super) fn footnote_row(
@@ -123,6 +123,7 @@ impl Desk {
             return;
         };
         Self::reveal_reading_row(rows, i);
+        scroll.remember_folds(rows);
         scroll.scroll_to_top_of_item(i);
         if pane == PaneTarget::Active {
             self.view_focus.focus(w, cx);

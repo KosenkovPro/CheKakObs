@@ -2,20 +2,7 @@ use super::*;
 use std::rc::Rc;
 use vault::properties::Action as Op;
 
-use crate::properties::rows::{Event, matches_field};
-impl Index {
-    pub(super) fn first_property(&self, q: &str) -> Option<usize> {
-        self.fields
-            .as_ref()?
-            .fields
-            .as_ref()
-            .ok()?
-            .iter()
-            .find(|f| matches_field(f, q))
-            .map(|f| f.row)
-    }
-}
-
+use crate::properties::rows::Event;
 impl Desk {
     pub(super) fn property_position(
         &self,
@@ -33,7 +20,7 @@ impl Desk {
         }
     }
 
-    fn edit_window_property(
+    pub(super) fn edit_window_property(
         &self,
         h: AnyWindowHandle,
         src: Rc<fields::Snapshot>,
@@ -84,6 +71,9 @@ impl Desk {
             &src.fields,
             writable.then_some((src.id, &src.text)),
             false,
+            &index.link_cursor,
+            &index.scroll,
+            index.link_start,
             q,
             index.limit,
             index.expanded,
@@ -97,14 +87,15 @@ impl Desk {
                         if let Some(s) = d
                             .window_mentions
                             .get(&h.window_id())
-                            .and_then(|r| r.index.source.as_ref())
+                            .and_then(|r| r.index[RightTab::Properties].source.as_ref())
                         {
                             d.property_position(h, s, row, duplicate, cx);
                         }
                     }
-                    Event::Page(i, to) => {
-                        d.index_action(h, &token, cx, |index| index.expanded = Some((i, to)))
-                    }
+                    Event::Page(i, to) => d.index_action(h, &token, cx, |index| {
+                        index.link_cursor.select(None);
+                        index.expanded = Some((i, to))
+                    }),
                 }
             },
             cx,

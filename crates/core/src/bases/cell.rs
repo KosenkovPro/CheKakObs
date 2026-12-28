@@ -1,8 +1,10 @@
 use super::*;
+mod range;
 use crate::{
     Note,
     properties::{Action, Field, Format},
 };
+pub use range::{RangeHistory, RangeMode, RangeOutcome, RangePlan};
 
 impl Table {
     pub fn note_key(&self, column: usize) -> Option<&str> {
@@ -107,6 +109,15 @@ pub struct CellRequest {
 impl Document {
     pub fn cell_request(&self, base: &str, row: usize, column: usize) -> Result<CellRequest> {
         let revision = self.file_revision().ok_or("Откройте файл базы")?;
+        self.range_request(base, revision, row, column)
+    }
+    fn range_request(
+        &self,
+        base: &str,
+        revision: &str,
+        row: usize,
+        column: usize,
+    ) -> Result<CellRequest> {
         let table = self.table.as_ref().map_err(Clone::clone)?;
         let key = table
             .note_key(column)
@@ -122,6 +133,29 @@ impl Document {
     }
 }
 impl Vault {
+    fn range_source_changed(&self, path: &str, revision: &str) -> bool {
+        if self.contains_note(path) {
+            self.changed(path, revision)
+        } else {
+            self.base_changed(path, revision)
+        }
+    }
+    fn range_revision(&self, path: &str, doc: &Document) -> Result<String> {
+        if let Some(rev) = doc.file_revision() {
+            if !self.is_base(path) {
+                return Err("Проверьте файл базы".into());
+            }
+            return Ok(rev.into());
+        }
+        let note = self.read(path)?;
+        if !live_bases(&note.text)
+            .iter()
+            .any(|b| matches!(b.bind(path),Embed::Block{source,..} if source.as_ref()==doc.source))
+        {
+            return Err("Определение базы изменилось. Обновите заметку".into());
+        }
+        Ok(note.rev)
+    }
     pub fn base_cell(
         &self,
         base: &str,
@@ -139,7 +173,7 @@ impl Vault {
             key,
             watch,
         } = request;
-        if self.base_changed(&base, &revision) {
+        if self.range_source_changed(&base, &revision) {
             return Err("База изменилась. Обновите представление".into());
         }
         let path = path.as_str();

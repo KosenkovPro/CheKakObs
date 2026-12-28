@@ -21,7 +21,7 @@ impl Desk {
             if self.mcp_background_busy()
                 || self.rename.is_some()
                 || self.deleting.is_some()
-                || self.history.is_some()
+                || self.history_blocks_dialogs()
                 || self.drafts.is_some()
                 || self.trash.is_some()
                 || self.q.read(cx).is_composing()
@@ -39,6 +39,10 @@ impl Desk {
                 a,
                 match op {
                     "compare" => &["mode"],
+                    "filterAlternate" => &["query"],
+                    "chooseAlternate" | "selectAlternate" => &["destination"],
+                    "selectDestination" => &["destination", "destinationRevision"],
+                    "reconnect" => &["destination", "destinationRevision", "resumeAutosave", "updateLayouts"],
                     "page" => &["page"],
                     "choose" => &["block", "side"],
                     _ => &[],
@@ -48,9 +52,9 @@ impl Desk {
         };
         let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let limit = a["limit"].as_u64().unwrap_or(80) as usize;
-        if op == "inspect" || op.is_empty() && (a["list"] == true || self.review.is_none()) {
+        if matches!(op,"inspect"|"switchConflict") || op.is_empty() && (a["list"] == true || self.review.is_none()) {
             let rows:Vec<_>=self.tabs.iter().filter(|t|t.conflict.is_some()).map(|t|json!({
- "path":t.n.path,"revision":t.n.rev,"owner":format!("{:?}",t.e.entity_id()),"detached":t.popout.is_some(),"conflict":t.conflict
+ "path":t.n.path,"revision":t.n.rev,"owner":format!("{:?}",t.e.entity_id()),"detached":t.popout.is_some(),"manualChoices":self.review.as_ref().map_or(0,|r|r.choice_count(Some(t.e.entity_id()))),"save":self.save_snapshot(t,cx),"conflict":t.conflict
  })).collect();
             let stamp = self
                 .review
@@ -59,15 +63,26 @@ impl Desk {
             let token = session
                 .snapshot(stamp, json!(["conflictList", rows]), a)
                 .map_err(|_| STALE)?;
-            if op == "inspect" {
+            if matches!(op, "inspect" | "switchConflict") {
                 let tab = self
                     .tabs
                     .iter()
                     .find(|t| t.conflict.is_some() && !t.opening && a["path"] == t.n.path)
                     .ok_or(STALE)?;
-                let id = tab.e.entity_id();
-                self.review_action(Action::Show(id), w, cx);
-                if !self.review.as_ref().is_some_and(|r| r.id == id) {
+                if op == "switchConflict" {
+                    let id = tab.e.entity_id();
+                    if self.review.as_ref().is_none_or(|r| r.id == id || r.picker.as_ref().is_some_and(|p| p.input.read(cx).is_composing())) {
+                        return Err(INVALID);
+                    }
+                    self.review_action(Action::Switch(id),w,cx);
+                    if !self.review.as_ref().is_some_and(|r| r.id == id) { return Err(STALE); }
+                    return Ok(json!({"operation":op,"path":a["path"]}));
+                }
+                if self.review.is_some() {
+                    return Err("Use switchConflict to change the open comparison");
+                }
+                let target = self.conflict_target(tab);
+                if !self.inspect_conflict(&target,w,cx) {
                     return Err(STALE);
                 }
                 return Ok(json!({"operation":op,"path":a["path"]}));
@@ -79,7 +94,7 @@ impl Desk {
             let (items, next) =
                 record_page(a, offset, total, rows.into_iter().skip(offset).take(limit))?;
             return Ok(
-                json!({"phase":"list","token":token,"items":items,"total":total,"nextOffset":next}),
+                json!({"phase":"list","token":token,"items":items,"total":total,"nextOffset":next,"reviewOpen":self.review.is_some(),"reviewOwner":self.review.as_ref().map(|r|format!("{:?}",r.id))}),
             );
         }
         let r = self.review.as_ref().ok_or(STALE)?;
@@ -105,7 +120,13 @@ impl Desk {
             Mode::BaseDisk => "baseDisk",
             Mode::BaseLocal => "baseLocal",
         };
-        let phase = if r.saving {
+        let picker = r.picker.as_ref().map(|p| json!({
+            "query":p.input.read(cx).value().to_string(), "paths":p.paths,"selected":p.paths.get(p.selected),
+            "composing":p.input.read(cx).is_composing()
+        }));
+        let phase = if picker.is_some() {
+            "pickAlternate"
+        } else if r.saving {
             "writing"
         } else if r.written {
             "written"
@@ -118,10 +139,13 @@ impl Desk {
         } else {
             "loading"
         };
+        let links_current = r.data.as_ref().and_then(|d| d.links.as_ref())
+            .map(|(index, _)| index.ptr_eq(&Arc::downgrade(&self.v)));
         let token = session
             .snapshot(
                 &r.request,
-                json!(["conflict", path, phase, mode, r.page, r.notice, current]),
+                json!(["conflict", path, phase, mode, r.page, r.notice, current, picker, r.alternate, self.v.contains_note(path), links_current,
+                    r.data.as_ref().map(|d| (d.searching.is_some(), d.candidate_start, d.has_next_candidates(), d.visible_candidates(), d.reconnect_choice, d.reconnect_choice.map(|_| (&d.layout_impact.named,d.layout_impact.last,d.layout_impact.recent,&d.layout_impact.warning,d.update_layouts))))]),
                 a,
             )
             .map_err(|_| STALE)?;
@@ -133,9 +157,48 @@ impl Desk {
         let selectable = matches!(r.mode, Mode::DiskLocal | Mode::ThreeWay);
         if op.is_empty() {
             let mut out = json!({"phase":phase,"token":token,"path":path,"mode":mode,"page":r.page,"pages":pages,"localCurrent":current,"notice":r.notice});
+            out["totalManualChoices"] = json!(r.choice_count(None));
+            out["alternate"] = json!(r.alternate);
+            if let Some(picker) = picker {
+                out["picker"] = picker;
+                return Ok(out);
+            }
             if let Some(d) = &r.data {
+                out["manualChoices"] = json!(d.decisions.len());
+                out["canPickAlternate"] = json!(phase == "compare" && !self.v.contains_note(path) && (r.alternate.is_some() || d.disk.is_err()));
+                if d.disk.is_err() && phase == "compare" {
+                    out["searchingForMatches"] = json!(d.searching.is_some());
+                }
+                if d.searching.is_none() && !d.candidates.is_empty() && phase == "compare" {
+                    out["reconnect"] = json!({
+                        "dirty": d.local.as_ref() != d.base.text,
+                        "layoutImpact": d.reconnect_choice.map(|_| json!({"named":d.layout_impact.named,"last":d.layout_impact.last,"recent":d.layout_impact.recent,"warning":d.layout_impact.warning,"checked":d.update_layouts})),
+                        "confirmingDestination": d.reconnect_choice.and_then(|i| d.candidates.get(i)).map(|(p, _)| p),
+                        "offset": d.candidate_start,
+                        "hasPrevious": d.candidate_start > 0,
+                        "hasNext": d.has_next_candidates(),
+                        "truncated": d.candidate_start > 0 || d.has_next_candidates(),
+                        "candidates": d.visible_candidates().iter().map(|(p,rev)| json!({
+                            "destination": p, "destinationRevision": rev
+                        })).collect::<Vec<_>>()
+                    });
+                }
                 out["comparison"] = json!({"baseRevision":d.base.rev,"diskRevision":d.disk.as_ref().ok(),"diskFormat":d.disk_format.as_ref().ok(),"diskError":d.disk_format.as_ref().err().map(ToString::to_string),"added":d.diff.added,"removed":d.diff.removed,"remaining":d.diff.remaining(),"selectedDisk":d.diff.chosen()});
+                out["canPreviewLinks"] = json!(phase == "compare" && selectable && r.alternate.is_some()
+                    && d.disk_format.is_ok() && d.diff.remaining() == 0);
                 if let Some(text) = &r.preview {
+                    out["canMerge"] = json!(current && phase == "preview" && d.writable_preview(&self.v));
+                    if let Some((_, report)) = &d.links {
+                        let total = report.changes.len() + report.warnings.len();
+                        if offset > total {
+                            return Err("Invalid link report offset");
+                        }
+                        let entries = report.warnings.iter().map(|message| json!({"warning":message}))
+                            .chain(report.changes.iter().map(|message| json!({"change":message})));
+                        let (items, next) = record_page(a, offset, total, entries.skip(offset).take(limit))?;
+                        out["linkReport"] = json!({"current":links_current,"changes":report.changes.len(),
+                            "warnings":report.warnings.len(),"items":items,"nextOffset":next});
+                    }
                     let from = r.preview_pages[r.page].byte;
                     let to = r
                         .preview_pages
@@ -162,7 +225,39 @@ impl Desk {
         if a["path"] != *path {
             return Err(STALE);
         }
+        if let Some(p) = &r.picker {
+            if p.input.read(cx).is_composing() {
+                return Err("Finish composing the path first");
+            }
+            let input = p.input.clone();
+            match op {
+                "filterAlternate" => {
+                    let query = a["query"].as_str().filter(|q| !q.contains(['\n','\r','\0'])).ok_or(INVALID)?;
+                    input.update(cx, |field, cx| field.set_value(query.to_owned(), w, cx));
+                    self.update_alternates(&input, cx);
+                    return Ok(json!({"operation":op}));
+                }
+                "selectAlternate" => {
+                    let index = p.paths.iter().position(|path| a["destination"] == *path).ok_or(INVALID)?;
+                    let p = self.review.as_mut().and_then(|r| r.picker.as_mut()).ok_or(STALE)?;
+                    p.selected = index;
+                    p.scroll.scroll_to_item(index);
+                    cx.notify();
+                    return Ok(json!({"operation":op}));
+                }
+                "chooseAlternate" => {
+                    let destination = a["destination"].as_str().ok_or(INVALID)?;
+                    if !current || !self.choose_alternate(&input, destination, w, cx) {
+                        return Err(STALE);
+                    }
+                    return Ok(json!({"operation":op,"alternate":destination}));
+                }
+                "cancelAlternate" | "close" | "refresh" => {}
+                _ => return Err(INVALID),
+            }
+        }
         let action = match op {
+            "cancelAlternate" if r.picker.is_some() => Action::CancelAlternate,
             "close" => Action::Close,
             "refresh" if tab.conflict.is_some() => Action::Refresh,
             _ if !current => return Err(STALE),
@@ -174,10 +269,50 @@ impl Desk {
                     .ok_or(INVALID)?,
             ),
             "back" if matches!(phase, "preview" | "preparing") => Action::Back,
-            "merge" if phase == "preview" => Action::Merge,
+            "merge" if phase == "preview" && r.data.as_ref().is_some_and(|d| d.writable_preview(&self.v)) => Action::Merge,
             _ if phase == "compare" => {
                 let d = r.data.as_ref().ok_or(STALE)?;
                 match op {
+                    "pickAlternate" if !self.v.contains_note(path) && (r.alternate.is_some() || d.disk.is_err()) => Action::PickAlternate,
+                    "original" if r.alternate.is_some() => Action::Show(r.id),
+                    "nextDestinations" | "previousDestinations" => {
+                        if !self.page_candidates(op == "nextDestinations", cx) {
+                            return Err(INVALID);
+                        }
+                        return Ok(json!({"operation":op}));
+                    }
+                    "selectDestination" | "cancelDestination" => {
+                        if d.searching.is_some() { return Err(STALE); }
+                        let selection = if op == "cancelDestination" {
+                            d.reconnect_choice.ok_or(INVALID)?;
+                            None
+                        } else {
+                            if d.reconnect_choice.is_some() {
+                                return Err(INVALID);
+                            }
+                            Some(d.candidate_start + d.visible_candidates().iter().position(|(p, rev)|
+                                a["destination"] == *p && a["destinationRevision"] == *rev
+                            ).ok_or(STALE)?)
+                        };
+                        self.select_reconnect(selection);
+                        cx.notify();
+                        return Ok(json!({"operation":op}));
+                    }
+                    "reconnect" => {
+                        let destination = a["destination"].as_str().ok_or(INVALID)?;
+                        let revision = a["destinationRevision"].as_str().ok_or(INVALID)?;
+                        let dirty = a["resumeAutosave"].as_bool().ok_or(INVALID)?;
+                        let update = match a.get("updateLayouts") {
+                            Some(value) => value.as_bool().ok_or(INVALID)?,
+                            None => false,
+                        };
+                        if (dirty || update) && d.reconnect_choice.and_then(|i| d.candidates.get(i)).is_none_or(|(p, _)| p != destination) {
+                            return Err(STALE);
+                        }
+                        self.reconnect_editor(destination, revision, dirty, update, w, cx)
+                            .map_err(|_| "Cannot reconnect. Refresh comparison, check both paths, open tabs, layouts and draft storage.")?;
+                        return Ok(json!({"operation":op,"destination":destination,"dirty":dirty,"layoutsUpdated":update}));
+                    }
                     "compare" => Action::Compare(match a["mode"].as_str() {
                         Some("baseLocal") => Mode::BaseLocal,
                         Some("baseDisk") if d.disk_format.is_ok() => Mode::BaseDisk,
@@ -204,7 +339,10 @@ impl Desk {
                             _ => return Err(INVALID),
                         }
                     }
+                    "resetChoices" if selectable && !d.decisions.is_empty() => Action::ResetChoices,
                     "nextConflict" if d.diff.remaining() > 0 => Action::NextConflict,
+                    "previewLinks" if selectable && r.alternate.is_some()
+                        && d.disk_format.is_ok() && d.diff.remaining() == 0 => Action::PreviewLinks,
                     "preview"
                         if selectable
                             && d.disk.is_ok()

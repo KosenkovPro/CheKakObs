@@ -46,6 +46,7 @@ enum Draft {
     Object(ObjectDraft),
     Connection(vault::board::Connection),
     Card(CardDraft),
+    Task(CardDraft, vault::board::CardTasks, usize, bool),
     Duplicate(CardDraft),
     Edge(vault::board::EdgeDraft),
 }
@@ -57,7 +58,7 @@ impl Draft {
             Self::Background(d) => d.id(),
             Self::Style(d) => d.id(),
             Self::Object(d) => d.id(),
-            Self::Cut(c) | Self::Card(c) | Self::Duplicate(c) => c.id(),
+            Self::Task(c,..) | Self::Cut(c) | Self::Card(c) | Self::Duplicate(c) => c.id(),
             Self::Edge(e) => e.id(),
             Self::Connection(c) => c.id(),
         }
@@ -72,6 +73,7 @@ impl Draft {
             | Self::Object(_)
             | Self::Duplicate(_)
             | Self::Arrange(_, _) => "",
+            Self::Task(c, _, line, _) => c.text().lines().nth(line-1).unwrap_or(""),
             Self::Card(c) => c.text(),
             Self::Edge(e) => e.text(),
             Self::Connection(c) => c.before(),
@@ -97,6 +99,16 @@ impl Draft {
     }
 }
 impl View {
+    pub(super) fn file_drop_geometry(&self, p: Point<Pixels>, opts: Options) -> Geometry {
+        let world = self.center + (p - middle(self) - self.pan) * (1. / self.scale());
+        Geometry {
+            x: opts.align((f32::from(world.x) - 130.).round() as i32),
+            y: opts.align((f32::from(world.y) - 70.).round() as i32),
+            width: 260,
+            height: 140,
+        }
+    }
+
     pub(super) fn edge_at(&self, p: Point<Pixels>, lines: bool, cycle: bool) -> Option<usize> {
         // Labels precede strokes. Keep a deterministic order when multiple edges coincide.
         let mut hits = Vec::new();
@@ -108,16 +120,7 @@ impl View {
                 continue;
             }
             let marked = matches!(&self.marked,Some(vault::CanvasMatch::Edge(id)) if id==&edge.id);
-            let offset = p - cubic(curve, 0.5);
-            if edge.label.as_ref().is_some_and(|s| !s.is_empty())
-                && show_label(
-                    self.scale(),
-                    curve[3] - curve[0],
-                    marked || self.selected_edge == Some(index),
-                )
-                && offset.x.abs() <= self.label_width(&edge.id) * 0.5
-                && offset.y.abs() <= px(11.)
-            {
+            if self.label_bounds(index, curve).is_some_and(|r| r.contains(&p)) {
                 hits.push((index, if marked { -2.0 } else { -1.0 }));
                 continue;
             }
@@ -293,6 +296,30 @@ impl Desk {
         self.open_card_input(draft, w, cx);
         true
     }
+    pub(super) fn edit_marked_source(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.board.as_ref() else { return };
+        if view.read_only || !view.mcp_idle() || !self.workspace.canvas
+            || self.review.is_some() || self.move_progress.is_some() || view.edit.is_some()
+        {
+            return;
+        }
+        let Some((target, span)) = view.marked_source() else { return };
+        let draft = match target {
+            vault::CanvasMatch::Node(id) => view.data.card_draft(&view.path, id).map(Draft::Card),
+            vault::CanvasMatch::Edge(id) => view.data.edge_draft(&view.path, id).map(Draft::Edge),
+        };
+        let Some(draft) = draft else { return };
+        let text = draft.text();
+        let Some(link) = text.get(span.clone()) else { return };
+        // The text area uses LF even when the JSON string contains CRLF.
+        let start = span.start - text[..span.start].matches("\r\n").count();
+        let end = start + link.len() - link.matches("\r\n").count();
+        self.open_card_input(draft, w, cx);
+        if let Some(input) = self.board.as_ref().and_then(|v| v.edit.as_ref()).and_then(|e| e.input.as_ref()) {
+            input.update(cx, |field, cx| field.set_selected_range(start..end, cx));
+        }
+    }
+
     fn open_card_input(&mut self, draft: Draft, w: &mut Window, cx: &mut Context<Self>) {
         let Some(view) = &mut self.board else { return };
         if view.read_only {
@@ -373,12 +400,7 @@ impl Desk {
         let Some(view) = self.board.as_ref() else {
             return;
         };
-        if view.read_only
-            || view.pending.is_some()
-            || view.error.is_some()
-            || view.edit.is_some()
-            || view.history.is_some()
-            || view.external.is_some()
+        if !view.accepts_file_cards()
             || self.rename.is_some()
             || self.deleting.is_some()
             || self.move_progress.is_some()
@@ -387,14 +409,7 @@ impl Desk {
         {
             return;
         }
-        let world = view.center + (p - middle(view) - view.pan) * (1. / view.scale());
-        let opts = self.workspace.canvas_options;
-        let g = Geometry {
-            x: opts.align((f32::from(world.x) - 130.).round() as i32),
-            y: opts.align((f32::from(world.y) - 70.).round() as i32),
-            width: 260,
-            height: 140,
-        };
+        let g = view.file_drop_geometry(p, self.workspace.canvas_options);
         match view.data.file_cards(&view.path, g, paths) {
             Ok(draft) => self.review_change(Draft::Object(draft), None, w, cx),
             Err(error) => {
@@ -805,6 +820,14 @@ impl Desk {
     ) {
         self.review_change(Draft::Arrange(title, draft), None, w, cx)
     }
+    pub(super) fn review_card_task(&mut self, id: &str, line: usize, checked: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.board.as_ref().filter(|v| !v.read_only && v.mcp_idle()) else {return};
+        let Some(index) = view.previews.get(id).map(|p| &p.tasks) else { return };
+        if !index.get(line).is_some_and(|r| r.done != checked) { return; }
+        let Some(card) = view.data.card_draft(&view.path, id) else {return};
+        self.review_change(Draft::Task(card, index.clone(), line, checked), None, w, cx);
+    }
+
     fn review_change(
         &mut self,
         draft: Draft,
@@ -868,6 +891,10 @@ impl Desk {
                 next.zoom = v.zoom;
                 next.pan = v.pan;
                 next.retain_camera(v);
+                next.card_folds = std::mem::take(&mut v.card_folds);
+                next.card_scroll = std::mem::take(&mut v.card_scroll);
+                next.figure_sources = std::mem::take(&mut v.figure_sources);
+                next.unwrapped = std::mem::take(&mut v.unwrapped);
             }
             *v = next;
         }
@@ -1015,6 +1042,7 @@ impl Desk {
                         }
                         (Draft::Duplicate(c), Some(next), _) => vault.plan_duplicate(c, next),
                         (Draft::Card(c), Some(next), _) => vault.plan_card_geometry(c, next),
+                        (Draft::Task(c, tasks, line, checked), _, _) => vault.plan_card_task(c, tasks, *line, *checked),
                         (Draft::Card(c), _, Some(text)) => vault.plan_card_text(c, &text),
                         (Draft::Connection(c), _, _) => vault.plan_connection(c),
                         (Draft::Edge(e), _, Some(text)) => vault.plan_edge_label(e, &text),
@@ -1215,17 +1243,19 @@ impl Desk {
         }
         if e.keystroke.key == "enter"
             && self.view_focus.is_focused(w)
-            && e.keystroke.modifiers == gpui::Modifiers::default()
+            && (e.keystroke.modifiers == gpui::Modifiers::default()
+                || open::window_chord(e.keystroke.modifiers))
             && let Some(view) = self.board.as_ref().filter(|v| {
                 v.viewport_ready() && !v.options_open && v.external.is_none() && v.multi.is_empty()
             })
             && let Some(i) = view.selected_node
             && let Some(target) = view.card_destination(&view.data.nodes[i], &self.v)
+            && (!open::window_chord(e.keystroke.modifiers) || target.modes().contains(&"window"))
         {
             cx.stop_propagation();
             w.prevent_default();
             if !e.is_held {
-                target.activate(self, Default::default(), w, cx);
+                target.click(self, e.keystroke.modifiers, w, cx);
             }
             return true;
         }
@@ -1363,6 +1393,8 @@ impl Desk {
                     "Вырезать карточки"
                 } else if matches!(edit.draft.as_ref(), Draft::Paste { .. }) {
                     "Вставка карточек"
+                } else if let Draft::Task(_,_,_,checked) = edit.draft.as_ref() {
+                    if *checked {"Завершить задачу"} else {"Вернуть задачу в работу"}
                 } else if let Draft::Arrange(title, _) = edit.draft.as_ref() {
                     *title
                 } else if matches!(edit.draft.as_ref(), Draft::Duplicate(_)) {
@@ -1470,6 +1502,7 @@ impl Desk {
                 .when_some(edit.draft.wrapped_extra().filter(|n|*n>0),|d,n|d.child(format!("При перемещении группы вместе с ней переместятся и невыделенные карточки внутри рамки · {n}")))
                 .when_some(match edit.draft.as_ref(){Draft::Duplicate(c)=>Some(c.count()),_=>None},|d,n|d.child(format!("Карточек для копирования · {n}")))
                 .child(if matches!(edit.draft.as_ref(), Draft::Cut(_)){"Содержимое групп попадёт в системный буфер обмена. Связи с оставшимися карточками удалятся. Файлы останутся на месте."} else if edit.draft.removing(){"Будут удалены перечисленные объекты со всеми их полями. Файлы останутся в хранилище."}
+                else if matches!(edit.draft.as_ref(), Draft::Task(..)) {"Изменение флажка"}
                 else if matches!(edit.draft.as_ref(),Draft::Style(_)|Draft::Background(_)|Draft::Target(_)){"Станет"}
                 else if matches!(edit.draft.as_ref(),Draft::Object(d) if d.files()){"Будут добавлены ссылки на файлы. Сами файлы останутся на месте."}
                 else if matches!(edit.draft.as_ref(),Draft::Object(d) if d.connected()){"Будут добавлены карточка и связь"}

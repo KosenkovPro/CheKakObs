@@ -27,7 +27,7 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn current(&self, desk: &Desk) -> bool {
         desk.sidebar_visible()
-            && desk.right_tab() == RightTab::Outgoing
+            && desk.inspector_shows(RightTab::Outgoing)
             && desk.link_tab().is_some_and(|t| self.matches(desk, t))
     }
     pub(crate) fn matches(&self, d: &Desk, t: &Tab) -> bool {

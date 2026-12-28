@@ -2,6 +2,19 @@ use super::*;
 mod background;
 use reading::find::Host;
 impl Host for Popout {
+    fn select_find_hit(&mut self, owner: EntityId, cx: &App) -> Result<(), &'static str> {
+        let f = self.reader_find.as_ref().filter(|f| f.owner == owner).ok_or("Reading panel unavailable")?;
+        let r = self.readers.get(&owner).ok_or("Reading window unavailable")?;
+        if self.id != Some(owner) || r.loading || r.error.is_some() || !f.on_page(&r.sources) {
+            return Err("Wait for reading layout");
+        }
+        let hidden = self.desk.read_with(cx, |d,_| d.selection_hidden(&r.rows)).map_err(|_| "Owner closed")?;
+        self.reader_selection.select_hit(&r.sources, &r.rows, &hidden, &r.scroll, f.visible_hit(cx)?)
+    }
+    fn find_content(&self, owner: EntityId) -> Option<(&reading::find::Find, &[vault::ReadingLine])> {
+        let f = self.reader_find.as_ref().filter(|f| f.owner == owner)?;
+        Some((f, &self.readers.get(&owner)?.rows))
+    }
     fn reveal_match(
         &mut self,
         owner: EntityId,
@@ -18,13 +31,30 @@ impl Host for Popout {
             return false;
         }
         Desk::reveal_reading_row(&mut r.rows, index);
+        r.scroll.remember_folds(&r.rows);
         true
     }
-    fn find_slot(&mut self) -> &mut Option<reading::find::Find> {
+    fn key_owner(&self,_:&Window,_:&App)->Option<EntityId> { self.id }
+    fn find_slot(&mut self, _:EntityId) -> &mut Option<reading::find::Find> {
         &mut self.reader_find
     }
 }
 impl Popout {
+    pub(super) fn restore_reading_search(&mut self,saved:crate::layout::reading_search::Saved,w:&mut Window,cx:&mut Context<Self>){
+        let Some(id)=self.id else {return};
+        if self.blank.active.is_some() || self.reader_find.is_some() {return}
+        let Some(parent)=self.desk.upgrade() else {return};
+        let desk=parent.read(cx);
+        let Some(t)=desk.window_tab(w.window_handle()) else {return};
+        if t.e.entity_id()!=id || !saved.matches(t) || t.e.read(cx).is_composing(){return}
+        let lang=desk.appearance.language;
+        if !self.readers.contains_key(&id){ self.refresh_reader(w,cx); }
+        if let Some(r)=self.readers.get(&id){
+            self.install_find(id,r.scroll.clone(),r.focus.clone(),lang,Some(&saved.search),w,cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn start_reader_find(
         &mut self,
         id: EntityId,
@@ -32,7 +62,8 @@ impl Popout {
         cx: &mut Context<Self>,
     ) {
         if let Some(r) = self.readers.get(&id) {
-            self.start_find(id, r.scroll.clone(), r.focus.clone(), w, cx);
+            let seed = self.desk.read_with(cx, |d,_|self.reader_selection.find_text(&r.sources,&r.rows,&d.selection_hidden(&r.rows))).ok().flatten();
+            self.start_find(id, r.scroll.clone(), r.focus.clone(), self.input_language, seed, w, cx);
         }
     }
 }
@@ -41,6 +72,8 @@ use gpui_component::input::Rope;
 use ropey::{LineType, extra::esoterica::ropes_are_instances};
 
 pub(super) struct Reader {
+    tables: reading::tables::Cache,
+    pub(super) code: reading::code::Blocks,
     pub(super) rows: Vec<vault::ReadingLine>,
     source: Rope,
     pub(super) path: String,
@@ -48,7 +81,7 @@ pub(super) struct Reader {
     pub(super) images: Vec<String>,
     pub(super) sources: Arc<vault::ReadingSources>,
     tree: std::sync::Weak<Vault>,
-    map: Option<std::rc::Rc<reading::viewport::Page>>,
+    pub(super) map: Option<std::rc::Rc<reading::viewport::Page>>,
     pending: Option<Arc<()>>,
     queued: bool,
     pub(super) loading: bool,
@@ -61,11 +94,61 @@ pub(super) struct Reader {
     pub(super) pdf_pages: std::collections::BTreeMap<usize, vault::PdfTarget>,
     pub(super) scroll: reading::Viewport,
     restore: Option<vault::View>,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     pub(super) cursor: usize,
 }
 
 impl Reader {
+    pub(super) fn new(path: String, e: &EditorState, focus: FocusHandle) -> Self {
+        Self {
+            tables: Default::default(),
+            code: Default::default(),
+            rows: vec![],
+            source: e.committed_text().clone(),
+            path,
+            revision: String::new(),
+            images: vec![],
+            sources: Arc::default(),
+            figures: vec![],
+            history: Default::default(),
+            section: None,
+            after_task: None,
+            pdf_indices: vec![],
+            pdf_pages: Default::default(),
+            scroll: Default::default(),
+            restore: None,
+            focus,
+            cursor: e.selected_range().start,
+            tree: Default::default(),
+            map: None,
+            pending: None,
+            queued: false,
+            loading: false,
+            error: None,
+        }
+    }
+
+    pub(super) fn defer_restore(&mut self, view: vault::View) {
+        self.restore = Some(view);
+        self.queued = true;
+    }
+
+    pub(super) fn snapshot(&self, t: &Tab, cx: &App) -> Option<vault::DetachedReading> {
+        if let Some(view) = &self.restore
+            && view.path == t.n.path && view.revision == t.n.rev
+        {
+            return Some(vault::DetachedReading {
+                y: view.reading_y.min(0), anchor: view.reading_anchor, folds: view.reading_folds.clone(),
+            });
+        }
+        let current = self.current_for(t, cx) && self.revision == t.n.rev;
+        Some(vault::DetachedReading {
+            y: if current { f32::from(self.scroll.offset().y).round().min(0.) as i32 } else { 0 },
+            anchor: current.then(|| self.scroll.capture(t.e.read(cx).text())).flatten(),
+            folds: current.then(|| self.scroll.saved_folds()).flatten(),
+        })
+    }
+
     pub(super) fn current_for(&self, t: &Tab, cx: &App) -> bool {
         self.path == t.n.path
             && !self.loading
@@ -75,14 +158,23 @@ impl Reader {
     }
 
     pub(super) fn at_position(&self, byte: usize) -> bool {
-        let (top, dy) = self.scroll.logical_scroll_top();
-        dy == px(0.)
-            && byte <= self.source.len()
+        let Some(top) = self.scroll.at_body_row() else { return false };
+        byte <= self.source.len()
             && self.source.is_char_boundary(byte)
             && self.rows.get(top).is_some_and(|l| {
                 l.depth == 0
                     && l.covers_row(self.source.byte_to_line_idx(byte, LineType::LF) as u32)
             })
+    }
+    pub(super) fn focus_page(&self, w: &mut Window, cx: &mut App) {
+        self.focus.focus(w, cx);
+    }
+    pub(super) fn jump_heading(&mut self, index: usize, cursor: usize) {
+        self.restore = None;
+        self.cursor = cursor;
+        Desk::reveal_reading_row(&mut self.rows, index);
+        self.scroll.remember_folds(&self.rows);
+        self.scroll.scroll_to_top_of_item(index);
     }
     pub(super) fn follow_selection(&mut self) {
         self.restore = None;
@@ -94,6 +186,7 @@ impl Reader {
         if self.revision == view.revision && self.path == view.path {
             self.restore = None;
             self.scroll.restore(view, &self.source);
+            self.scroll.install_folds(&self.sources, &self.revision, &mut self.rows);
         } else {
             self.restore = Some(view.clone());
         }
@@ -110,7 +203,12 @@ impl Reader {
             .unwrap_or(0);
         if index < self.rows.len() {
             Desk::reveal_reading_row(&mut self.rows, index);
-            self.scroll.scroll_to_top_of_item(index);
+            self.scroll.remember_folds(&self.rows);
+            if index == 0 && row < self.rows[0].source_row as usize {
+                self.scroll.scroll_to_start();
+            } else {
+                self.scroll.scroll_to_top_of_item(index);
+            }
         }
     }
     fn reveal(&mut self, byte: usize) {
@@ -121,12 +219,28 @@ impl Reader {
 
 impl Popout {
     pub(super) fn toggle_reader(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        use reading::find::Transfer;
         let Some(id) = self.id else { return };
-        if self.readers.remove(&id).is_some() {
+        let Some(parent)=self.desk.upgrade() else {return};
+        let Some(t)=parent.read(cx).window_tab(w.window_handle()).filter(|t|t.e.entity_id()==id) else {return};
+        let editor=t.e.clone();
+        if editor.read(cx).is_composing() || self.reader_find.as_ref().is_some_and(|f|f.composing(cx)){return}
+        if let Some(r) = self.readers.remove(&id) {
+            if r.current_for(t, cx) && self.reader_selection.active(&r.sources)
+                && let Some(source) = self.reader_selection.source(
+                    &r.sources, &r.rows, &parent.read(cx).selection_hidden(&r.rows)
+                )
+            {
+                source.apply(&editor, cx);
+            }
+            self.leave_reading_search(&editor,cx);
             self.resume_editor = true;
             self.format_error = None;
         } else {
             self.refresh_reader(w, cx);
+            if let Some(r)=self.readers.get(&id){
+                self.enter_reading_search(&editor,r.scroll.clone(),r.focus.clone(),self.input_language,w,cx);
+            }
         }
         cx.notify();
     }
@@ -147,30 +261,7 @@ impl Popout {
             let focus = cx.focus_handle();
             self.readers.insert(
                 id,
-                Reader {
-                    rows: vec![],
-                    source: e.committed_text().clone(),
-                    path: t.n.path.clone(),
-                    revision: String::new(),
-                    images: vec![],
-                    sources: Arc::default(),
-                    figures: vec![],
-                    history: Default::default(),
-                    section: None,
-                    after_task: None,
-                    pdf_indices: vec![],
-                    pdf_pages: Default::default(),
-                    scroll: Default::default(),
-                    restore: None,
-                    focus,
-                    cursor: e.selected_range().start,
-                    tree: Default::default(),
-                    map: None,
-                    pending: None,
-                    queued: false,
-                    loading: false,
-                    error: None,
-                },
+                Reader::new(t.n.path.clone(), e, focus),
             );
             self.readers[&id].focus.focus(w, cx);
             self.clear_preview(w, cx);
@@ -198,6 +289,7 @@ impl Popout {
             && reader.error.is_none()
             && (reader.queued
                 || reader.sources.strict_line_breaks != parent.read(cx).workspace.strict_line_breaks
+                || reader.sources.folding != parent.read(cx).workspace.folding()
                 || reader.path != t.n.path
                 || !ropes_are_instances(&reader.source, e.committed_text())
                 || !reader.tree.ptr_eq(&Arc::downgrade(&parent.read(cx).v)))
@@ -214,6 +306,14 @@ impl Popout {
             reader.focus.focus(w, cx);
         }
     }
+    fn reading_selection_command(&mut self, command:reading::selection::Command,cx:&mut App) {
+        let Some(reader)=self.id.and_then(|id|self.readers.get(&id)) else {return};
+        if command.scroll_only(&reader.scroll) { return; }
+        let Ok((hidden,error))=self.desk.read_with(cx,|d,_|(d.selection_hidden(&reader.rows),command.failure(d))) else {return};
+        self.format_error=self.reader_selection.apply(command,&reader.sources,&reader.rows,&hidden,&reader.scroll,cx)
+            .err().map(|_|error.to_owned());
+    }
+
     pub(super) fn reader_scroll(
         &mut self,
         e: &KeyDownEvent,
@@ -223,6 +323,15 @@ impl Popout {
         let Some(reader) = self.id.and_then(|id| self.readers.get(&id)) else {
             return false;
         };
+        if reader.focus.is_focused(w) && !reader.loading && reader.error.is_none()
+            && let Some(command)=self.reader_selection.shortcut(e,&reader.sources)
+        {
+            if !e.is_held || command.repeats() { self.reading_selection_command(command,cx); }
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return true;
+        }
         if reader.focus.is_focused(w)
             && let Some(key) = hotkeys::chord(&e.keystroke)
             && matches!(key.as_str(), "Ctrl+Z" | "Ctrl+Y" | "Ctrl+Shift+Z")
@@ -251,30 +360,27 @@ impl Popout {
             w.prevent_default();
             return true;
         }
-        let m = e.keystroke.modifiers;
-        if !reader.focus.is_focused(w) || m.control || m.alt || m.platform {
-            return false;
-        }
-        let scroll = &reader.scroll;
-        let y = scroll.offset().y;
-        let page = (scroll.bounds().size.height - px(32.)).max(px(32.));
-        let min = -scroll.max_offset().y;
-        let next = match e.keystroke.key.as_str() {
-            "home" => px(0.),
-            "end" => min,
-            "up" => y + px(32.),
-            "down" => y - px(32.),
-            "pageup" => y + page,
-            "space" if m.shift => y + page,
-            "pagedown" | "space" => y - page,
-            _ => return false,
-        };
-        scroll.set_offset(point(px(0.), next.clamp(min, px(0.))));
-        cx.stop_propagation();
-        w.prevent_default();
-        cx.notify();
-        true
+        false
     }
+    pub(super) fn activate_reader_property(&mut self,id:EntityId,click:reading::metadata::Activation,m:Modifiers,w:&mut Window,cx:&mut Context<Self>){
+        if self.id!=Some(id) || self.blank.active.is_some() || self.field_sheet.is_some() || self.palette.is_some()
+            || self.link_choice.is_some() || self.picture.is_some() || self.search.input.read(cx).is_composing() || cx.has_active_drag(){return;}
+        let Some(r)=self.readers.get(&id) else{return};
+        let Ok(Some(cmd))=self.desk.read_with(cx,|d,cx|{
+            let t=d.window_tab(w.window_handle())?;
+            if t.e.entity_id()!=id || t.conflict.is_some() || t.opening || d.jump_busy(cx) || !r.current_for(t,cx){return None;}
+            let panel=reading::metadata::panel(&d.workspace,&r.scroll,r.map.as_deref());
+            click.command(d,t,panel,m)
+        })else{return};
+        match cmd {
+            Cmd::SearchProperty(query)=>{self.try_property_or_tag_search("",false,Some(query),w,cx);},
+            Cmd::CheckProperty(key,item,checked,_,_)=>self.check_reading_field(id,key,item,checked,w,cx),
+            Cmd::Property(key,op,_,_)=>self.edit_reading_field(id,key,op,w,cx),
+            Cmd::AddInlineProperty=>self.edit_reading_field(id,String::new(),vault::properties::Action::Add(vault::properties::Format::Text),w,cx),
+            _=>self.route_link(cmd,w,cx),
+        }
+    }
+
     pub(super) fn reader_view(
         &self,
         d: &Desk,
@@ -283,9 +389,9 @@ impl Popout {
         cx: &Context<Self>,
     ) -> AnyElement {
         let r = &self.readers[&id];
-        let mut page = r
+        let page = r
             .scroll
-            .attach(div(), &r.map)
+            .attach(div(), &r.map, &self.reader_selection.layouts, &d.appearance)
             .id(("window-read", id))
             .track_focus(&r.focus)
             .size_full()
@@ -304,10 +410,17 @@ impl Popout {
         if let Some(f) = find {
             f.begin();
         }
+        let owner = cx.weak_entity();
+        let run: reading::metadata::Handler=std::rc::Rc::new(move |click,m,w,cx|{
+            let _=owner.update(cx,|p,cx|p.activate_reader_property(id,click,m,w,cx));
+        });
+        let writable=d.tabs.iter().find(|t|t.e.entity_id()==id).is_some_and(|t|!t.opening && t.conflict.is_none() && t.e.read(cx).is_editable());
+        let mut page = reading::metadata::Content::new(page, d, &r.scroll, r.map.as_deref(), find,&r.path,writable,run);
         let mut block_tail = false;
         let mut hidden = vec![false; r.rows.len()];
         let mut folded_until = 0;
         for (i, line) in r.rows.iter().enumerate() {
+            if let Some(f)=find {f.track_row(i, line);}
             if let Some(parent) = line.parent_callout {
                 hidden[i] = hidden[parent]
                     || r.rows[parent]
@@ -357,19 +470,10 @@ impl Popout {
                 if let Some(header) = line.code.as_ref().and_then(|code| code.header.as_ref())
                     && header.language == "query"
                 {
-                    let term = header
-                        .contents
-                        .trim()
-                        .chars()
-                        .take(100)
-                        .collect::<String>()
-                        .replace(['\n', '\r'], " ");
-                    container = container.px_3().bg(d.panel()).rounded_md().child(
-                        div()
-                            .text_sm()
-                            .text_color(d.accent())
-                            .truncate()
-                            .child(format!("Поиск · {term}")),
+                    let displayed=Arc::downgrade(&r.sources);
+                    container=container.px_3().bg(d.panel()).rounded_md().child(
+                        d.reading_code_header(i,header,None,None,move|p,_|p.id==Some(id) && p.readers.get(&id)
+                            .is_some_and(|reader|displayed.ptr_eq(&Arc::downgrade(&reader.sources))),cx)
                     );
                 }
                 page = page.child(container.child(panel));
@@ -393,12 +497,14 @@ impl Popout {
             } else {
                 block_tail = false;
             }
-            let indent =
-                (line.depth + line.layout.list_depth.saturating_sub(1) + line.layout.quotes)
-                    .min(16);
+            let indent = (line.depth + line.layout.quotes).min(16);
+            let list_indent = reading::lists::indent(line.layout.list_depth);
             let mut row = div()
                 .id(("reader-row", i))
-                .ml(px(indent as f32 * 16.))
+                .ml(px(indent as f32 * 16. + list_indent + reading::lists::plain_indent(line.layout, d.appearance.font)))
+                .when((list_indent > 0. || line.layout.plain_guides != 0) && d.workspace.show_indent_guides(), |s| {
+                    s.relative().child(reading::lists::guides(line.layout, d.appearance.font, d.appearance.light))
+                })
                 .min_h(px(21.))
                 .px_2()
                 .py_1()
@@ -406,15 +512,49 @@ impl Popout {
                     line.depth > 0 || line.layout.quotes > 0 || line.parent_callout.is_some(),
                     |b| b.border_l_2().border_color(d.selected()),
                 )
+                .when(line.task.as_ref().is_some_and(|t|t.done),|b|b.text_color(reading::colors::completed_task(d.appearance.light))
+                    .when(reading::colors::tasks(d.appearance.light).strike == Some(true), |el| el.line_through()))
                 .when(line.heading, |b| {
                     b.mt_3()
-                        .text_size(px(reading::lists::heading_size(line.heading_level)))
-                        .text_color(d.accent())
+                        .text_size(px(reading::lists::heading_size(line.heading_level, d.appearance.font)))
+                        .text_color(reading::colors::heading(d.appearance.light,line.heading_level,d.accent()))
                         .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(line.code.is_some(), |b| {
-                    b.bg(d.panel()).font_family(crate::fonts::mono()).py_0()
                 });
+            if let Some(c) = line.callout.as_ref().or_else(|| {
+                line.parent_callout.and_then(|p| r.rows.get(p)?.callout.as_ref())
+            }) {
+                let color = reading::callout_color(c.kind, &c.identifier, d.appearance.light);
+                row = reading::colors::frame(row.bg(Rgba { a: 0.1, ..color }), &r.rows, i,
+                    color, d.appearance.light, d.appearance.font as f32);
+                if line.callout.is_some() {
+                    row = row.flex().gap_2().text_color(color).font_weight(FontWeight::SEMIBOLD)
+                        .child(reading::callout_icons::element(c, d.appearance.light, color, d.appearance.font as f32));
+                }
+            }
+            if let Some(code)=&line.code {
+                row=row.px_3().py_0().bg(reading::colors::color(d.appearance.light,"--code-background",d.panel()))
+                    .when_some(reading::colors::get(d.appearance.light,"--code-normal"),|el,c|el.text_color(c)).when(code.last || line.layout.folded,|b|b.pb_2().rounded_b_md());
+                if let Some(header)=&code.header {
+                    let displayed=Arc::downgrade(&r.sources);
+                    let generation=displayed.clone();
+                    let fold=reading::code::fold_button(i,line,d.appearance.language,move |p,cx| {
+                        if p.id==Some(id) && let Some(reader)=p.readers.get_mut(&id)
+                            && generation.ptr_eq(&Arc::downgrade(&reader.sources)) {
+                            reading::lists::toggle_block(&mut reader.rows,i,false);
+                            reader.scroll.remember_folds(&reader.rows);
+                            if let Some(find)=&p.reader_find {find.invalidate_layout();}
+                            cx.notify();
+                        }
+                    },cx);
+                    row=row.rounded_t_md().child(d.reading_code_header(i,header,r.code.at(&r.rows,i),fold,move|p,_|{
+                        p.id==Some(id) && p.readers.get(&id)
+                            .is_some_and(|reader|displayed.ptr_eq(&Arc::downgrade(&reader.sources)))
+                    },cx));
+                }
+                let body=r.code.body(&r.rows,i,d.appearance.font,self.reader_run(d,i,line,0..line.text.len(),cx),cx);
+                page=page.child(self.source_row(d,id,r,row.child(body),i,cx));
+                continue;
+            }
             if line.layout.fold_end.is_some() {
                 let displayed = Arc::downgrade(&r.sources);
                 row = row.flex().items_start().child(
@@ -442,16 +582,17 @@ impl Popout {
                                     i,
                                     e.modifiers().shift,
                                 );
+                                reader.scroll.remember_folds(&reader.rows);
+                                if let Some(find) = &p.reader_find { find.invalidate_layout(); }
                                 cx.notify();
                             }
                         })),
                 );
             }
+            if (line.layout.list_depth > 0 || line.layout.indent_columns.is_some()) && line.layout.fold_end.is_none() {
+                row = row.flex().items_start().child(div().w(px(17.)).flex_none());
+            }
             if let Some(c) = &line.callout {
-                row = row
-                    .bg(d.selected())
-                    .text_color(reading::callout_color(c.kind, d.appearance.light))
-                    .font_weight(FontWeight::SEMIBOLD);
                 if let Some(folded) = c.fold {
                     let displayed = Arc::downgrade(&r.sources);
                     row = row.flex().gap_2().child(
@@ -470,6 +611,8 @@ impl Popout {
                                 {
                                     if let Some(value) = &mut c.fold {
                                         *value = !*value;
+                                        let reader = &p.readers[&id];
+                                        reader.scroll.remember_folds(&reader.rows);
                                     }
                                     cx.notify();
                                 }
@@ -478,7 +621,7 @@ impl Popout {
                 }
             }
             if line.layout.rule && line.code.is_none() && line.table.is_none() {
-                let rule=div().w_full().h(px(1.)).bg(d.selected());
+                let rule = div().w_full().h(px(1.)).bg(reading::rule_color(d.appearance.light));
                 page=page.child(self.source_row(d,id,r,row.py_3().child(rule),i,cx));
                 continue;
             }
@@ -493,21 +636,14 @@ impl Popout {
             } else {
                 let mut start = line.layout.prefix_bytes;
                 if line.layout.list_depth>0 && line.task.is_none() && !line.heading && line.code.is_none() {
-                    let marker=reading::lists::marker_label(line.layout);
-                    row=row.flex().items_start().child(div().min_w(px(23.)).flex_none()
-                        .pr_2().text_right().text_color(d.accent()).child(marker));
+                    row = row.flex().items_start().child(reading::lists::marker(line.layout, d.appearance.light));
                 }
                 if let Some(task) = line.task.clone() {
                     let displayed = Arc::downgrade(&r.sources);
                     start = "☐  ".len();
                     row = row.flex().items_start().child(
-                        div()
-                            .id(("reader-task", i))
-                            .w(px(23.))
-                            .flex_none()
-                            .cursor_pointer()
-                            .text_color(d.accent())
-                            .child(if task.done { "☑" } else { "☐" })
+                        reading::task_box::control(("reader-task", i), &line.text, task.done,
+                            d.appearance.light, d.appearance.font, d.appearance.language)
                             .on_click(cx.listener(move |p, _, w, cx| {
                                 cx.stop_propagation();
                                 if p.readers
@@ -523,8 +659,9 @@ impl Popout {
             }
             page = page.child(self.source_row(d, id, r, row, i, cx));
         }
+        let page = self.reader_selection.track_page(page.finish(),&r.sources,&r.scroll,&r.code,|p|Some(&mut p.reader_selection),cx);
         if let Some(f) = find {
-            f.wrap(page, &r.sources, cx)
+            f.wrap(page, &r.sources, &r.code, d, !r.loading && r.error.is_none(), cx)
         } else {
             page.into_any_element()
         }
@@ -542,6 +679,24 @@ impl Popout {
         let desk = self.desk.clone();
         move |action, w: &mut Window, cx: &mut App| {
             let Some(target) = &target else { return };
+            if matches!(action,Action::Page(_)|Action::Find) {
+                let _=view.update(cx,|p,cx|{
+                    if p.id==Some(id) && p.blank.active.is_none()
+                        && let Some(reader)=p.readers.get(&id)
+                        && !reader.loading && reader.error.is_none()
+                        && target.page.ptr_eq(&Arc::downgrade(&reader.sources))
+                    {
+                        if let Action::Page(command)=action {
+                            reader.focus.focus(w,cx);
+                            p.reading_selection_command(command,cx);
+                        } else {
+                            p.start_reader_find(id,w,cx);
+                        }
+                        cx.notify();
+                    }
+                });
+                return;
+            }
             let h = w.window_handle();
             let (view, desk, target) = (view.clone(), desk.clone(), target.clone());
             // The editor can live in this same window. Release the event borrow
@@ -562,7 +717,19 @@ impl Popout {
                                     && r.error.is_none()
                                     && target.page.ptr_eq(&Arc::downgrade(&r.sources))
                             });
-                        let result = if current {
+                        let result = if current && matches!(action, Action::OpenSelection | Action::Selected(..) | Action::SelectedCells(..)) {
+                            let selected = p.readers.get(&id).and_then(|r|
+                                p.reader_selection.editor_target(&r.sources, &r.rows, &d.selection_hidden(&r.rows)));
+                            match selected {
+                                Some((source, selection)) if action == Action::OpenSelection
+                                    || (action == selection && Arc::ptr_eq(&target.origin, &source.origin)) =>
+                                    d.resolve_reader_action(Location::Window(h), &source, selection, main, cx),
+                                Some(_) => Err(d.appearance.language.text("Выделение изменилось", "Selection changed").into()),
+                                None => Err(d.appearance.language.text(
+                                    "Выделите непрерывный текст без скрытой разметки или ячейки одной полной таблицы",
+                                    "Select continuous text without hidden markup or cells in one complete table").into()),
+                            }
+                        } else if current {
                             d.resolve_reader_action(Location::Window(h), &target, action, main, cx)
                         } else {
                             Err("Страница изменилась. Повторите действие в режиме чтения".into())
@@ -600,9 +767,12 @@ impl Popout {
         let row = if let Some(table) = &line.table {
             row.child(d.table_row(
                 table,
+                reader.tables.columns(d, &reader.rows, i, table, cx),
                 i,
                 |range| self.reader_text(d, i, line, range, cx),
                 run.clone(),
+                |j,cell|self.reader_selection.bind_cell(cell,&reader.sources,table,i,j,reader.focus.clone(),
+                    d.accent().opacity(0.28),|p|Some(&mut p.reader_selection),cx),
             ))
         } else {
             row
@@ -610,7 +780,17 @@ impl Popout {
         if !enabled {
             return row.into_any_element();
         }
-        d.source_menu(row, line, run)
+        let owner = cx.weak_entity();
+        let page = Arc::downgrade(&reader.sources);
+        d.source_menu(row, line, i, Some(self.reader_selection.active(&reader.sources)), move |cx| {
+            owner.read_with(cx, |p,cx| {
+                let Some(r) = p.readers.get(&id).filter(|r| !r.loading && r.error.is_none()
+                    && page.ptr_eq(&Arc::downgrade(&r.sources))) else { return false; };
+                p.desk.read_with(cx, |desk,_| p.reader_selection
+                    .editor_target(&r.sources,&r.rows,&desk.selection_hidden(&r.rows)).is_some()
+                ).unwrap_or(false)
+            }).unwrap_or(false)
+        }, run)
     }
     fn reader_text(
         &self,
@@ -625,6 +805,8 @@ impl Popout {
         }
         let mut start = range.start;
         let mut flow = div().flex().flex_wrap().min_w_0().items_center();
+        let mut objects=Vec::new();
+        let mut child=0;
         for (r, span) in &line.spans {
             if r.start < start || r.end > range.end || r.is_empty() {
                 continue;
@@ -642,6 +824,9 @@ impl Popout {
             if r.start > start {
                 flow = flow.child(self.reader_run(d, i, line, start..r.start, cx));
             }
+            child+=usize::from(r.start>start);
+            objects.push((child,r.clone()));
+            child+=1;
             flow = flow.child(item);
             start = r.end;
         }
@@ -651,12 +836,17 @@ impl Popout {
         if start < range.end {
             flow = flow.child(self.reader_run(d, i, line, start..range.end, cx));
         }
+        if reading::selection::selectable(line)
+            && let Some(reader)=self.id.and_then(|id|self.readers.get(&id)){
+            flow=self.reader_selection.measured_flow(flow,&reader.sources,i,line,objects,d.accent().opacity(0.32));
+        }
         flow.into_any_element()
     }
     pub(super) fn follow_reader_marker(&mut self,id:EntityId,index:usize,w:&Window,cx:&mut Context<Self>) {
         self.remember_current(w, cx);
         if let Some(reader) = self.readers.get_mut(&id) {
             Desk::reveal_reading_row(&mut reader.rows, index);
+            reader.scroll.remember_folds(&reader.rows);
             reader.scroll.scroll_to_top_of_item(index);
             cx.notify();
         }
@@ -670,7 +860,9 @@ impl Popout {
         range: std::ops::Range<usize>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let text = d.reader_range(line, range.clone(), self.reader_find.as_ref());
+        let reader = self.id.and_then(|id|self.readers.get(&id)).filter(|_|reading::selection::selectable(line));
+        let selected = reader.and_then(|r|self.reader_selection.highlight(&r.sources,i,range.clone()));
+        let text = d.reader_range_selected(line, range.clone(), self.reader_find.as_ref(), selected);
         let layout = text.layout().clone();
         let origin = line.origin.clone();
         let generation = self.id.and_then(|id| {
@@ -684,8 +876,12 @@ impl Popout {
             .filter(|(r, _)| r.start >= range.start && r.end <= range.end)
             .cloned()
             .collect::<Vec<_>>();
+        let bind = |div| if let Some(reader)=reader {
+            self.reader_selection.bind(div,&reader.sources,i,range.clone(),layout.clone(),reader.focus.clone(),|p|Some(&mut p.reader_selection),cx)
+        } else {div};
+        let label=reader.map_or_else(div, |reader|self.reader_selection.measured_label(&reader.sources,i,line,&range,&layout));
         if spans.is_empty() {
-            return text.into_any_element();
+            return bind(label.id(("reading-text",range.start)).min_w_0().child(text)).into_any_element();
         }
         let hover_layout = layout.clone();
         let hover_page = generation.clone();
@@ -707,7 +903,7 @@ impl Popout {
         )
         .absolute()
         .inset_0();
-        div()
+        bind(label
             .min_w_0()
             .relative()
             .when(
@@ -754,8 +950,12 @@ impl Popout {
             )
             .id(SharedString::from(format!("read-span-{i}-{}", range.start)))
             .child(text)
-            .child(cursor)
+            .child(cursor))
             .on_click(cx.listener(move |p, event: &ClickEvent, w, cx| {
+                if p.id.and_then(|id|p.readers.get(&id)).is_some_and(|r|p.reader_selection.active(&r.sources)) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let Ok(at) = layout.index_for_position(event.position()) else {
                     return;
                 };
@@ -845,8 +1045,8 @@ impl Popout {
         {
             return Err("Focus the selected note and close dialogs first");
         }
-        let reading = self.readers.contains_key(&id);
-        let path = self
+        let reading = self.readers.get(&id);
+        let (path, generation) = self
             .desk
             .read_with(cx, |d, cx| {
                 if d.mcp_dialog_open()
@@ -859,11 +1059,13 @@ impl Popout {
                     .window_tab(h)
                     .filter(|t| t.e.entity_id() == id && !t.opening && !t.e.read(cx).is_composing())
                     .ok_or("Note unavailable")?;
-                Ok(tab.n.path.clone())
+                let generation = reading.filter(|r| r.current_for(tab, cx))
+                    .map(|r| Arc::as_ptr(&r.sources) as usize);
+                Ok((tab.n.path.clone(), generation))
             })
             .map_err(|_| "Owner closed")??;
-        if reading {
-            return self.mcp_reading_find(id, &path, name, a, w, cx);
+        if reading.is_some() {
+            return self.mcp_reading_find(id, &path, generation, name, a, w, cx);
         }
         self.desk
             .update(cx, |d, cx| {

@@ -62,11 +62,28 @@ impl WindowAnchor {
     pub(crate) fn in_window(&self, window: AnyWindowHandle) -> bool {
         self.window == window
     }
+    pub(super) fn player_row(
+        &self, editor: EntityId, reader: Option<&Arc<vault::ReadingSources>>, d: &Desk, cx: &App,
+    ) -> Option<usize> {
+        let same = match (&self.source, reader) {
+            (WindowSource::Reader { generation, .. }, Some(page)) => generation.ptr_eq(&Arc::downgrade(page)),
+            (WindowSource::Live { .. }, None) => true,
+            _ => false,
+        };
+        (same && self.editor == editor && self.valid(d, cx)).then_some(self.row)
+    }
+
     pub(crate) fn editing(&self) -> bool {
         matches!(self.source, WindowSource::Live { .. })
     }
     pub(crate) fn valid(&self, d: &Desk, cx: &App) -> bool {
         let id = self.window.window_id();
+        if let WindowSource::Live { attachment, .. } = &self.source
+            && let Some(editor) = attachment.mirror_id()
+        {
+            return editor == self.editor && d.has_window(self.window)
+                && attachment.valid_window(d, self.window, cx);
+        }
         let current = match &self.source {
             WindowSource::Reader { generation, .. } => {
                 generation.strong_count() > 0 && d.pdf.windows.contains_key(&id)

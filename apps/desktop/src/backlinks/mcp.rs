@@ -36,27 +36,48 @@ impl Desk {
                     let r = self
                         .window_mentions
                         .get(&id)
-                        .filter(|r| r.visible && r.is_mentions())
+                        .filter(|r| r.visible && r.report_kind().is_some())
                         .ok_or(WAIT)?;
                     let id = r.source(self).ok_or(WAIT)?.e.entity_id();
+                    let kind = match a.get("section") {
+                        Some(value) if value == "linked" => RightTab::Backlinks,
+                        Some(value) if value == "plain" => RightTab::Mentions,
+                        Some(_) => return Err(INVALID),
+                        None => r.report_kind().ok_or(WAIT)?,
+                    };
+                    let report = r.report(kind).ok_or("Requested backlink section is not visible")?;
                     (
-                        &r.panel,
-                        Some(r.id()),
-                        r.kind == RightTab::Mentions,
+                        report,
+                        Some(report.filter.entity_id()),
+                        kind == RightTab::Mentions,
                         r.pinned_to(id),
                     )
                 } else {
-                    if !self.sidebar_visible()
-                        || !matches!(self.right_tab(), RightTab::Backlinks | RightTab::Mentions)
-                    {
+                    if !self.sidebar_visible() {
                         return Err(WAIT);
                     }
-                    (
-                        self.backlinks.as_ref().ok_or(WAIT)?,
-                        None,
-                        self.sidebar.plain,
-                        self.pinned_path().is_some(),
-                    )
+                    let primary = self.right_tab();
+                    let kind = match a.get("section") {
+                        Some(value) if value == "linked" => RightTab::Backlinks,
+                        Some(value) if value == "plain" => RightTab::Mentions,
+                        Some(_) => return Err(INVALID),
+                        None if matches!(primary, RightTab::Backlinks | RightTab::Mentions) => primary,
+                        None => self.companion_kind().ok_or(WAIT)?,
+                    };
+                    if !matches!(kind, RightTab::Backlinks | RightTab::Mentions) {
+                        return Err(WAIT);
+                    }
+                    let plain = kind == RightTab::Mentions;
+                    let (p, owner) = if primary == kind {
+                        (self.backlinks.as_ref().ok_or(WAIT)?, None)
+                    } else if self.companion_kind() == Some(kind) {
+                        let (_, p) = self.sidebar.companion_links.as_ref()
+                            .filter(|(mode, _)| *mode == plain).ok_or(WAIT)?;
+                        (p, Some(p.filter.entity_id()))
+                    } else {
+                        return Err("Requested backlink section is not visible");
+                    };
+                    (p, owner, plain, self.pinned_path().is_some())
                 }
             }
             "footer" if window.is_none() => {
@@ -181,6 +202,7 @@ impl Desk {
                 section,
                 pinned,
                 p.page,
+                p.selected_section,p.cursor.selected,
                 p.menu,
                 p.show_filter,
                 p.query,
@@ -227,6 +249,7 @@ impl Desk {
                 "files":groups.len(),"matches":groups.iter().map(|g|g.count).sum::<usize>(),
                 "page":start/PAGE,"pages":groups.len().div_ceil(PAGE),"skipped":report.map(|r|r.skipped),
                 "error":p.result.as_ref().and_then(|r|r.as_ref().err()),"detailError":p.detail_error,
+                "selection":p.choice(s).map(|(i,hit)|json!({"source":groups[i].path,"hit":hit})),
                 "pending":pending.is_some()
             });
             let (total, records) = if a.get("source").is_some() {
@@ -279,8 +302,10 @@ impl Desk {
             "pin" | "foldSection" | "filterVisible" | "collapse" | "context" => &["enabled"],
             "foldSource" => &["source", "enabled"],
             "excerpts" => &["source", "start"],
+            "navigate" => &["direction"],
+            "select" => &["source","hit"],
             "open" => &["source"],
-            "go" | "duplicate" => &["source", "hit"],
+            "go" | "duplicate" | "right" | "down" => &["source", "hit"],
             "link" => &["source", "hit", "sourceRevision", "replacement"],
             _ => &[],
         };
@@ -304,6 +329,25 @@ impl Desk {
         let enabled = || a["enabled"].as_bool().ok_or(INVALID);
         let num = |key: &str| a[key].as_u64().map(|n| n as usize).ok_or(INVALID);
         let action = match op {
+            "clearSelection" => {
+                self.mentions_mut(owner).ok_or(STALE)?.clear_cursor();
+                None
+            }
+            "navigate" if !p.folded[s] && !groups.is_empty() && pending.is_none() => {
+                let dir=a["direction"].as_str().filter(|v|matches!(*v,"first"|"last"|"up"|"down"|"left"|"right"|"pageUp"|"pageDown")).ok_or(INVALID)?;
+                self.move_mention(owner,Some(s),dir,cx);
+                None
+            }
+            "select" if pending.is_none() => {
+                let (i,g)=source()?;
+                let hit=if a.get("hit").is_some(){
+                    let j=num("hit")?;
+                    if closed(g)||!(g.offset..g.offset+g.hits.len()).contains(&j){return Err(INVALID)}
+                    Some(j)
+                }else{None};
+                self.mentions_mut(owner).ok_or(STALE)?.choose(s,(i,hit));
+                None
+            }
             "refresh" => Some(Op::Refresh),
             "sortMenu" => Some(Op::Sort),
             "order" => Some(Op::Order(
@@ -359,10 +403,10 @@ impl Desk {
                 }
                 Some(Op::Hits(s, i, at, p.stamp.clone()))
             }
-            "open" | "go" | "duplicate" | "link" => {
+            "open" | "go" | "duplicate" | "right" | "down" | "link" => {
                 let (i, g) = source()?;
                 let path = g.path.clone();
-                let hit = if op == "open" {
+                let hit = if op == "open" || (matches!(op, "duplicate" | "right" | "down") && a.get("hit").is_none()) {
                     None
                 } else {
                     if closed(g) || pending.is_some() {
@@ -391,29 +435,16 @@ impl Desk {
                     }
                     Some(hit.navigation())
                 };
-                let duplicate = op == "duplicate";
-                if duplicate && !self.v.contains_note(&path) {
-                    return Err("Use go for Canvas occurrences");
+                let opening = match op {
+                    "duplicate" => SearchOpen::Duplicate,
+                    "right" | "down" => SearchOpen::Split { down: op == "down" },
+                    _ => SearchOpen::Current,
+                };
+                if opening != SearchOpen::Current && !self.v.contains_note(&path) {
+                    return Err("Use open or go for Canvas sources");
                 }
-                if let Some((_, host)) = origin {
-                    let id = owner.ok_or(STALE)?;
-                    let stamp = p.stamp.clone();
-                    if side {
-                        self.open_rail_hit(host, id, stamp, path, hit, duplicate, w, cx)
-                    } else {
-                        self.linked_route(host, cx, move |desk, w, cx| {
-                            if desk
-                                .mentions_mut(Some(id))
-                                .is_some_and(|p| Arc::ptr_eq(&p.stamp, &stamp))
-                                && !desk.jump_busy(cx)
-                            {
-                                desk.navigate_backlink(path, hit, duplicate, w, cx)
-                            }
-                        })
-                    }
-                } else {
-                    self.navigate_backlink(path, hit, duplicate, w, cx)
-                }
+                let stamp = p.stamp.clone();
+                self.route_backlink(owner, origin.map(|(_, host)| host), stamp, path, hit, opening, w, cx);
                 return Ok(json!({"state":"dispatched"}));
             }
             _ => return Err(INVALID),
@@ -424,20 +455,5 @@ impl Desk {
         self.watch_panel(owner, cx);
         cx.notify();
         Ok(json!({"state":"dispatched"}))
-    }
-
-    fn navigate_backlink(
-        &mut self,
-        path: String,
-        hit: Option<vault::SearchHit>,
-        duplicate: bool,
-        w: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match hit {
-            Some(hit) if duplicate => self.duplicate_search_hit(path, hit, w, cx),
-            Some(hit) => self.open_checked_hit(path, hit, true, w, cx),
-            None => self.action(Cmd::Open(path), w, cx),
-        }
     }
 }

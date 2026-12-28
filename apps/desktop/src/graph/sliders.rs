@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Setting {
     name: &'static str,
+    english: &'static str,
     min: f32,
     max: f32,
     step: f32,
@@ -11,9 +12,17 @@ pub(super) struct Setting {
 }
 
 impl Setting {
-    const fn new(name: &'static str, min: f32, max: f32, step: f32, button_step: f32) -> Self {
+    const fn new(
+        name: &'static str,
+        english: &'static str,
+        min: f32,
+        max: f32,
+        step: f32,
+        button_step: f32,
+    ) -> Self {
         Self {
             name,
+            english,
             min,
             max,
             step,
@@ -23,13 +32,13 @@ impl Setting {
 }
 
 const SETTINGS: [Setting; 7] = [
-    Setting::new("Размер узла", 0.4, 3., 0.01, 0.2),
-    Setting::new("Толщина линии", 0.3, 4., 0.01, 0.2),
-    Setting::new("Порог подписей", 0., 3., 0.01, 0.2),
-    Setting::new("Притяжение", 0., 2., 0.01, 0.1),
-    Setting::new("Отталкивание", 0., 50., 0.1, 2.),
-    Setting::new("Сила связи", 0., 3., 0.01, 0.2),
-    Setting::new("Расстояние", 25., 700., 1., 25.),
+    Setting::new("Размер узла", "Node size", 0.4, 3., 0.01, 0.2),
+    Setting::new("Толщина линии", "Line thickness", 0.3, 4., 0.01, 0.2),
+    Setting::new("Порог подписей", "Text fade threshold", 0., 3., 0.01, 0.2),
+    Setting::new("Притяжение", "Center force", 0., 2., 0.01, 0.1),
+    Setting::new("Отталкивание", "Repel force", 0., 50., 0.1, 2.),
+    Setting::new("Сила связи", "Link force", 0., 3., 0.01, 0.2),
+    Setting::new("Расстояние", "Link distance", 25., 700., 1., 25.),
 ];
 
 pub(super) struct Sliders {
@@ -187,10 +196,11 @@ impl Graph {
         let values = self.parameters();
         for i in if forces { 3..7 } else { 0..3 } {
             let spec = &SETTINGS[i];
+            let name = desk.appearance.language.text(spec.name, spec.english);
             let caption = if i == 6 {
-                format!("{} {:.0}", spec.name, values[i])
+                format!("{} {:.0}", name, values[i])
             } else {
-                format!("{} {:.2}", spec.name, values[i])
+                format!("{} {:.2}", name, values[i])
             };
             let button = |positive: bool| {
                 desk.btn(
@@ -227,15 +237,19 @@ impl Graph {
                             Slider::new(&self.sliders.fields[i])
                                 .horizontal()
                                 .tab_stop(true)
-                                .accessibility_label(spec.name),
+                                .accessibility_label(name),
                         ),
                     ),
             );
         }
         let label = if forces {
-            "Сбросить силы"
+            desk.appearance
+                .language
+                .text("Сбросить силы", "Reset forces")
         } else {
-            "Сбросить отображение"
+            desk.appearance
+                .language
+                .text("Сбросить отображение", "Reset display")
         };
         panel.child(desk.btn(
             70050 + usize::from(forces),

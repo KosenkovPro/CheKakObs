@@ -1,8 +1,14 @@
-use crate::{Result, Vault, properties, references};
+use crate::{Result, Vault, properties};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewTarget {
     File(String, Option<u32>),
+    /// Literal paths from closed views. Never reinterpret filenames as wiki links.
+    PdfPage(String, u32),
+    BaseView(String, usize, Option<String>),
+    /// A navigation position in the normalized editor buffer. Resolve only
+    /// after choosing the current draft or reading the file from disk.
+    Visit { path: String, revision: String, byte: usize },
     Link(String, String),
 }
 #[derive(Debug)]
@@ -27,6 +33,7 @@ impl Vault {
             PreviewTarget::File(path, _) => (self.local_media(path)
                 == Some(crate::LocalMedia::Picture))
             .then(|| Ok(path.clone())),
+            PreviewTarget::Visit { .. } | PreviewTarget::PdfPage(..) | PreviewTarget::BaseView(..) => None,
             PreviewTarget::Link(from, link) => self.picture_target(from, link),
         }
     }
@@ -36,6 +43,16 @@ impl Vault {
             PreviewTarget::File(path, _) => (self.local_media(path)
                 == Some(crate::LocalMedia::Pdf))
             .then(|| Ok(crate::PdfTarget::new(path.clone()))),
+            PreviewTarget::PdfPage(path, page) => Some(
+                if *page == 0 || self.local_media(path) != Some(crate::LocalMedia::Pdf) {
+                    Err("Страница PDF недоступна".into())
+                } else {
+                    let mut target = crate::PdfTarget::new(path.clone());
+                    target.page = *page;
+                    Ok(target)
+                }
+            ),
+            PreviewTarget::Visit { .. } | PreviewTarget::BaseView(..) => None,
             PreviewTarget::Link(from, link) => self.pdf_target(from, link),
         }
     }
@@ -52,17 +69,60 @@ impl Vault {
     ) -> Result<(Excerpt, Vec<crate::ReadingLine>)> {
         let (mut note, excerpt) = self.excerpt_source(target, buffers)?;
         note.text.clone_from(&excerpt.text);
-        let lines = self.preview_lines(note);
+        let lines = self.preview_lines(note, buffers);
         Ok((excerpt, lines))
     }
 
-    fn excerpt_source(
+    /// Parse one bounded source range before the desktop splits visible rows
+    /// into pages. Keep the compact excerpt API for short text consumers.
+    pub fn preview_document(
         &self,
         target: &PreviewTarget,
         buffers: &crate::ReadingBuffers,
-    ) -> Result<(crate::Note, Excerpt)> {
+    ) -> Result<(Excerpt, Vec<crate::ReadingLine>, bool)> {
+        const MAX_BYTES: usize = 128 * 1024;
+        const MAX_LINES: usize = 4800;
+        let (mut note, range) = self.preview_source(target, buffers)?;
+        let mut body = String::new();
+        let mut truncated = false;
+        for (i, line) in note.text.lines().skip(range.start).take(range.len()).enumerate() {
+            let Some(remaining) = MAX_BYTES.checked_sub(body.len() + usize::from(i != 0)) else {
+                truncated = true;
+                break;
+            };
+            if i == MAX_LINES || line.len() > remaining {
+                if i == 0 {
+                    body.push_str(&line[..line.floor_char_boundary(remaining)]);
+                }
+                truncated = true;
+                break;
+            }
+            if i > 0 {
+                body.push('\n');
+            }
+            body.push_str(line);
+        }
+        note.text = body.trim_end_matches(['\n', '\r']).to_owned();
+        let excerpt = Excerpt {
+            path: note.path.clone(),
+            row: range.start as u32,
+            text: note.text.clone(),
+        };
+        let lines = self.preview_lines(note, buffers);
+        Ok((excerpt, lines, truncated))
+    }
+
+    fn preview_source(
+        &self,
+        target: &PreviewTarget,
+        buffers: &crate::ReadingBuffers,
+    ) -> Result<(crate::Note, std::ops::Range<usize>)> {
         let (path, row, link) = match target {
+            PreviewTarget::BaseView(..) | PreviewTarget::PdfPage(..) => {
+                return Err("Для этого файла требуется предпросмотр документа".into());
+            }
             PreviewTarget::File(p, row) => (p.clone(), *row, None),
+            PreviewTarget::Visit { path, .. } => (path.clone(), None, None),
             PreviewTarget::Link(from, link) => {
                 let paths = self.link_targets(from, link);
                 match paths.as_slice() {
@@ -85,6 +145,14 @@ impl Vault {
             self.read(&path)?
         };
         let text = &note.text;
+        if let PreviewTarget::Visit { revision, byte, .. } = target {
+            if revision != &note.rev {
+                return Err("Заметка изменилась с момента перехода".into());
+            }
+            let prefix = text.get(..*byte).ok_or("Недоступная позиция в истории")?;
+            let start = prefix.bytes().filter(|&b| b == b'\n').count();
+            return Ok((note, start..usize::MAX));
+        }
         let mut start = row.map_or_else(
             || {
                 text[..text.len() - properties::body(text).len()]
@@ -97,13 +165,24 @@ impl Vault {
         if let Some(l) = link
             && l.split('|').next().is_some_and(|s| s.contains('#'))
         {
-            let range = references::fragment_range(text, l)
-                .ok_or_else(|| format!("Фрагмент не найден · {l}"))?;
+            let range = crate::resolve_fragment(text, l).into_range(crate::UiLanguage::Ru)
+                .map_err(|reason| format!("{reason} · {l}"))?;
             start = range.start;
             end = range.end;
         }
+        Ok((note, start..end))
+    }
+
+    fn excerpt_source(
+        &self,
+        target: &PreviewTarget,
+        buffers: &crate::ReadingBuffers,
+    ) -> Result<(crate::Note, Excerpt)> {
+        let (note, range) = self.preview_source(target, buffers)?;
+        let path = note.path.clone();
+        let start = range.start;
         let mut body = String::new();
-        for line in text.lines().skip(start).take((end - start).min(16)) {
+        for line in note.text.lines().skip(start).take(range.len().min(16)) {
             if !body.is_empty() {
                 body.push('\n')
             }
@@ -186,6 +265,13 @@ mod tests {
         let file = |s: &str| v.preview_pdf(&PreviewTarget::File(s.into(), None));
         let link = |s: &str| v.preview_pdf(&PreviewTarget::Link("A/Текст.md".into(), s.into()));
         assert!(v.can_preview("План#1.PDF"));
+        let closed = |path: &str, page| v.preview_pdf(&PreviewTarget::PdfPage(path.into(), page));
+        let page = closed("План#1.PDF", 7).unwrap().unwrap();
+        assert_eq!(page.path, "План#1.PDF");
+        assert_eq!(page.page, 7);
+        for (path, page) in [("A/x.pdf", 0), ("A/Текст.md", 1), ("../outside.pdf", 1)] {
+            assert!(closed(path, page).unwrap().is_err());
+        }
         assert_eq!(
             file("План#1.PDF").unwrap().unwrap(),
             crate::PdfTarget::new("План#1.PDF".into())
@@ -261,6 +347,34 @@ mod tests {
         assert_eq!(lines[0].text.chars().count(), 320);
         assert_eq!(lines.len(), 5);
     }
+    #[test]
+    fn history_preview_checks_the_selected_revision_before_using_byte_offsets() {
+        let d = tempfile::tempdir().unwrap();
+        let path = "Visit.md";
+        let raw = "\u{feff}Ж\r\nвторая\r\nконец";
+        std::fs::write(d.path().join(path), raw).unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        let note = v.read(path).unwrap();
+        let visit = |revision: String, byte| PreviewTarget::Visit {
+            path: path.into(), revision, byte,
+        };
+        let mut buffers = crate::ReadingBuffers::default();
+        let target = visit(note.rev.clone(), "Ж\nвт".len());
+        let (excerpt, _, _) = v.preview_document(&target, &buffers).unwrap();
+        assert_eq!(excerpt.row, 1);
+        assert_eq!(excerpt.text, "вторая\nконец");
+        assert!(v.preview_document(&visit(note.rev.clone(), 1), &buffers).is_err());
+        assert!(v.preview_document(&visit(note.rev.clone(), usize::MAX), &buffers).is_err());
+        let draft = "📝\nчерновик";
+        buffers.insert(&note, move || draft.into());
+        assert!(v.preview_document(&target, &buffers).is_err());
+        let current = visit(v.buffer_revision(&note, draft).unwrap(), "📝\n".len());
+        assert_eq!(v.preview_document(&current, &buffers).unwrap().0.text, "черновик");
+        assert_eq!(std::fs::read_to_string(d.path().join(path)).unwrap(), raw);
+        std::fs::write(d.path().join(path), "new").unwrap();
+        assert!(v.preview_document(&target, &crate::ReadingBuffers::default()).is_err());
+    }
+
     #[test]
     fn preview_prefers_committed_changes_but_refreshes_clean_buffers() {
         let d = tempfile::tempdir().unwrap();

@@ -64,7 +64,7 @@ impl Desk {
         if !self.workspace.bookmarks_enabled
             || self.rename.is_some()
             || self.review.is_some()
-            || self.history.is_some()
+            || self.history_blocks_dialogs()
             || self.trash.is_some()
             || self.drafts.is_some()
             || self.deleting.is_some()

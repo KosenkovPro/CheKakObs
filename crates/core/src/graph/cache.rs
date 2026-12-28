@@ -1,6 +1,6 @@
 //! Immutable per-file parse results. Never retain note bodies or resolved
 //! node ids: a new file can change a short link in an unchanged note.
-use super::{Index, Kind, Reference, occurrences, tags};
+use super::{CardOrigin, Index, Kind, Reference, TextOrigin, tag_sites};
 use crate::{QueryWatch, Result, Vault, err, index::Stamp};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -10,8 +10,9 @@ const CANCELLED: &str = "Построение графа отменено";
 
 #[derive(Default)]
 struct Facts {
-    links: Vec<(Option<usize>, String, bool)>,
-    tags: Vec<String>,
+    links: Vec<(Option<TextOrigin>, String, Option<Arc<CardOrigin>>)>,
+    card_bytes: usize,
+    tags: Vec<(String, TextOrigin)>,
 }
 struct Cached {
     stamp: Stamp,
@@ -48,6 +49,35 @@ impl Snapshot {
     }
 }
 
+// Ranges always refer to the use site, even when the target is defined elsewhere.
+fn text_links(
+    text: &str,
+    revision: Option<Arc<blake3::Hash>>,
+) -> impl Iterator<Item = (Option<TextOrigin>, String)> + '_ {
+    let mut cursor = 0;
+    let mut row = 0;
+    let mut column = 0;
+    crate::defined_links::occurrences(text).map(move |(span, pos, raw)| {
+        let gap = &text[cursor..span.start];
+        if revision.is_none() {
+            column = match gap.rsplit_once('\n') {
+                Some((_, tail)) => tail.encode_utf16().count() as u32,
+                None => column + gap.encode_utf16().count() as u32,
+            };
+        }
+        row += gap.bytes().filter(|&b| b == b'\n').count() as u32;
+        cursor = span.start;
+        let site = TextOrigin {
+            revision: revision.clone(),
+            row,
+            column,
+            offset: if span.contains(&pos) { pos } else { span.start },
+            span,
+        };
+        (Some(site), crate::references::logical(raw))
+    })
+}
+
 impl Facts {
     fn read(v: &Vault, path: &str, canvas: bool, cancel: &impl Fn() -> bool) -> Result<Self> {
         let mut facts = Self::default();
@@ -57,58 +87,101 @@ impl Facts {
                 .strip_prefix('\u{feff}')
                 .unwrap_or(&raw)
                 .replace("\r\n", "\n");
-            facts.links = occurrences(&text)
-                .into_iter()
-                .map(|(at, target)| (Some(at), target, false))
+            let revision = Arc::new(blake3::hash(text.as_bytes()));
+            facts.links = text_links(&text, Some(revision.clone()))
+                .map(|(site, target)| (site, target, None))
                 .collect();
-            facts.tags = tags(&text).into_iter().collect();
+            let sites = tag_sites(&text);
+            if !sites.is_empty() {
+                let breaks: Vec<_> = text.match_indices('\n').map(|(i, _)| i).collect();
+                facts.tags = sites
+                    .into_iter()
+                    .map(|(name, span)| {
+                        let row = breaks.partition_point(|&i| i < span.start) as u32;
+                        (
+                            name,
+                            TextOrigin {
+                                revision: Some(revision.clone()),
+                                row,
+                                column: 0,
+                                offset: span.start,
+                                span,
+                            },
+                        )
+                    })
+                    .collect();
+            }
         } else {
             let bytes = fs::read(v.checked_entry(path)?).map_err(err)?;
             let json: serde_json::Value =
                 serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
                     .map_err(|e| format!("{path} · {e}"))?;
-            for node in json["nodes"].as_array().into_iter().flatten() {
+            let revision: Arc<str> = v.revision(path, &bytes).into();
+            for (position, node) in json["nodes"].as_array().into_iter().flatten().enumerate() {
                 if cancel() {
                     return Err(CANCELLED.into());
                 }
-                if node["type"] == "file"
-                    && let Some(file) = node["file"].as_str()
-                {
-                    facts.links.push((None, file.into(), true))
-                } else if node["type"] == "text"
-                    && let Some(text) = node["text"].as_str()
-                {
-                    facts.links.extend(
-                        occurrences(text)
-                            .into_iter()
-                            .map(|(_, target)| (None, target, false)),
-                    );
+                let file = node["type"] == "file";
+                let targets = if file {
+                    let Some(path) = node["file"].as_str() else {
+                        continue;
+                    };
+                    vec![(None, path.to_owned())]
+                } else if node["type"] == "text" {
+                    let Some(text) = node["text"].as_str() else {
+                        continue;
+                    };
+                    text_links(text, None).collect()
+                } else {
+                    continue;
+                };
+                if targets.is_empty() {
+                    continue;
                 }
+                let id = node["id"].as_str().unwrap_or_default().to_owned();
+                facts.card_bytes += id.capacity()
+                    + std::mem::size_of::<CardOrigin>()
+                    + 2 * std::mem::size_of::<usize>();
+                let card = Arc::new(CardOrigin {
+                    id,
+                    position,
+                    file,
+                    revision: revision.clone(),
+                });
+                facts.links.extend(
+                    targets
+                        .into_iter()
+                        .map(|(site, target)| (site, target, Some(card.clone()))),
+                );
             }
         }
         Ok(facts)
     }
     fn bytes(&self, path: &str) -> usize {
         256 + path.len()
-            + self.links.capacity() * std::mem::size_of::<(Option<usize>, String, bool)>()
+            + self.card_bytes
+            + self.links.capacity()
+                * std::mem::size_of::<(Option<TextOrigin>, String, Option<Arc<CardOrigin>>)>()
             + self
                 .links
                 .iter()
                 .map(|(_, s, _)| s.capacity())
                 .sum::<usize>()
-            + self.tags.capacity() * std::mem::size_of::<String>()
-            + self.tags.iter().map(String::capacity).sum::<usize>()
+            + self.tags.capacity() * std::mem::size_of::<(String, TextOrigin)>()
+            + self.tags.iter().map(|(s, _)| s.capacity()).sum::<usize>()
     }
     fn connect(&self, index: &mut Index, from: usize, names: &mut HashMap<String, String>) {
-        for (offset, link, file_card) in &self.links {
-            index.connect(from, link.clone(), *offset, *file_card)
+        for (origin, link, card) in &self.links {
+            index.connect(from, link.clone(), origin.clone(), card.clone())
         }
-        for tag in &self.tags {
+        for (tag, origin) in &self.tags {
             let name = names
                 .entry(tag.to_lowercase())
                 .or_insert_with(|| tag.clone());
             let to = index.add(name, Kind::Tag);
             index.links.push(Reference {
+                site: Some(origin.clone()),
+                card: None,
                 from,
                 to,
                 raw: tag.clone(),

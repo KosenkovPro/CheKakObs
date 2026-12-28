@@ -5,12 +5,14 @@ enum Anchor {
     Note(String),
     File(String),
     Link(u64),
+    Graph(EntityId),
 }
 
 pub(crate) struct Place {
     group: Arc<()>,
     split: Option<Side>,
     pub(crate) visual: usize,
+    pub(super) file_pinned: bool,
     left: Option<Anchor>,
     right: Option<Anchor>,
 }
@@ -36,6 +38,7 @@ impl Place {
         Self {
             group: d.main_links[0].group.clone(),
             split: None,
+            file_pinned: false,
             visual,
             left: left.map(|p| Anchor::Note(p.to_owned())),
             right: right.map(|p| Anchor::Note(p.to_owned())),
@@ -100,6 +103,7 @@ impl Place {
                 ratio: p.state.ratio,
                 stacked: if other { p.state.stacked } else { d.stacked },
             }),
+            file_pinned: false,
             visual,
             left: visual
                 .checked_sub(1)
@@ -111,6 +115,39 @@ impl Place {
 
     // WindowRow follows a group through swaps, including grid branches. A
     // vanished side of a two-way split can be restored without cloning a note.
+    pub(crate) fn graph(d: &Desk, g: &graph::Graph) -> Self {
+        let group = d.graph_owner(g);
+        let ids: Vec<_> = d.graph_tabs()
+            .filter(|tab| Arc::ptr_eq(&d.graph_owner(tab), &group))
+            .map(|tab| tab.query.entity_id())
+            .collect();
+        let visual = ids.iter().position(|id| *id == g.query.entity_id()).unwrap_or(ids.len());
+        let mut place = Self::from_window(d, visual, None, None);
+        place.group = group;
+        place.left = visual.checked_sub(1).and_then(|i| ids.get(i)).copied().map(Anchor::Graph);
+        place.right = ids.get(visual + 1).copied().map(Anchor::Graph);
+        place
+    }
+
+    /// The new active graph has just been appended. Only parked graphs
+    /// participate in resolving its place, even if the old group disappeared.
+    pub(super) fn graph_slot(&self, d: &Desk) -> usize {
+        let group = &d.main_links[0].group;
+        let peers: Vec<_> = d.extra_graphs.iter().enumerate()
+            .filter(|(_, g)| Arc::ptr_eq(&d.graph_owner(g), group))
+            .map(|(slot, g)| (slot, g.query.entity_id()))
+            .collect();
+        let find = |anchor: &Anchor| {
+            let Anchor::Graph(id) = anchor else { return None };
+            peers.iter().find(|(_, other)| id == other).map(|(slot, _)| *slot)
+        };
+        self.right.as_ref().and_then(find)
+            .or_else(|| self.left.as_ref().and_then(find).map(|slot| slot + 1))
+            .or_else(|| peers.get(self.visual).map(|(slot, _)| *slot))
+            .or_else(|| peers.last().map(|(slot, _)| slot + 1))
+            .unwrap_or(d.extra_graphs.len())
+    }
+
     pub(super) fn focus(
         &self,
         d: &mut Desk,
@@ -173,13 +210,19 @@ impl Place {
     }
 
     pub(super) fn file(d: &Desk, path: &str) -> Self {
-        let n = d.group_tabs().len();
+        Self::file_in(d, path, false)
+    }
+
+    pub(crate) fn file_in(d: &Desk, path: &str, other: bool) -> Self {
+        let n = d.strip_tabs(other).len();
         let k = d
             .file_items()
             .iter()
             .position(|(p, _)| *p == path)
             .unwrap_or_default();
-        Self::capture(d, false, n + 1 + k, false)
+        let mut place = Self::capture(d, other, n + 1 + k, false);
+        place.file_pinned = d.main_links[other as usize].file_pins.contains(path);
+        place
     }
 
     pub(super) fn insert_file(&self, d: &mut Desk, path: &str) {
@@ -208,6 +251,7 @@ impl Place {
         let row = d.pane_row(n, false);
         let find = |a: &Anchor| {
             let key = match a {
+                Anchor::Graph(_) => return None,
                 Anchor::Note(path) => notes.iter().position(|t| t.n.path == *path)?,
                 Anchor::File(path) => n + 1 + row.files.iter().position(|(p, _)| *p == path)?,
                 Anchor::Blank(slot) => {

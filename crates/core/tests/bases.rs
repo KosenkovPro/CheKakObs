@@ -328,7 +328,14 @@ fn rename_moves_only_matching_view_positions_to_new_revision() {
     let first = v.base(path, 0, || false).unwrap();
     let second = v.base(path, 1, || false).unwrap();
     let plan = v.plan_base_rename(path, &first, "Порт").unwrap();
+    let mut closed = vault::BaseState {
+        path: path.into(), view: 0, active: false, position: None,
+        view_name: first.saved_view_name().map(str::to_owned),
+    };
+    plan.migrate_position(&mut closed);
+    assert_eq!(closed.view_name.as_deref(), Some("Порт"));
     let mut state = vault::BaseState {
+        view_name: None,
         path: path.into(),
         view: 1,
         active: false,
@@ -392,10 +399,39 @@ fn view_links_are_scoped_to_the_base_and_saved_sources() {
     assert!(report.locations[1].ends_with("строка 4"));
     assert!(report.locations[2].ends_with("неоднозначный путь"));
     assert!(report.locations[3].ends_with("карточка f"));
+    assert_eq!(report.hits.len(), report.locations.len());
+    let first = &report.hits[0];
+    assert_eq!(first.path, "one/N.md");
+    assert_eq!(first.kind, "markdown");
+    assert!(!first.revision.is_empty());
+    assert_eq!(first.revision, report.hits[1].revision);
+    let row = body.lines().nth(first.line.unwrap() - 1).unwrap();
+    let start = first.byte_column.unwrap();
+    assert_eq!(&row[start..start + first.byte_length.unwrap()], "one/A B.base#Порт #1");
+    assert_eq!(first.excerpt, row);
+    assert!(report.hits[2].ambiguous);
+    let file = &report.hits[3];
+    assert_eq!(file.kind, "canvasFile");
+    assert_eq!(file.node.as_deref(), Some("f"));
+    assert_eq!(file.byte_column, None);
+    let text = &report.hits[4];
+    assert_eq!(text.kind, "canvasText");
+    assert_eq!(text.node.as_deref(), Some("t"));
+    assert_eq!(text.revision, file.revision);
+    assert_eq!(text.byte_column, Some(3));
+    let english: Vec<_> = report.display_locations_in(vault::UiLanguage::En).collect();
+    assert!(english[0].starts_with("one/N.md · line 2 · offset "));
+    assert!(english[0].ends_with(row));
+    assert!(english[2].contains("ambiguous path"));
+    assert_eq!(english[3], "Board.canvas · card f");
+    assert!(english[4].contains("card t · line 1 · offset 3 bytes"));
     assert!(v.base_view_links(path, name, || true).is_err());
     let (index, doc) = v.base_selected(path, 0, Some(name), || false).unwrap();
     assert_eq!(index, 1);
     assert_eq!(doc.views[index], name);
+    assert_eq!(doc.view_kind(0), Some("table"));
+    assert_eq!(doc.view_kind(index), Some("list"));
+    assert_eq!(doc.view_kind(2), None);
     assert!(v.base_selected(path, 0, Some("missing"), || false).is_err());
     fs::write(root.join(path), yaml.replace("name: A", "name: 'Порт #1'")).unwrap();
     assert!(v.base_selected(path, 0, Some(name), || false).is_err());
@@ -671,4 +707,28 @@ fn live_bases_hide_only_complete_standalone_definitions() {
             ["~~~base", "views: []", "~~~"].join(nl)
         );
     }
+}
+
+#[test]
+fn saved_base_identity_tracks_literal_unique_names_and_discards_stale_positions() {
+    let path = "Таблица.base";
+    let a = "  - type: table\n    name: 'Проект | A'\n    order: [file.name]\n";
+    let b = "  - type: table\n    name: B\n    order: [file.name]\n";
+    let (dir, vault) = sample(&format!("views:\n{a}{b}"));
+    let first = vault.base(path, 0, || false).unwrap();
+    assert_eq!(first.saved_view_name(), Some("Проект | A"));
+    assert_eq!(first.link_name(), None);
+    let pos = first.position(None, 0, [0, 25]).unwrap();
+    fs::write(dir.path().join(path), format!("views:\n{b}{a}")).unwrap();
+    let (index, mut now) = vault.refresh_base(path, 0, first.saved_view_name(), || false).unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(now.saved_view_name(), first.saved_view_name());
+    assert!(now.restore_position(Some(pos)).is_none());
+    fs::write(dir.path().join(path), format!("views:\n{a}{a}")).unwrap();
+    assert!(vault.base_selected(path, 0, first.saved_view_name(), || false).is_err());
+    assert_eq!(vault.base(path, 0, || false).unwrap().saved_view_name(), None);
+    let legacy: vault::BaseState = serde_json::from_str(
+        r#"{"path":"Таблица.base","view":0,"active":false}"#,
+    ).unwrap();
+    assert!(legacy.view_name.is_none());
 }

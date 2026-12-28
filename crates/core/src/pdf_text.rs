@@ -162,6 +162,26 @@ impl PdfText {
         }
         Some(range)
     }
+    /// Only export ranges that the same layer can resolve exactly. Other
+    /// readers may split the page into different text items.
+    pub fn selection_points(&self, range: Range<usize>) -> Option<[u32; 4]> {
+        let locate = |at| {
+            let item = self
+                .runs
+                .partition_point(|&start| start <= at)
+                .checked_sub(1)?;
+            let prefix = self.text.get(self.runs[item]..at)?;
+            Some((
+                u32::try_from(item).ok()?,
+                u32::try_from(prefix.encode_utf16().count()).ok()?,
+            ))
+        };
+        let (i, a) = locate(range.start)?;
+        let (j, b) = locate(range.end)?;
+        let points = [i, a, j, b];
+        (self.imported_selection(points)? == range).then_some(points)
+    }
+
     pub fn rects(&self, range: Range<usize>) -> Vec<[u16; 4]> {
         let mut lines: Vec<[u16; 4]> = Vec::new();
         let start = self
@@ -279,6 +299,12 @@ impl h::Device<'_> for Layer {
 }
 /// Run in the PDF worker only. Never fetch external fonts or other resources.
 pub fn pdf_text(bytes: Vec<u8>) -> crate::Result<Vec<PdfText>> {
+    extract(bytes, None).map(|(layers, _)| layers)
+}
+pub fn pdf_text_page(bytes: Vec<u8>, number: u32) -> crate::Result<(Vec<PdfText>, u32)> {
+    extract(bytes, Some(number))
+}
+fn extract(bytes: Vec<u8>, number: Option<u32>) -> crate::Result<(Vec<PdfText>, u32)> {
     let doc =
         h::hayro_syntax::Pdf::new(bytes).map_err(|_| "Не удалось открыть текстовый слой PDF")?;
     let pages = doc.pages();
@@ -288,7 +314,15 @@ pub fn pdf_text(bytes: Vec<u8>) -> crate::Result<Vec<PdfText>> {
     let cache = h::InterpreterCache::new();
     let mut remaining = 500_000;
     let mut out = Vec::new();
-    for page in pages.iter() {
+    let count = pages.len() as u32;
+    if number.is_some_and(|n| n == 0 || n > count) {
+        return Err("Страница PDF не найдена".into());
+    }
+    for page in pages
+        .iter()
+        .skip((number.unwrap_or(1) - 1) as usize)
+        .take(if number.is_some() { 1 } else { pages.len() })
+    {
         let (w, h) = page.render_dimensions();
         let mut layer = Layer {
             width: w.into(),
@@ -312,7 +346,7 @@ pub fn pdf_text(bytes: Vec<u8>) -> crate::Result<Vec<PdfText>> {
         remaining = layer.remaining;
         out.push(layer.page)
     }
-    Ok(out)
+    Ok((out, count))
 }
 
 #[test]

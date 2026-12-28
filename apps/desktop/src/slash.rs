@@ -5,8 +5,17 @@ pub(super) struct Target {
     pub anchor: Point<Pixels>,
     editor: EntityId,
     source: Rope,
+    revision: String,
     path: String,
     at: usize,
+}
+
+pub(super) fn stale_message(lang: vault::UiLanguage) -> String {
+    lang.text(
+        "Текст или позиция изменились. Скопируйте запрос и нажмите Esc",
+        "Text or cursor changed. Copy your query and press Esc",
+    )
+    .into()
 }
 
 pub(super) fn slash_key(k: &Keystroke) -> bool {
@@ -18,6 +27,18 @@ pub(super) fn slash_key(k: &Keystroke) -> bool {
             Some(s) => s == "/",
             None => !m.shift && k.key == "/",
         }
+}
+
+pub(super) fn literal_suffix(
+    args: &serde_json::Value,
+    no_matches: bool,
+) -> Result<&'static str, &'static str> {
+    match args["suffix"].as_str() {
+        Some("space") => Ok(" "),
+        Some("slash") => Ok("/"),
+        Some("newline") if no_matches => Ok("\n"),
+        _ => Err("Choose space or slash, or newline when there are no matches"),
+    }
 }
 
 pub(super) enum Special {
@@ -66,6 +87,7 @@ impl Target {
             editor: t.e.entity_id(),
             at: r.start,
             source: editor.text().clone(),
+            revision: t.n.rev.clone(),
             anchor,
             path: t.n.path.clone(),
         })
@@ -77,6 +99,7 @@ impl Target {
             && !t.opening
             && e.is_editable()
             && t.n.path == self.path
+            && (t.n.rev == self.revision || t.local_saves.connects(&self.revision, &t.n.rev))
             && t.e.entity_id() == self.editor
             && t.conflict.is_none()
             && !e.is_composing()
@@ -95,7 +118,14 @@ impl Desk {
         error: &str,
         list: Stateful<Div>,
         backdrop: Div,
+        no_matches: bool,
     ) -> Div {
+        let lang = self.appearance.language;
+        let enter = if no_matches {
+            lang.text("Вставить с переносом строки", "Insert with newline")
+        } else {
+            lang.text("Выполнить", "Run")
+        };
         let selected = self.selected();
         let accent = self.accent();
         let popup = div()
@@ -130,8 +160,20 @@ impl Desk {
                     .text_xs()
                     .text_color(accent)
                     .p_1()
-                    .child("Enter  Выполнить    Пробел  Вставить текст    Esc  Отмена")
-                    .child(div().child("Ctrl+Enter  Закрепить / открепить")),
+                    .child(format!(
+                        "Enter  {enter}    Esc  {}",
+                        lang.text("Отмена", "Cancel")
+                    ))
+                    .child(div().child(
+                        lang.text("Пробел или /  Вставить текст", "Space or /  Insert text"),
+                    ))
+                    .when(!no_matches, |d| {
+                        d.child(div().child(format!(
+                            "{}  {}",
+                            hotkeys::display_chord("Ctrl+Enter"),
+                            lang.text("Закрепить / открепить", "Pin / unpin")
+                        )))
+                    }),
             );
         div().absolute().inset_0().child(backdrop).child(
             anchored()
@@ -184,8 +226,7 @@ impl Desk {
             return;
         };
         if !self.slash_valid(target, cx) {
-            self.picker.as_mut().unwrap().error =
-                "Текст или позиция изменились. Скопируйте запрос и нажмите Esc".into();
+            self.picker.as_mut().unwrap().error = stale_message(self.appearance.language);
             cx.notify();
             return;
         }

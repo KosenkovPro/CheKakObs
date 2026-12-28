@@ -62,6 +62,86 @@ impl Embed {
     }
 }
 
+impl Embed {
+    pub fn requested_view(&self) -> Result<Option<String>> {
+        match self {
+            Self::File { link, .. } => view_fragment(link),
+            Self::Block { .. } => Ok(None),
+        }
+    }
+
+    /// Retarget just the fragment in a direct, standalone Live Preview embed.
+    /// Reference definitions may be shared and must never be edited here.
+    pub fn view_anchor_edit(
+        &self,
+        vault: &Vault,
+        note: &crate::Note,
+        row: usize,
+        path: &str,
+        doc: &Document,
+        clear: bool,
+    ) -> Result<(std::ops::Range<usize>, String)> {
+        let stale = "Обновите заметку и базу";
+        let Self::File { from, link } = self else {
+            return Err(stale.into());
+        };
+        let name = if clear {
+            if !crate::references::address(link).contains('#') {
+                return Err(stale.into());
+            }
+            None
+        } else {
+            Some(
+                doc.link_name()
+                    .ok_or("Нужно уникальное имя представления")?,
+            )
+        };
+        let rev = doc.file_revision().ok_or(stale)?;
+        if from != &note.path
+            || vault.base_changed(path, rev)
+            || vault.changed(from, &note.rev)
+            || vault.revision(path, doc.source.as_bytes()) != rev
+            || vault
+                .base_target(from, link)
+                .and_then(Result::ok)
+                .as_deref()
+                != Some(path)
+            || (!clear && self.requested_view().ok().flatten().as_deref() == name)
+        {
+            return Err(stale.into());
+        }
+        let block = live_bases(&note.text)
+            .into_iter()
+            .find(|b| b.first == row && b.bind(from) == *self)
+            .ok_or(stale)?;
+        let line = &note.text[block.header.clone()];
+        let raw = line.trim().strip_prefix('!').ok_or(stale)?;
+        let (span, offset, target) = crate::graph::visible_links(raw, raw).next().ok_or(stale)?;
+        if span != (0..raw.len()) || target != link {
+            return Err(stale.into());
+        }
+        let at = block.header.start + line.len() - line.trim_start().len() + 1 + offset;
+        let range = at + crate::references::path_part(target).len()
+            ..at + crate::references::address(target).len();
+        let fragment = name
+            .map(|n| crate::link_format::encode_trail(["", n], !raw.starts_with("[[")))
+            .unwrap_or_default();
+        let mut candidate = note.text.clone();
+        candidate.replace_range(range.clone(), &fragment);
+        let updated = live_bases(&candidate)
+            .into_iter()
+            .find(|b| b.first == row)
+            .ok_or(stale)?;
+        let def = updated.bind(from);
+        if def.requested_view()?.as_deref() != name
+            || !matches!(def, Self::File { ref link,.. } if vault.base_target(from,link).and_then(Result::ok).as_deref()==Some(path))
+        {
+            return Err("Не удалось сохранить адрес представления".into());
+        }
+        Ok((range, fragment))
+    }
+}
+
 impl Vault {
     /// Prepare a resolvable embed before committing the new file. The editor
     /// applies the returned insertion as one undoable change.
@@ -120,6 +200,12 @@ pub struct LiveBase {
     definition: Embed,
 }
 impl LiveBase {
+    pub const MAX_BLOCKS: usize = 8;
+
+    pub(crate) fn is_inline(&self) -> bool {
+        matches!(self.definition, Embed::Block { .. })
+    }
+
     pub fn bind(&self, owner: &str) -> Embed {
         let mut def = self.definition.clone();
         let (Embed::File { from, .. } | Embed::Block { from, .. }) = &mut def;
@@ -134,6 +220,11 @@ pub struct LiveQuery {
     pub header: std::ops::Range<usize>,
     pub range: std::ops::Range<usize>,
     pub code: crate::CodeHeader,
+}
+
+impl LiveQuery {
+    // Each live block owns one bit of the editor visibility mask.
+    pub const MAX_BLOCKS: usize = u64::BITS as usize;
 }
 
 pub fn live_bases(text: &str) -> Vec<LiveBase> {
@@ -190,7 +281,7 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
                     .trim_end_matches(['\r', '\n'])
                     .len();
             if b.language == "query" {
-                if queries.len() < 16 {
+                if queries.len() < LiveQuery::MAX_BLOCKS {
                     queries.push(LiveQuery {
                         first,
                         last: b.end - 1,
@@ -206,7 +297,7 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
                 }
                 continue;
             }
-            if result.len() >= 8 {
+            if result.len() >= LiveBase::MAX_BLOCKS {
                 continue;
             }
             result.push(LiveBase {
@@ -219,7 +310,7 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
                     source: b.text.into(),
                 },
             });
-        } else if result.len() < 8
+        } else if result.len() < LiveBase::MAX_BLOCKS
             && let Some(raw) = line.trim().strip_prefix('!')
             && &mask[header.clone()] == line
             && let Some((span, _, target)) = crate::graph::visible_links(raw, raw).next()
@@ -234,7 +325,7 @@ pub fn live_blocks(text: &str) -> (Vec<LiveBase>, Vec<LiveQuery>) {
                 definition,
             });
         }
-        if result.len() == 8 && queries.len() == 16 {
+        if result.len() == LiveBase::MAX_BLOCKS && queries.len() == LiveQuery::MAX_BLOCKS {
             break;
         }
     }

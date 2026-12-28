@@ -5,9 +5,11 @@ use gpui_component::native_menu::NativeMenu;
 #[derive(Clone, Copy, PartialEq)]
 enum Choice {
     Source(reading::source::Action),
-    Cell(usize),
+    Cell(usize, bool),
+    Part(&'static str, Option<usize>),
     Page(usize),
     Fold(bool, bool),
+    Picture(usize),
     Link(usize),
     Marker(usize),
     Task,
@@ -53,58 +55,124 @@ impl Address {
     fn command(self, choice: Choice) -> Box<CardCommand> {
         Box::new(CardCommand(Some((self, choice))))
     }
-    fn menu(self, desk: &Desk, line: &vault::LiveRow, collapsed: Option<bool>) -> NativeMenu {
+    fn menu(
+        self,
+        desk: &Desk,
+        line: &vault::LiveRow,
+        collapsed: Option<bool>,
+        linked: bool,
+    ) -> NativeMenu {
         let mut menu = NativeMenu::new();
+        let lang = desk.appearance.language;
         if let Some(state) = collapsed {
             menu = menu.menu(
                 match (line.layout.fold_end.is_some(), state) {
-                    (true, true) => "Развернуть блок",
-                    (true, false) => "Свернуть блок",
-                    (false, true) => "Развернуть выноску",
-                    (false, false) => "Свернуть выноску",
+                    (true, true) => lang.text("Развернуть блок", "Expand block"),
+                    (true, false) => lang.text("Свернуть блок", "Collapse block"),
+                    (false, true) => lang.text("Развернуть выноску", "Expand callout"),
+                    (false, false) => lang.text("Свернуть выноску", "Collapse callout"),
                 },
                 self.command(Choice::Fold(!state, false)),
             );
             if line.layout.fold_end.is_some() {
                 menu = menu.menu(
                     if state {
-                        "Развернуть с дочерними блоками"
+                        lang.text(
+                            "Развернуть с дочерними блоками",
+                            "Expand including child blocks",
+                        )
                     } else {
-                        "Свернуть с дочерними блоками"
+                        lang.text(
+                            "Свернуть с дочерними блоками",
+                            "Collapse including child blocks",
+                        )
                     },
                     self.command(Choice::Fold(!state, true)),
                 );
             }
         }
         if line.source.is_some() {
+            let mut math = NativeMenu::new();
+            for (i, f) in reading::source::card_formulas(line).enumerate() {
+                math = math.menu(
+                    reading::source::cell_label(i, &f.source),
+                    self.command(Choice::Source(reading::source::Action::CopyFormula(i))),
+                );
+            }
+            if !math.is_empty() {
+                menu = menu.submenu(lang.text("Копировать LaTeX", "Copy LaTeX"), math);
+            }
             if let Some(table) = &line.table {
-                let mut cells = NativeMenu::new();
-                for (column, range) in table.cells.iter().enumerate() {
-                    let text = line.text.get(range.clone()).unwrap_or_default();
-                    let name = if text.is_empty() {
-                        "Пустая ячейка".into()
-                    } else {
-                        caption(text)
-                    };
-                    cells = cells.menu(
-                        format!("{} · {}", column + 1, name),
-                        self.command(Choice::Cell(column)),
-                    );
+                use reading::source::table as parts;
+                if table.original.complete() && !table.cells.is_empty() {
+                    for copy in [false, true] {
+                        let mut group = NativeMenu::new();
+                        for (key, scope, _) in parts::PARTS.into_iter().filter(|p| p.2 == copy) {
+                            let label = parts::label(lang, scope);
+                            if scope == vault::TableCopy::Column {
+                                let mut columns = NativeMenu::new();
+                                for (x, cell) in table.cells.iter().enumerate() {
+                                    let text = line.text.get(cell.clone()).unwrap_or_default();
+                                    columns = columns.menu(
+                                        reading::source::cell_label(x, text),
+                                        self.command(Choice::Part(key, Some(x))),
+                                    );
+                                }
+                                group = group.submenu(label, columns);
+                            } else {
+                                group = group.menu(label, self.command(Choice::Part(key, None)));
+                            }
+                        }
+                        menu = menu.submenu(parts::title(lang, copy), group);
+                    }
                 }
-                menu = menu.submenu("Выделить ячейку в редакторе", cells);
+                for (title, copy) in [
+                    (
+                        lang.text("Выделить ячейку в редакторе", "Select cell in editor"),
+                        false,
+                    ),
+                    (
+                        lang.text("Копировать Markdown ячейки", "Copy cell Markdown"),
+                        true,
+                    ),
+                ] {
+                    let mut cells = NativeMenu::new();
+                    for (column, range) in table.cells.iter().enumerate() {
+                        let text = line.text.get(range.clone()).unwrap_or_default();
+                        cells = cells.menu(
+                            reading::source::cell_label(column, text),
+                            self.command(Choice::Cell(column, copy)),
+                        );
+                    }
+                    menu = menu.submenu(title, cells);
+                }
             }
             for (_, title, action) in desk.card_commands(line) {
                 menu = menu.menu(title, self.command(Choice::Source(action)));
             }
         }
-        if let Some(task) = &line.task {
+        if !linked && let Some(task) = &line.task {
             menu = menu.menu(
                 if task.done {
-                    "Снять отметку задачи"
+                    lang.text("Снять отметку задачи", "Mark task incomplete")
                 } else {
-                    "Отметить задачу выполненной"
+                    lang.text("Отметить задачу выполненной", "Mark task complete")
                 },
                 self.command(Choice::Task),
+            );
+        }
+        let mut pictures = NativeMenu::new();
+        for (i, (_, asset)) in line.assets.iter().enumerate() {
+            if let vault::LiveAsset::Picture(image) = asset {
+                pictures = pictures.menu(caption(&image.path), self.command(Choice::Picture(i)));
+            }
+        }
+        if !pictures.is_empty() {
+            menu = menu.submenu(
+                desk.appearance
+                    .language
+                    .text("Увеличить изображение", "Enlarge image"),
+                pictures,
             );
         }
         let mut links = NativeMenu::new();
@@ -115,28 +183,28 @@ impl Address {
             );
         }
         if !links.is_empty() {
-            menu = menu.submenu("Открыть ссылку", links);
+            menu = menu.submenu(lang.text("Открыть ссылку", "Open link"), links);
         }
         let mut markers = NativeMenu::new();
         for (i, marker) in line.markers.iter().enumerate() {
             let label = match &marker.kind {
                 vault::LiveMarkerKind::Tag(tag) if desk.workspace.search_enabled => {
-                    format!("Поиск · {}", caption(tag))
+                    format!("{} · {}", lang.text("Поиск", "Search"), caption(tag))
                 }
                 vault::LiveMarkerKind::Tag(_) => continue,
                 vault::LiveMarkerKind::Footnote { number, back, .. } => format!(
                     "{} · {number}",
                     if *back {
-                        "Назад к ссылке"
+                        lang.text("Назад к ссылке", "Back to reference")
                     } else {
-                        "Сноска"
+                        lang.text("Сноска", "Footnote")
                     }
                 ),
             };
             markers = markers.menu(label, self.command(Choice::Marker(i)));
         }
         if !markers.is_empty() {
-            menu = menu.submenu("Теги и сноски", markers);
+            menu = menu.submenu(lang.text("Теги и сноски", "Tags and footnotes"), markers);
         }
         menu
     }
@@ -156,7 +224,110 @@ impl Desk {
     }
 }
 
+pub(crate) struct MenuView<'a> {
+    e: &'a Entity<EditorState>,
+    path: &'a str,
+    cards: &'a live_cards::Cards,
+    page: Arc<vault::LiveNotes>,
+    generation: u64,
+    visible: Vec<(usize, usize)>,
+    linked: bool,
+}
+
 impl Surface<'_> {
+    fn menu_view(&self, cx: &App) -> Option<MenuView<'_>> {
+        let data = self.live.0.borrow();
+        let s = data.as_ref()?;
+        if self.reading
+            || s.media.rebuild
+            || !ropes_are_instances(self.e.read(cx).text(), &s.source)
+        {
+            return None;
+        }
+        let page = s.media.notes.clone()?;
+        let visible = page
+            .cards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| s.card_visible(c).then(|| (i, s.media.card_page(c))))
+            .collect();
+        Some(MenuView {
+            e: self.e,
+            path: self.path,
+            cards: &self.live.1.cards,
+            page,
+            generation: s.media.notes_generation,
+            visible,
+            linked: false,
+        })
+    }
+
+    pub(crate) fn keyboard_card_menu(
+        &self,
+        desk: &Desk,
+        ev: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.menu_view(cx)
+            .is_some_and(|view| view.keyboard_card_menu(desk, ev, w, cx))
+    }
+
+    pub(crate) fn card_menu(
+        &self,
+        desk: &Desk,
+        ev: &MouseDownEvent,
+        w: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        ev.button == MouseButton::Right
+            && self
+                .menu_view(cx)
+                .is_some_and(|view| view.card_menu(desk, ev, w, cx))
+    }
+
+    pub(crate) fn card_command(
+        &self,
+        desk: &Desk,
+        command: &CardCommand,
+        cx: &App,
+    ) -> Option<(Arc<vault::LiveNotes>, Action)> {
+        self.menu_view(cx)?.card_command(desk, command, cx)
+    }
+}
+
+impl MirrorCards {
+    pub(crate) fn menu_view<'a>(
+        &'a self,
+        desk: &'a Desk,
+        link: &crate::popout::linked::Linked,
+        cx: &App,
+    ) -> Option<MenuView<'a>> {
+        let tab = desk.link_source(link.source)?;
+        let (_, editor) = desk.linked_input(link, cx).ok()?;
+        if editor != self.editor {
+            return None;
+        }
+        let (page, visible, generation) = self.snapshot(tab, cx).ok()??;
+        Some(MenuView {
+            e: &self.editor,
+            path: &tab.n.path,
+            cards: &self.media.cards,
+            page,
+            generation,
+            visible,
+            linked: true,
+        })
+    }
+}
+
+impl MenuView<'_> {
+    fn sheet(&self, index: usize) -> Option<usize> {
+        self.visible
+            .binary_search_by_key(&index, |v| v.0)
+            .ok()
+            .map(|i| self.visible[i].1)
+    }
     pub(crate) fn keyboard_card_menu(
         &self,
         desk: &Desk,
@@ -165,8 +336,7 @@ impl Surface<'_> {
         cx: &mut App,
     ) -> bool {
         let field = self.e.read(cx);
-        if self.reading
-            || !desk.workspace.live
+        if !desk.workspace.live
             || desk.mcp_dialog_open()
             || field.is_composing()
             || !field.focus_handle(cx).is_focused(w)
@@ -175,55 +345,47 @@ impl Surface<'_> {
         {
             return false;
         }
-        let data = self.live.0.borrow();
-        let Some(s) = data
-            .as_ref()
-            .filter(|s| !s.media.rebuild && ropes_are_instances(field.text(), &s.source))
-        else {
-            return false;
-        };
-        let Some(page) = &s.media.notes else {
-            return false;
-        };
-        let cards = self.live.1.cards.menu_cards(page);
+        let page = &self.page;
+        let lang = desk.appearance.language;
+        let cards = self.cards.menu_cards(page);
         let mut menu = NativeMenu::new();
         let mut position = None;
         for (&index, &point) in &cards {
             let card = &page.cards[index];
-            if !s.card_visible(card) {
+            let Some(sheet) = self.sheet(index) else {
                 continue;
-            }
-            let sheet = s.media.card_page(card);
+            };
             let start = card.page_start(sheet);
             let address = Address {
                 id: self.e.entity_id(),
-                generation: s.media.notes_generation,
+                generation: self.generation,
                 index,
                 row: start,
             };
             let mut rows = NativeMenu::new();
             if sheet > 0 {
                 rows = rows.menu(
-                    "Предыдущая страница",
+                    lang.text("Предыдущая страница", "Previous page"),
                     address.command(Choice::Page(sheet - 1)),
                 );
             }
             if sheet + 1 < card.page_count() {
                 rows = rows.menu(
-                    "Следующая страница",
+                    lang.text("Следующая страница", "Next page"),
                     address.command(Choice::Page(sheet + 1)),
                 );
             }
             for (relative, line) in card.page_rows(sheet).iter().enumerate() {
                 let row = start + relative;
-                let actions = Address { row, ..address }.menu(desk, line, card.collapsed(row));
+                let actions =
+                    Address { row, ..address }.menu(desk, line, card.collapsed(row), self.linked);
                 if actions.is_empty() {
                     continue;
                 }
                 let snippet = if line.layout.rule {
-                    "Разделитель".into()
+                    lang.text("Разделитель", "Divider").into()
                 } else if line.text.trim().is_empty() {
-                    "Пустая строка".into()
+                    lang.text("Пустая строка", "Empty line").into()
                 } else {
                     caption(&line.text)
                 };
@@ -242,10 +404,11 @@ impl Surface<'_> {
                     .iter()
                     .find_map(|r| r.source.as_ref())
                     .map(|(o, _)| o.path.as_str())
-                    .unwrap_or("Вложение");
+                    .unwrap_or(lang.text("Вложение", "Attachment"));
                 menu = menu.submenu(
                     format!(
-                        "Строка {} · {} · {}/{}",
+                        "{} {} · {} · {}/{}",
+                        lang.text("Строка", "Line"),
                         card.line + 1,
                         caption(name),
                         sheet + 1,
@@ -272,30 +435,23 @@ impl Surface<'_> {
         cx: &mut App,
     ) -> bool {
         if ev.button != MouseButton::Right
-            || self.reading
             || !desk.workspace.live
             || desk.mcp_dialog_open()
+            || self.e.read(cx).is_composing()
         {
             return false;
         }
-        let Some((page, index, row)) = self.live.1.cards.menu_hit(ev.position) else {
+        let Some((page, index, row)) = self.cards.menu_hit(ev.position) else {
             return false;
         };
-        let generation = {
-            let data = self.live.0.borrow();
-            let Some(s) = data.as_ref() else {
-                return false;
-            };
-            if !s
-                .media
-                .notes
-                .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(&page, p))
-            {
-                return false;
-            }
-            s.media.notes_generation
-        };
+        if !Arc::ptr_eq(&page, &self.page)
+            || self
+                .sheet(index)
+                .is_none_or(|sheet| page.cards[index].row_page(row) != Some(sheet))
+        {
+            return false;
+        }
+        let generation = self.generation;
         let menu = Address {
             id: self.e.entity_id(),
             generation,
@@ -306,7 +462,11 @@ impl Surface<'_> {
             desk,
             &page.cards[index].rows[row],
             page.cards[index].collapsed(row),
+            self.linked,
         );
+        if menu.is_empty() {
+            return false;
+        }
         let position = ev.position;
         let editor = self.e.clone();
         w.defer(cx, move |w, cx| {
@@ -332,22 +492,19 @@ impl Surface<'_> {
             choice,
         ) = command.0?;
         let e = self.e.read(cx);
-        let data = self.live.0.borrow();
-        let s = data.as_ref()?;
         if !desk.workspace.live
-            || self.reading
             || desk.mcp_dialog_open()
             || self.e.entity_id() != id
             || e.is_composing()
-            || !ropes_are_instances(e.text(), &s.source)
-            || s.media.notes_generation != generation
-            || s.media.rebuild
+            || self.generation != generation
+            || (self.linked && choice == Choice::Task)
         {
             return None;
         }
-        let page = s.media.notes.as_ref()?;
+        let page = &self.page;
         let card = page.cards.get(index)?;
-        if !s.card_visible(card) || card.row_page(row) != Some(s.media.card_page(card)) {
+        let sheet = self.sheet(index)?;
+        if card.row_page(row) != Some(sheet) {
             return None;
         }
         let line = card.rows.get(row)?;
@@ -355,23 +512,35 @@ impl Surface<'_> {
         // is open. An unchanged editor snapshot alone cannot rule that out.
         if !matches!(choice, Choice::Page(_)) {
             let origin = line.source.as_ref().map(|(o, _)| o.path.as_str());
-            if desk.tabs.iter().any(|t| {
-                (t.n.path == self.path || origin == Some(t.n.path.as_str()))
-                    && (t.opening
-                        || t.conflict.is_some()
-                        || t.e.read(cx).is_composing()
-                        || desk.v.changed(&t.n.path, &t.n.rev))
-            }) {
+            if desk
+                .tabs
+                .iter()
+                .chain(desk.linked_sources.values())
+                .any(|t| {
+                    (t.n.path == self.path || origin == Some(t.n.path.as_str()))
+                        && (t.opening
+                            || t.conflict.is_some()
+                            || t.e.read(cx).is_composing()
+                            || desk.v.changed(&t.n.path, &t.n.rev))
+                })
+            {
                 return None;
             }
         }
         let action = match choice {
-            Choice::Cell(column) => {
-                let action = reading::source::cell_action(line.table.as_ref()?, column)?;
+            Choice::Part(key, column) => {
+                let action =
+                    reading::source::table::part_action(line.table.as_ref()?, key, column)?;
+                Action::Marker(Target::source(line, action)?, false)
+            }
+            Choice::Cell(column, copy) => {
+                let action = reading::source::cell_action(line.table.as_ref()?, column, copy)?;
                 Action::Marker(Target::source(line, action)?, false)
             }
             Choice::Source(action) => {
-                if !desk.card_commands(line).any(|(_, _, a)| a == action) {
+                if !matches!(action, reading::source::Action::CopyFormula(_))
+                    && !desk.card_commands(line).any(|(_, _, a)| a == action)
+                {
                     return None;
                 }
                 Action::Marker(Target::source(line, action)?, false)
@@ -384,10 +553,19 @@ impl Surface<'_> {
             },
             Choice::Page(to) => Action::Page {
                 card: index,
-                from: s.media.card_page(card),
+                from: sheet,
                 to,
             },
             Choice::Task => Action::Task(line.task.clone()?),
+            Choice::Picture(i) => {
+                let vault::LiveAsset::Picture(picture) = &line.assets.get(i)?.1 else {
+                    return None;
+                };
+                if desk.v.local_media(&picture.path) != Some(vault::LocalMedia::Picture) {
+                    return None;
+                }
+                Action::Picture(picture.path.clone())
+            }
             Choice::Link(i) => {
                 let link = line.links.get(i)?;
                 Action::Link(link.from.clone(), link.target.clone(), Modifiers::default())

@@ -141,6 +141,45 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Resume an explicit literal search from another presentation without
+    /// seeding it from the editor selection or enabling replacements.
+    pub fn resume_literal_search(
+        &mut self,
+        query: String,
+        case_insensitive: bool,
+        whole_word: bool,
+        index: usize,
+        source: Option<(usize, usize, usize)>,
+        exact: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.searchable || self.is_composing() {
+            return;
+        }
+        self.search_activation_revision = self.search_activation_revision.wrapping_add(1);
+        let session = &mut self.search_session;
+        session.open(false, false);
+        session.anchor_offset = None;
+        session.update_query(query, case_insensitive);
+        session.matcher.set_whole_word(whole_word);
+        session.matcher.update(&self.text);
+        let exact_index = exact.and_then(|range| {
+            let hits = session.matcher.matched_ranges();
+            let index = hits.partition_point(|hit| hit.start < range.start);
+            (hits.get(index) == Some(&range)).then_some(index)
+        });
+        let selected = source.and_then(|(first, last, ordinal)| {
+            let hits = session.matcher.matched_ranges();
+            let line = |r: &Range<usize>| self.text.byte_to_line_idx(r.start, ropey::LineType::LF);
+            let start = hits.partition_point(|r| line(r) < first);
+            let end = hits.partition_point(|r| line(r) <= last);
+            (start < end).then(|| start.saturating_add(ordinal).min(end - 1))
+        });
+        session.matcher.set_current_match_index(exact_index.or(selected).unwrap_or(index));
+        self.reveal_current_search_match(cx);
+        cx.notify();
+    }
+
     pub fn search_session(&self) -> &SearchSession {
         &self.search_session
     }

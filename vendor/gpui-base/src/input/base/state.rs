@@ -474,6 +474,7 @@ pub struct InputBaseState<M: InputModeKind> {
     /// The document and decorations revisions, and whether masked, that soft wrap's font
     /// spans were last worked out from. See `sync_font_spans`.
     pub(super) font_spans_key: Option<(u64, u64, bool)>,
+    pub(super) paint_fonts: std::rc::Rc<[crate::input::display_map::FontSpan]>,
     pub(super) token_presentation: super::InlineTokenPresentation,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
@@ -501,6 +502,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     // CheKakObs: only opted-in editors may wrap typed selections.
+    markdown_pairing: Option<(bool, fn(&Rope, &[Range<usize>]) -> bool)>,
     selection_pair: Option<fn(&Rope, usize, char) -> Option<char>>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
     pub(super) loading: bool,
@@ -601,6 +603,10 @@ pub struct InputBaseState<M: InputModeKind> {
     /// is rebuilt at the top of every render, which is what keeps it current
     /// when the palette changes after the state was built.
     pub(super) editor_style: InputEditorStyle,
+    // CheKakObs: optional palette lookup at paint time, independent of style projection.
+    pub(super) note_colors: Option<fn(&str) -> Option<Hsla>>,
+    pub(super) guide_color: Option<fn(bool) -> Option<Hsla>>,
+    pub(super) fold_click: Option<Rc<dyn Fn(&mut Self, usize, bool, &mut Context<Self>)>>,
     /// What a consumer projected, kept verbatim so that resolution never
     /// consumes its own output: resolving in place would fill the unset
     /// colours once and then never see them as unset again, which is the same
@@ -1090,6 +1096,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             indent_with_tab: true,
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
+            markdown_pairing: None,
             selection_pair: None,
             blink_cursor,
             undo_manager,
@@ -1100,6 +1107,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             project_row: None,
             document_revision: 0,
             font_spans_key: None,
+            paint_fonts: std::rc::Rc::from([]),
             token_presentation: Default::default(),
             token_bounds: Default::default(),
             hovered_token: None,
@@ -1165,6 +1173,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             mask_pattern: MaskPattern::default(),
             mask_pattern_set: false,
             editor_style: InputEditorStyle::default(),
+            note_colors: None,
+            guide_color: None,
+            fold_click: None,
             projected_editor_style: InputEditorStyle::default(),
             fold_placeholder_renderer: None,
             fold_background: None,
@@ -1273,6 +1284,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.mode.ensure_highlighter_factory(factory);
     }
 
+    /// Optional per-frame palette for document editors. Other inputs inherit the theme.
+    pub fn note_colors(mut self, resolve: fn(&str) -> Option<Hsla>) -> Self {
+        self.note_colors = Some(resolve);
+        self
+    }
+
     pub fn set_editor_style(&mut self, style: InputEditorStyle) {
         self.editor_style = style.clone();
         self.projected_editor_style = style;
@@ -1340,6 +1357,23 @@ impl<M: InputModeKind> InputBaseState<M> {
         renderer: Option<crate::input::EditorScrollbarRenderer>,
     ) {
         self.scrollbar_renderer = renderer;
+    }
+
+    /// Hide the header too, only while this exact leading range is folded.
+    pub fn set_hidden_prefix(
+        &mut self,
+        range: Option<crate::input::FoldRange>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.display_map.set_hidden_prefix(range) {
+            cx.notify();
+        }
+    }
+
+    /// First source byte accessible by normal keyboard movement.
+    pub fn visible_start(&self) -> usize {
+        self.display_map.hidden_prefix_end()
+            .map_or(0, |row| self.text.line_start_offset(row))
     }
 
     /// CheKakObs: temporarily hide the lines after each preview header.
@@ -2043,7 +2077,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx: &mut Context<Self>,
     ) {
         self.undo_manager.break_transaction_coalescing();
-        self.select_all_cursors_to(|_, _| 0, cx);
+        self.select_all_cursors_to(|s, _| s.visible_start(), cx);
     }
 
     pub(super) fn select_to_end(
@@ -2342,6 +2376,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             EditIntent::Atomic
         };
         let mut new_selections: Vec<CursorSelection> = Vec::with_capacity(cursors.len());
+        let visible_start = self.visible_start();
         for sel in &cursors {
             let range = if sel.is_empty() {
                 collapsed_target(self, sel.cursor_offset())
@@ -2349,10 +2384,18 @@ impl<M: InputModeKind> InputBaseState<M> {
                 sel.start..sel.end
             };
             let (start, end) = (range.start.min(range.end), range.start.max(range.end));
+            let start = if sel.is_empty() && sel.cursor_offset() >= visible_start {
+                start.max(visible_start).min(end)
+            } else {
+                start
+            };
             let mut selection = *sel;
             selection.start = start;
             selection.end = end;
             new_selections.push(selection);
+        }
+        if visible_start > 0 && new_selections.iter().all(|sel| sel.is_empty()) {
+            return;
         }
         // Capture the user's selections before expanding or merging deletion
         // ranges. The edit ranges cannot reconstruct their original carets.
@@ -2370,6 +2413,45 @@ impl<M: InputModeKind> InputBaseState<M> {
             .record_selections(cursors, self.selections.iter().copied().collect());
         self.undo_manager.commit_transaction();
         self.pause_blink_cursor(cx);
+    }
+
+    // Markdown delimiters belong to the note, independently of language brackets.
+    // Only skip closers we generated; text already in the file is never consumed.
+    fn markdown_close_target(&self, at: usize, key: &str) -> Option<(usize, SharedString)> {
+        let (true, body) = self.markdown_pairing? else { return None };
+        if self.is_escaped_at(at) {
+            return None;
+        }
+        let pairs = self.mode.auto_closed_pairs();
+        if matches!(key, "*" | "_" | "`") && at > 0
+            && self.text_before_matches(at, key) && self.text_after_matches(at, key)
+            && pairs.contains(at - 1..at, at..at + 1)
+        {
+            // A second star makes bold. A third backtick opens a code fence.
+            let bound = if key == "`" { 3 } else { 2 };
+            let run = self.text.chars_at(at).reversed().take(bound)
+                .take_while(|c| Some(*c) == key.chars().next()).count();
+            return (run < bound).then(|| (1, key.to_string().into()));
+        }
+        if key == "~" && self.text_before_matches(at, "~~") && self.text_after_matches(at, "~~")
+            && pairs.contains(at - 2..at, at..at + 2)
+        {
+            return Some((1, "~".into()));
+        }
+        let (start, closer) = match key {
+            "=" | "~" if self.text_before_matches(at, key) => (at - 1, key.repeat(2)),
+            "*" | "_" | "`" => (at, key.to_string()),
+            _ => return None,
+        };
+        if self.is_escaped_at(start)
+            || self.text.chars_at(start).reversed().next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || Some(c) == key.chars().next())
+            || self.text.chars_at(at).next()
+                .is_some_and(|c| !c.is_whitespace() && !")]}>.,:;!?\"'»".contains(c))
+        {
+            return None;
+        }
+        body(&self.text, &[at..at]).then(|| (closer.len(), closer.into()))
     }
 
     /// Decide pairing against the pre-edit text, before an opening quote can
@@ -2493,6 +2575,22 @@ impl<M: InputModeKind> InputBaseState<M> {
         if self.selections.is_single() && self.active_selection().is_empty() && self.cursor() == 0 {
             cx.propagate();
             return;
+        }
+
+        if matches!(self.markdown_pairing, Some((true, _)))
+            && self.selections.is_single() && self.active_selection().is_empty()
+        {
+            let at = self.cursor();
+            for key in ["*", "_", "`", "==", "~~", "~"] {
+                let len = key.len();
+                if self.text_before_matches(at, key) && self.text_after_matches(at, key)
+                    && self.mode.auto_closed_pairs().contains(at - len..at, at..at + len)
+                {
+                    let utf16 = self.range_to_utf16(&(at - len..at + len));
+                    self.replace_text_in_range_silent(Some(utf16), "", window, cx);
+                    return;
+                }
+            }
         }
 
         // Pair deletion follows automatic closing rules, independently of
@@ -2665,6 +2763,78 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.next_end_of_word_at(offset)
     }
 
+    // The info string may be typed between the generated delimiters. Only
+    // expand a fence when all of its closing characters still belong to us.
+    fn markdown_fence_indent(&self) -> Option<String> {
+        if !matches!(self.markdown_pairing, Some((true, _))) || !self.selections.is_single()
+            || !self.active_selection().is_empty() || !self.is_editable() || self.is_composing()
+        {
+            return None;
+        }
+        self.markdown_fence_indent_at(self.cursor())
+    }
+
+    /// Check a split pane's proposed caret against the writer's actual pairs.
+    pub fn can_split_markdown_fence_at(&self, at: usize) -> bool {
+        matches!(self.markdown_pairing, Some((true, _))) && self.is_editable()
+            && !self.is_composing() && at <= self.text.len() && self.text.is_char_boundary(at)
+            && self.markdown_fence_indent_at(at).is_some()
+    }
+
+    fn markdown_fence_indent_at(&self, at: usize) -> Option<String> {
+        let marker = if self.text_after_matches(at, "```") {
+            "```"
+        } else if self.text_after_matches(at, "~~~") {
+            "~~~"
+        } else {
+            return None;
+        };
+        if !self.text.chars_at(at + 3).take_while(|c| *c != '\n').all(char::is_whitespace) {
+            return None;
+        }
+        let mut start = at;
+        for c in self.text.chars_at(at).reversed().take_while(|c| *c != '\n') {
+            start -= c.len_utf8();
+            if at - start > 4096 {
+                return None;
+            }
+        }
+        let line = self.text.slice(start..at).to_string();
+        let header = line.trim_start_matches([' ', '>']);
+        let indent = &line[..line.len() - header.len()];
+        let info = header.strip_prefix(marker)?;
+        if indent.split('>').any(|part| part.len() > 3)
+            || info.contains(marker.chars().next()?)
+        {
+            return None;
+        }
+        let open = start + indent.len();
+        let pairs = self.mode.auto_closed_pairs();
+        if !pairs.contains(open + 2..open + 3, at..at + 1) {
+            return None;
+        }
+        let outer = if marker == "~~~" {
+            pairs.contains(open..open + 2, at + 1..at + 3)
+        } else {
+            pairs.contains(open..open + 1, at + 2..at + 3)
+                && pairs.contains(open + 1..open + 2, at + 1..at + 2)
+        };
+        outer.then(|| indent.to_owned())
+    }
+
+    pub fn can_split_markdown_fence(&self) -> bool {
+        self.markdown_fence_indent().is_some()
+    }
+
+    pub fn split_markdown_fence(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(indent) = self.markdown_fence_indent() else { return false };
+        let at = self.cursor();
+        let caret = at + 1 + indent.len();
+        self.replace_exact_selection_edit(
+            at..at, format!("\n{indent}\n{indent}"), vec![(caret..caret, false)], window, cx,
+        )
+    }
+
     pub(super) fn enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         if M::handle_context_menu_action(self, Box::new(action.clone()), window, cx) {
             return;
@@ -2706,8 +2876,8 @@ impl<M: InputModeKind> InputBaseState<M> {
                 // independently of automatic closing.
                 // Skipped inside strings and comments: splitting there would
                 // restructure literal text.
-                let mut split = false;
-                if self.is_code_editor() && self.active_selection().is_empty() {
+                let mut split = !action.shift && self.split_markdown_fence(window, cx);
+                if !split && self.is_code_editor() && self.active_selection().is_empty() {
                     if let Some(rules) = self.mode.language_config() {
                         if self.mode.is_smart_indent()
                             && M::editing_syntax_context(self, self.cursor())
@@ -2918,6 +3088,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// existing cursor, preserving the column. Cursors that would not move (at
     /// the first/last display row) or that would duplicate an existing cursor
     /// are skipped.
+    /// Use the same visual column and soft-wrap affinity as the keyboard action.
+    pub fn add_vertical_cursors(&mut self, above: bool, cx: &mut Context<Self>) {
+        self.add_cursor_vertical(if above { -1 } else { 1 }, cx);
+    }
+
     fn add_cursor_vertical(&mut self, move_lines: isize, cx: &mut Context<Self>) {
         if !self.is_multi_line() {
             return;
@@ -2941,11 +3116,23 @@ impl<M: InputModeKind> InputBaseState<M> {
         let mut offsets: std::collections::HashSet<usize> =
             sources.iter().map(|(offset, _, _)| *offset).collect();
 
+        // A new caret must not land inside or on either edge of a range.
+        let mut occupied: Vec<_> = self.selections.iter()
+            .filter(|s| !s.is_collapsed())
+            .map(|s| (s.start, s.end))
+            .collect();
+        occupied.sort_unstable();
+        let mut max_end = 0;
+        for (_, end) in &mut occupied {
+            max_end = max_end.max(*end);
+            *end = max_end;
+        }
         let mut newest: Option<usize> = None;
         for (offset, anchor, line_end_affinity) in sources {
             let anchor = anchor.or_else(|| self.preferred_column_for(offset));
             let (target, _) = self.vertical_target(offset, anchor, line_end_affinity, move_lines);
-            if target == offset || offsets.contains(&target) {
+            let i = occupied.partition_point(|&(start, _)| start <= target);
+            if target == offset || offsets.contains(&target) || (i > 0 && occupied[i - 1].1 >= target) {
                 continue;
             }
             offsets.insert(target);
@@ -3605,7 +3792,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             .display_map
             .folded_ranges()
             .iter()
-            .filter(|fold| line > fold.start_line && line < fold.end_line)
+            .filter(|fold| {
+                line < fold.end_line && (line > fold.start_line
+                    || (line == 0 && self.display_map.hidden_prefix_end().is_some()))
+            })
             .map(|fold| fold.start_line)
             .collect();
         if covering.is_empty() {
@@ -3746,7 +3936,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .collect()
     }
 
-    pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.selections.iter().all(|sel| sel.is_empty()) {
             // Nothing selected here: let Root copy the window's text selection.
             cx.propagate();
@@ -3761,8 +3951,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
     }
 
-    pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_copyable() {
+    pub fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_editable() || !self.is_copyable() {
             return;
         }
 
@@ -3774,7 +3964,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.replace_text_in_range_silent(None, "", window, cx);
     }
 
-    pub(super) fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_editable() {
             return;
         }
@@ -3827,7 +4017,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// selection when the counts match on a multi-line one. A clipboard
     /// without text (an image, say) is left alone rather than replacing the
     /// selection with nothing.
-    fn insert_clipboard(
+    /// Insert the original captured clipboard after a deferred format lookup.
+    pub fn insert_clipboard(
         &mut self,
         clipboard: ClipboardItem,
         window: &mut Window,
@@ -3988,6 +4179,46 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     pub(super) fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
         self.replay_history(false, window, cx);
+    }
+
+    /// CheKakObs: bind desktop requests to the editor's committed history.
+    pub fn editor_history(&self) -> (u64, usize, usize) {
+        let (undo, redo) = if self.is_editable() && !self.is_composing() {
+            self.undo_manager.available_steps()
+        } else {
+            (0, 0)
+        };
+        (self.undo_manager.revision(), undo, redo)
+    }
+
+    /// The caller handles paired document edits separately. Do not send an
+    /// empty or stale undo action up to a parent window.
+    pub fn replay_editor_step(&mut self, revision: u64, undo: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (current, back, forward) = self.editor_history();
+        if current != revision || (if undo { back } else { forward }) == 0 {
+            return false;
+        }
+        self.replay_history(undo, window, cx);
+        true
+    }
+
+    /// Available committed undo and redo steps in this single-line field.
+    pub fn field_history_steps(&self) -> (usize, usize) {
+        if self.is_multi_line() || !self.is_editable() || self.is_composing() {
+            return (0, 0);
+        }
+        self.undo_manager.available_steps()
+    }
+
+    /// Replay one local field transaction. Never forward an empty history
+    /// action to the parent editor.
+    pub fn replay_field_step(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (back, forward) = self.field_history_steps();
+        if (undo && back == 0) || (!undo && forward == 0) {
+            return false;
+        }
+        self.replay_history(undo, window, cx);
+        true
     }
 
     fn replay_history(&mut self, undo: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -4478,6 +4709,36 @@ impl<M: InputModeKind> InputBaseState<M> {
         !selection.is_empty() && selection.reversed
     }
 
+    /// Total positions, non-empty ranges and zero-based primary index in
+    /// document order. Does not clone or sort ranges during status updates.
+    pub fn selection_summary(&self) -> (usize, usize, usize) {
+        let start = self.selections.active().start;
+        let mut fragments = 0;
+        let mut index = 0;
+        for s in self.selections.iter() {
+            fragments += usize::from(!s.is_empty());
+            index += usize::from(s.start < start);
+        }
+        (self.selections.len(), fragments, index)
+    }
+
+    /// Switch the primary caret while retaining every selection.
+    pub fn activate_selection(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        if self.is_composing() || !self.selections.promote(index) {
+            return false;
+        }
+        self.undo_manager.break_transaction_coalescing();
+        self.selected_unit = None;
+        self.pause_blink_cursor(cx);
+        M::hide_context_menu(self, cx);
+        M::clear_inline_completion(self, cx);
+        let at = self.cursor();
+        self.unfold_offset(at, cx);
+        self.scroll_to(at, None, cx);
+        cx.notify();
+        true
+    }
+
     /// Returns every selection as a UTF-8 byte range and whether it is reversed,
     /// with the active selection first and the others in text order.
     ///
@@ -4532,7 +4793,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn select_all(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.undo_manager.break_transaction_coalescing();
         self.selections.remove_all_but_active();
-        self.set_selection(0, self.text.len());
+        self.set_selection(self.visible_start(), self.text.len());
         cx.notify();
     }
 
@@ -4863,6 +5124,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .iter()
             .map(|sel| {
                 let (offset, affinity) = f(self, sel);
+                let offset = offset.max(self.visible_start());
                 if sel.id == self.active_selection().id {
                     active_affinity = affinity;
                 }
@@ -4923,6 +5185,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// If offset falls on a hidden (folded) line, clamp backward to the end of
     /// the fold header line (last visible position before the fold).
     fn clamp_offset_to_visible_backward(&self, offset: usize) -> usize {
+        let offset = offset.max(self.visible_start());
         let line = self.text.offset_to_point(offset).row;
         if self.display_map.is_buffer_line_hidden(line) {
             for fold in self.display_map.folded_ranges() {
@@ -4937,6 +5200,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// If offset falls on a hidden (folded) line, clamp forward to the start of
     /// the fold end line (first visible position after the fold).
     fn clamp_offset_to_visible_forward(&self, offset: usize) -> usize {
+        let offset = offset.max(self.visible_start());
         let line = self.text.offset_to_point(offset).row;
         if self.display_map.is_buffer_line_hidden(line) {
             for fold in self.display_map.folded_ranges() {
@@ -5273,6 +5537,59 @@ impl<M: InputModeKind> InputBaseState<M> {
         ))
     }
 
+    /// CheKakObs: visible fragments of sorted, disjoint source byte ranges on
+    /// one buffer row. Retain the range index across soft wrap boundaries.
+    pub fn row_range_fragments(
+        &self,
+        row: usize,
+        ranges: &[Range<usize>],
+    ) -> Vec<(usize, Bounds<Pixels>)> {
+        let mut out = Vec::new();
+        let (Some(layout), Some(bounds)) = (&self.last_layout, self.last_bounds) else {
+            return out;
+        };
+        let Ok(ix) = layout.visible_buffer_lines.binary_search(&row) else {
+            return out;
+        };
+        let Some((top, _)) = layout.row_extents().nth(ix) else {
+            return out;
+        };
+        let line = &layout.lines[ix];
+        let mut offset = layout.visible_line_byte_offsets[ix];
+        let mut y = bounds.top() + top;
+        for (i, part) in line.wrapped_lines.iter().enumerate() {
+            let start = offset;
+            offset += part.len;
+            let top = y;
+            y += layout.line_height;
+            if top >= self.input_bounds.bottom() {
+                break;
+            }
+            if y <= self.input_bounds.top() || part.width <= px(0.) {
+                continue;
+            }
+            let left = bounds.left() + layout.text_origin_x + line.row_x(i, layout.content_width);
+            let first = ranges.partition_point(|r| r.end < start);
+            for (j, r) in ranges.iter().enumerate().skip(first) {
+                if r.start > offset {
+                    break;
+                }
+                let a = r.start.max(start);
+                let b = r.end.min(offset);
+                if a >= b && (!r.is_empty() || (a == offset && i + 1 < line.wrapped_lines.len())) {
+                    continue;
+                }
+                let x = left + part.x_for_index(a - start);
+                let right = left + part.x_for_index(b - start);
+                out.push((j, Bounds::new(
+                    point(x.min(right), top),
+                    gpui::size((right - x).abs().max(px(1.)), layout.line_height),
+                )));
+            }
+        }
+        out
+    }
+
     /// Return the rendered bounds of a zero-based buffer row, across its soft wraps.
     ///
     /// The bounds span the input from the gutter to the right edge, and follow the
@@ -5348,6 +5665,25 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.silent_replace_text = true;
         self.replace_text_in_range(range_utf16, new_text, window, cx);
         self.silent_replace_text = false;
+    }
+
+    pub fn surround_typed_selections(
+        &mut self,
+        open: char,
+        policy: fn(&Rope, usize, char) -> Option<char>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if matches!(open, '*' | '_' | '`' | '=' | '~')
+            && let Some((true, body)) = self.markdown_pairing
+        {
+            let mut ranges: Vec<_> = self.selections.iter().map(|s| s.start..s.end).collect();
+            ranges.sort_unstable_by_key(|r| r.start);
+            if !body(&self.text, &ranges) {
+                return false;
+            }
+        }
+        self.surround_selections(open, policy, window, cx)
     }
 
     /// CheKakObs: wrap each selected range as a single undoable operation.
@@ -5427,6 +5763,88 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
         self.replace_text_in_ranges(&[(range, replacement)], window, cx);
+        true
+    }
+
+    /// CheKakObs: validate a complete replacement before a companion file edit.
+    pub fn can_replace_exact_selection_edit(
+        &self,
+        range: &Range<usize>,
+        replacement: &str,
+        selections: &[(Range<usize>, bool)],
+    ) -> bool {
+        if selections.is_empty() || !self.can_replace_exact_range(range)
+            || replacement.contains(['\r', '\0'])
+        {
+            return false;
+        }
+        let Some(len) = (self.text.len() - range.len()).checked_add(replacement.len()) else {
+            return false;
+        };
+        let end = range.start + replacement.len();
+        let boundary = |at: usize| {
+            if at < range.start {
+                self.text.is_char_boundary(at)
+            } else if at <= end {
+                replacement.is_char_boundary(at - range.start)
+            } else {
+                at <= len && self.text.is_char_boundary(range.end + (at - end))
+            }
+        };
+        if selections.iter().any(|(r, _)| r.start > r.end || !boundary(r.start) || !boundary(r.end)) {
+            return false;
+        }
+        true
+    }
+
+    pub fn can_mark_history_step(&self) -> bool {
+        self.undo_manager.can_mark_step()
+    }
+
+    /// Mark the last isolated edit without keeping a discarded history branch alive.
+    pub fn mark_history_step(&mut self) -> Option<std::sync::Weak<()>> {
+        self.undo_manager.mark_step()
+    }
+
+    pub fn next_history_key(&self, undo: bool) -> Option<std::sync::Weak<()>> {
+        self.undo_manager.next_step_key(undo)
+    }
+
+    pub fn replay_marked_step(
+        &mut self,
+        key: &std::sync::Weak<()>,
+        undo: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.is_editable() || self.is_composing()
+            || !self.next_history_key(undo).is_some_and(|next| next.ptr_eq(key))
+        {
+            return false;
+        }
+        self.replay_history(undo, window, cx);
+        true
+    }
+
+    /// CheKakObs: apply a planned replacement and record its final cursors in
+    /// the same undo transaction, including directed selections after YAML edits.
+    pub fn replace_exact_selection_edit(
+        &mut self,
+        range: Range<usize>,
+        replacement: String,
+        selections: Vec<(Range<usize>, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_replace_exact_selection_edit(&range, &replacement, &selections) {
+            return false;
+        }
+        let before = self.selections.iter().copied().collect();
+        if !self.replace_exact_edit(range, replacement, window, cx) {
+            return false;
+        }
+        self.set_selections(selections, cx);
+        self.undo_manager.record_selections(before, self.selections.iter().copied().collect());
         true
     }
 
@@ -5917,9 +6335,50 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             && let Some(open) = new_text.chars().next()
             && open.len_utf8() == new_text.len()
             && self.selections.iter().all(|selection| !selection.is_empty())
-            && self.surround_selections(open, policy, window, cx)
         {
-            return;
+            // A mix of literal code and prose must not turn a rejected wrap
+            // into a destructive replacement of every selected range.
+            if self.surround_typed_selections(open, policy, window, cx)
+                || (!self.selections.is_single()
+                    && matches!(self.markdown_pairing, Some((true, _)))
+                    && matches!(open, '*' | '_' | '`' | '=' | '~'))
+            {
+                return;
+            }
+        }
+
+        let markdown_key = self.markdown_pairing.is_some()
+            && matches!(new_text, "*" | "_" | "`" | "=" | "~");
+        let interactive = range_utf16.is_none() && requested_intent.is_none()
+            && !ends_composition && !self.silent_replace_text && !self.replaying_history
+            && range.is_empty() && range.start == self.cursor()
+            && self.selections.is_single() && self.active_selection().is_empty();
+        let markdown_close = if markdown_key && interactive {
+            self.markdown_close_target(range.start, new_text)
+        } else {
+            None
+        };
+        if interactive && matches!(self.markdown_pairing, Some((true, _))) {
+            let at = range.start;
+            let pairs = self.mode.auto_closed_pairs();
+            if markdown_key && markdown_close.is_none() && self.text_after_matches(at, new_text)
+                && (pairs.contains_closer(at, 0, 1) || pairs.contains_closer(at, 0, 2)
+                    || pairs.contains_closer(at, 1, 2))
+            {
+                self.set_cursor_to(at + 1);
+                self.update_preferred_column();
+                cx.notify();
+                return;
+            }
+            // Turn an empty emphasis pair into a list marker when typing "* ".
+            if new_text == " " && self.text_before_matches(at, "*")
+                && self.text_after_matches(at, "*") && pairs.contains(at - 1..at, at..at + 1)
+                && self.text.chars_at(at - 1).reversed().take_while(|c| *c != '\n')
+                    .all(|c| matches!(c, ' ' | '\t' | '>'))
+            {
+                self.replace_text_in_ranges(&[(at..at + 1, " ".into())], window, cx);
+                return;
+            }
         }
 
         // Skip-over as a pure cursor move: a typed closer that already follows
@@ -5927,7 +6386,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         // never exposes a transient duplicate. Only for interactive single
         // keystrokes (current selection, no IME mark, not silent replays).
         // `take_pending_intent` above already consumed any request.
-        if range.is_empty()
+        if !markdown_key && range.is_empty()
             && range.start == self.cursor()
             && self.ime_marked_range.is_none()
             && !self.silent_replace_text
@@ -5971,7 +6430,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 if let Some(intent) = requested_intent {
                     self.undo_manager.set_pending_intent(intent);
                 }
-                if let Some((open_len, closer)) = self.auto_close_target(&range, new_text) {
+                let close = if markdown_key {
+                    markdown_close
+                } else {
+                    self.auto_close_target(&range, new_text)
+                };
+                if let Some((open_len, closer)) = close {
                     // One edit keeps the pair atomic even at undo coalescing limits.
                     let replacement = format!("{new_text}{closer}");
                     self.replace_text_in_ranges(&[(range.clone(), replacement)], window, cx);
@@ -6413,6 +6877,21 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.editor_style = self
             .projected_editor_style
             .resolved(&crate::Theme::global(cx).tokens);
+        if let Some(resolve) = self.note_colors {
+            let style = &mut self.editor_style;
+            style.foreground = resolve("foreground").unwrap_or(style.foreground);
+            style.muted_foreground = resolve("muted").unwrap_or(style.muted_foreground);
+            style.selection = resolve("selection").unwrap_or(style.selection);
+            style.caret = resolve("caret").unwrap_or(style.caret);
+            style.diagnostics.error = resolve("error").unwrap_or(style.diagnostics.error);
+            style.editor_invisible = resolve("invisible").or(style.editor_invisible);
+            if let Some(bg) = resolve("background") {
+                style.background = bg;
+                style.editor_gutter_background = Some(bg);
+            }
+            style.editor_gutter_background = resolve("gutter").or(style.editor_gutter_background);
+            style.editor_active_line = resolve("activeLine").or(style.editor_active_line);
+        }
         let entity = cx.entity();
         let expose_full_text = self.exposes_full_accessibility_text();
         let exposed_text = self
@@ -6447,6 +6926,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let element = div()
             .id(EDITOR_ELEMENT_ID)
+            .when_some(self.note_colors.and_then(|get| get("foreground")), |el, fg| el.text_color(fg))
+            .when_some(self.note_colors.and_then(|get| get("background")), |el, bg| el.bg(bg))
             .key_context(CONTEXT)
             .when_some(self.accessibility.as_ref(), |this, accessibility| {
                 this.when_some(accessibility.role, |this, role| this.role(role))
@@ -6485,6 +6966,8 @@ impl<M: InputModeKind> InputBaseState<M> {
                         })
                     })
             })
+            // Learning changes the local dictionary, not the read-only text.
+            .on_action(window.listener_for(&entity, InputBaseState::learn_spelling))
             .when(self.is_editable(), |this| {
                 this.on_action(window.listener_for(&entity, InputBaseState::backspace))
                     .on_action(window.listener_for(&entity, InputBaseState::delete))
@@ -6499,7 +6982,6 @@ impl<M: InputModeKind> InputBaseState<M> {
                     .on_action(window.listener_for(&entity, InputBaseState::paste))
                     .on_action(window.listener_for(&entity, InputBaseState::cut))
                     .on_action(window.listener_for(&entity, InputBaseState::correct_spelling))
-                    .on_action(window.listener_for(&entity, InputBaseState::learn_spelling))
                     .on_action(window.listener_for(&entity, InputBaseState::undo))
                     .on_action(window.listener_for(&entity, InputBaseState::redo))
                     .when(self.is_multi_line(), |this| {
@@ -16477,6 +16959,14 @@ impl InputBaseState<crate::input::EditorMode> {
         }
     }
 
+    /// CheKakObs: let the document owner resolve nested folds and hidden carets.
+    pub fn set_fold_click(
+        &mut self,
+        click: impl Fn(&mut Self, usize, bool, &mut Context<Self>) + 'static,
+    ) {
+        self.fold_click = Some(Rc::new(click));
+    }
+
     /// Set enable/disable code folding.
     ///
     /// Default: true
@@ -16522,6 +17012,28 @@ impl InputBaseState<crate::input::EditorMode> {
         }
     }
 
+    /// Change one complete branch without expanding siblings or rebuilding
+    /// the wrap and spacer projections separately for each descendant.
+    pub fn set_folded_branch(&mut self, line: usize, closed: bool, cx: &mut Context<Self>) -> bool {
+        if !self.mode.is_folding() { return false; }
+        let ranges = self.display_map.fold_candidates();
+        let Ok(at) = ranges.binary_search_by_key(&line, |r| r.start_line) else { return false };
+        let end = ranges[at].end_line;
+        let mut selected: Vec<_> = self.display_map.folded_ranges().iter()
+            .filter(|r| r.start_line < line || r.start_line >= end || r.end_line > end)
+            .map(|r| r.start_line)
+            .collect();
+        if closed {
+            selected.extend(ranges[at..].iter()
+                .take_while(|r| r.start_line < end)
+                .filter(|r| r.end_line <= end)
+                .map(|r| r.start_line));
+        }
+        self.display_map.set_folded_lines(selected);
+        cx.notify();
+        true
+    }
+
     /// Fold or unfold the fold candidate that starts at `start_line`
     /// (a 0-based buffer line). Returns false when no candidate starts there
     /// or folding is disabled.
@@ -16532,6 +17044,14 @@ impl InputBaseState<crate::input::EditorMode> {
         self.display_map.set_folded(start_line, folded);
         cx.notify();
         true
+    }
+
+    /// Update known headers in one pass and preserve unresolved syntax folds.
+    pub fn update_known_folds(&mut self, rows: Vec<usize>, cx: &mut Context<Self>) {
+        if self.mode.is_folding() {
+            self.display_map.update_known_folds(rows);
+            cx.notify();
+        }
     }
 
     /// Fold every fold candidate.
@@ -16674,6 +17194,15 @@ impl InputBaseState<crate::input::EditorMode> {
             *a = active_line_only_when_focused;
         }
         cx.notify();
+    }
+
+    pub fn markdown_pairing(mut self, enabled: bool, body: fn(&Rope, &[Range<usize>]) -> bool) -> Self {
+        self.set_markdown_pairing(enabled, body);
+        self
+    }
+
+    pub fn set_markdown_pairing(&mut self, enabled: bool, body: fn(&Rope, &[Range<usize>]) -> bool) {
+        self.markdown_pairing = Some((enabled, body));
     }
 
     /// CheKakObs: configure selection wrapping separately from empty-cursor pairing.

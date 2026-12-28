@@ -39,6 +39,8 @@ pub struct DisplayMap {
     fold_map: FoldMap,
     /// Requested header lines whose fold candidates have not arrived yet.
     pending_initial_folds: Vec<usize>,
+    fold_reset: u64,
+    candidate_revision: u64,
     spacer_map: SpacerMap,
     /// The spacers as they were last set, before projection.
     spacers: Vec<Spacer>,
@@ -56,6 +58,8 @@ impl DisplayMap {
             wrap_map: WrapMap::new(font, font_size, wrap_width),
             fold_map: FoldMap::new(),
             pending_initial_folds: Vec::new(),
+            fold_reset: 0,
+            candidate_revision: 0,
             spacer_map: SpacerMap::default(),
             spacers: Vec::new(),
             spacers_projected: None,
@@ -296,8 +300,12 @@ impl DisplayMap {
         self.spacer_map = map;
     }
 
+    /// Asynchronous candidate replacements can arrive without a text edit.
+    pub fn candidate_revision(&self) -> u64 { self.candidate_revision }
+
     /// Set fold candidates (from tree-sitter/LSP)
     pub fn set_fold_candidates(&mut self, candidates: Vec<FoldRange>) {
+        self.candidate_revision = self.candidate_revision.wrapping_add(1);
         self.fold_map.set_candidates(candidates);
         self.fold_map
             .apply_initial_folds(&mut self.pending_initial_folds);
@@ -342,8 +350,12 @@ impl DisplayMap {
         self.fold_map.folded_ranges()
     }
 
+    /// Invalidate deferred workspace folds after an explicit replacement.
+    pub fn fold_reset(&self) -> u64 { self.fold_reset }
+
     /// Clear all folds
     pub fn clear_folds(&mut self) {
+        self.fold_reset = self.fold_reset.wrapping_add(1);
         self.pending_initial_folds.clear();
         self.fold_map.clear_folds();
         self.rebuild_fold_projection();
@@ -359,7 +371,13 @@ impl DisplayMap {
     /// `start_lines` and unfold all others. Lines that are not candidates are
     /// ignored. The fold projection is rebuilt once.
     pub(crate) fn set_folded_lines(&mut self, start_lines: impl IntoIterator<Item = usize>) {
+        self.fold_reset = self.fold_reset.wrapping_add(1);
         self.pending_initial_folds.clear();
+        self.update_known_folds(start_lines);
+    }
+
+    /// Rebuild the resolved subset without cancelling deferred workspace folds.
+    pub(crate) fn update_known_folds(&mut self, start_lines: impl IntoIterator<Item = usize>) {
         self.fold_map.clear_folds();
         // Resolve candidates in a batch instead of scanning and sorting per line.
         // Discard unmatched entries here: only initial folds may remain pending.
@@ -502,6 +520,18 @@ impl DisplayMap {
             .merge_candidates_for_edits(&merged_lines, new_candidates);
     }
 
+    pub(crate) fn set_hidden_prefix(&mut self, range: Option<FoldRange>) -> bool {
+        if !self.fold_map.set_hidden_prefix(range) {
+            return false;
+        }
+        self.rebuild_fold_projection();
+        true
+    }
+
+    pub(crate) fn hidden_prefix_end(&self) -> Option<usize> {
+        self.fold_map.hidden_prefix_end()
+    }
+
     pub(crate) fn set_preview_blocks(&mut self, blocks: Vec<FoldRange>) -> bool {
         if !self.fold_map.set_projected(blocks) {
             return false;
@@ -610,6 +640,7 @@ impl DisplayMap {
     /// Initialize with text
     pub fn set_text(&mut self, text: &Rope, cx: &mut App) {
         self.fold_map.set_projected(Vec::new());
+        self.fold_map.set_hidden_prefix(None);
         self.wrap_map.set_text(text, cx);
         self.rebuild_fold_projection();
     }

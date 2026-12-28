@@ -1,11 +1,14 @@
 //! Full desktop control is available only in a dedicated, explicitly launched stdio session.
 use super::*;
 mod documents;
+mod archive;
 pub(crate) mod embeds;
 mod preferences;
+mod dictionary;
 pub(crate) mod references;
 mod shortcuts;
 mod tree;
+mod transfer;
 use chekakobs_mcp::Reply;
 use serde_json::{Value, json};
 use std::{
@@ -29,10 +32,14 @@ struct Client {
     views: tab_search::Views,
     tree: tree::TreeSession,
     recovery: recovery_panel::RecoverySession,
+    archive: archive::Browser,
     conflicts: recovery_panel::RecoverySession,
     graph: graph::mcp::Session,
     references: references::Session,
+    property_forms: crate::properties::form_mcp::Pages,
     documents: documents::Reviews,
+    editor_index: go_to::EditorIndexSession,
+    transfer: transfer::Store,
 }
 struct Request {
     name: String,
@@ -64,7 +71,7 @@ impl Session {
         let window = w.window_handle();
         cx.spawn_in(w, async move |this, cx| {
             let mut session = Client::default();
-            while let Ok(req) = rx.recv().await {
+            while let Ok(req) = session.transfer.receive(&rx, cx.background_executor()).await {
                 if matches!(
                     req.name.as_str(),
                     "desktop_pdf"
@@ -74,21 +81,28 @@ impl Session {
                         | "desktop_canvas_navigate"
                         | "desktop_canvas_find"
                         | "desktop_canvas_open"
+                        | "desktop_canvas_code_control"
                         | "desktop_canvas_options"
                         | "desktop_canvas_nudge"
+                        | "desktop_canvas_wire"
                         | "desktop_base"
                         | "desktop_base_navigate"
                         | "desktop_canvas_plan"
                         | "desktop_cell_plan"
+                        | "desktop_range_plan" | "desktop_range_recovery_plan"
                         | "desktop_base_plan"
                         | "desktop_document_apply"
                         | "desktop_document_review"
                         | "desktop_document_discard"
-                ) {
+                ) || (matches!(req.name.as_str(),"desktop_picture"|"desktop_picture_control")
+                    && req.args.get("basePath").is_some()) {
                     let detached = this
                         .read_with(cx, |desk, _| {
+                            let key = if matches!(req.name.as_str(),"desktop_picture"|"desktop_picture_control") {
+                                "basePath"
+                            } else {"path"};
                             desk.files_out
-                                .get(req.args["path"].as_str()?)
+                                .get(req.args[key].as_str()?)
                                 .map(|link| (link.window, link.view.clone()))
                         })
                         .ok()
@@ -114,6 +128,109 @@ impl Session {
                         let _ = req.reply.send(result);
                         continue;
                     }
+                    if matches!(req.name.as_str(),"desktop_picture"|"desktop_picture_control") {
+                        let _ = req.reply.send(Err("Separate Base window unavailable"));
+                        continue;
+                    }
+                }
+                if matches!(req.name.as_str(),"desktop_preview_css_colors"|"desktop_apply_css_colors") {
+                    let staged=req.args.get("transferToken").is_some();
+                    let input=this.read_with(cx,|d,_| {
+                        if !guard.matches_vault(&d.v) {return Err("Session folder changed")}
+                        session.transfer.expire(&d.vault_session);
+                        let css=if staged {Some(session.transfer.css_source(&req.args)?.to_owned())}
+                            else {req.args["source"].as_str().map(str::to_owned)};
+                        Ok((crate::settings::css::Baseline::capture(d),css))
+                    }).unwrap_or(Err("Workspace closed"));
+                    let (baseline,source)=match input {
+                        Ok(input)=>input,
+                        Err(error)=>{let _=req.reply.send(Err(error));continue}
+                    };
+                    let args=req.args;
+                    let name=req.name;
+                    let (baseline,args,prepared)=cx.background_executor().spawn(async move {
+                        let result=preferences::prepare_css(&baseline,&name,&args,source.as_deref());
+                        (baseline,args,result)
+                    }).await;
+                    let reply=window.update(cx,|_,w,cx|{
+                        this.update(cx,|desk,cx|{
+                            if req.expired.load(Ordering::Acquire) || Instant::now()>=req.deadline {
+                                return Err("CSS request expired")
+                            }
+                            if !guard.matches_vault(&desk.v) || !baseline.current(desk) {
+                                return Err("Vault or styles changed. Preview again.")
+                            }
+                            if staged {
+                                session.transfer.expire(&desk.vault_session);
+                                session.transfer.css_source(&args)?;
+                            }
+                            prepared?.finish(desk,w,cx)
+                        }).unwrap_or(Err("Workspace closed"))
+                    }).unwrap_or(Err("Window closed"));
+                    if staged {session.transfer.consume(&reply);}
+                    let _=req.reply.send(reply);
+                    continue;
+                }
+                if req.name == "desktop_archive" {
+                    let source = this.read_with(cx, |d, _| {
+                        guard.matches_vault(&d.v).then(|| (d.v.clone(), d.vault_session.clone()))
+                    }).ok().flatten();
+                    let Some((vault, owner)) = source else {
+                        let _ = req.reply.send(Err("Session folder changed"));
+                        continue;
+                    };
+                    let args = req.args.clone();
+                    let expired = req.expired.clone();
+                    let deadline = req.deadline;
+                    let stamp = owner.clone();
+                    let mut browser = session.archive.clone();
+                    let (browser, reply) = cx.background_executor().spawn(async move {
+                        let cancelled = || expired.load(Ordering::Acquire) || Instant::now() >= deadline;
+                        let reply = if cancelled() { Err("Request expired") } else {
+                            browser.read(&vault, &stamp, &args, cancelled)
+                        };
+                        (browser, reply)
+                    }).await;
+                    let valid = !req.expired.load(Ordering::Acquire) && Instant::now() < req.deadline
+                        && this.read_with(cx, |d, _| Arc::ptr_eq(&owner, &d.vault_session) && guard.matches_vault(&d.v)).unwrap_or(false);
+                    if valid && reply.is_ok() {
+                        session.archive = browser;
+                    }
+                    let _ = req.reply.send(if valid { reply } else { Err("Archive request expired or vault changed") });
+                    continue;
+                }
+                // A linked editor in a separate window must be promoted outside
+                // the main window update. Promotion re-enters the main window.
+                if req.args["activate"] == true && req.args.get("view").is_some() {
+                    let target = this.read_with(cx, |d, _| {
+                        if !guard.matches_vault(&d.v) { return Err("Session folder changed"); }
+                        session.transfer.expire(&d.vault_session);
+                        let hit = session.views.resolve(d, &req.args)?;
+                        Ok(hit.selected_link(d))
+                    }).unwrap_or(Err("Workspace closed"));
+                    match target {
+                        Err(e) => {
+                            let _ = req.reply.send(Err(e));
+                            continue;
+                        }
+                        Ok(Some((Some(handle), slot, id))) => {
+                            let staged = req.args.get("transferToken").is_some();
+                            let result = handle.update(cx, |_, other, cx| {
+                                let expanded;
+                                let args = if staged {
+                                    expanded = session.transfer.expand(&req.name, &req.args)?;
+                                    &expanded
+                                } else { &req.args };
+                                Desk::edit_window_link(&this, id, slot, &req.name, args,
+                                    |d| guard.matches_vault(&d.v) && !req.expired.load(Ordering::Acquire)
+                                        && Instant::now() < req.deadline, other, cx)
+                            }).unwrap_or(Err("Window closed"));
+                            if staged { session.transfer.consume(&result); }
+                            let _ = req.reply.send(result);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 let mut backlink_window = None;
                 // Popout commands access the owner Desk through a WeakEntity. Resolve
@@ -121,6 +238,10 @@ impl Session {
                 if matches!(
                     req.name.as_str(),
                     "desktop_quick" | "desktop_quick_control"
+                        | "desktop_close_view" | "desktop_close_neighbors"
+                        | "desktop_panels" | "desktop_panel_control" | "desktop_tree" | "desktop_tree_control"
+                        | "desktop_recovery" | "desktop_recovery_control"
+                        | "desktop_status" | "desktop_set_mode"
                         | "desktop_slides"
                         | "desktop_slide_control"
                         | "desktop_find"
@@ -134,13 +255,17 @@ impl Session {
                         | "desktop_navigation"
                         | "desktop_travel"
                         | "desktop_closed_tabs"
-                        | "desktop_reopen"
+                        | "desktop_reopen" | "desktop_forget_closed"
                         | "desktop_bookmark_control"
                         | "desktop_backlinks"
                         | "desktop_backlink_control"
                         | "desktop_suggestions"
                         | "desktop_suggestion_control"
                         | "desktop_references"
+                        | "desktop_property_form" | "desktop_property_form_control"
+                        | "desktop_property_list" | "desktop_property_list_control"
+                        | "desktop_link_completions" | "desktop_link_completion_control"
+                        | "desktop_property_catalog" | "desktop_catalog_control"
                         | "desktop_reference_control"
                         | "desktop_outline"
                         | "desktop_outline_control"
@@ -160,11 +285,13 @@ impl Session {
                         | "desktop_open_embed"
                         | "desktop_picture"
                         | "desktop_picture_control"
+                        | "desktop_open_slash"
                         | "desktop_commands"
                         | "desktop_execute"
                         | "desktop_picker"
                         | "desktop_filter"
                         | "desktop_picker_select"
+                        | "desktop_picker_button" | "desktop_picker_pin" | "desktop_slash_literal"
                         | "desktop_choose"
                         | "desktop_dismiss"
                         | "desktop_confirm_template"
@@ -176,10 +303,60 @@ impl Session {
                                 return Err("Session folder changed");
                             }
                             let hit = session.views.resolve(desk, &req.args)?;
+                            if req.name == "desktop_open_slash" && req.args.get("activate").is_some() {
+                                return Ok(None);
+                            }
+                            if matches!(req.name.as_str(), "desktop_media_embeds" | "desktop_open_embed"
+                                | "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link"
+                                | "desktop_note_markers" | "desktop_marker_control"
+                                | "desktop_note_cards" | "desktop_card_control"
+                                | "desktop_hover" | "desktop_hover_control")
+                                && hit.visible_split_note(desk).is_some() {
+                                return Ok(None);
+                            }
+                            if matches!(req.name.as_str(),"desktop_note_cards" | "desktop_card_control" | "desktop_note_markers" | "desktop_marker_control" | "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link" | "desktop_media_embeds" | "desktop_open_embed")
+                                && (hit.selected_link(desk).is_some() || hit.visible_split_link(desk).is_some()) {
+                                return Ok(None);
+                            }
+                            if matches!(req.name.as_str(), "desktop_query_blocks" | "desktop_query_control" | "desktop_base_embeds" | "desktop_base_embed_control") {
+                                if let Some((window, i, id)) = hit.selected_link(desk) {
+                                    return Ok(window.map(|h| (h, Some(id), Some(i))));
+                                }
+                                if hit.visible_split_link(desk).is_some() || hit.visible_split_note(desk).is_some() { return Ok(None); }
+                            }
+                            if matches!(req.name.as_str(),"desktop_hover" | "desktop_hover_control")
+                                && hit.visible_split_link(desk).is_some() {
+                                return Ok(None);
+                            }
+                            if matches!(req.name.as_str(),"desktop_close_view" | "desktop_close_neighbors") {
+                                return Ok(hit.editor_window().map(|h| (h, None, None)));
+                            }
+                            if matches!(req.name.as_str(),"desktop_panels"|"desktop_panel_control"|"desktop_tree"|"desktop_tree_control") {
+                                let h=hit.editor_window().ok_or("Choose a separate editor window tab")?;
+                                return Ok(Some((h,None,None)));
+                            }
+                            if matches!(req.name.as_str(),"desktop_status"|"desktop_set_mode") && hit.visible_split_note(desk).is_some(){
+                                return Ok(None);
+                            }
+                            if matches!(req.name.as_str(),"desktop_recovery"|"desktop_recovery_control"|"desktop_status"|"desktop_set_mode") {
+                                if let Some((h,id)) = hit.popout_editor() {
+                                    return Ok(Some((h,Some(id),None)));
+                                }
+                                if let Some((Some(h),slot,id)) = hit.selected_link(desk) {
+                                    return Ok(Some((h,Some(id),Some(slot))));
+                                }
+                                return Err("Choose a separate editor window note");
+                            }
+                            if matches!(req.name.as_str(),"desktop_find"|"desktop_find_control")
+                                && hit.visible_split_note(desk).is_some() {return Ok(None);}
                             if let Some((handle, i, id)) = hit.selected_link(desk) {
+                                if matches!(req.name.as_str(),"desktop_picture"|"desktop_picture_control") {
+                                    return Ok(handle.map(|h| (h,Some(id),Some(i))));
+                                }
                                 if !matches!(
                                     req.name.as_str(),
                                     "desktop_quick" | "desktop_quick_control"
+                                        | "desktop_property_catalog" | "desktop_catalog_control"
                                         | "desktop_find"
                                         | "desktop_find_control"
                                         | "desktop_tags"
@@ -191,13 +368,14 @@ impl Session {
                                         | "desktop_navigation"
                                         | "desktop_travel"
                                         | "desktop_closed_tabs"
-                                        | "desktop_reopen"
+                                        | "desktop_reopen" | "desktop_forget_closed"
                                         | "desktop_bookmark_control"
                                         | "desktop_commands"
                                         | "desktop_execute"
                                         | "desktop_picker"
                                         | "desktop_filter"
                                         | "desktop_picker_select"
+                                        | "desktop_picker_button" | "desktop_picker_pin" | "desktop_slash_literal"
                                         | "desktop_choose"
                                         | "desktop_dismiss"
                                         | "desktop_confirm_template"
@@ -212,8 +390,9 @@ impl Session {
                             if matches!(
                                 req.name.as_str(),
                                 "desktop_quick" | "desktop_quick_control"
+                                    | "desktop_property_catalog" | "desktop_catalog_control"
                                     | "desktop_closed_tabs"
-                                    | "desktop_reopen"
+                                    | "desktop_reopen" | "desktop_forget_closed"
                                     | "desktop_search"
                                     | "desktop_search_control"
                                     | "desktop_hover"
@@ -222,7 +401,7 @@ impl Session {
                             {
                                 return Ok(Some((h, None, Some(i))));
                             }
-                            if matches!(req.name.as_str(),"desktop_quick"|"desktop_quick_control") {
+                            if matches!(req.name.as_str(),"desktop_quick"|"desktop_quick_control"|"desktop_property_catalog"|"desktop_catalog_control") {
                                 if hit.selected_main_blank(desk) {return Ok(None);}
                                 if desk.empty_index().is_some(){return Err("Focus the requested view first");}
                             }
@@ -257,6 +436,73 @@ impl Session {
                                         .clone()
                                         .downcast::<popout::Popout>()
                                         .map_err(|_| "Unexpected window")?;
+                                    if let Some(i) = slot && matches!(req.name.as_str(), "desktop_query_blocks" | "desktop_query_control" | "desktop_base_embeds" | "desktop_base_embed_control") {
+                                        return this.update(cx, |desk, cx| {
+                                            if !popout::selected_link_editor(desk, other, cx, i) {
+                                                return Err("Focus the linked editor");
+                                            }
+                                            let editor = desk.linked_tab(handle, i)
+                                                .filter(|link| Some(link.source) == id)
+                                                .and_then(|link| link.editor()).ok_or("Linked editor changed")?;
+                                            desk.mcp_note_blocks(bases::Host::Window(editor.entity_id()), None,
+                                                &req.name, &req.args, other, cx)
+                                        }).unwrap_or(Err("Workspace closed"));
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_property_catalog"|"desktop_catalog_control"){
+                                        return this.update(cx,|desk,cx|{
+                                            if let Some(i) = slot {
+                                                desk.validate_catalog_slot(i, id, other, cx)?;
+                                            } else {
+                                                desk.validate_reference_window(id.ok_or("Choose a note")?,entity.read(cx),other,cx)?;
+                                            }
+                                            let mut args=req.args.clone();
+                                            args.as_object_mut().ok_or("Expected catalog arguments")?.remove("view");
+                                            desk.mcp_property_catalog(&req.name,&args,other,cx)
+                                        }).unwrap_or(Err("Workspace closed"));
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_link_completions"|"desktop_link_completion_control") {
+                                        return this.update(cx,|desk,cx|{
+                                            let id = id.ok_or("Choose a Markdown editor")?;
+                                            let p = entity.read(cx);
+                                            desk.validate_reference_window(id,p,other,cx)?;
+                                            if !p.completion_editor(id) { return Err("Focus the editor first"); }
+                                            desk.link_completions_mcp(&req.name,&req.args,other,cx)
+                                        }).unwrap_or(Err("Workspace closed"));
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_property_list"|"desktop_property_list_control") {
+                                        return entity.update(cx, |p,cx| p.property_list_mcp(
+                                            id.ok_or("Choose a note")?, &req.name, &req.args, other, cx,
+                                        ));
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_property_form"|"desktop_property_form_control"){
+                                        return entity.update(cx,|p,cx|p.property_form_mcp(id.ok_or("Choose a note")?,&mut session.property_forms,&req.name,&req.args,other,cx));
+                                    }
+                                    if req.name == "desktop_close_neighbors" {
+                                        return entity.update(cx, |p,cx| {
+                                            p.mcp_close_neighbors(&req.args, &mut session.views, other, cx)
+                                        });
+                                    }
+                                    if req.name == "desktop_close_view" {
+                                        return entity.update(cx, |p,cx| {
+                                            p.mcp_close_view(&req.args, &mut session.views, other, cx)
+                                        });
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_panels"|"desktop_panel_control") {
+                                        return entity.update(cx, |p,cx|p.window_panels(&req.name,&req.args,other,cx));
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_tree"|"desktop_tree_control") {
+                                        return entity.update(cx, |p,cx|p.window_tree(&req.name,&req.args,&mut session.views,other,cx));
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_status"|"desktop_set_mode") {
+                                        return entity.update(cx, |p,cx| p.window_status_mcp(
+                                            id.ok_or("Choose a note")?,slot,&req.name,&req.args,other,cx));
+                                    }
+                                    if matches!(req.name.as_str(),"desktop_recovery"|"desktop_recovery_control") {
+                                        return this.update(cx, |desk,cx| {
+                                            desk.validate_window_history(id.ok_or("Choose a note")?,slot,entity.read(cx),other,cx)?;
+                                            session.recovery.handle(desk,&req.name,&req.args,other,cx)
+                                        }).unwrap_or(Err("Workspace closed"));
+                                    }
                                     let Some(id) = id else {
                                         let i = slot.ok_or("Window tab unavailable")?;
                                         return entity.update(cx, |pop, cx| {
@@ -351,6 +597,17 @@ impl Session {
                                             })
                                             .unwrap_or(Err("Workspace closed"));
                                     }
+                                    if req.name == "desktop_open_slash" {
+                                        let slash = this.update(cx, |desk, cx| {
+                                            if slot.is_some() || !popout::selected_editor(desk, other, cx, id) {
+                                                return Err("Focus the requested Markdown editor and close dialogs first");
+                                            }
+                                            let tab = desk.window_tab(handle).ok_or("Editor closed")?;
+                                            desk.mcp_slash_target(tab, &req.args, other, cx)
+                                        }).map_err(|_| "Workspace closed")??;
+                                        entity.update(cx, |pop, cx| pop.show_slash(id, slash, other, cx));
+                                        return Ok(json!({"opened":true,"slash":true}));
+                                    }
                                     entity.update(cx, |pop, cx| {
                                         pop.mcp_command(id, slot, &req.name, &req.args, other, cx)
                                     })
@@ -373,7 +630,15 @@ impl Session {
                                 {
                                     return Err("Video request expired");
                                 }
-                                desk.mcp_video(&req.name, &req.args, req.reply.clone(), cx)
+                                let expired = req.expired.clone();
+                                let deadline = req.deadline;
+                                desk.mcp_video(
+                                    &req.name,
+                                    &req.args,
+                                    req.reply.clone(),
+                                    move || expired.load(Ordering::Acquire) || Instant::now() >= deadline,
+                                    cx,
+                                )
                             })
                             .unwrap_or(Err("Workspace closed"))
                         })
@@ -409,10 +674,21 @@ impl Session {
                         .unwrap_or(Err("Workspace closed"))
                     })
                     .unwrap_or(Err("Window closed"));
-                let result = session
-                    .documents
-                    .finish(result, &req, cx.background_executor())
-                    .await;
+                let result = if matches!(req.name.as_str(), "desktop_editor_headings" | "desktop_editor_code") && result.is_ok() {
+                    let page = session.editor_index.finish(&req.name, &req.args, cx.background_executor()).await;
+                    let valid = !req.expired.load(Ordering::Acquire) && Instant::now() < req.deadline
+                        && this.read_with(cx, |desk, cx| {
+                            guard.matches_vault(&desk.v) && session.editor_index.current(cx)
+                        }).unwrap_or(false);
+                    if valid {
+                        page
+                    } else {
+                        session.editor_index = Default::default();
+                        Err("Request expired or editor changed. Refresh desktop_editor.")
+                    }
+                } else {
+                    session.documents.finish(result, &req, cx.background_executor()).await
+                };
                 let _ = req.reply.send(result);
             }
         })
@@ -422,7 +698,7 @@ impl Session {
                 let (reply, result) = mpsc::sync_channel(1);
                 let expired = Arc::new(AtomicBool::new(false));
                 let deadline = Instant::now()
-                    + Duration::from_secs(if name == "desktop_base_plan" { 90 } else { 15 });
+                    + Duration::from_secs(if matches!(name, "desktop_base_plan" | "desktop_canvas_plan" | "desktop_archive") { 90 } else { 15 });
                 if cancel() {
                     return Err("Cancelled");
                 }
@@ -459,24 +735,46 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Reply {
+        session.transfer.expire(&self.vault_session);
+        if name == "desktop_transfer" {
+            return session.transfer.handle(args, &self.vault_session);
+        }
         let views = &mut session.views;
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let limit = args["limit"].as_u64().unwrap_or(25) as usize;
         let next = |total: usize| (offset + limit < total).then_some(offset + limit);
-        let available = |c: &hotkeys::Command| c.id != "folder" && self.enabled(&c.action());
+        let available = |cmd: &Cmd| !matches!(cmd, Cmd::Folder | Cmd::Extension(..) | Cmd::LocalLinkHistory(_)) && self.enabled(cmd);
         match name {
+            "desktop_link_completions" | "desktop_link_completion_control" => self.link_completions_mcp(name,args,w,cx),
+            "desktop_property_list" | "desktop_property_list_control" => self.main_property_list_mcp(name,args,w,cx),
+            "desktop_property_form" | "desktop_property_form_control" => self.property_form_mcp(&mut session.property_forms,name,args,w,cx),
+            "desktop_linked_panels" | "desktop_linked_panel_control" => {
+                self.mcp_linked_panels(views, name, args, w, cx)
+            }
             "desktop_backlinks" | "desktop_backlink_control" => {
                 self.mcp_backlinks(&mut session.references, None, name, args, w, cx)
             }
-            "desktop_references" | "desktop_reference_control" => match self.right_tab() {
-                RightTab::Footnotes => {
-                    self.main_footnotes_mcp(&mut session.references, name, args, w, cx)
+            "desktop_references" | "desktop_reference_control" => {
+                let panel = match args.get("panel") {
+                    Some(value) if value == "footnotes" => RightTab::Footnotes,
+                    Some(value) if value == "outgoing" => RightTab::Outgoing,
+                    Some(value) if value == "properties" => RightTab::Properties,
+                    Some(_) => return Err("Expected footnotes, properties or outgoing"),
+                    None => match self.right_tab() {
+                        current @ (RightTab::Footnotes | RightTab::Outgoing | RightTab::Properties) => current,
+                        _ => self.companion_kind().unwrap_or_else(|| self.right_tab()),
+                    },
+                };
+                if !self.inspector_shows(panel) {
+                    return Err("Requested reference panel is not visible");
                 }
-                RightTab::Outgoing => {
-                    self.main_outgoing_mcp(&mut session.references, name, args, w, cx)
+                match panel {
+                    RightTab::Properties => self.main_properties_mcp(&mut session.references, name, args, w, cx),
+                    RightTab::Footnotes => self.main_footnotes_mcp(&mut session.references, name, args, w, cx),
+                    RightTab::Outgoing => self.main_outgoing_mcp(&mut session.references, name, args, w, cx),
+                    _ => Err("Open footnotes, properties or outgoing with desktop_execute"),
                 }
-                _ => Err("Open footnotes or outgoing with desktop_execute"),
-            },
+            }
             "desktop_suggestions" | "desktop_suggestion_control" => {
                 self.main_outgoing_mcp(&mut session.references, name, args, w, cx)
             }
@@ -484,14 +782,16 @@ impl Desk {
             "desktop_bookmarks" | "desktop_bookmark_control" => {
                 self.mcp_bookmarks(name, args, w, cx)
             }
-            "desktop_closed_tabs" | "desktop_reopen" => self.mcp_closed(name, args, w, cx),
+            "desktop_closed_tabs" | "desktop_reopen" | "desktop_forget_closed" => self.mcp_closed(name, args, w, cx),
             "desktop_navigation" | "desktop_travel" => self.mcp_navigation(name, args, w, cx),
             "desktop_hover" | "desktop_hover_control" => self.mcp_hover(None,name,args,w,cx),
             "desktop_search" | "desktop_search_control" => self.mcp_search(name, args, w, cx),
             "desktop_tags" | "desktop_tags_control" => self.mcp_tags(name, args, w, cx),
             "desktop_graph" | "desktop_graph_control" => {
-                session.graph.handle(self, name, args, w, cx)
+                session.graph.handle(self, views, name, args, w, cx)
             }
+            "desktop_save_states" => self.mcp_save_states(args,cx),
+            "desktop_archive_control" => session.archive.control(self,args,&mut session.recovery,cx),
             "desktop_conflicts" | "desktop_conflict_control" => {
                 session.conflicts.handle(self, name, args, w, cx)
             }
@@ -502,30 +802,47 @@ impl Desk {
             "desktop_slides" | "desktop_slide_control" => self.mcp_slides(name, args, w, cx),
             "desktop_clip" | "desktop_clip_control" => self.mcp_clip(name, args, w, cx),
             "desktop_clip_rules" | "desktop_clip_forget" => self.mcp_clip_rules(name, args, cx),
+            "desktop_undo_log" | "desktop_undo_control" => self.mcp_undo_log(name, args, w, cx),
+            "desktop_composition" | "desktop_composition_control" => self.mcp_composition(name, args, w, cx),
             "desktop_rename" | "desktop_rename_control" => self.mcp_rename(name, args, w, cx),
-            "desktop_tree" | "desktop_tree_control" => session.tree.handle(self, name, args, w, cx),
+            "desktop_tree" | "desktop_tree_control" => session.tree.handle(self, name, args, views, w, cx),
             "desktop_property_catalog" | "desktop_catalog_control" => {
-                self.mcp_property_catalog(name, args, w, cx)
+                // The session has already resolved the selected main editor.
+                let mut args = args.clone();
+                args.as_object_mut().ok_or("Expected catalog arguments")?.remove("view");
+                self.mcp_property_catalog(name, &args, w, cx)
             }
-            "desktop_properties"
+            "desktop_properties" | "desktop_follow_property"
             | "desktop_property_plan"
             | "desktop_canvas_plan"
             | "desktop_cell_plan"
+            | "desktop_range_plan" | "desktop_range_recovery_plan"
             | "desktop_base_plan"
             | "desktop_document_apply"
             | "desktop_document_review"
             | "desktop_document_discard" => {
                 session.documents.handle(self, views, name, args, w, cx)
             }
-            "desktop_reading_folds" | "desktop_reading_fold_control" => {
+            "desktop_reading_properties" | "desktop_reading_property_control" | "desktop_reading_code" | "desktop_reading_code_control" | "desktop_reading_folds" | "desktop_reading_fold_control" | "desktop_reading_selection" | "desktop_reading_selection_control" => {
                 let hit=args.get("view").map(|_|views.resolve(self,args)).transpose()?;
                 self.reading_folds(name,args,hit.as_ref(),w,cx)
             }
-            "desktop_find" | "desktop_find_control" => self.mcp_find(name, args, w, cx),
+            "desktop_find" | "desktop_find_control" => {
+                let split=args.get("view").map(|_|views.resolve(self,args)).transpose()?.and_then(|hit|hit.visible_split_note(self));
+                self.mcp_find(split,name,args,w,cx)
+            }
             "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link"
             | "desktop_note_cards" | "desktop_card_control"
             | "desktop_note_markers" | "desktop_marker_control" => {
-                let (reply,action) = self.mcp_note_links(None,name,args,w,cx)?;
+                let hit = args.get("view").map(|_| views.resolve(self,args)).transpose()?;
+                let (reply, action) = if let Some(pane) = hit.as_ref().and_then(|h| h.visible_split_note(self)) {
+                    self.split_note_request(pane, name, args, w, cx)?
+                } else {
+                    if let Some(reply) = self.mirror_cards_request(hit.as_ref(),name,args,w,cx)? {
+                        return Ok(reply);
+                    }
+                    self.mcp_note_links(None,name,args,w,cx)?
+                };
                 if let Some(action) = action {
                     use crate::preview::NoteAction;
                     match action {
@@ -539,6 +856,7 @@ impl Desk {
                                 return Err("Card task not applied. Refresh desktop_note_cards");
                             }
                         }
+                        NoteAction::CardPicture(_,path) => self.show_picture(Some(path),w,cx),
                         NoteAction::CardLink(_,cmd) => {
                             self.focus_document(w,cx);
                             self.action(cmd,w,cx);
@@ -557,6 +875,7 @@ impl Desk {
                         }
                         NoteAction::ReaderJump(row) => {
                             Self::reveal_reading_row(&mut self.page,row);
+                            self.tabs[self.active].reading_scroll.remember_folds(&self.page);
                             self.tabs[self.active].reading_scroll.scroll_to_top_of_item(row);
                             self.view_focus.focus(w,cx);
                             cx.notify();
@@ -566,16 +885,19 @@ impl Desk {
                 }
                 Ok(reply)
             }
-            "desktop_query_blocks" | "desktop_query_control"
-            | "desktop_base_embeds" | "desktop_base_embed_control" => self.mcp_note_blocks(
-                bases::Host::Pane(PaneTarget::Active),
-                None,
-                name,
-                args,
-                w,
-                cx,
-            ),
-            "desktop_media_embeds" | "desktop_open_embed" => self.mcp_embeds(name, args, w, cx),
+            "desktop_query_blocks" | "desktop_query_control" | "desktop_base_embeds" | "desktop_base_embed_control" => {
+                let pane = args.get("view").map(|_| views.resolve(self,args)).transpose()?
+                    .and_then(|hit| hit.visible_split_link(self).or_else(|| hit.visible_split_note(self))).unwrap_or(PaneTarget::Active);
+                self.mcp_note_blocks(bases::Host::Pane(pane),None,name,args,w,cx)
+            }
+            "desktop_media_embeds" | "desktop_open_embed" => {
+                let hit = args.get("view").map(|_| views.resolve(self,args)).transpose()?;
+                if let Some(reply) = self.mirror_cards_request(hit.as_ref(),name,args,w,cx)? {
+                    return Ok(reply);
+                }
+                let pane = hit.and_then(|h| h.visible_split_note(self)).unwrap_or(PaneTarget::Active);
+                self.mcp_embeds(pane, name, args, w, cx)
+            }
             "desktop_video_window" | "desktop_video_link" => {
                 self.mcp_video_action(name, args, w, cx)
             }
@@ -592,13 +914,40 @@ impl Desk {
             }
             "desktop_palette" | "desktop_palette_control" => self.mcp_palette_settings(name,args,w,cx),
             "desktop_shortcuts" => shortcuts::page(self, args, offset, limit),
+            "desktop_preview_shortcuts" | "desktop_import_shortcuts" =>
+                shortcuts::import(self, name, args, offset, limit, cx),
             "desktop_set_shortcut" => shortcuts::apply(self, args, cx),
             "desktop_groups" | "desktop_group_control" => self.mcp_groups(name,args,w,cx),
+            "desktop_tab_strip" | "desktop_tab_strip_control" => views.tab_strip(self,name,args,w,cx),
             "desktop_panels" | "desktop_panel_control" => self.mcp_panels(name,args,w,cx),
             "desktop_ribbon" | "desktop_ribbon_control" => self.mcp_ribbon(name, args, cx),
-            "desktop_status" | "desktop_set_mode" => self.mcp_status(name, args, w, cx),
+            "desktop_status" | "desktop_set_mode" => {
+                if args.get("view").is_some(){
+                    let target=views.resolve(self,args)?.visible_split_note(self).ok_or("Refresh the selected split view")?;
+                    self.mcp_split_status(target,name,args,w,cx)
+                } else {
+                    self.mcp_status(name,args,w,cx)
+                }
+            }
             "desktop_pair" | "desktop_pair_control" => self.mcp_pair(name,args,w,cx),
             "desktop_publish" | "desktop_publish_control" => self.mcp_publish(name,args,w,cx),
+            "desktop_journal_settings" | "desktop_save_journal_settings" =>
+                preferences::journal(self, name, args, cx),
+            "desktop_preview_appearance" | "desktop_import_appearance" =>
+                preferences::appearance(self, name, args, w, cx),
+            "desktop_preview_property_types" | "desktop_import_property_types" =>
+                preferences::property_types(self, name, args, cx),
+            "desktop_preview_editor_settings" | "desktop_import_editor_settings"
+            | "desktop_preview_core_plugins" | "desktop_import_core_plugins" =>
+                preferences::import(self, name, args, w, cx),
+            "desktop_css_colors" => preferences::css_colors(self,args),
+            "desktop_callout_icons" => preferences::callout_icons(args),
+            "desktop_fonts" => preferences::fonts(args),
+            "desktop_updates" | "desktop_update_control" => {
+                self.update_panel.update(cx, |panel, cx| panel.request(name, args, cx))
+            }
+            "desktop_preferences" | "desktop_preferences_control" => self.preferences_mcp(name, args, w, cx),
+            "desktop_dictionary" | "desktop_dictionary_control" => dictionary::request(self,name,args,cx),
             "desktop_settings" => Ok(preferences::snapshot(self)),
             "desktop_set_setting" => preferences::apply(self, args, w, cx),
             "desktop_documents" => {
@@ -632,11 +981,13 @@ impl Desk {
                 }
                 Ok(json!({"documents":documents,"total":total,"nextOffset":next(total)}))
             }
+            "desktop_base" if args["section"] == "history" => session.documents.handle(self,views,name,args,w,cx),
             "desktop_base" | "desktop_base_navigate" => self.mcp_base(name, args, w, cx),
             "desktop_canvas_find"=>self.mcp_canvas_find(args,w,cx),
+            "desktop_canvas_note_task"=>self.mcp_canvas_note_task(args,w,cx),
             "desktop_canvas_open"=>self.mcp_canvas_open(args,w,cx),
-            "desktop_canvas" if args.get("fragmentsFor").is_some() => session.documents.handle(self,views,name,args,w,cx),
-            "desktop_canvas" | "desktop_canvas_navigate" | "desktop_canvas_options" | "desktop_canvas_nudge" => self.mcp_canvas(name, args, cx),
+            "desktop_canvas" if args.get("fragmentsFor").is_some() || args.get("section").is_some() => session.documents.handle(self,views,name,args,w,cx),
+            "desktop_canvas" | "desktop_canvas_code_control" | "desktop_canvas_navigate" | "desktop_canvas_options" | "desktop_canvas_nudge" | "desktop_canvas_wire" => self.mcp_canvas(name, args, cx),
             "desktop_open_document" => {
                 let path = args["path"].as_str().ok_or("Missing path")?;
                 if !((self.workspace.canvas && self.v.is_board(path))
@@ -665,13 +1016,30 @@ impl Desk {
                 }
                 Ok(json!({"dispatched":true}))
             }
+            "desktop_page_session" => {
+                let i = views.resolve(self,args)?.page_index(self).ok_or("Select a web or video tab")?;
+                self.page_session(i, args, w, cx)
+            }
+            "desktop_web_open" => self.mcp_open_web(args,w,cx),
             "desktop_web" | "desktop_web_control" => {
                 let i=views.resolve(self,args)?.page_index(self).ok_or("Select an open web page from desktop_views")?;
                 self.mcp_page(i,name,args,w,cx)
             }
-            "desktop_views" => views.page(self, args, offset, limit),
+            "desktop_views" => views.page(self, args, offset, limit, cx),
             "desktop_window_move" => views.window_move(self,args,w,cx),
+            "desktop_move_page" => views.move_page(self, args, w, cx),
             "desktop_move_view" => views.move_view(self, args, w, cx),
+            "desktop_close_neighbors" => {
+                let hit = views.resolve(self,args)?;
+                self.close_neighbors_mcp(hit,args,w,cx)
+            }
+            "desktop_close_view" => views.close_view(self, args, w, cx),
+            "desktop_copy_view" => {
+                let hit = views.resolve(self, args)?;
+                let format = args["format"].as_str().ok_or("Specify format")?;
+                self.copy_tab_reference(&hit, format, cx)?;
+                Ok(json!({"copied":true,"format":format}))
+            }
             "desktop_pin_view" => {
                 if self.jump_busy(cx) || self.mcp_dialog_open() || cx.has_active_drag() {
                     return Err("Finish current operation before pinning views");
@@ -717,22 +1085,40 @@ impl Desk {
             "desktop_table"
             | "desktop_table_control"
             | "desktop_insert_table"
+            | "desktop_open_slash"
             | "desktop_editor_command"
             | "desktop_editor"
             | "desktop_select"
+            | "desktop_select_many"
+            | "desktop_select_primary"
             | "desktop_go_to_line"
+            | "desktop_editor_headings" | "desktop_editor_code"
+            | "desktop_spelling"
+            | "desktop_spelling_control"
             | "desktop_folds"
             | "desktop_fold_control"
             | "desktop_edit"
+            | "desktop_edit_selections"
+            | "desktop_drop_text"
+            | "desktop_type_marker"
             | "desktop_undo"
             | "desktop_redo" => {
                 let hit = args
                     .get("view")
                     .map(|_| views.resolve(self, args))
                     .transpose()?;
-                self.mcp_editor(name, args, hit.as_ref(), w, cx)
+                if args.get("transferToken").is_some() {
+                    let expanded = session.transfer.expand(name, args)?;
+                    let reply = self.mcp_editor(name, &expanded, hit.as_ref(), &mut session.editor_index, w, cx);
+                    session.transfer.consume(&reply);
+                    reply
+                } else {
+                    self.mcp_editor(name, args, hit.as_ref(), &mut session.editor_index, w, cx)
+                }
             }
-            "desktop_commands" => Ok(command_page(self, args, available)),
+            "desktop_uri_review" | "desktop_uri_control" => self.mcp_uri_review(name,args,w,cx),
+            "desktop_uri" | "desktop_open_uri" => self.mcp_uri(name,args,w,cx),
+            "desktop_commands" => Ok(command_page(self, args, self.command_view(), available)),
             "desktop_state" => {
                 let tabs = self.tabs.iter().enumerate().skip(offset).take(limit).map(|(i,t)|
                     json!({"path":t.n.path,"selected":i==self.active,"reading":t.reading,"pinned":t.pinned,"separateWindow":t.popout.is_some(),"conflict":t.conflict.is_some(),"opening":t.opening})
@@ -742,7 +1128,10 @@ impl Desk {
                 )
             }
             "desktop_picker"
+            | "desktop_picker_button"
+            | "desktop_slash_literal"
             | "desktop_picker_select"
+            | "desktop_picker_pin"
             | "desktop_choose"
             | "desktop_filter"
             | "desktop_create"
@@ -768,7 +1157,8 @@ impl Desk {
                     Mode::NewNote | Mode::NewFolder | Mode::NewCanvas | Mode::Base { .. }
                 ) || (matches!(p.mode, Mode::Quick)
                     && self.workspace.quick_switcher
-                    && !self.workspace.quick_existing_only);
+                    && !self.workspace.quick_existing_only
+                    && !vault::quick::SwitcherQuery::parse(&query).filtered());
                 let (mut destination, mut canvas_destination) = (None, None);
                 if create && matches!(p.mode, Mode::NewNote | Mode::Quick | Mode::NewCanvas) {
                     let name = query.trim();
@@ -784,17 +1174,86 @@ impl Desk {
                         }
                     }
                 }
-                let token = digest_hex(&json!([token, create_kind, p.parent_folder, destination, canvas_destination, create]).to_string());
-                let busy = p.pending || input.is_composing();
+                let graph_source = p.graph_plan.as_ref().map(|plan| plan.source());
+                let graph_choices = matches!(p.mode, Mode::GraphSources(_));
+                let graph_link = p.graph_plan.as_ref().map(|plan| graph::missing::details(plan.link()));
+                let graph_current = p.graph_plan.as_ref().is_none_or(|plan|
+                    destination.as_deref() == Some(plan.destination()) && self.graph_plan_current(plan,cx)
+                    && plan.check(&self.v).is_ok());
+                let create = create && graph_current;
+                // Identical titles can belong to different tabs after a list refresh.
+                let token = digest_hex(&json!([token, p.tab_generation, create_kind, p.parent_folder, destination, canvas_destination, create,graph_link,graph_choices]).to_string());
+                let busy = p.pending || input.is_composing() || p.tab_input_pending(cx);
+                let buttons=self.tab_buttons(p);
+                let view_revision=matches!(p.mode,Mode::OpenTabs(_)).then(||views.picker_revision(self));
+                let token=if let Mode::OpenTabs(recent)=p.mode{
+                    let controls=buttons.iter().enumerate().map(|(i,b)|b.describe(i)).collect::<Vec<_>>();
+                    digest_hex(&json!([token,recent,p.index,controls,view_revision]).to_string())
+                }else{token};
                 let blocked = |cmd: &Cmd| matches!(cmd, Cmd::Folder | Cmd::Extension(..));
+                let stale=matches!(&p.mode,Mode::Slash(target) if !self.slash_valid(target,cx));
                 if name == "desktop_picker" {
+                    if matches!(p.mode,Mode::Palette | Mode::Slash(_)){
+                        let slash=matches!(p.mode,Mode::Slash(_));
+                        return hotkeys::PalettePage{query:&query,rows:&p.rows,selected:p.index,busy,stale,
+                            error:&p.error,token:&token,slash,view:if slash{Default::default()}else{self.command_view()}}.read(self,args);
+                    }
+                    if let Mode::OpenTabs(recent)=p.mode{
+                        let controls=args["section"]=="buttons";
+                        if (args.get("token").is_some() || args.get("itemOffset").is_some() || (controls && offset!=0)) && args["token"]!=token{
+                            return Err("Refresh desktop_picker before continuing");
+                        }
+                        let total=if controls{buttons.len()}else{p.rows.len()};
+                        if offset>total{return Err("Invalid tab picker offset")}
+                        let records=(offset..total).take(limit).map(|index|{
+                            if controls{
+                                return buttons[index].describe(index)
+                            }
+                            let (label,cmd)=&p.rows[index];
+                            let mut row=json!({"index":index,"label":label,"available":!busy});
+                            if let Cmd::TabHit(hit)=cmd{
+                                let view=views.picker_view_id(hit);
+                                row["available"]=json!(!busy && view.is_some());
+                                row["view"]=json!(view);
+                                row["tab"]=hit.picker_details();
+                                if !busy && view.is_some(){row["pinned"]=json!(hit.pinned);}
+                            }
+                            row
+                        });
+                        let (rows,next)=record_page(args,offset,total,records)?;
+                        return Ok(json!({"tabPicker":true,"recent":recent,"snapshot":view_revision,"buttonCount":buttons.len(),
+                            "section":if controls{"buttons"}else{"rows"},"selected":(p.index<p.rows.len()).then_some(p.index),
+                            "query":query,"token":token,"pending":busy,"error":p.error,"canCreate":false,
+                            "linkChoice":false,"graphSourceChoice":false,"rows":rows,"total":total,"nextOffset":next}));
+                    }
+                    if ["section","token","itemOffset"].iter().any(|k|args.get(*k).is_some()){
+                        return Err("Open the main tab picker first");
+                    }
                     let links = matches!(p.mode, Mode::Links { .. });
+                    let mut origins = match &p.mode {
+                        Mode::GraphSources(items) => Some(graph::missing::filtered(items,&query).skip(offset)),
+                        _ => None,
+                    };
                     let mut bytes = 0;
                     let mut rows = Vec::new();
                     for (index, (label, cmd)) in p.rows.iter().enumerate().skip(offset).take(limit) {
                         // Long vault paths can differ only at the end.
-                        let label = if links { label.clone() } else { label.chars().take(512).collect() };
-                        let row = json!({"index":index,"label":label,"available":!blocked(cmd) && !busy});
+                        let label = if links || graph_choices { label.clone() } else { label.chars().take(512).collect() };
+                        let mut row = json!({"index":index,"label":label,"available":!blocked(cmd) && !busy});
+                        if !busy && !blocked(cmd) && p.review.is_none() && p.template.is_none() {
+                            row["pinned"] = match (&p.mode,cmd) {
+                                (Mode::Palette | Mode::Slash(_),_) => json!(self.command_pin_state(cmd)),
+                                _ => Value::Null,
+                            };
+                        }
+                        if let Mode::GoTo(target) = &p.mode
+                            && let Some(info) = target.block_info(index)
+                        {
+                            row["block"] = info;
+                        }
+                        if let Some(items) = &mut origins {
+                            row["graphLink"] = graph::missing::details(items.next().ok_or("Refresh graph sources")?);
+                        }
                         bytes += row.to_string().len();
                         if bytes > 65536 && !rows.is_empty() {
                             break;
@@ -803,15 +1262,52 @@ impl Desk {
                     }
                     let end = offset + rows.len();
                     return Ok(
-                        json!({"selected":(p.index<p.rows.len()).then_some(p.index),"linkChoice":links,"template":template,"createKind":create_kind,"noteDestination":destination,"canvasDestination":canvas_destination,"parentFolder":p.parent_folder,"query":query,"token":token,"pending":busy,"error":p.error,"canCreate":create && !busy,"rows":rows,"total":p.rows.len(),"nextOffset":(end<p.rows.len()).then_some(end)}),
+                        json!({"selected":(p.index<p.rows.len()).then_some(p.index),"linkChoice":links,"graphSourceChoice":graph_choices,"graphSource":graph_source,"graphLink":graph_link,"template":template,"createKind":create_kind,"noteDestination":destination,"canvasDestination":canvas_destination,"parentFolder":p.parent_folder,"query":query,"token":token,"pending":busy,"error":p.error,"canCreate":create && !busy,"rows":rows,"total":p.rows.len(),"nextOffset":(end<p.rows.len()).then_some(end)}),
                     );
                 }
                 if args["token"] != token || busy {
                     return Err("Picker busy or changed. Inspect desktop_picker again.");
                 }
+                if stale && name!="desktop_dismiss"{return Err("Slash origin changed. Dismiss and reopen.");}
+                if matches!(name,"desktop_picker_select"|"desktop_picker_pin"|"desktop_choose")
+                    && let Some((_,Cmd::TabHit(hit)))=args["index"].as_u64().and_then(|i|p.rows.get(i as usize))
+                    && (self.jump_busy(cx) || views.picker_view_id(hit).is_none()){
+                    return Err("Tab changed or busy. Refresh the tab list first");
+                }
                 match name {
+                    "desktop_slash_literal" if matches!(p.mode,Mode::Slash(_)) => {
+                        let suffix=crate::slash::literal_suffix(args,p.rows.is_empty())?;
+                        self.slash_literal(suffix,w,cx);
+                        if self.picker.is_some(){return Err("Slash insertion unavailable");}
+                    }
+                    "desktop_picker_button" if matches!(p.mode,Mode::Palette) => {
+                        let index=args["index"].as_u64().ok_or("Missing button index")? as usize;
+                        let next=hotkeys::CommandQuery::parse(&query).button(self.appearance.language,index)?;
+                        p.input.clone().update(cx,|field,cx|{
+                            field.set_value(next.clone(),w,cx);
+                            field.focus(w,cx);
+                        });
+                        self.filter_picker(next,0,cx);
+                    }
+                    "desktop_picker_button" => {
+                        let index=args["index"].as_u64().ok_or("Missing button index")? as usize;
+                        self.apply_tab_button(buttons.get(index).ok_or("Unknown tab picker button")?,w,cx)?;
+                    }
                     "desktop_confirm_template" if p.template.is_some() => {
                         self.confirm_template(w, cx)
+                    }
+                    "desktop_picker_pin" if p.review.is_none() && p.template.is_none() => {
+                        let index = args["index"].as_u64().ok_or("Missing index")? as usize;
+                        let desired = args["pinned"].as_bool().ok_or("Missing pinned")?;
+                        let (_,cmd) = p.rows.get(index).ok_or("Unknown row")?;
+                        if blocked(cmd) {return Err("Unavailable row");}
+                        if let (Mode::OpenTabs(_),Cmd::TabHit(hit)) = (&p.mode,cmd) {
+                            if hit.pinned != Some(!desired) || !self.pin_picker_tab(index,cx) {
+                                return Err("Tab changed or unavailable. Refresh desktop_picker.");
+                            }
+                        } else {
+                            self.pin_picker_command(index,desired,cx)?;
+                        }
                     }
                     "desktop_picker_select" if p.review.is_none() && p.template.is_none() => {
                         let index = args["index"].as_u64().ok_or("Missing index")? as usize;
@@ -828,7 +1324,7 @@ impl Desk {
                         self.choose(index, w, cx);
                     }
                     "desktop_create" if create => self.create_from_picker(w, cx),
-                    "desktop_dismiss" => self.dismiss_picker(w, cx),
+                    "desktop_dismiss" => self.cancel_picker_from_origin(w, cx),
                     "desktop_filter" if p.review.is_none() && p.template.is_none() => {
                         let query = args["query"].as_str().ok_or("Missing query")?;
                         if query.chars().any(char::is_control) {
@@ -867,14 +1363,15 @@ impl Desk {
                     }
                     Cmd::Open(path.into())
                 } else {
-                    let cmd = hotkeys::COMMANDS
-                        .iter()
-                        .find(|c| args["id"] == c.id && available(c))
-                        .ok_or("Unknown or unavailable command")?
-                        .action();
+                    let cmd = resolve_command(self, args, self.command_view(), available)?;
                     self.remember_command(&cmd);
                     cmd
                 };
+                if matches!(cmd, Cmd::LocalGraphWindow) {
+                    let key = self.local_graph_window(w,cx)?;
+                    cx.notify();
+                    return Ok(json!({"dispatched":true,"window":key}));
+                }
                 self.action(cmd, w, cx);
                 cx.notify();
                 Ok(json!({"dispatched":true}))
@@ -884,28 +1381,8 @@ impl Desk {
     }
 }
 
-pub(super) fn command_page(
-    desk: &Desk,
-    args: &Value,
-    available: impl Fn(&hotkeys::Command) -> bool,
-) -> Value {
-    let offset = args["offset"].as_u64().unwrap_or(0) as usize;
-    let limit = args["limit"].as_u64().unwrap_or(25) as usize;
-    let query = args["filter"].as_str().unwrap_or("").to_lowercase();
-    let rows = hotkeys::COMMANDS
-        .iter()
-        .filter(|c| {
-            (c.id.contains(&query) || c.title.to_lowercase().contains(&query)) && available(c)
-        })
-        .collect::<Vec<_>>();
-    let entries = rows
-        .iter()
-        .skip(offset)
-        .take(limit)
-        .map(|c| json!({"id":c.id,"title":c.title,"keys":c.keys(&desk.workspace)}))
-        .collect::<Vec<_>>();
-    json!({"commands":entries,"total":rows.len(),"nextOffset":(offset+limit<rows.len()).then_some(offset+limit)})
-}
+mod commands;
+pub(super) use commands::{command_page, resolve_command};
 
 pub(super) fn picker_snapshot(
     id: EntityId,
@@ -920,9 +1397,22 @@ pub(super) fn picker_snapshot(
         hash.update(value.len().to_le_bytes());
         hash.update(value.as_bytes());
     }
-    let template = review.map(|r|json!({"target":r.list.target,"path":r.plan.path,"preview":r.plan.preview,"body":r.plan.body}));
+    for (_, cmd) in rows {
+        if let Some(command) = hotkeys::Command::lookup(cmd) {
+            hash.update(command.id.len().to_le_bytes());
+            hash.update(command.id.as_bytes());
+        } else if let Cmd::LoadLayout(name) = cmd {
+            hash.update(name.len().to_le_bytes());
+            hash.update(name.as_bytes());
+        } else if let Cmd::TabHit(hit) = cmd {
+            hash.update([match hit.pinned {None => 0, Some(false) => 1, Some(true) => 2}]);
+        }
+    }
+    let template = review.map(|r|json!({"target":r.list.target,"path":r.plan.path,"preview":r.plan.preview,"body":r.plan.body,
+        "selectionCount":r.list.selections.len(),"replacedSelections":if r.plan.body.is_empty(){0}else{r.list.selections.iter().filter(|(range,_)|!range.is_empty()).count()}}));
     if let Some(r) = review {
         hash.update(r.plan.revision.as_bytes());
+        hash.update(format!("{:?}",r.list.selections));
         hash.update(format!("{:?}", r.plan.edit.range));
         hash.update(r.plan.edit.text.as_bytes());
     }
@@ -933,6 +1423,37 @@ pub(super) fn picker_snapshot(
         hash.finalize().iter().map(|b| format!("{b:02x}")).collect(),
         template.unwrap_or(Value::Null),
     )
+}
+
+pub(super) struct WriteReceipt {
+    token: String,
+    result: Option<Result<Option<String>, String>>,
+}
+impl WriteReceipt {
+    pub(super) fn start(token: &str) -> Self {
+        Self {token: token.to_owned(), result: None}
+    }
+    pub(super) fn pending(&self) -> bool {
+        self.result.is_none()
+    }
+    pub(super) fn finish(&mut self, result: Result<Option<String>, String>) {
+        if self.pending() {
+            self.result = Some(result);
+        }
+    }
+    pub(super) fn poll(slot: Option<&Self>, a: &Value) -> Reply {
+        if a.as_object().is_none_or(|args| args.len() != 1) {
+            return Err("Supply resultToken alone to poll the last write");
+        }
+        let write = slot.filter(|r| a["resultToken"] == r.token)
+            .ok_or("Unknown or expired write result")?;
+        Ok(match &write.result {
+            None => json!({"phase":"writing"}),
+            Some(Ok(None)) => json!({"phase":"applied"}),
+            Some(Ok(Some(message))) => json!({"phase":"applied","warning":message}),
+            Some(Err(error)) => json!({"phase":"failed","error":error}),
+        })
+    }
 }
 
 pub(crate) fn digest_hex(text: &str) -> String {

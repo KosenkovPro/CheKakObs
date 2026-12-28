@@ -172,6 +172,18 @@ impl Selections {
         self.selections.len() == 1
     }
 
+    /// Promote a selection by zero-based document index without resetting
+    /// direction, stable IDs or the preferred visual column.
+    pub(super) fn promote(&mut self, index: usize) -> bool {
+        if index >= self.len() {
+            return false;
+        }
+        let mut order: Vec<_> = (0..self.len()).collect();
+        order.select_nth_unstable_by_key(index, |&i| (self.selections[i].start, i));
+        self.selections.swap(0, order[index]);
+        true
+    }
+
     /// Generates a new unique cursor id.
     pub(super) fn generate_id(&mut self) -> CursorId {
         let id = CursorId::new(self.next_id);

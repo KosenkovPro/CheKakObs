@@ -6,6 +6,7 @@ use jiff::{
 };
 use serde::Deserialize;
 mod calendar;
+mod capture;
 mod insertion;
 pub use calendar::DateLocale;
 use calendar::{Daily, Pattern};
@@ -55,6 +56,8 @@ pub struct Journal {
     pub unique_template: String,
     pub composer_template: String,
     pub daily: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub autorun: bool,
     pub templates: bool,
     pub folder: String,
     pub format: String,
@@ -77,6 +80,7 @@ impl Default for Journal {
             unique_template: String::new(),
             composer_template: String::new(),
             daily: true,
+            autorun: false,
             templates: true,
             folder: String::new(),
             format: "YYYY-MM-DD".into(),
@@ -203,6 +207,19 @@ impl Journal {
         }
         Ok(path)
     }
+    pub(crate) fn property_day_path(&self, date: &str) -> Option<String> {
+        if !self.daily || date.len() != 10 { return None; }
+        let day = date.parse::<Date>().ok()?;
+        if day.to_string() != date { return None; }
+        self.checked_daily_path(day.at(0,0,0,0)).ok()
+    }
+    pub fn daily_example(&self) -> Result<String> {
+        self.checked_daily_path(now()?)
+    }
+    pub fn template_examples(&self) -> Result<[String; 2]> {
+        let at = now()?;
+        Ok([self.format(at, &self.date)?, self.format(at, &self.time)?])
+    }
     pub fn examples(&self) -> Result<[String; 3]> {
         let at = now()?;
         Ok([
@@ -242,7 +259,7 @@ impl Journal {
     }
 }
 impl Vault {
-    fn journal_folder(&self, dir: &str, create: bool) -> Result<()> {
+    pub(crate) fn journal_folder(&self, dir: &str, create: bool) -> Result<()> {
         let check = format!("{}test.md", prefix(dir));
         self.validate_note_path(&check)?;
         let mut path = self.root.clone();
@@ -260,13 +277,19 @@ impl Vault {
         Ok(())
     }
     pub fn validate_journal(&self, j: &Journal) -> Result<()> {
-        j.examples()?;
-        let file = j.checked_daily_path(now()?)?;
-        self.validate_note_path(&file)?;
-        self.journal_folder(&j.folder, false)?;
+        self.validate_daily_settings(j)?;
+        self.validate_template_settings(j)
+    }
+    pub(crate) fn validate_template_settings(&self, j: &Journal) -> Result<()> {
+        j.template_examples()?;
         if !j.library.is_empty() {
-            self.journal_folder(&j.library, false)?
+            self.journal_folder(&j.library, false)?;
         }
+        Ok(())
+    }
+    pub(crate) fn validate_daily_settings(&self, j: &Journal) -> Result<()> {
+        self.validate_note_path(&j.daily_example()?)?;
+        self.journal_folder(&j.folder, false)?;
         if !j.template.is_empty() {
             self.read(&j.template)?;
         }

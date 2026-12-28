@@ -1,0 +1,269 @@
+use super::*;
+use std::cell::Cell;
+
+pub(crate) const EXCERPTS: usize = 12;
+pub(crate) type Choice = (usize, Option<usize>);
+
+#[derive(Default)]
+pub(crate) struct Cursor {
+    pub selected: Option<Choice>,
+    reveal: Cell<bool>,
+}
+pub(crate) struct Step {
+    pub start: usize,
+    pub expanded: Option<(usize, usize)>,
+    pub selected: Option<Choice>,
+}
+
+pub(crate) fn direction(e: &KeyDownEvent, empty: bool) -> Option<&'static str> {
+    match (e.keystroke.key.as_str(), e.keystroke.modifiers) {
+        ("down", m) if m.alt && !m.control && !m.platform && !m.shift => Some("right"),
+        ("up", m) if m.alt && !m.control && !m.platform && !m.shift => Some("left"),
+        _ => outline::direction(e, empty),
+    }
+}
+
+impl Cursor {
+    pub fn select(&mut self, choice: Option<Choice>) {
+        self.selected = choice;
+        self.reveal.set(choice.is_some());
+    }
+
+    pub fn row(&self, row: Div, choice: Choice, scroll: &ScrollHandle, d: &Desk) -> Div {
+        if self.selected != Some(choice) {
+            return row;
+        }
+        let row = row
+            .bg(d.panel_active())
+            .border_l_2()
+            .border_color(d.accent())
+            .rounded_sm();
+        if self.reveal.replace(false) {
+            outline::reveal_row(row, scroll)
+        } else {
+            row
+        }
+    }
+
+    pub fn step(
+        &self,
+        rows: &[vault::Outgoing],
+        indices: &[usize],
+        start: usize,
+        limit: usize,
+        expanded: Option<(usize, usize)>,
+        scroll: &ScrollHandle,
+        direction: &str,
+    ) -> Option<Step> {
+        self.tree_step(indices, start, limit, expanded, scroll, direction, |id| {
+            Some(rows.get(id)?.count)
+        })
+    }
+
+    pub(crate) fn tree_step(
+        &self,
+        indices: &[usize],
+        start: usize,
+        limit: usize,
+        expanded: Option<(usize, usize)>,
+        scroll: &ScrollHandle,
+        direction: &str,
+        child_count: impl Fn(usize) -> Option<usize>,
+    ) -> Option<Step> {
+        if direction == "clear" {
+            return Some(Step {
+                start,
+                expanded,
+                selected: None,
+            });
+        }
+        if start >= indices.len() || limit == 0 {
+            return None;
+        }
+        // A catalog can be ordered by frequency rather than source index.
+        // Selection and the open branch are both confined to the rendered page.
+        let rank_of = |id| {
+            indices[start..]
+                .iter()
+                .take(limit)
+                .position(|&i| i == id)
+                .map(|pos| pos + start)
+        };
+        let mut open = expanded.and_then(|(id, offset)| {
+            let rank = rank_of(id)?;
+            let count = child_count(id)?;
+            (offset < count).then_some((rank, count, offset))
+        });
+        let (rank, occ) = self
+            .selected
+            .and_then(|(id, occ)| {
+                let rank = rank_of(id)?;
+                Some((
+                    rank,
+                    occ.filter(|&j| open.is_some_and(|(r, n, _)| r == rank && j < n)),
+                ))
+            })
+            .unwrap_or((start, None));
+        let id = indices[rank];
+        let (parent, children, first) = open.unwrap_or((indices.len(), 0, 0));
+        let current = rank
+            + if rank > parent {
+                children
+            } else {
+                occ.map_or(0, |j| j + 1)
+            };
+        let last = indices.len() + children - 1;
+        let page =
+            ((f32::from(scroll.bounds().size.height) / 28.).floor() as usize).clamp(1, limit);
+        let flat = match direction {
+            "first" => 0,
+            "last" => last,
+            "up" => current.saturating_sub(usize::from(self.selected.is_some())),
+            "down" => (current + usize::from(self.selected.is_some())).min(last),
+            "pageUp" => current.saturating_sub(page),
+            "pageDown" => (current + page).min(last),
+            "left" => {
+                if parent == rank && occ.is_none() {
+                    open = None;
+                }
+                rank + if rank > parent { children } else { 0 }
+            }
+            "right" => {
+                if rank == parent {
+                    if occ.is_none() {
+                        rank + 1 + first
+                    } else {
+                        current
+                    }
+                } else {
+                    let n = child_count(id)?;
+                    open = (n > 0).then_some((rank, n, 0));
+                    rank
+                }
+            }
+            _ => return None,
+        };
+        let (rank, occ) = match open {
+            Some((r, n, _)) if flat > r + n => (flat - n, None),
+            Some((r, _, _)) if flat > r => (r, Some(flat - r - 1)),
+            _ => (flat, None),
+        };
+        let start = if (start..start + limit).contains(&rank) {
+            start
+        } else {
+            rank / limit * limit
+        };
+        let expanded = open
+            .filter(|(r, _, _)| (start..start + limit).contains(r))
+            .map(|(r, _, offset)| {
+                let offset = occ.map_or(offset, |j| j / EXCERPTS * EXCERPTS);
+                (indices[r], offset)
+            });
+        Some(Step {
+            start,
+            expanded,
+            selected: Some((*indices.get(rank)?, occ)),
+        })
+    }
+}
+
+impl Cursor {
+    pub(crate) fn group_step(
+        &self,
+        total: usize,
+        hits: Option<&[usize]>,
+        children: impl Fn(usize) -> usize,
+        start: usize,
+        limit: usize,
+        expanded: Option<(usize, usize)>,
+        scroll: &ScrollHandle,
+        direction: &str,
+    ) -> Option<Step> {
+        if direction == "clear" {
+            return Some(Step {
+                start,
+                expanded,
+                selected: None,
+            });
+        }
+        let count = hits.as_ref().map_or(total, |h| h.len());
+        if start >= count || limit == 0 {
+            return None;
+        }
+        let id_at = |pos: usize| hits.as_ref().map_or(pos, |h| h[pos]);
+        let selected = self.selected.and_then(|(id, occ)| {
+            let rank = match &hits {
+                Some(h) => h.binary_search(&id).ok()?,
+                None => id,
+            };
+            (rank < count && (start..start + limit).contains(&rank)).then_some((rank, occ))
+        });
+        let (mut rank, mut occ) = selected.unwrap_or((start, None));
+        let uses = |r| children(id_at(r));
+        let first_use = |r| {
+            expanded
+                .filter(|(i, _)| *i == id_at(r))
+                .map_or(0, |(_, j)| j)
+        };
+        let page =
+            ((f32::from(scroll.bounds().size.height) / 52.).floor() as usize).clamp(1, limit);
+        match direction {
+            "first" => {
+                rank = 0;
+                occ = None
+            }
+            "last" => {
+                rank = count - 1;
+                occ = None
+            }
+            "pageUp" => {
+                rank = rank.saturating_sub(page);
+                occ = None
+            }
+            "pageDown" => {
+                rank = (rank + page).min(count - 1);
+                occ = None
+            }
+            "left" => occ = None,
+            "right" => {
+                if occ.is_none() && uses(rank) > 0 {
+                    occ = Some(first_use(rank))
+                }
+            }
+            "up" => {
+                if let Some(j) = occ {
+                    occ = j.checked_sub(1)
+                } else if rank > 0 && selected.is_some() {
+                    rank -= 1;
+                    occ = uses(rank).checked_sub(1)
+                }
+            }
+            "down" => {
+                if selected.is_some() {
+                    let next = occ.map_or_else(|| first_use(rank), |j| j + 1);
+                    if next < uses(rank) {
+                        occ = Some(next)
+                    } else if rank + 1 < count {
+                        rank += 1;
+                        occ = None
+                    }
+                }
+            }
+            _ => return None,
+        }
+        let id = id_at(rank);
+        let next_start = if (start..start + limit).contains(&rank) {
+            start
+        } else {
+            rank / limit * limit
+        };
+        let expanded = occ
+            .map(|j| (id, j / EXCERPTS * EXCERPTS))
+            .or_else(|| if next_start == start { expanded } else { None });
+        Some(Step {
+            start: next_start,
+            expanded,
+            selected: Some((id, occ)),
+        })
+    }
+}

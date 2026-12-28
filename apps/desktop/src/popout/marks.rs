@@ -157,6 +157,7 @@ impl Popout {
     }
 
     pub(super) fn marks_view(&self, d: &Desk, h: AnyWindowHandle, cx: &Context<Self>) -> Div {
+        let lang = d.appearance.language;
         let rows = d.visible_marks();
         let hover = d.selected();
         let accent = d.accent();
@@ -173,8 +174,7 @@ impl Popout {
             .flex()
             .flex_col()
             .min_h_0()
-            .w(px(272.))
-            .max_w(relative(0.48))
+            .w_full()
             .bg(d.panel())
             .px_2()
             .py_1()
@@ -185,7 +185,7 @@ impl Popout {
                     .items_center()
                     .py_1()
                     .gap_1()
-                    .child(div().flex_1().text_color(accent).child("Закладки"))
+                    .child(div().flex_1().text_color(accent).child(lang.text("Закладки", "Bookmarks")))
                     .when_some(d.fold_marks_button(&rows), |row, (button, fold)| {
                         let source = rows.clone();
                         row.child(button.on_click(cx.listener(move |p, _, _, cx| {
@@ -197,15 +197,15 @@ impl Popout {
                             div()
                                 .id("mark-window-tab")
                                 .role(Role::Button)
-                                .aria_label("Добавить текущую заметку в закладки")
+                                .aria_label(lang.text("Добавить текущую заметку в закладки", "Bookmark current note"))
                                 .cursor_pointer()
                                 .px_2()
                                 .rounded_md()
                                 .hover(move |b| b.bg(hover))
                                 .child("+")
-                                .tooltip(|w, cx| {
+                                .tooltip(move |w, cx| {
                                     gpui_component::tooltip::Tooltip::new(
-                                        "Текущая заметка в закладки…",
+                                        lang.text("Текущая заметка в закладки…", "Bookmark current note…"),
                                     )
                                     .build(w, cx)
                                 })
@@ -236,7 +236,7 @@ impl Popout {
                         div()
                             .id("close-window-marks")
                             .role(Role::Button)
-                            .aria_label("Закрыть закладки")
+                            .aria_label(lang.text("Закрыть закладки", "Close bookmarks"))
                             .cursor_pointer()
                             .px_2()
                             .rounded_md()
@@ -247,7 +247,7 @@ impl Popout {
             );
         panel = panel.children(d.transfer_bar(self.desk.clone()));
         if rows.rows.is_empty() {
-            return panel.child(div().p_2().child("Пока нет закладок"));
+            return panel.child(div().p_2().child(lang.text("Пока нет закладок", "No bookmarks yet")));
         }
         panel = panel.child(
             uniform_list(
@@ -340,7 +340,7 @@ impl Popout {
                 .id("window-root-marks")
                 .text_xs()
                 .py_2()
-                .child("Перетащите сюда для возврата в корень")
+                .child(lang.text("Перетащите сюда для возврата в корень", "Drop here to move to the root"))
                 .drag_over::<Drag>(move |b, _, _, _| b.border_t_2().border_color(accent))
                 .on_drop(cx.listener(|p, drag: &Drag, _, cx| p.move_mark(drag, None, false, cx))),
         )

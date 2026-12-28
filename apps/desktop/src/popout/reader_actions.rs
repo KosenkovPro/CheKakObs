@@ -72,14 +72,36 @@ impl Popout {
         cx: &Context<Self>,
     ) -> AnyElement {
         let path = pic.path.clone();
+        let link = pic.link.clone();
+        let displayed = self.id.and_then(|id|self.readers.get(&id).map(|r|(id,Arc::downgrade(&r.sources))));
+        let hover = displayed.clone();
+        let hint = d.appearance.language.text("Alt + щелчок · открыть изображение", "Alt + click to open image");
         div()
             .id(SharedString::from(format!("reader-picture-{i}-{at}")))
             .max_w_full()
             .cursor_pointer()
             .child(d.pictures.view(pic))
-            .on_click(cx.listener(move |p, _, w, cx| {
+            .when_some(link.clone(), |el,(from,target)|el
+                .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(hint).build(w,cx))
+                .on_mouse_move(cx.listener(move|p,e:&MouseMoveEvent,w,cx|{
+                    let Some((id,page))=&hover else {return};
+                    let Some(reader)=p.readers.get(id).filter(|r|p.id==Some(*id) && page.ptr_eq(&Arc::downgrade(&r.sources))) else {return};
+                    let h=w.window_handle();
+                    let _=p.desk.update(cx,|s,cx|{
+                        if let Some(t)=s.window_tab(h).filter(|t|t.e.entity_id()==*id && reader.current_for(t,cx)){
+                            s.reader_link_preview(t.e.clone(),Some(h),page.clone(),&from,&target,e,cx);
+                        }
+                    });
+                })))
+            .on_click(cx.listener(move |p, e:&ClickEvent, w, cx| {
                 cx.stop_propagation();
-                p.enlarge_picture(path.clone(), w, cx);
+                let Some((id,page))=&displayed else {return};
+                if p.id!=Some(*id) || !p.readers.get(id).is_some_and(|r|page.ptr_eq(&Arc::downgrade(&r.sources))) {return}
+                if let Some(cmd)=reading::linked_picture_cmd(&link,e.modifiers()) {
+                    p.route_from(cmd,Some(links::Origin::Reading(*id,page.clone())),None,w,cx);
+                } else {
+                    p.enlarge_picture(path.clone(), w, cx);
+                }
             }))
             .into_any_element()
     }

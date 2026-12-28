@@ -114,11 +114,52 @@ impl<'a> Defined<'a> {
         let mut links: Vec<_> = graph::visible_links(src, visible)
             .filter(|(r, ..)| !self.overlaps(r))
             .collect();
+        // For a reference containing literal pictures, navigation belongs
+        // to the entire use. Keep the inner destinations in the rewrite
+        // stream, and expand them again for graph occurrences below.
+        let mut covered: Vec<&Range<usize>> = Vec::new();
+        if src.contains("![") {
+            for (span, _, _) in &self.uses {
+                let raw = &src[span.clone()];
+                if covered.last().is_none_or(|last| last.end <= span.start)
+                    && raw.contains("![")
+                    && !graph::linked_images(raw).is_empty()
+                {
+                    covered.push(span);
+                }
+            }
+            links.retain(|(r, ..)| {
+                let i = covered.partition_point(|outer| outer.end <= r.start);
+                !covered
+                    .get(i)
+                    .is_some_and(|outer| outer.start <= r.start && r.end <= outer.end)
+            });
+        }
         if rewrite {
+            // Rebuild the literal destinations from the validated caption.
+            // A standalone scan can mistake a nested caption for a link.
+            for span in covered {
+                for (inner, address) in graph::linked_images(&src[span.clone()]) {
+                    if let Some((at, image)) = address {
+                        links.push((
+                            span.start + inner.start..span.start + inner.end,
+                            span.start + at,
+                            image,
+                        ));
+                    }
+                }
+            }
             links.extend(self.addresses.iter().cloned());
         } else {
             let inline = links.len();
             for entry in &self.uses {
+                let enclosing = covered.partition_point(|outer| outer.end <= entry.0.start);
+                if covered
+                    .get(enclosing)
+                    .is_some_and(|outer| outer.start < entry.0.start && entry.0.end <= outer.end)
+                {
+                    continue;
+                }
                 let i = links[..inline].partition_point(|(r, ..)| r.end <= entry.0.start);
                 if links[..inline]
                     .get(i)
@@ -144,14 +185,58 @@ impl<'a> Defined<'a> {
                     .is_none_or(|row| row.source.start >= r.end || row.contains_span(r))
             });
         }
-        links
+        if rewrite {
+            addresses(src, links, &[])
+        } else {
+            links
+        }
     }
 }
 
+// Navigation sees one clickable object. Indexing and byte replacements need
+// disjoint ranges in source order, images first and outer destination last.
+fn addresses<'a>(src: &'a str, links: Vec<Link<'a>>, uses: &[Link<'a>]) -> Vec<Link<'a>> {
+    if !src.contains("![") {
+        return links;
+    }
+    let mut result = Vec::with_capacity(links.len());
+    for (mut span, pos, target) in links {
+        let raw = &src[span.clone()];
+        if raw.contains("![")
+            && let Some(label) = graph::caption_range(raw)
+            && (span.start + label.end < pos || !span.contains(&pos))
+        {
+            let images = graph::linked_images(raw);
+            if !images.is_empty() {
+                for (inner, literal) in images {
+                    let range = span.start + inner.start..span.start + inner.end;
+                    if let Some((at, image)) = literal {
+                        result.push((range, span.start + at, image));
+                    } else {
+                        // Only the occurrence stream includes reference uses.
+                        // A write visits the single definition address instead.
+                        let i = uses.partition_point(|(r, ..)| r.start < range.start);
+                        if let Some(found) = uses.get(i).filter(|(r, ..)| *r == range) {
+                            result.push(found.clone());
+                        }
+                    }
+                }
+                span.start += label.end;
+            }
+        }
+        result.push((span, pos, target));
+    }
+    result
+}
+
 pub(crate) fn occurrences(text: &str) -> std::vec::IntoIter<Link<'_>> {
-    Defined::parse(text)
-        .merge(text, &references::mask_code(text), false)
-        .into_iter()
+    let defined = Defined::parse(text);
+    addresses(
+        text,
+        defined.merge(text, &references::mask_code(text), false),
+        &defined.uses,
+    )
+    .into_iter()
 }
 
 pub(crate) fn caption(raw: &str) -> Option<Range<usize>> {

@@ -15,8 +15,21 @@ impl Desk {
             }
         };
         Some(vault::WindowPanel {
+            catalog_active: r.catalog.active,
+            catalog_by_count: r.catalog.by_count,
+            catalog_filter: safe(r.catalog.input.as_ref().map_or_else(
+                || r.catalog.initial_query.clone(),
+                |q| q.read(cx).value().to_string(),
+            )),
+            companion: r.companion.or(r.preferred_companion),
+            docked: r.docked.clone(),
+            navigation_percent: (r.navigation_percent != 50).then_some(r.navigation_percent),
+            width: (r.width != DEFAULT_WIDTH).then_some(r.width),
             tags: self.window_tag_state(id).or_else(|| r.tags.clone()),
             backlink_options: r.panel.window_options(),
+            mention_options: Some(r.plain.window_options()),
+            mention_filter: safe(r.plain.filter.read(cx).value().to_string()),
+            show_mention_filter: r.plain.show_filter,
             kind: r.kind,
             visible: r.visible,
             pin: r
@@ -26,7 +39,7 @@ impl Desk {
             filters: r.index.filters(cx).map(safe),
             backlinks: safe(r.panel.filter.read(cx).value().to_string()),
             show_filter: r.panel.show_filter,
-            outline: r.index.snapshot_outline(self),
+            outline: r.index[RightTab::Outline].snapshot_outline(self),
         })
     }
 
@@ -57,7 +70,21 @@ impl Desk {
                 .find(|t| t.n.path == *path)
                 .map(|t| t.e.entity_id())
         });
-        let mut panel = backlinks::Panel::new(w, cx);
+        let mut plain = backlinks::Panel::new(w, cx, self.appearance.language);
+        let (options, query, show) = match state.mention_options {
+            Some(options) => (options, state.mention_filter, state.show_mention_filter),
+            None => (
+                state.backlink_options.clone(),
+                state.backlinks.clone(),
+                state.show_filter,
+            ),
+        };
+        plain.restore_options(options);
+        plain.show_filter = show;
+        if !query.is_empty() {
+            plain.filter.update(cx, |q, cx| q.set_value(query, w, cx));
+        }
+        let mut panel = backlinks::Panel::new(w, cx, self.appearance.language);
         panel.restore_options(state.backlink_options);
         panel.show_filter = state.show_filter;
         if !state.backlinks.is_empty() {
@@ -65,18 +92,31 @@ impl Desk {
                 .filter
                 .update(cx, |q, cx| q.set_value(state.backlinks, w, cx));
         }
-        let mut index = references::Index::new(w, cx, state.filters, state.outline);
-        index.select_filter(kind);
+        let index = references::Indices::new(w, cx, state.filters, state.outline, self.appearance.language);
         self.window_mentions.insert(
             window.window_id(),
             Rail {
+                docked: state.docked,
+                preferred_companion: state.companion,
+                companion: None,
+                navigation_percent: state.navigation_percent.unwrap_or(50).clamp(20, 80),
                 window,
+                width: state.width.unwrap_or(DEFAULT_WIDTH).clamp(160, 600),
                 tags: state.tags,
                 pin,
                 visible: state.visible,
                 kind,
                 index,
                 panel,
+                plain,
+                catalog: {
+                    let mut catalog = crate::properties::CatalogPanel::default();
+                    catalog.active = state.catalog_active;
+                    catalog.by_count = state.catalog_by_count;
+                    catalog.initial_query = state.catalog_filter;
+                    catalog
+                },
+                history: None,
                 suggestions: None,
                 jump: Arc::new(()),
                 error: None,

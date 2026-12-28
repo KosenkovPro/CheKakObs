@@ -6,6 +6,64 @@ use serde_json::{Value, json};
 const STALE: &str = "Property catalog changed. Refresh desktop_property_catalog.";
 const INVALID: &str = "Unavailable property catalog operation or arguments";
 
+use crate::properties::form_mcp::{InputChange, field_selection, history};
+
+fn field_operation(op: &str) -> bool {
+    matches!(
+        op,
+        "selectInput" | "replaceInputRange" | "undoInput" | "redoInput"
+    )
+}
+
+fn edit_field(
+    input: &Entity<InputState>,
+    op: &str,
+    a: &Value,
+    batch: bool,
+    w: &mut Window,
+    cx: &mut App,
+) -> Reply {
+    let mut fields = match op {
+        "selectInput" => vec!["start", "end", "reversed"],
+        "replaceInputRange" => vec!["start", "end", "text"],
+        "setName" => vec!["newName"],
+        "filter" => vec!["query"],
+        "undoInput" | "redoInput" => vec![],
+        _ => return Err(INVALID),
+    };
+    if batch && field_operation(op) {
+        fields.push("inputToken");
+    }
+    check_parameters(a, &fields)?;
+    if matches!(op, "undoInput" | "redoInput") {
+        return history(input.clone(), op == "undoInput", w, cx);
+    }
+    let previous = input.read(cx).value().to_string();
+    let range = if matches!(op, "filter" | "setName") {
+        0..previous.len()
+    } else {
+        let start = a["start"].as_u64().ok_or(INVALID)? as usize;
+        let end = a["end"].as_u64().ok_or(INVALID)? as usize;
+        start..end
+    };
+    let text = if op == "selectInput" {
+        None
+    } else {
+        let key = match op {
+            "filter" => "query",
+            "setName" => "newName",
+            _ => "text",
+        };
+        let text = a[key].as_str().ok_or(INVALID)?;
+        let removed = previous.get(range.clone()).ok_or(INVALID)?;
+        if previous.chars().count() - removed.chars().count() + text.chars().count() > 4096 {
+            return Err(INVALID);
+        }
+        Some(text.to_owned())
+    };
+    InputChange::checked(input, previous, range, a["reversed"] == true, text)?.run(w, cx)
+}
+
 pub(super) struct Review {
     pub(super) token: String,
     next: Option<(usize, usize)>,
@@ -34,6 +92,17 @@ fn validate_cursor(a: &Value, token: &str) -> Result<(), &'static str> {
     Ok(())
 }
 impl Batch {
+    fn input_token(&self, cx: &App) -> String {
+        digest_hex(
+            &json!([
+                self.review.token,
+                field_selection(&self.input, cx),
+                self.input.read(cx).value().as_ref()
+            ])
+            .to_string(),
+        )
+    }
+
     fn read_batch(&mut self, a: &Value, cx: &App) -> Reply {
         check_parameters(a, &["offset", "itemOffset", "limit"])?;
         validate_cursor(a, &self.review.token)?;
@@ -41,8 +110,19 @@ impl Batch {
             "state":if self.writing{"writing"}else if self.preparing{"preparing"}else if self.error.is_some(){"error"}else if self.plan.is_some(){"review"}else{"editing"},
             "error":self.error,"property":self.index.map(|i|&self.source.keys[i].name),
             "skipped":self.source.skipped,"dependenciesOmitted":self.usage.omitted});
+        out["scrollY"] = json!(-f32::from(self.scroll.offset().y));
+        out["maxScrollY"] = json!(f32::from(self.scroll.max_offset().y));
+        out["filesVisible"] = json!(
+            self.plan
+                .as_ref()
+                .map_or(0, |p| p.files().len().min(self.limit))
+        );
+        out["dependenciesVisible"] = json!(self.dependency_count().min(self.usage_limit));
+        out["dependencies"] = json!(self.dependency_count());
         if self.index.is_some() {
             let value = self.input.read(cx).value();
+            out["inputSelection"] = field_selection(&self.input, cx);
+            out["inputToken"] = json!(self.input_token(cx));
             out["newName"] = json!((value.len() <= 16384).then_some(value.as_ref()));
         }
         let Some(plan) = &self.plan else {
@@ -121,9 +201,13 @@ impl CatalogPanel {
             &json!([
                 "properties",
                 self.epoch,
+                self.input.as_ref().map(|q| field_selection(q, cx)),
                 q,
                 self.by_count,
                 self.expanded,
+                self.page,
+                self.unused_limit,
+                self.cursor.selected,
                 workspace.property_types
             ])
             .to_string(),
@@ -140,38 +224,51 @@ impl CatalogPanel {
         validate_cursor(a, token)?;
         let offset = number(a, "offset", 0);
         let limit = number(a, "limit", 25);
+        let selected = self.cursor.selected;
+        let selection=selected.and_then(|(i,j)|{
+            if let Some(key)=data.keys.get(i){
+                let rank=self.indices.iter().skip(self.page).take(PAGE).position(|&id|id==i)?+self.page;
+                Some(json!({"property":key.name,"index":rank,"unused":false,"fileIndex":j,"path":j.and_then(|n|key.files.get(n)).map(|p|p.as_ref())}))
+            }else{
+                let rank=i-data.keys.len();
+                let (name,_)=workspace.property_types.get(self.unused.get(rank)?)?;
+                Some(json!({"property":name,"index":rank,"unused":true}))
+            }
+        });
         let (total, (items, next)) = if let Some(name) = a["property"].as_str() {
             if a.get("unused").is_some() {
                 return Err(INVALID);
             }
-            let key = self
+            let &i = self
                 .indices
                 .iter()
-                .map(|&i| &data.keys[i])
-                .find(|k| k.name == name)
+                .find(|&&i| data.keys[i].name == name)
                 .ok_or(INVALID)?;
+            let key = &data.keys[i];
             let n = key.files.len();
+            let preferred=workspace.property_type(&key.name);
             let rows = key
                 .files
                 .iter()
                 .skip(offset)
                 .take(limit)
-                .map(|path| json!({"path":path.as_ref()}));
+                .enumerate()
+                .map(|(j,path)| json!({"path":path.as_ref(),"selected":selected==Some((i,Some(offset+j))),"format":key.file_format(offset+j),"suggestedFormat":preferred,"typeMismatch":key.file_mismatch(offset+j,preferred)}));
             (n, record_page(a, offset, n, rows)?)
         } else if a["unused"] == true {
             let n = self.unused.len();
-            let rows = self.unused.iter().skip(offset).take(limit).map(|key| {
+            let rows = self.unused.iter().enumerate().skip(offset).take(limit).map(|(i,key)| {
                 let Some((name, kind)) = workspace.property_types.get(key) else {
                     return json!({"stale":true});
                 };
-                json!({"property":name,"format":kind})
+                json!({"property":name,"format":kind,"selected":selected==Some((data.keys.len()+i,None))})
             });
             (n, record_page(a, offset, n, rows)?)
         } else {
             let n = self.indices.len();
             let rows=self.indices.iter().skip(offset).take(limit).map(|&i|{
                 let k=&data.keys[i];
-                json!({"property":k.name,"types":k.types,"files":k.files.len(),"format":workspace.property_type(&k.name),
+                json!({"property":k.name,"selected":selected==Some((i,None)),"types":k.types,"files":k.files.len(),"mismatchCount":k.mismatches(workspace.property_type(&k.name)),"format":workspace.property_type(&k.name),
                     "expandedOffset":self.expanded.filter(|(idx,_)|*idx==i).map(|(_,start)|start)})
             });
             (n, record_page(a, offset, n, rows)?)
@@ -182,7 +279,10 @@ impl CatalogPanel {
         let query = self.input.as_ref().map(|q| q.read(cx).value().to_string());
         Ok(
             json!({"state":"ready","token":token,"scanned":data.scanned,"skipped":data.skipped,"recovery":data.recovery.is_some(),
-            "query":query,"order":if self.by_count{"count"}else{"name"},"unusedCount":self.unused.len(),
+            "mismatchCount":self.mismatches,"selection":selection,"page":self.page/PAGE,"pages":self.indices.len().div_ceil(PAGE),
+            "displayStart":self.page,"pageSize":PAGE,"filesPerPage":FILES,"unusedVisible":if self.page==0{self.unused_limit.min(self.unused.len())}else{0},
+            "scrollY":-f32::from(self.scroll.offset().y),"maxScrollY":f32::from(self.scroll.max_offset().y),
+            "query":query,"inputSelection":self.input.as_ref().map(|q|field_selection(q,cx)),"order":if self.by_count{"count"}else{"name"},"unusedCount":self.unused.len(),
             "items":items,"nextOffset":next,"total":total}),
         )
     }
@@ -214,11 +314,19 @@ impl Desk {
                 Some(Err(message)) => json!({"state":"error","job":job,"error":message}),
             });
         }
-        if !self.workspace.properties
-            || !self.sidebar.catalog.active
-            || !self.sidebar_visible()
-            || self.right_tab() != RightTab::Properties
-        {
+        let owner = self.catalog_owner(w);
+        let visible = match owner {
+            None => {
+                self.sidebar.catalog.active
+                    && self.sidebar_visible()
+                    && self.inspector_shows(RightTab::Properties)
+            }
+            Some(id) => self
+                .window_mentions
+                .get(&id)
+                .is_some_and(|r| r.shows(RightTab::Properties) && r.catalog.active),
+        };
+        if !self.workspace.properties || !visible {
             return Err("Open All Properties via desktop_execute all-properties");
         }
         if !read
@@ -230,19 +338,71 @@ impl Desk {
             return Err("Finish current operation first");
         }
         let op = a["operation"].as_str().unwrap_or_default();
-        if !read && op != "open" && a.get("path").is_some() {
+        if !read && !matches!(op, "select" | "open") && a.get("path").is_some() {
             return Err(INVALID);
         }
         let p = &mut self.sidebar.catalog;
         if p.writing() {
             return Ok(json!({"state":"writing","job":p.outcome.as_ref().map(|(id,_)|id)}));
         }
-        if let Some(b) = &mut p.batch {
+        if p.batch_owner != owner
+            && p.batch.is_some()
+            && matches!(op, "rename" | "beginRename" | "recover")
+        {
+            return Err("Finish the property batch in the other window first");
+        }
+        if p.batch_owner == owner
+            && let Some(b) = &mut p.batch
+        {
             if read {
                 return b.read_batch(a, cx);
             }
             if a["token"] != b.review.token || b.writing || b.input.read(cx).is_composing() {
                 return Err(STALE);
+            }
+            if (op == "setName" || field_operation(op)) && b.index.is_some() {
+                if field_operation(op) && a["inputToken"] != b.input_token(cx) {
+                    return Err(STALE);
+                }
+                let result = edit_field(&b.input, op, a, true, w, cx);
+                // Revoke approval before replying, even if a field normalized the edit.
+                b.sync_name(cx);
+                cx.notify();
+                return result.map(|_| {
+                    json!({"state":if op=="setName" {"editing"} else {"updated"},
+                    "token":b.review.token,"inputToken":b.input_token(cx)})
+                });
+            }
+            if matches!(
+                op,
+                "scroll" | "moreFiles" | "moreDependencies" | "copyImpact"
+            ) {
+                check_parameters(a, if op == "scroll" { &["pixels"] } else { &[] })?;
+                match op {
+                    "scroll" => {
+                        let pixels = a["pixels"].as_u64().ok_or(INVALID)?;
+                        b.scroll.set_offset(point(
+                            px(0.),
+                            -px(pixels as f32).min(b.scroll.max_offset().y),
+                        ));
+                    }
+                    "moreFiles" if b.plan.as_ref().is_some_and(|p| b.limit < p.files().len()) => {
+                        b.limit += PAGE
+                    }
+                    "moreDependencies"
+                        if b.plan.is_some() && b.usage_limit < b.dependency_count() =>
+                    {
+                        b.usage_limit += PAGE
+                    }
+                    "copyImpact" => {
+                        let report = b.impact_report().ok_or(INVALID)?;
+                        cx.write_to_clipboard(ClipboardItem::new_string(report));
+                        self.status = "Отчёт о зависимостях скопирован".into();
+                    }
+                    _ => return Err(INVALID),
+                }
+                cx.notify();
+                return Ok(json!({"state":"dispatched"}));
             }
             if op == "preview" && b.index.is_some() && !b.preparing {
                 check_parameters(a, &[])?;
@@ -252,7 +412,7 @@ impl Desk {
             if op == "cancel" {
                 check_parameters(a, &[])?;
                 p.batch = None;
-                self.focus_document(w, cx);
+                self.focus_catalog_source(w, cx);
                 cx.notify();
                 return Ok(json!({"state":"cancelled"}));
             }
@@ -285,13 +445,22 @@ impl Desk {
             }
             return Ok(json!({"state":"writing","job":job}));
         }
+        let shared_epoch = p.epoch;
+        let ready = p.watch.is_some();
+        let p = catalog_mut!(self, owner, return Err(STALE));
+        if owner.is_some() && (p.shared_epoch != shared_epoch || (!ready && p.watch.is_some())) {
+            if read {
+                return Ok(json!({"state":"loading"}));
+            }
+            return Err(STALE);
+        }
         if !read && op == "refresh" {
             check_parameters(a, &[])?;
             if a["token"] != p.catalog_token(&self.workspace, cx) {
                 return Err(STALE);
             }
-            p.force = true;
-            p.invalidate();
+            self.sidebar.catalog.force = true;
+            self.sidebar.catalog.invalidate();
             cx.notify();
             return Ok(json!({"state":"loading"}));
         }
@@ -312,8 +481,23 @@ impl Desk {
         if a["token"] != token || p.input.as_ref().is_some_and(|q| q.read(cx).is_composing()) {
             return Err(STALE);
         }
+        if field_operation(op) || op == "filter" {
+            let input = p.input.as_ref().ok_or(STALE)?;
+            let result = edit_field(input, op, a, false, w, cx)?;
+            cx.notify();
+            return Ok(if op == "filter" {
+                json!({"state":"dispatched"})
+            } else {
+                result
+            });
+        }
         let allowed: &[&str] = match op {
-            "filter" => &["query"],
+            "navigate" => &["direction"],
+            "select" => &["property", "unused"],
+            "nextMismatch" | "previousMismatch" | "clearSelection" | "moreUnused" => &[],
+            "page" => &["page"],
+            "scroll" => &["pixels"],
+            "beginRename" | "copyName" => &["property"],
             "sort" => &["order"],
             "expand" => &["property", "offset"],
             "open" | "collapse" | "search" | "resetType" => &["property"],
@@ -324,29 +508,102 @@ impl Desk {
         };
         check_parameters(a, allowed)?;
         match op {
-            "filter" => {
-                let text = a["query"]
-                    .as_str()
-                    .filter(|s| !s.chars().any(char::is_control))
-                    .ok_or(INVALID)?;
-                p.input
-                    .as_ref()
-                    .ok_or(STALE)?
-                    .update(cx, |v, cx| v.set_value(text.to_owned(), w, cx));
-                p.filter(&self.workspace, cx);
+            "nextMismatch" | "previousMismatch" => {
+                if !p.jump_mismatch(&data,&self.workspace,op=="previousMismatch"){
+                    return Err("No type mismatches in the filtered catalog");
+                }
+            }
+            "navigate" | "clearSelection" => {
+                let dir = if op == "clearSelection" {
+                    "clear"
+                } else {
+                    a["direction"].as_str().ok_or(INVALID)?
+                };
+                if !p.navigate(&data, dir) {
+                    return Err(INVALID);
+                }
+            }
+            "page" => {
+                let page = number(a, "page", usize::MAX);
+                if page >= p.indices.len().div_ceil(PAGE) {
+                    return Err(INVALID);
+                }
+                p.page = page * PAGE;
+                p.expanded = None;
+                p.cursor.select(None);
+                p.scroll = ScrollHandle::new();
+            }
+            "scroll" => {
+                let pixels = a["pixels"].as_u64().ok_or(INVALID)?;
+                p.scroll.set_offset(point(
+                    px(0.),
+                    -px(pixels as f32).min(p.scroll.max_offset().y),
+                ));
+            }
+            "moreUnused" => {
+                if p.page != 0 || p.unused_limit >= p.unused.len() {
+                    return Err(INVALID);
+                }
+                p.unused_limit += PAGE;
             }
             "sort" => {
-                p.by_count = match a["order"].as_str() {
+                let by_count = match a["order"].as_str() {
                     Some("count") => true,
                     Some("name") => false,
                     _ => return Err(INVALID),
                 };
-                p.filter(&self.workspace, cx);
+                p.resort(by_count, &self.workspace, cx);
             }
             "recover" if data.recovery.is_some() => self.begin_batch(None, None, w, cx),
             _ => {
                 let key = a["property"].as_str().ok_or(INVALID)?;
                 let position = p.indices.iter().position(|&i| data.keys[i].name == key);
+                if op == "copyName" {
+                    if position.is_none()
+                        && !p.unused.iter().any(|k| {
+                            self.workspace
+                                .property_types
+                                .get(k)
+                                .is_some_and(|(n, _)| n == key)
+                        })
+                    {
+                        return Err(INVALID);
+                    }
+                    cx.write_to_clipboard(ClipboardItem::new_string(key.to_owned()));
+                    return Ok(json!({"state":"copied"}));
+                }
+                if op == "select" && a["unused"] == true {
+                    if a.get("path").is_some() {
+                        return Err(INVALID);
+                    }
+                    let index = p
+                        .unused
+                        .iter()
+                        .position(|k| {
+                            self.workspace
+                                .property_types
+                                .get(k)
+                                .is_some_and(|(n, _)| n == key)
+                        })
+                        .ok_or(INVALID)?;
+                    p.select_unused(data.keys.len(), index);
+                    cx.notify();
+                    return Ok(json!({"state":"dispatched"}));
+                }
+                if op == "search"
+                    && position.is_none()
+                    && self.workspace.search_enabled
+                    && !key.chars().any(char::is_control)
+                    && p.unused.iter().any(|k| {
+                        self.workspace
+                            .property_types
+                            .get(k)
+                            .is_some_and(|(n, _)| n == key)
+                    })
+                {
+                    self.find_catalog_key(key, w, cx);
+                    return Ok(json!({"state":"dispatched"}));
+                }
                 if op == "resetType" || op == "setType" {
                     let unused = p.unused.iter().any(|k| {
                         self.workspace
@@ -354,7 +611,7 @@ impl Desk {
                             .get(k)
                             .is_some_and(|(n, _)| n == key)
                     });
-                    if position.is_none() && !(unused && op == "resetType") {
+                    if position.is_none() && !unused {
                         return Err(INVALID);
                     }
                     let kind = if op == "resetType" {
@@ -378,17 +635,32 @@ impl Desk {
                 let i = p.indices[rank];
                 let k = &data.keys[i];
                 match op {
+                    "select" => {
+                        let file = if let Some(path) = a["path"].as_str() {
+                            Some(
+                                k.files
+                                    .binary_search_by(|s| s.as_ref().cmp(path))
+                                    .map_err(|_| INVALID)?,
+                            )
+                        } else {
+                            None
+                        };
+                        p.select_key(rank, file);
+                    }
+                    "beginRename" if data.recovery.is_none() => {
+                        self.begin_batch(Some(i), None, w, cx)
+                    }
                     "expand" => {
                         let start = number(a, "offset", 0);
                         if start >= k.files.len() {
                             return Err(INVALID);
                         }
-                        p.page = rank / PAGE * PAGE;
+                        p.select_key(rank, None);
                         p.expanded = Some((i, start / FILES * FILES));
-                        p.scroll = ScrollHandle::new();
                     }
                     "collapse" if p.expanded.is_some_and(|(index, _)| index == i) => {
-                        p.expanded = None
+                        p.expanded = None;
+                        p.cursor.select(Some((i, None)));
                     }
                     "search"
                         if self.workspace.search_enabled && !key.chars().any(char::is_control) =>
@@ -402,12 +674,14 @@ impl Desk {
                         {
                             return Err(INVALID);
                         }
-                        self.action(Cmd::Open(path.to_owned()), w, cx);
+                        self.open_catalog_note(path.to_owned(), w, cx);
                     }
                     "rename" if data.recovery.is_none() => {
                         let target = a["newName"]
                             .as_str()
-                            .filter(|s| s.trim() == *s && !s.chars().any(char::is_control))
+                            .filter(|s| {
+                                !s.is_empty() && s.trim() == *s && !s.chars().any(char::is_control)
+                            })
                             .ok_or(INVALID)?;
                         self.begin_batch(Some(i), Some(target.to_owned()), w, cx);
                         self.preview_batch(cx);

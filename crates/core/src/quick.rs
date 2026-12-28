@@ -1,4 +1,8 @@
 //! Ranked document switcher. Only bounded front matter is read for aliases.
+mod highlight;
+pub use highlight::Match;
+mod scope;
+pub use scope::{SWITCHER_TYPES, SwitcherQuery, folder_filter, folder_prefix, in_folder, switcher_type};
 use super::{
     Exclusions, Vault,
     index::{Scan, Stamp},
@@ -69,20 +73,20 @@ pub struct Hit {
     pub path: String,
     pub alias: Option<String>,
     pub recent: bool,
+    pub matched: Option<Match>,
 }
 
 fn fold(text: &str) -> String {
     text.to_lowercase().replace('ё', "е").replace('\\', "/")
 }
 fn rank(text: &str, q: &str) -> Option<(u8, usize)> {
-    if text == q {
-        return Some((0, 0));
-    }
-    if text.starts_with(q) {
-        return Some((1, text.len()));
-    }
+    rank_marked(text, q, |_| {})
+}
+
+fn rank_marked(text: &str, q: &str, mut mark: impl FnMut(std::ops::Range<usize>)) -> Option<(u8, usize)> {
     if let Some(i) = text.find(q) {
-        return Some((2, i));
+        mark(i..i + q.len());
+        return Some(if text == q { (0, 0) } else if i == 0 { (1, text.len()) } else { (2, i) });
     }
     let mut at = 0;
     let mut cost = 0;
@@ -95,6 +99,7 @@ fn rank(text: &str, q: &str) -> Option<(u8, usize)> {
                 .is_some_and(|c| !c.is_alphanumeric());
             cost += gap + if boundary { 0 } else { 10 };
         }
+        mark(at + gap..at + gap + ch.len_utf8());
         at += gap + ch.len_utf8();
     }
     Some((3, cost))
@@ -156,6 +161,7 @@ pub fn destinations(
             path: path.to_owned(),
             alias: None,
             recent: false,
+            matched: None,
         })
         .collect()
 }
@@ -258,6 +264,7 @@ pub fn card_files(
 
 struct Matches<'a, 'b> {
     request: &'b Request<'b>,
+    query: &'b str,
     anchored: bool,
     recent: HashMap<&'b str, usize>,
     rows: std::collections::BTreeMap<(bool, Score, usize, &'a str), Option<String>>,
@@ -316,7 +323,8 @@ impl<'a> Matches<'a, '_> {
             .iter()
             .skip(offset)
             .take(self.request.limit)
-            .map(|((_, _, order, path), alias)| Hit {
+            .map(|((_, score, order, path), alias)| Hit {
+                matched: Match::capture(path, alias.as_deref(), self.query, *score),
                 path: (*path).into(),
                 alias: alias.clone(),
                 recent: *order != usize::MAX,
@@ -363,7 +371,7 @@ impl Index {
         cancel: impl Fn() -> bool + Sync,
         partial: impl FnMut(Vec<Hit>),
     ) -> Vec<Hit> {
-        self.search(v, r, with_aliases, false, None, cancel, partial)
+        self.search(v, r, with_aliases, false, None, None, cancel, partial)
             .1
     }
     /// The last slot is a lookahead for the next page. During a refresh only,
@@ -376,7 +384,8 @@ impl Index {
         cancel: impl Fn() -> bool + Sync,
         partial: impl FnMut(Vec<Hit>),
     ) -> (usize, Vec<Hit>) {
-        self.search(v, r, true, false, anchor, cancel, partial)
+        let scope = SwitcherQuery::parse(r.query);
+        self.search(v, r, true, false, anchor, Some(&scope), cancel, partial)
     }
     pub fn find_notes(
         &self,
@@ -384,7 +393,7 @@ impl Index {
         r: &Request<'_>,
         cancel: impl Fn() -> bool + Sync,
     ) -> Vec<Hit> {
-        self.search(v, r, true, true, None, cancel, |_| {}).1
+        self.search(v, r, true, true, None, None, cancel, |_| {}).1
     }
     fn search<'v>(
         &self,
@@ -393,15 +402,17 @@ impl Index {
         with_aliases: bool,
         notes_only: bool,
         anchor: Option<&str>,
+        scope: Option<&SwitcherQuery>,
         cancel: impl Fn() -> bool + Sync,
         mut partial: impl FnMut(Vec<Hit>),
     ) -> (usize, Vec<Hit>) {
         if cancel() || r.limit == 0 {
             return (r.offset, vec![]);
         }
-        let q = fold(r.query.trim());
+        let q = fold(scope.map_or(r.query, |s| s.text.as_str()).trim());
         let mut hits = Matches {
             request: r,
+            query: &q,
             anchored: anchor.is_some(),
             recent: r
                 .recent
@@ -426,11 +437,12 @@ impl Index {
             if cancel() {
                 return (r.offset, vec![]);
             }
+            if scope.is_some_and(|s| !s.accepts(p)) { continue; }
             if let Some(score) = name_score(p, &q) {
                 hits.insert(p, score, None)
             }
         }
-        if q.is_empty() || !with_aliases {
+        if q.is_empty() || !with_aliases || scope.is_some_and(|s| !s.uses_aliases()) {
             return hits.finish(anchor);
         }
         if !hits.rows.is_empty() && anchor.is_none() && r.offset == 0 {
@@ -457,10 +469,13 @@ impl Index {
             if cancel() {
                 return (r.offset, vec![]);
             }
+            let include = scope.is_none_or(|s| s.accepts(path));
+            if !include && baseline.is_none() { continue; }
             let stamp = scan.stamp(&v.root, path);
             if let Some(b) = &mut baseline {
                 b.stamps.push(stamp);
             }
+            if !include { continue; }
             if let Some(values) = self.drafts.get(path) {
                 changed |= hits.aliases(path, &q, values);
                 continue;

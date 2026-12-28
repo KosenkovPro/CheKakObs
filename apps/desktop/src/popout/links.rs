@@ -1,4 +1,5 @@
 use super::*;
+use crate::navigation::FragmentJump;
 
 pub(super) enum Origin {
     Reading(EntityId, std::sync::Weak<vault::ReadingSources>),
@@ -121,6 +122,10 @@ impl Popout {
     }
 
     fn mirror_fragment(&mut self, p: &Choice, w: &mut Window, cx: &mut Context<Self>) {
+        enum Destination {
+            Choose(block_choice::Pending),
+            Select(Entity<EditorState>, std::ops::Range<usize>),
+        }
         let h = w.window_handle();
         let result = self.desk.read_with(cx, |d, cx| -> vault::Result<_> {
             if d.review.is_some()
@@ -137,17 +142,23 @@ impl Popout {
                 .and_then(|l| l.editor())
                 .ok_or("Вкладка закрыта")?;
             let e = editor.read(cx);
-            let row = vault::fragment_row(&e.value(), &p.link)
-                .ok_or_else(|| format!("Фрагмент не найден · {}", p.link))?;
+            let row = match crate::navigation::fragment_destination(&e.value(), &p.link, d.appearance.language)? {
+                FragmentJump::Line(row) => row,
+                FragmentJump::Choose(query) => {
+                    let pending = block_choice::Pending::capture(d,h,p.source,query,cx)?;
+                    return Ok(Destination::Choose(pending));
+                }
+            };
             let lf = ropey::LineType::LF;
             if row as usize > e.text().byte_to_line_idx(e.text().len(), lf) {
                 return Err("Позиция недоступна".into());
             }
             let at = e.text().line_to_byte_idx(row as usize, lf);
-            Ok((editor, at..at))
+            Ok(Destination::Select(editor, at..at))
         });
         match result {
-            Ok(Ok((editor, range))) => {
+            Ok(Ok(Destination::Choose(pending))) => self.block_choice = Some(pending),
+            Ok(Ok(Destination::Select(editor, range))) => {
                 if editor.read(cx).selections() != [(range.clone(), false)] {
                     self.remember_current(w, cx);
                 }
@@ -225,14 +236,7 @@ impl Popout {
                 }
                 // Match main-window priority when e.g. map.pdf and map.pdf.md coexist.
                 let paths = d.v.link_targets(from, link);
-                if paths.is_empty()
-                    || d.v.pdf_target(from, link).is_some()
-                    || d.v.video_target(from, link).is_some()
-                    || d.v.audio_target(from, link).is_some()
-                    || d.v.base_target(from, link).is_some()
-                    || d.v.board_target(from, link).is_some()
-                    || d.v.picture_target(from, link).is_some()
-                {
+                if paths.is_empty() || d.v.file_target(from, link).is_some() {
                     return None;
                 }
                 Some((
@@ -434,8 +438,14 @@ impl Popout {
                             }
                             let hit = if p.link.split('|').next().is_some_and(|s| s.contains('#')) {
                                 let e = t.e.read(cx);
-                                let row = vault::fragment_row(&e.value(), &p.link)
-                                    .ok_or_else(|| format!("Фрагмент не найден · {}", p.link))?;
+                                let row = match crate::navigation::fragment_destination(&e.value(), &p.link, d.appearance.language)? {
+                                    FragmentJump::Line(row) => row,
+                                    FragmentJump::Choose(query) => {
+                                        let id = t.e.entity_id();
+                                        d.window_match(h, id, None, p.separate, cx)?;
+                                        return d.queue_block_choice(h, id, query, cx);
+                                    }
+                                };
                                 let at =
                                     e.text().line_to_byte_idx(row as usize, ropey::LineType::LF);
                                 Some((row, at..at))
@@ -459,8 +469,14 @@ impl Popout {
                                 .ok_or("Дождитесь открытия заметки и завершите ввод")?;
                             if p.link.split('|').next().is_some_and(|s| s.contains('#')) {
                                 let e = t.e.read(cx);
-                                let row = vault::fragment_row(&e.value(), &p.link)
-                                    .ok_or_else(|| format!("Фрагмент не найден · {}", p.link))?;
+                                let row = match crate::navigation::fragment_destination(&e.value(), &p.link, d.appearance.language)? {
+                                    FragmentJump::Line(row) => row,
+                                    FragmentJump::Choose(query) => {
+                                        let id = t.e.entity_id();
+                                        d.window_match(h, id, None, true, cx)?;
+                                        return d.queue_block_choice(h, id, query, cx);
+                                    }
+                                };
                                 let lf = ropey::LineType::LF;
                                 if row as usize > e.text().byte_to_line_idx(e.text().len(), lf) {
                                     return Err("Позиция недоступна".into());
@@ -497,9 +513,7 @@ impl Popout {
                             )?;
                         let id = t.e.entity_id();
                         if p.link.split('|').next().is_some_and(|s| s.contains('#')) {
-                            if !d.window_fragment(target, id, &p.link, cx) {
-                                return Err(format!("Фрагмент не найден · {}", p.link));
-                            }
+                            d.window_fragment(target, id, &p.link, cx)?;
                         } else if existing.is_some() {
                             d.select_window(target, id, cx);
                         }

@@ -13,6 +13,14 @@ enum State {
 /// Parse one logical spreadsheet record at a time. Quoted newlines and tabs
 /// live inside a cell. Never pass them through as Markdown table boundaries.
 pub(super) fn parse(text: &str) -> Result<Vec<Vec<String>>> {
+    parse_records(text, true)
+}
+
+pub(crate) fn parse_properties(text: &str) -> Result<Vec<Vec<String>>> {
+    parse_records(text, false)
+}
+
+fn parse_records(text: &str, markdown: bool) -> Result<Vec<Vec<String>>> {
     if text.len() > 4 * 1024 * 1024 {
         return Err("Диапазон больше 4 МиБ".into());
     }
@@ -42,20 +50,27 @@ pub(super) fn parse(text: &str) -> Result<Vec<Vec<String>>> {
                     cell.push('"')
                 }
                 Some('"') => state = State::Closed,
-                Some('\n') => cell.push_str("<br>"),
-                Some('\t') => cell.push_str("&#9;"),
+                Some('\n') if markdown => cell.push_str("<br>"),
+                Some('\t') if markdown => cell.push_str("&#9;"),
                 Some(c) => cell.push(c),
             }
         } else if matches!(c, None | Some('\t' | '\n')) {
             if row.len() == 64 {
                 return Err("В таблице может быть до 64 столбцов".into());
             }
-            let field = escape_pipes(&cell);
-            line_len += field.len() + 2 + usize::from(!row.is_empty());
-            if line_len > MAX_LINE {
-                return Err("Строка таблицы превысит 8192 байта".into());
+            if markdown {
+                let field = escape_pipes(&cell);
+                line_len += field.len() + 2 + usize::from(!row.is_empty());
+                if line_len > MAX_LINE {
+                    return Err("Строка таблицы превысит 8192 байта".into());
+                }
+                row.push(format!(" {field} "));
+            } else {
+                if data.len() >= 128 {
+                    return Err("За один раз можно вставить до 128 строк".into());
+                }
+                row.push(std::mem::take(&mut cell));
             }
-            row.push(format!(" {field} "));
             cell.clear();
             state = State::Start;
             if c != Some('\t') {

@@ -1,6 +1,68 @@
 use super::*;
+use crate::sidebar::link_cursor::{Cursor, EXCERPTS, Step};
 use yaml::Field;
-const EXCERPTS: usize = 12;
+pub(crate) fn indices(fields: &[Field], q: &str) -> Vec<usize> {
+    fields
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| matches_field(f, q).then_some(i))
+        .collect()
+}
+pub(crate) fn items<'a>(f: &'a Field, q: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let all = q.is_empty() || f.key.to_lowercase().contains(q);
+    (0..f.values.len()).filter(move |&i| all || f.values[i].text.to_lowercase().contains(q))
+}
+pub(crate) fn step(
+    fields: &[Field],
+    q: &str,
+    cursor: &Cursor,
+    start: usize,
+    limit: usize,
+    expanded: Option<(usize, usize)>,
+    scroll: &ScrollHandle,
+    dir: &str,
+) -> Option<Step> {
+    let ids = (!q.is_empty()).then(|| indices(fields, q));
+    cursor.group_step(
+        fields.len(),
+        ids.as_deref(),
+        |i| items(&fields[i], q).count(),
+        start,
+        limit,
+        expanded,
+        scroll,
+        dir,
+    )
+}
+pub(crate) fn selected(
+    fields: &[Field],
+    q: &str,
+    cursor: &Cursor,
+    start: usize,
+    limit: usize,
+    duplicate: bool,
+    editable: bool,
+) -> Option<Event> {
+    let (i, f) = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches_field(f, q))
+        .skip(start)
+        .take(limit)
+        .find(|(i, _)| cursor.selected.is_none_or(|(id, _)| id == *i))?;
+    if !duplicate
+        && editable
+        && !fields.iter().any(|f| f.read_only)
+        && let Some((_, Some(j))) = cursor.selected
+    {
+        return Some(Event::Edit(
+            f.key.clone(),
+            Op::Value(items(&fields[i], q).nth(j)?),
+        ));
+    }
+    Some(Event::Source(f.row, duplicate))
+}
+
 pub(crate) enum Event {
     Edit(String, Op),
     Source(usize, bool),
@@ -18,12 +80,16 @@ impl Desk {
         fields: &vault::Result<Vec<Field>>,
         source: Option<(EntityId, &Rope)>,
         _main: bool,
+        cursor: &Cursor,
+        scroll: &ScrollHandle,
+        start_field: usize,
         q: &str,
         limit: usize,
         expanded: Option<(usize, usize)>,
         click: impl Fn(&mut Desk, Event, &mut Window, &mut Context<Desk>) + Clone + 'static,
         cx: &Context<Self>,
     ) -> (Div, Vec<Div>, usize) {
+        let lang = self.appearance.language;
         let writable = source.is_some()
             && fields
                 .as_ref()
@@ -57,7 +123,7 @@ impl Desk {
                     click(d, op, w, cx)
                 }))
         };
-        header = header.child(button("Открыть YAML".into(), 0, None).text_color(accent));
+        header = header.child(button(lang.text("Открыть YAML", "Open YAML").into(), 0, None).text_color(accent));
         let fields = match fields {
             Ok(fs) => fs,
             Err(error) => return (header, vec![div().child(error.clone())], 1),
@@ -65,14 +131,14 @@ impl Desk {
         if writable {
             header = header.child(
                 button(
-                    "+ Свойство".into(),
+                    lang.text("+ Свойство", "+ Add property").into(),
                     0,
                     Some((String::new(), Op::Add(Format::Text))),
                 )
                 .text_color(accent),
             );
         } else {
-            header = header.child(div().text_xs().child("Только просмотр"));
+            header = header.child(div().text_xs().child(lang.text("Только просмотр", "Read only")));
         }
         let mut count = 0;
         #[cfg(all(test, windows))]
@@ -83,7 +149,7 @@ impl Desk {
             .filter(|(_, f)| matches_field(f, q))
         {
             count += 1;
-            if count > limit {
+            if count <= start_field || count > start_field + limit {
                 continue;
             }
             let edit = |op| Some((f.key.clone(), op));
@@ -103,21 +169,25 @@ impl Desk {
                     click(d, Event::Edit(key, op), w, cx)
                 })
             };
-            let mut title = div().flex().items_center().gap_1().child(
-                movable(button(f.key.clone(), f.row, edit(Op::Rename)), None)
-                    .truncate()
-                    .min_w_0()
-                    .flex_1()
-                    .font_weight(FontWeight::SEMIBOLD),
-            );
-            if let Some(kind) = f.format()
-                && let Some((_, label)) = crate::properties::TYPES.iter().find(|(k, _)| *k == kind)
-            {
-                let preferred = self.workspace.property_type(&f.key).unwrap_or(kind);
+            let mut title = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(self.glyph(property_icon(&f.key, f.format()), 15.))
+                .child(
+                    movable(button(f.key.clone(), f.row, edit(Op::Rename)), None)
+                        .truncate()
+                        .min_w_0()
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD),
+                );
+            if let Some(kind) = f.format() {
+                let label = type_label(kind, lang);
+                let preferred = f.type_mismatch(&self.workspace).unwrap_or(kind);
                 let caption = if preferred == kind {
-                    (*label).to_owned()
+                    label.to_owned()
                 } else {
-                    format!("{label} → {}", type_label(preferred))
+                    format!("{label} → {}", type_label(preferred, lang))
                 };
                 title = title.child(
                     button(caption, f.row, edit(Op::Convert(preferred)))
@@ -127,19 +197,14 @@ impl Desk {
             }
             title = title.child(button(format!("↗ {}", f.row + 1), f.row, None).text_xs());
             let mut values = div().flex().flex_wrap().gap_1().min_w_0();
-            let show_all = q.is_empty() || f.key.to_lowercase().contains(q);
             let start = expanded
                 .filter(|(k, _)| *k == i)
                 .map_or(0, |(_, start)| start);
-            let mut matches = f
-                .values
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| show_all || v.text.to_lowercase().contains(q))
-                .skip(start);
-            for (j, v) in matches.by_ref().take(EXCERPTS) {
+            let mut matches = items(f, q).enumerate().skip(start);
+            for (occurrence, j) in matches.by_ref().take(EXCERPTS) {
+                let v = &f.values[j];
                 let label = if v.text.is_empty() {
-                    "Пусто".to_owned()
+                    lang.text("Пусто", "Empty").to_owned()
                 } else if f.read_only && v.text.len() > 512 {
                     format!("{}…", &v.text[..v.text.floor_char_boundary(512)])
                 } else {
@@ -153,7 +218,12 @@ impl Desk {
                 } else {
                     value
                 };
-                values = values.child(value);
+                values = values.child(cursor.row(
+                    div().max_w_full().child(value),
+                    (i, Some(occurrence)),
+                    scroll,
+                    self,
+                ));
                 #[cfg(all(test, windows))]
                 {
                     first_value = false;
@@ -186,7 +256,7 @@ impl Desk {
             }
             if writable && (f.list || f.values.is_empty()) {
                 values = values
-                    .child(button("+ Значение".into(), f.row, edit(Op::Append)).text_color(accent));
+                    .child(button(lang.text("+ Значение", "+ Add value").into(), f.row, edit(Op::Append)).text_color(accent));
             }
             rows.push(
                 div()
@@ -196,10 +266,10 @@ impl Desk {
                     .border_b_1()
                     .border_color(hover)
                     .py_1()
-                    .child(title)
+                    .child(cursor.row(title, (i, None), scroll, self))
                     .child(values),
             );
         }
-        (header.child(format!("Свойства · {count}")), rows, count)
+        (header.child(format!("{} · {count}", lang.text("Свойства", "Properties"))), rows, count)
     }
 }

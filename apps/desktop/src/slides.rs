@@ -278,12 +278,34 @@ impl Desk {
     fn slide_rows(&self, show: &Show, size: f32) -> Vec<Div> {
         let mut result = Vec::new();
         let mut skip_code = false;
-        for row in &show.rows {
+        // Build one frame per callout, preserving nested frames and grouping
+        // text, media, code and tables inside the same border.
+        let mut stack: Vec<(usize, Div)> = Vec::new();
+        let append = |stack: &mut Vec<(usize,Div)>, result: &mut Vec<Div>, child: Div| {
+            if let Some((id, parent)) = stack.pop() {
+                stack.push((id,parent.child(child)));
+            } else {
+                result.push(child);
+            }
+        };
+        for (i,row) in show.rows.iter().enumerate() {
+            while stack.last().is_some_and(|(id,_)| Some(*id) != row.parent_callout) {
+                if let Some((_, block)) = stack.pop() {
+                    append(&mut stack, &mut result, block);
+                }
+            }
+            if let Some(c) = &row.callout {
+                let light=self.appearance.light;
+                let color=reading::callout_color(c.kind,&c.identifier,light);
+                let frame=reading::colors::callout_border(light,&c.identifier,color,size);
+                stack.push((i,frame.apply(div().w_full().flex_none().flex().flex_col()
+                    .bg(Rgba{a:0.1,..color}).py_2().pr_2().my_1())));
+            }
             if let Some(code) = &row.code {
                 if let Some(header) = &code.header {
                     skip_code = false;
                     if let Some(view) = header.diagram.as_ref().and_then(|f| self.figures.view(f)) {
-                        result.push(div().w_full().flex_none().child(view));
+                        append(&mut stack, &mut result, div().w_full().flex_none().child(view));
                         skip_code = !code.last;
                         continue;
                     }
@@ -294,7 +316,10 @@ impl Desk {
             } else {
                 skip_code = false
             }
-            result.push(self.slide_row(row, size));
+            append(&mut stack, &mut result, self.slide_row(row, size));
+        }
+        while let Some((_, block)) = stack.pop() {
+            append(&mut stack, &mut result, block);
         }
         result
     }
@@ -332,10 +357,8 @@ impl Desk {
                 .h(px(2.))
                 .bg(self.selected());
         }
-        if row.depth > 0
-            || row.callout.is_some()
-            || row.parent_callout.is_some()
-            || row.layout.quotes > 0
+        if row.callout.is_none() && row.parent_callout.is_none()
+            && (row.depth > 0 || row.layout.quotes > 0)
         {
             line = line
                 .pl_4()
@@ -389,10 +412,12 @@ impl Desk {
             };
             line = line.child(div().mr_2().text_color(self.accent()).child(label));
         }
-        if row.callout.is_some() {
+        if let Some(c) = &row.callout {
+            let color = reading::callout_color(c.kind, &c.identifier, self.appearance.light);
             line = line
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(self.accent())
+                .text_color(color)
+                .child(reading::callout_icons::element(c, self.appearance.light, color, size).mr_2())
         }
         line.child(self.slide_content(row, start..row.text.len()).flex_1())
     }

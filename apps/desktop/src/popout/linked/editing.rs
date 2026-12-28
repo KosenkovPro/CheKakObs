@@ -116,13 +116,44 @@ impl Strip {
 }
 
 impl Popout {
-    fn can_transfer(&self, cx: &App) -> bool {
+    pub(in crate::popout) fn can_transfer(&self, cx: &App) -> bool {
         self.palette.is_none()
             && self.field_sheet.is_none()
             && self.blank.quick.is_none()
             && self.picture.is_none()
             && self.link_choice.is_none()
             && !self.blank.input.read(cx).is_composing()
+    }
+
+    pub(crate) fn promote_link_for_action(
+        &mut self, index: usize, id: EntityId, w: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        if self.blank.active != Some(index) || !self.can_transfer(cx)
+            || self.pending_property.is_some() || self.search.input.read(cx).is_composing() {
+            return false;
+        }
+        let h = w.window_handle();
+        if !self.desk.read_with(cx, |d, _| {
+            d.linked_tab(h, index).is_some_and(|link| link.source == id)
+        }).unwrap_or(false) {
+            return false;
+        }
+        self.edit_linked(index, w, cx);
+        if self.format_error.is_some() { return false; }
+        let Ok(Some(editor)) = self.desk.read_with(cx, |d,cx| {
+            let t = d.window_tab(h)?;
+            (t.e.entity_id() == id && !t.opening && !t.e.read(cx).is_composing()
+                && !d.window_blanks.get(&h.window_id()).is_some_and(|b| b.contains(&true)))
+                .then(|| t.e.clone())
+        }) else { return false };
+        // Synchronize the view before the next render so palette and history
+        // actions see the selected writer, including a same-window transfer.
+        self.blank_focus(None, false, w, cx);
+        self.id = Some(id);
+        self.resume_editor = false;
+        editor.update(cx, |e,cx| e.focus(w,cx));
+        cx.notify();
+        true
     }
 
     pub(in crate::popout) fn edit_linked(
@@ -172,9 +203,9 @@ impl Popout {
                     .mirror
                     .borrow()
                     .as_ref()
-                    .map(|m| m.editor.clone())
+                    .map(|m| (m.editor.clone(), m.capture(t,cx)))
                     .ok_or("Дождитесь открытия связанного вида")?;
-                let mut here = t.capture(&mirror, cx);
+                let (mirror, mut here) = mirror;
                 groups::track_ranges(&mut here, mirror.read(cx).text(), state.text());
                 let revision = d.v.buffer_revision(&t.n, &state.value())?;
                 here.revision = revision.clone();
@@ -260,6 +291,7 @@ impl Popout {
                 target.apply(d, h);
                 if let Some(writer) = d.tabs.iter_mut().find(|t| t.e == editor) {
                     writer.popout_pin = Some(link.pinned.get());
+                    writer.live.queue_folds(&here,editor.read(cx));
                 }
                 groups::restore_editor(&editor, &here, cx);
                 d.visit_document(&path);
@@ -295,6 +327,7 @@ impl Tab {
                 if let Some((at, _)) = self.reading_scroll.capture(self.e.read(cx).text()) {
                     view.scroll_anchor = Some((at, 0));
                 }
+                self.live.queue_folds(&view,self.e.read(cx));
                 groups::restore_editor(&self.e, &view, cx);
             }
         }
@@ -302,6 +335,7 @@ impl Tab {
     }
 
     pub(crate) fn clear_popout(&mut self) {
+        self.open_window_reader.set(false);
         self.popout = None;
         self.popout_selected = false;
         self.main_position = None;
@@ -391,6 +425,7 @@ impl Desk {
         tab.clear_popout();
         tab.reading = false;
         tab.outline.clear_restore();
+        tab.live.queue_folds(&here,editor.read(cx));
         groups::restore_editor(&editor, &here, cx);
         cx.notify();
         Ok(())

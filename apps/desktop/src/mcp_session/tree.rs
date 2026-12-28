@@ -17,6 +17,7 @@ impl TreeSession {
         d: &mut Desk,
         name: &str,
         a: &Value,
+        views: &mut tab_search::Views,
         w: &mut Window,
         cx: &mut Context<Desk>,
     ) -> Reply {
@@ -53,6 +54,7 @@ impl TreeSession {
                 d.selection.anchor,
                 d.workspace.follow_active_file,
                 d.workspace.links.markdown,
+                d.enabled(&Cmd::Quick),
                 d.selection.revealed_folder
             ])
             .to_string(),
@@ -94,24 +96,9 @@ impl TreeSession {
                     .skip(offset)
                     .take(limit)
                     .map(|(index, path)| {
-                        let folder = path.ends_with('/');
-                        let kind = if folder {
-                            "folder"
-                        } else if d.v.contains_note(path) {
-                            "note"
-                        } else if d.v.is_board(path) {
-                            "canvas"
-                        } else if d.v.is_base(path) {
-                            "base"
-                        } else {
-                            "attachment"
-                        };
-                        json!({
-                            "index":index, "path":path, "kind":kind,
-                            "depth":path.trim_end_matches('/').matches('/').count(),
-                            "collapsed":folder.then(||d.collapsed.contains(path)),
-                            "selected":d.selection.files.contains(path)
-                        })
+                        let mut row = d.tree_record(index, path, d.collapsed.contains(path));
+                        row["selected"] = json!(d.selection.files.contains(path));
+                        row
                     });
             let (items, next) = record_page(a, offset, total, records)?;
             return Ok(
@@ -127,12 +114,14 @@ impl TreeSession {
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
         let fields: &[&str] = match op {
+            "send" => &["path", "selection", "targetView"],
             "sort" => &["order"],
             "followActive" => &["enabled"],
             "copy" => &["path", "selection", "format"],
             "bookmark" => &["path", "selection"],
             "scroll" => &["pixels"],
             "create" => &["path", "kind"],
+            "rename" => &["path", "destination"],
             "show" | "revealActive" | "selectAll" | "clear" | "collapseAll" | "expandAll" => &[],
             _ => &["path"],
         };
@@ -147,6 +136,18 @@ impl TreeSession {
             return Err("Show the explorer and wait for its rows");
         }
         match op {
+            "send" => {
+                let main = w.window_handle();
+                let (target, path, paths) =
+                    d.explorer_delivery(a, views, main, main, &d.paths, &d.selection.files)?;
+                if !d.send_explorer_notes(&paths, &path, target, w, cx) {
+                    return Err(
+                        "Cannot transfer notes. Check destination, conflicts and pending edits",
+                    );
+                }
+                d.selection = Default::default();
+                cx.notify();
+            }
             "show" => d.action(Cmd::FilesPane, w, cx),
             "followActive" => {
                 let enabled = a["enabled"].as_bool().ok_or("Specify enabled")?;
@@ -249,11 +250,26 @@ impl TreeSession {
             }
             _ => {
                 let path = a["path"].as_str().ok_or("Specify an exact visible path")?;
-                let index = d
-                    .paths
-                    .iter()
-                    .position(|p| p == path)
-                    .ok_or("Row hidden or absent")?;
+                let index = d.paths.iter().position(|p| p == path);
+                if op == "create" && path.ends_with('/') {
+                    if path != "/" && index.is_none() {
+                        return Err("Row hidden or absent");
+                    }
+                    let cmd = match a["kind"].as_str() {
+                        Some("note") => Cmd::New,
+                        Some("folder") => Cmd::NewFolder,
+                        Some("canvas") => Cmd::NewCanvas,
+                        Some("base") => Cmd::NewBase,
+                        _ => return Err("Specify kind"),
+                    };
+                    d.create_in_folder(if path == "/" { "" } else { path }, &cmd, w, cx);
+                    if d.picker.is_none() {
+                        return Err("Creation unavailable");
+                    }
+                    cx.notify();
+                    return Ok(json!({"dispatched":true}));
+                }
+                let index = index.ok_or("Row hidden or absent")?;
                 let folder = path.ends_with('/');
                 match op {
                     "collapse" | "expand" if folder => {
@@ -263,6 +279,11 @@ impl TreeSession {
                     }
                     "collapseBranch" | "expandBranch" if folder => {
                         d.fold_branch(path, op == "collapseBranch", cx)
+                    }
+                    "quickFolder" if folder => {
+                        if !d.quick_tree_folder(path, w, cx) {
+                            return Err("Quick switcher unavailable for this folder");
+                        }
                     }
                     "searchFolder" if folder => {
                         if !d.search_tree_folder(path, w, cx) {
@@ -276,29 +297,52 @@ impl TreeSession {
                         }
                         if d.selection.files.len() > 1
                             && (!d.selection.files.contains(path)
-                                || !d.enabled(&Cmd::MoveTreeFiles))
+                                || !d.enabled(&Cmd::MoveTreeFiles)
+                                || d.selection.files.iter().any(|p| {
+                                    !tree_selection::selectable(&d.v, p, &d.collapsed)
+                                }))
                         {
                             return Err(
                                 "Select a movable group including this row, or clear selection first",
                             );
                         }
-                        d.action(Cmd::RenameEntry(path.into()), w, cx);
+                        let group =
+                            (d.selection.files.len() > 1).then(|| d.selection.files.clone());
+                        let destination = if let Some(value) = a.get("destination") {
+                            let folder = value.as_str().ok_or("Specify destination folder")?;
+                            if folder != "/"
+                                && !(folder.ends_with('/') && d.paths.iter().any(|p| p == folder))
+                            {
+                                return Err("Choose a visible destination folder or /");
+                            }
+                            let sources = group
+                                .iter()
+                                .flatten()
+                                .map(String::as_str)
+                                .chain(std::iter::once(path));
+                            Some(tree_selection::drop_destination(
+                                path,
+                                group.is_some(),
+                                sources,
+                                folder,
+                            )?)
+                        } else {
+                            None
+                        };
+                        d.review_window_entry(path.into(), group, destination, w, cx);
                         if d.rename.is_none() {
                             return Err("Could not start rename");
                         }
                     }
-                    "create" if folder => {
-                        let cmd = match a["kind"].as_str() {
-                            Some("note") => Cmd::New,
-                            Some("folder") => Cmd::NewFolder,
-                            Some("canvas") => Cmd::NewCanvas,
-                            Some("base") => Cmd::NewBase,
-                            _ => return Err("Specify kind"),
-                        };
-                        d.create_in_folder(path, &cmd, w, cx);
-                        if d.picker.is_none() {
-                            return Err("Creation unavailable");
-                        }
+                    "openRight" | "openDown" if d.v.contains_note(path) => {
+                        d.note_in_split(path, op == "openDown", w, cx)
+                            .map_err(|_| "Cannot open a group. Finish edits or wait for the note.")?;
+                        d.selection = Default::default();
+                    }
+                    "openDuplicate" if d.v.contains_note(path) => {
+                        d.new_note_tab(path.to_owned(), w, cx)
+                            .map_err(|_| "Cannot open a new tab. Finish pending edits or wait for the source.")?;
+                        d.selection = Default::default();
                     }
                     "focus" | "select" | "toggle" | "range" | "addRange" => {
                         if matches!(op, "range" | "addRange") && d.selection.anchor.is_none() {
@@ -338,5 +382,28 @@ impl TreeSession {
         }
         cx.notify();
         Ok(json!({"dispatched":true}))
+    }
+}
+
+impl Desk {
+    pub(crate) fn tree_record(&self, index: usize, path: &str, collapsed: bool) -> Value {
+        let folder = path.ends_with('/');
+        let kind = if folder {
+            "folder"
+        } else if self.v.contains_note(path) {
+            "note"
+        } else if self.v.is_board(path) {
+            "canvas"
+        } else if self.v.is_base(path) {
+            "base"
+        } else {
+            "attachment"
+        };
+        json!({
+            "index":index, "path":path, "kind":kind,
+            "depth":path.trim_end_matches('/').matches('/').count(),
+            "collapsed":folder.then_some(collapsed),
+            "quickFolder":folder && self.quick_tree_query(path).is_some()
+        })
     }
 }

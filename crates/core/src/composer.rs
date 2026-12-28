@@ -312,6 +312,17 @@ impl Rewriter<'_> {
             }
         }
         let visible = references::mask_code(&n.text);
+        // The rewrite iterator separates an image from its enclosing
+        // destination. Validate the complete object before moving either.
+        if (span.start != 0 || span.end != n.text.len()) && n.text.contains("![")
+            && defined.merge(&n.text, &visible, false).iter().any(|(r, ..)| {
+                r.start < span.end && span.start < r.end
+                    && (r.start < span.start || r.end > span.end)
+                    && !crate::graph::linked_images(&n.text[r.clone()]).is_empty()
+            })
+        {
+            return Err("Выделите ссылку с изображением целиком".into());
+        }
         for (range, pos, raw) in defined.merge(&n.text, &visible, true) {
             let start = range.start - usize::from(n.text[..range.start].ends_with('!'));
             if range.end <= cursor || start >= span.end {
@@ -572,6 +583,9 @@ impl Vault {
         )
     }
     fn last_composition(&self) -> Result<Option<Operation>> {
+        Ok(self.composition_snapshot()?.map(|(_, j)| j))
+    }
+    fn composition_snapshot(&self) -> Result<Option<(String, Operation)>> {
         let path = self.rename_dir()?.join("compose.json");
         if !path.try_exists().map_err(err)? {
             return Ok(None);
@@ -588,8 +602,51 @@ impl Vault {
         if j.plan.changes.len() < 2 {
             return Err("Пустой журнал компоновки".into());
         }
-        Ok(Some(j))
+        Ok(Some((digest, j)))
     }
+
+    pub fn composition_undo_plan(&self) -> Result<UndoPlan> {
+        let (revision, j) = self.composition_snapshot()?.ok_or("Нет компоновок")?;
+        Ok(Self::composition_restore(revision, j))
+    }
+
+    pub fn interrupted_composition(&self) -> Result<Option<UndoPlan>> {
+        Ok(self
+            .composition_snapshot()?
+            .filter(|(_, j)| !matches!(j.state, State::Done | State::Undone))
+            .map(|(revision, j)| Self::composition_restore(revision, j)))
+    }
+
+    fn composition_restore(revision: String, j: Operation) -> UndoPlan {
+        let state = match j.state {
+            State::Done => UndoState::Complete,
+            State::Undone => UndoState::Undone,
+            _ => UndoState::Interrupted,
+        };
+        let p = j.plan;
+        let files = p
+            .changes
+            .into_iter()
+            .rev()
+            .map(|d| UndoFile {
+                path: d.path,
+                published: d.after,
+                original: d.before,
+            })
+            .collect();
+        UndoPlan {
+            revision,
+            state,
+            source: p.request.from,
+            destination: p.request.to,
+            skipped_links: false,
+            moves: Vec::new(),
+            files,
+            warnings: p.warnings,
+            details: p.details,
+        }
+    }
+
     pub fn pending_composition(&self) -> Result<bool> {
         Ok(self
             .last_composition()?
@@ -719,11 +776,17 @@ impl Vault {
         self.record_composition(j)
     }
     pub fn undo_composition(&mut self) -> Result<ComposeRequest> {
+        self.undo_composition_checked(None)
+    }
+    pub fn undo_composition_checked(&mut self, expected: Option<&str>) -> Result<ComposeRequest> {
         let _lock = Self::writer(&self.rename_dir()?)?;
         if self.pending_rename()? {
             return Err("Сначала отмените незавершённое переименование".into());
         }
-        let mut j = self.last_composition()?.ok_or("Нет компоновок")?;
+        let (revision, mut j) = self.composition_snapshot()?.ok_or("Нет компоновок")?;
+        if expected.is_some_and(|r| r != revision) {
+            return Err("Журнал компоновки изменился. Откройте его заново".into());
+        }
         self.revert_composition(&mut j, &mut Claims::new())?;
         Ok(j.plan.request)
     }

@@ -10,10 +10,6 @@ pub(super) struct Start {
 }
 const PAGE_BYTES: usize = 32768;
 
-pub(super) fn page_starts<'a>(lines: impl Iterator<Item = &'a str>, absolute: bool) -> Vec<Start> {
-    index_pages(lines, absolute, || false).expect("uninterrupted page index")
-}
-
 pub(super) fn index_pages<'a>(
     lines: impl Iterator<Item = &'a str>,
     absolute: bool,

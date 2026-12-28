@@ -1,4 +1,4 @@
-use super::{Cmd, Desk, TREE_POINTS, live_click};
+use super::{Cmd, Desk, TREE_POINTS};
 use gpui::{Context, PlatformInput, ScrollDelta, ScrollEvent, Window, point, px};
 use std::{fs, path::Path};
 
@@ -26,12 +26,12 @@ pub(super) fn advance(
         let scroll = &media.property_scroll;
         match *step {
             1 => {
-                if !state.display_map().is_folded_at(0) {
+                if !state.display_map().is_folded_at(0) || media.property_rows.get() == 0
+                    || scroll.bounds().size.height <= px(0.) {
                     return false;
                 }
                 assert_eq!(state.scroll_y_f64(), 0.);
-                let pos = state.range_to_bounds(&(1..3)).unwrap().center();
-                w.on_next_frame(move |w, cx| live_click(pos, false, w, cx));
+                assert_eq!(media.property_rows.get(), 10);
             }
             2 | 3 => {
                 assert_eq!(media.property_rows.get(), 10);

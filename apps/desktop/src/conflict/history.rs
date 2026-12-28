@@ -2,28 +2,71 @@ use super::*;
 
 pub(super) struct History {
     entry: vault::Snapshot,
-    full: bool,
+    other: Option<vault::Snapshot>,
+    mode: HistoryPage,
     saving: bool,
     saved: Option<String>,
     loaded: Option<vault::Result<Loaded>>,
 }
 
-struct Loaded {
+pub(crate) struct Loaded {
     snapshot: Arc<vault::SnapshotPreview>,
+    other: Option<Arc<vault::SnapshotPreview>>,
+    other_pages: Vec<Start>,
     diff: Comparison,
     pages: Vec<Start>,
     diff_pages: Vec<Start>,
 }
 impl Loaded {
-    fn new(snapshot: vault::SnapshotPreview, editor: &str) -> Self {
-        let diff = compare(&snapshot.text, editor);
-        let pages = page_starts(snapshot.text.split_inclusive('\n'), true);
-        let diff_pages = page_starts(diff.lines.iter().map(|line| line.text.as_str()), false);
-        Self {
+    pub(crate) fn new(
+        snapshot: vault::SnapshotPreview,
+        other: Option<vault::SnapshotPreview>,
+        editor: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let right = other.as_ref().map_or(editor, |v| v.text.as_str());
+        let diff = compare(&snapshot.text, right);
+        if cancelled() {
+            return None;
+        }
+        let other_pages = match &other {
+            Some(v) => pages::index_pages(v.text.split_inclusive('\n'), true, &cancelled)?,
+            None => Vec::new(),
+        };
+        let pages = pages::index_pages(snapshot.text.split_inclusive('\n'), true, &cancelled)?;
+        let diff_pages = pages::index_pages(
+            diff.lines.iter().map(|line| line.text.as_str()),
+            false,
+            cancelled,
+        )?;
+        Some(Self {
             snapshot: Arc::new(snapshot),
+            other: other.map(Arc::new),
+            other_pages,
             diff,
             pages,
             diff_pages,
+        })
+    }
+
+    fn text(&self, mode: HistoryPage) -> Option<(&str, &[Start])> {
+        match mode {
+            HistoryPage::Left => Some((&self.snapshot.text, &self.pages)),
+            HistoryPage::Right => Some((&self.other.as_ref()?.text, &self.other_pages)),
+            HistoryPage::Diff => None,
+        }
+    }
+
+    pub(crate) fn page_count(&self, mode: HistoryPage) -> usize {
+        self.text(mode)
+            .map_or(self.diff_pages.len(), |(_, pages)| pages.len())
+    }
+
+    pub(crate) fn copy_source(&self, mode: HistoryPage) -> Option<Arc<vault::SnapshotPreview>> {
+        match mode {
+            HistoryPage::Diff if self.other.is_some() => None,
+            HistoryPage::Right => self.other.clone(),
+            _ => Some(self.snapshot.clone()),
         }
     }
 }
@@ -48,10 +91,42 @@ impl Desk {
     pub(crate) fn inspect_snapshot(
         &mut self,
         mut entry: vault::Snapshot,
+        mut other: Option<vault::Snapshot>,
         refresh: bool,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if other
+            .as_ref()
+            .is_some_and(|s| s.path != entry.path || s.same_entry(&entry))
+        {
+            return;
+        }
+        if !refresh {
+            let available = self.history_entries();
+            if !self.history_matches(&entry.path)
+                || !available.is_some_and(|items| {
+                    let contains =
+                        |snapshot: &vault::Snapshot| items.iter().any(|e| e.same_entry(snapshot));
+                    contains(&entry) && other.as_ref().is_none_or(contains)
+                })
+            {
+                self.status = "Список версий изменился. Выберите снимок заново".into();
+                return;
+            }
+        }
+        if !refresh && self.selected_link(false).is_some() {
+            let Some(owner) = self
+                .visible_note()
+                .filter(|t| t.n.path == entry.path)
+                .map(|t| t.e.entity_id())
+            else {
+                return;
+            };
+            if !self.focus_sidebar_note(RightTab::History, owner, w, cx) {
+                return;
+            }
+        }
         let Some(t) = self.tabs.get(self.active) else {
             return;
         };
@@ -59,11 +134,19 @@ impl Desk {
             self.status = "Проверьте активную заметку и завершите ввод перед сравнением".into();
             return;
         }
+        if self.sidebar.cleanup.is_some() {
+            // Returning from a preview requires a fresh review of the deletion list.
+            self.sidebar.history_stamp = Arc::new(());
+        }
+        let panel = Arc::downgrade(&self.sidebar.history_stamp);
         let editor = t.e.read(cx).value();
         let owner = Arc::new(());
         let request = Arc::downgrade(&owner);
         let cancel = request.clone();
         self.review = Some(Review {
+            choices: Default::default(),
+            alternate: None,
+            picker: None,
             id: t.e.entity_id(),
             mode: Mode::BaseLocal,
             data: None,
@@ -78,7 +161,8 @@ impl Desk {
             notice: String::new(),
             history: Some(History {
                 entry: entry.clone(),
-                full: false,
+                other: other.clone(),
+                mode: HistoryPage::Diff,
                 saving: false,
                 saved: None,
                 loaded: None,
@@ -94,10 +178,23 @@ impl Desk {
                     return Err("Просмотр закрыт".into());
                 }
                 if refresh {
-                    let (items, pending) =
-                        v.history_state(&entry.path, vault::HistoryQuery::All, cancelled)?;
+                    let (items, pending, dates) = sidebar::HistoryDates::load(
+                        &v,
+                        &entry.path,
+                        vault::HistoryQuery::All,
+                        cancelled,
+                    )?;
                     let latest = items.iter().find(|item| item.same_entry(&entry)).cloned();
-                    list = Some((items, pending));
+                    let second = other
+                        .as_ref()
+                        .map(|s| items.iter().find(|item| item.same_entry(s)).cloned());
+                    list = Some((items, pending, dates));
+                    if let Some(second) = second {
+                        other = Some(
+                            second
+                                .ok_or("Вторая версия больше недоступна. Выберите другую пару.")?,
+                        );
+                    }
                     entry = latest.ok_or(
                         "Версия больше недоступна. Закройте просмотр и выберите другой снимок.",
                     )?;
@@ -106,18 +203,29 @@ impl Desk {
                 if cancelled() {
                     return Err("Просмотр закрыт".into());
                 }
-                Ok(Loaded::new(preview, editor.as_ref()))
+                let right = other
+                    .as_ref()
+                    .map(|s| v.preview_snapshot(&entry.path, s))
+                    .transpose()?;
+                if cancelled() {
+                    return Err("Просмотр закрыт".into());
+                }
+                Loaded::new(preview, right, editor.as_ref(), cancelled)
+                    .ok_or_else(|| "Просмотр закрыт".to_owned())
             })();
-            (entry, loaded, list)
+            (entry, other, loaded, list)
         });
         cx.spawn(async move |this, cx| {
-            let (entry, loaded, list) = task.await;
+            let (entry, other, loaded, list) = task.await;
             let _ = this.update(cx, |s, cx| {
+                let same_panel = panel.ptr_eq(&Arc::downgrade(&s.sidebar.history_stamp))
+                    && s.history_matches(&entry.path);
                 if let Some(r) = &mut s.review
                     && request.ptr_eq(&Arc::downgrade(&r.request))
                     && let Some(h) = &mut r.history
                 {
-                    if let Some((items, pending)) = list {
+                    if let Some((items, pending, dates)) = list.filter(|_| same_panel) {
+                        s.sidebar.history_dates = dates;
                         s.sidebar.history_request = None;
                         s.sidebar.cleanup = None;
                         s.sidebar.interrupted = pending.then(|| entry.path.clone());
@@ -127,9 +235,11 @@ impl Desk {
                                 .scroll_to_item(index, ScrollStrategy::Nearest);
                         }
                         s.sidebar.history_stamp = Arc::new(());
+                        s.sidebar.history_base = None;
                         s.history = Some(items);
                     }
                     h.entry = entry;
+                    h.other = other;
                     h.loaded = Some(loaded);
                     cx.notify()
                 }
@@ -159,23 +269,20 @@ impl Desk {
         }
         if matches!(action, Action::Refresh) {
             let entry = h.entry.clone();
-            self.inspect_snapshot(entry, true, w, cx);
+            let other = h.other.clone();
+            self.inspect_snapshot(entry, other, true, w, cx);
             return;
         }
         let Some(Ok(data)) = &h.loaded else { return };
         match action {
             Action::Page(n) => {
-                let count = if h.full {
-                    data.pages.len()
-                } else {
-                    data.diff_pages.len()
-                };
+                let count = data.page_count(h.mode);
                 if n < count {
                     r.page = n
                 }
             }
-            Action::HistoryText(full) => {
-                h.full = full;
+            Action::HistoryText(mode) if mode != HistoryPage::Right || data.other.is_some() => {
+                h.mode = mode;
                 r.page = 0
             }
             Action::OpenRestored => {
@@ -187,7 +294,9 @@ impl Desk {
                 }
             }
             Action::RestoreHistory if h.saved.is_none() => {
-                let snapshot = data.snapshot.clone();
+                let Some(snapshot) = data.copy_source(h.mode) else {
+                    return;
+                };
                 let source = h.entry.path.clone();
                 let request = Arc::downgrade(&r.request);
                 let job = self
@@ -267,16 +376,41 @@ impl Desk {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_lg().flex_1().min_w_0().truncate().child(format!(
-                        "{kind} · {} · {}",
-                        h.entry.local_time(),
-                        h.entry.path
-                    )))
+                    .child(div().text_lg().flex_1().min_w_0().truncate().child(
+                        if h.other.is_some() {
+                            format!("Сравнение версий · {}", h.entry.path)
+                        } else {
+                            format!("{kind} · {} · {}", h.entry.local_time(), h.entry.path)
+                        },
+                    ))
                     .when(!h.saving, |d| {
                         d.child(button(156100, "Обновить", Action::Refresh))
                     })
                     .child(button(156101, "Закрыть  Esc", Action::Close)),
             )
+            .when_some(h.other.as_ref(), |d, other| {
+                let label = |s: &vault::Snapshot| {
+                    format!(
+                        "{} · {} · {} Б",
+                        if s.draft {
+                            "Черновик"
+                        } else {
+                            "Версия"
+                        },
+                        s.local_time(),
+                        s.bytes
+                    )
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .text_sm()
+                        .child(format!("А   {}", label(&h.entry)))
+                        .child(format!("Б   {}", label(other))),
+                )
+            })
             .when(!r.notice.is_empty(), |d| d.child(r.notice.clone()));
         match &h.loaded {
             None => panel = panel.child("Чтение версии…"),
@@ -284,26 +418,43 @@ impl Desk {
             Some(Ok(data)) => {
                 let diff = &data.diff;
                 let mut tabs = div().flex().flex_wrap().gap_2();
-                for (full, label) in [(false, "Изменения"), (true, "Полный текст")]
+                let paired = h.other.is_some();
+                for (index, (mode, label)) in [
+                    (HistoryPage::Diff, "Изменения"),
+                    (
+                        HistoryPage::Left,
+                        if paired {
+                            "Текст А"
+                        } else {
+                            "Полный текст"
+                        },
+                    ),
+                    (HistoryPage::Right, "Текст Б"),
+                ]
+                .into_iter()
+                .enumerate()
                 {
+                    if mode == HistoryPage::Right && !paired {
+                        continue;
+                    }
                     tabs = tabs.child(
                         div()
                             .rounded_md()
-                            .when(full == h.full, |d| d.bg(self.panel_active()))
+                            .when(mode == h.mode, |d| d.bg(self.panel_active()))
                             .child(button(
-                                156102 + usize::from(full),
+                                if index == 2 { 156108 } else { 156102 + index },
                                 label,
-                                Action::HistoryText(full),
+                                Action::HistoryText(mode),
                             )),
                     );
                 }
                 panel = panel.child(tabs);
                 let mut rows = div()
                     .id((
-                        if h.full {
-                            "history-text"
-                        } else {
-                            "history-diff"
+                        match h.mode {
+                            HistoryPage::Diff => "history-diff",
+                            HistoryPage::Left => "history-text",
+                            HistoryPage::Right => "history-other",
                         },
                         r.page,
                     ))
@@ -311,16 +462,20 @@ impl Desk {
                     .flex_1()
                     .min_h_0()
                     .font_family(crate::fonts::mono());
-                let pages = if h.full {
-                    let text = &data.snapshot.text;
+                let pages = if let Some((text, starts)) = data.text(h.mode) {
                     if text.is_empty() {
                         rows = rows.child("Пустая версия")
                     }
-                    rows = text_page(rows, text, &data.pages, r.page);
-                    data.pages.len()
+                    rows = text_page(rows, text, starts, r.page);
+                    starts.len()
                 } else {
+                    let (left, right) = if paired {
+                        ("Только в А", "Только в Б")
+                    } else {
+                        ("Снимок", "Редактор при открытии сравнения")
+                    };
                     panel = panel.child(format!(
-                        "− {}  Снимок     + {}  Редактор при открытии сравнения",
+                        "− {}  {left}     + {}  {right}",
                         diff.removed, diff.added
                     ));
                     if diff.lines.is_empty() {
@@ -353,6 +508,10 @@ impl Desk {
                     panel.when(self.v.contains_note(path), |d| {
                         d.child(button(156107, "Открыть копию", Action::OpenRestored))
                     })
+                } else if paired && h.mode == HistoryPage::Diff {
+                    panel.child(
+                        "Откройте текст А или Б, чтобы восстановить выбранную версию как копию.",
+                    )
                 } else {
                     panel.child(
                         div()
@@ -362,7 +521,11 @@ impl Desk {
                             .gap_2()
                             .child(div().rounded_md().bg(self.selected()).child(button(
                                 156106,
-                                "Восстановить как копию",
+                                match (paired, h.mode) {
+                                    (true, HistoryPage::Left) => "Создать копию А",
+                                    (true, HistoryPage::Right) => "Создать копию Б",
+                                    _ => "Восстановить как копию",
+                                },
                                 Action::RestoreHistory,
                             )))
                             .child("Исходная заметка останется без изменений."),
@@ -410,13 +573,18 @@ impl Desk {
                 Some(Err(_)) => "error",
             }
         };
+        let mode = match h.mode {
+            HistoryPage::Diff => "diff",
+            HistoryPage::Left => "text",
+            HistoryPage::Right => "rightText",
+        };
         let token = session.snapshot(
             &r.request,
             json!([
                 "history",
                 phase,
                 r.page,
-                h.full,
+                mode,
                 h.saved,
                 h.entry.path,
                 r.notice
@@ -424,43 +592,21 @@ impl Desk {
             a,
         )?;
         let data = h.loaded.as_ref().and_then(|v| v.as_ref().ok());
-        let pages = data.map_or(0, |v| {
-            if h.full {
-                v.pages.len()
-            } else {
-                v.diff_pages.len()
-            }
-        });
+        let pages = data.map_or(0, |v| v.page_count(h.mode));
+        let copy_from = match (phase, h.other.is_some(), h.mode) {
+            ("preview", true, HistoryPage::Diff) => None,
+            ("preview", true, HistoryPage::Right) => Some("right"),
+            ("preview", _, _) => Some("left"),
+            _ => None,
+        };
         if op.is_empty() {
-            let mut out = json!({"panel":"history","phase":phase,"token":token,"path":h.entry.path,"draft":h.entry.draft,
-                "modified":h.entry.local_time(),"mode":if h.full{"text"}else{"diff"},"page":r.page,"pages":pages,
+            let mut out = json!({"panel":"history","fromExpiry":self.sidebar.cleanup.is_some(),"phase":phase,"token":token,"path":h.entry.path,"draft":h.entry.draft,
+                "modified":h.entry.local_time(),"bytes":h.entry.bytes,"mode":mode,"page":r.page,"pages":pages,
+                "other":h.other.as_ref().map(|s| json!({"modified":s.local_time(),"draft":s.draft,"bytes":s.bytes})),
+                "copyFrom":copy_from,
                 "status":r.notice,"savedPath":h.saved,"error":h.loaded.as_ref().and_then(|v|v.as_ref().err())});
             if let Some(data) = data {
-                let offset = a["offset"].as_u64().unwrap_or(0) as usize;
-                if h.full {
-                    if offset != 0 || a.get("itemOffset").is_some() {
-                        return Err("Use operation page for full text");
-                    }
-                    let text = &data.snapshot.text;
-                    let from = data.pages[r.page].byte;
-                    let to = data.pages.get(r.page + 1).map_or(text.len(), |s| s.byte);
-                    out["text"] = json!(&text[from..to]);
-                } else {
-                    let diff = &data.diff;
-                    let total = fragments(diff, &data.diff_pages, r.page).count();
-                    if offset > total {
-                        return Err("Offset exceeds comparison page length");
-                    }
-                    let limit = a["limit"].as_u64().unwrap_or(25) as usize;
-                    let rows=fragments(diff,&data.diff_pages,r.page).skip(offset).take(limit).map(|(line,from,to)|
-                        json!({"left":line.left,"right":line.right,"text":&line.text[from..to],"continued":from>0,"more":to<line.text.len()}));
-                    let (items, next) = crate::mcp_session::record_page(a, offset, total, rows)?;
-                    out["items"] = json!(items);
-                    out["total"] = json!(total);
-                    out["nextOffset"] = json!(next);
-                    out["added"] = json!(diff.added);
-                    out["removed"] = json!(diff.removed);
-                }
+                data.describe_page(h.mode, r.page, a, &mut out)?;
             }
             return Ok(out);
         }
@@ -477,14 +623,18 @@ impl Desk {
             {
                 Action::OpenRestored
             }
-            "diff" | "text" if data.is_some() => Action::HistoryText(op == "text"),
+            "diff" if data.is_some() => Action::HistoryText(HistoryPage::Diff),
+            "text" if data.is_some() => Action::HistoryText(HistoryPage::Left),
+            "rightText" if data.is_some() && h.other.is_some() => {
+                Action::HistoryText(HistoryPage::Right)
+            }
             "page" if data.is_some() => Action::Page(
                 a["page"]
                     .as_u64()
                     .filter(|n| *n < pages as u64)
                     .ok_or("Invalid preview page")? as usize,
             ),
-            "copy" if phase == "preview" && a["path"] == h.entry.path => Action::RestoreHistory,
+            "copy" if copy_from.is_some() && a["path"] == h.entry.path => Action::RestoreHistory,
             _ => return Err("Action unavailable in history review"),
         };
         self.review_action(action, w, cx);
@@ -498,5 +648,62 @@ impl Desk {
             return Err("Copy did not start");
         }
         Ok(json!({"dispatched":true}))
+    }
+}
+
+impl Loaded {
+    pub(crate) fn describe_page(
+        &self,
+        mode: HistoryPage,
+        page: usize,
+        a: &serde_json::Value,
+        out: &mut serde_json::Value,
+    ) -> Result<(), &'static str> {
+        use serde_json::json;
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        if let Some((text, starts)) = self.text(mode) {
+            if offset != 0 || a.get("itemOffset").is_some() {
+                return Err("Use operation page for full text");
+            }
+            let from = starts[page].byte;
+            let to = starts.get(page + 1).map_or(text.len(), |s| s.byte);
+            out["text"] = json!(&text[from..to]);
+        } else {
+            let diff = &self.diff;
+            let total = fragments(diff, &self.diff_pages, page).count();
+            if offset > total {
+                return Err("Offset exceeds comparison page length");
+            }
+            let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+            let rows=fragments(diff,&self.diff_pages,page).skip(offset).take(limit).map(|(line,from,to)|
+                        json!({"left":line.left,"right":line.right,"text":&line.text[from..to],"continued":from>0,"more":to<line.text.len()}));
+            let (items, next) = crate::mcp_session::record_page(a, offset, total, rows)?;
+            out["items"] = json!(items);
+            out["total"] = json!(total);
+            out["nextOffset"] = json!(next);
+            out["added"] = json!(diff.added);
+            out["removed"] = json!(diff.removed);
+        }
+
+        Ok(())
+    }
+    pub(crate) fn window_lines(&self, mode: HistoryPage, page: usize) -> Vec<(i8, String)> {
+        if let Some((text, starts)) = self.text(mode) {
+            let from = starts[page].byte;
+            let to = starts.get(page + 1).map_or(text.len(), |s| s.byte);
+            return vec![(0, text[from..to].to_string())];
+        }
+        fragments(&self.diff, &self.diff_pages, page)
+            .map(|(line, from, to)| {
+                let (sign, prefix) = if line.left.is_none() {
+                    (1, "+ ")
+                } else if line.right.is_none() {
+                    (-1, "− ")
+                } else {
+                    (0, "  ")
+                };
+                (sign, format!("{prefix}{}", &line.text[from..to]))
+            })
+            .collect()
     }
 }

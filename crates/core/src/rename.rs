@@ -1,6 +1,9 @@
 use super::*;
 use serde::Deserialize;
 mod tree;
+mod recovery_links;
+mod history_paths;
+pub use recovery_links::RecoveryLinks;
 pub fn relocated(path: &str, old: &str, new: &str) -> Option<String> {
     path.strip_prefix(old)
         .filter(|tail| tail.is_empty() || old.ends_with('/'))
@@ -77,8 +80,13 @@ impl RenamePlan {
     pub fn count(&self) -> usize {
         self.edits.iter().map(|e| e.count).sum()
     }
-    pub fn files(&self) -> impl Iterator<Item = (&str, usize)> {
+    pub fn files(&self) -> impl ExactSizeIterator<Item = (&str, usize)> {
         self.edits.iter().map(|e| (e.path.as_str(), e.count))
+    }
+    /// Exact link-rewrite revisions at the original path, including BOM and line endings.
+    pub fn link_change(&self, index: usize) -> Option<(&str, &str, &str)> {
+        let edit = self.edits.get(index)?;
+        Some((&edit.path, &edit.before, &edit.after))
     }
     pub fn details(&self) -> &[String] {
         &self.details
@@ -247,6 +255,17 @@ impl Vault {
     }
 
     fn rewrite_links(&self, next: &Self, n: &Note, plan: &mut RenamePlan) -> (String, usize) {
+        self.rewrite_selected_links(next, n, plan, false, |_| true)
+    }
+
+    fn rewrite_selected_links(
+        &self,
+        next: &Self,
+        n: &Note,
+        plan: &mut RenamePlan,
+        recovering: bool,
+        mut include_line: impl FnMut(std::ops::Range<usize>) -> bool,
+    ) -> (String, usize) {
         let remapped = plan.remap(&n.path);
         let moved = remapped.is_some();
         let new_parent = remapped.as_deref().unwrap_or(&n.path);
@@ -280,7 +299,8 @@ impl Vault {
                 if row > 0 && matches!(line.trim_end(), "---" | "...") {
                     yaml = false
                 }
-            } else if !mask.trim().is_empty()
+            } else if include_line(line_start..offset)
+                && !mask.trim().is_empty()
                 && !line.starts_with("    ")
                 && !line.starts_with('\t')
             {
@@ -311,7 +331,14 @@ impl Vault {
                             ));
                             continue;
                         }
-                        _ => continue,
+                        _ => {
+                            if recovering && !old.starts_with('/') {
+                                plan.warnings.push(format!(
+                                    "{}:{} · исходная цель не найдена · {old}", n.path, row + 1
+                                ));
+                            }
+                            continue;
+                        }
                     };
                     let mapped = plan.remap(&resolved);
                     let target = mapped.as_ref().unwrap_or(&resolved);
@@ -359,6 +386,15 @@ impl Vault {
                     if replacement == old {
                         continue;
                     }
+                    if recovering && (replacement.contains(['[', ']', '|', '<', '>', '\\', '#'])
+                        || replacement.contains("%%")
+                        || replacement.contains(char::is_control))
+                    {
+                        plan.warnings.push(format!(
+                            "{}:{} · специальные символы в новом адресе · {old}", n.path, row + 1
+                        ));
+                        continue;
+                    }
                     plan.details.push(format!(
                         "{}:{}   {} → {}",
                         n.path,
@@ -388,6 +424,8 @@ enum Phase {
 }
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    prior_paths: history_paths::Hints,
     plan: RenamePlan,
     phase: Phase,
     skipped: bool,
@@ -434,6 +472,9 @@ impl Vault {
         )
     }
     fn last_rename(&self) -> Result<Option<Journal>> {
+        Ok(self.rename_snapshot()?.map(|(_, j)| j))
+    }
+    fn rename_snapshot(&self) -> Result<Option<(String, Journal)>> {
         let file = self.rename_dir()?.join("last.json");
         if !file.try_exists().map_err(err)? {
             return Ok(None);
@@ -446,8 +487,50 @@ impl Vault {
         if self.revision("rename", data.as_bytes()) != digest {
             return Err("Повреждён журнал переименования".into());
         }
-        serde_json::from_str(&data).map(Some).map_err(err)
+        Ok(Some((digest, serde_json::from_str(&data).map_err(err)?)))
     }
+
+    pub fn rename_undo_plan(&self) -> Result<UndoPlan> {
+        let (revision, j) = self.rename_snapshot()?.ok_or("Нет переименований")?;
+        Ok(Self::rename_restore(revision, j))
+    }
+
+    pub fn interrupted_rename(&self) -> Result<Option<UndoPlan>> {
+        Ok(self
+            .rename_snapshot()?
+            .filter(|(_, j)| !matches!(j.phase, Phase::Complete | Phase::Undone))
+            .map(|(revision, j)| Self::rename_restore(revision, j)))
+    }
+
+    fn rename_restore(revision: String, j: Journal) -> UndoPlan {
+        let state = match j.phase {
+            Phase::Complete => UndoState::Complete,
+            Phase::Undone => UndoState::Undone,
+            _ => UndoState::Interrupted,
+        };
+        let mut p = j.plan;
+        let moves = p.moves().into_iter().map(|(a, b)| (b, a)).collect();
+        let files = std::mem::take(&mut p.edits)
+            .into_iter()
+            .map(|e| UndoFile {
+                path: p.remap(&e.path).unwrap_or(e.path),
+                published: Some(e.after),
+                original: Some(e.before),
+            })
+            .collect();
+        UndoPlan {
+            revision,
+            state,
+            source: p.from,
+            destination: p.to,
+            skipped_links: j.skipped,
+            moves,
+            files,
+            warnings: p.warnings,
+            details: p.details,
+        }
+    }
+
     pub fn rename_report(&self) -> Result<Vec<String>> {
         let j = self.last_rename()?.ok_or("Нет переименований")?;
         let label = match j.phase {
@@ -474,14 +557,37 @@ impl Vault {
             matches!(j.phase, Phase::Created | Phase::Reverting | Phase::Prepared)
         }))
     }
-    pub fn apply_rename(&mut self, mut plan: RenamePlan, policy: LinkPolicy) -> Result<()> {
+    pub fn apply_rename(&mut self, plan: RenamePlan, policy: LinkPolicy) -> Result<()> {
+        match self.apply_rename_report(plan, policy)? {
+            Some(warning) => Err(warning),
+            None => Ok(()),
+        }
+    }
+
+    /// The transaction must finish before changing the preference. A warning
+    /// here means the move succeeded but persisting the preference failed.
+    pub fn apply_rename_report(
+        &mut self,
+        plan: RenamePlan,
+        policy: LinkPolicy,
+    ) -> Result<Option<String>> {
         let _lock = Self::writer(&self.rename_dir()?)?;
+        self.apply_rename_locked(plan, policy)?;
+        if policy == LinkPolicy::Always
+            && let Err(e) = self.set_auto_links(true)
+        {
+            return Ok(Some(format!(
+                "Перемещение выполнено. Настройка не сохранена · {e}"
+            )));
+        }
+        Ok(None)
+    }
+
+    fn apply_rename_locked(&mut self, mut plan: RenamePlan, policy: LinkPolicy) -> Result<()> {
         if self.pending_composition()? {
             return Err("Сначала отмените прерванную компоновку".into());
         }
-        if self.pending_rename()? {
-            return Err("Сначала отмените незавершённое переименование".into());
-        }
+        let prior_paths = self.previous_paths()?;
         // Empty directories are visible in the tree but cannot change link resolution.
         // plan_rename validates the destination directory again below.
         if self
@@ -495,7 +601,7 @@ impl Vault {
             plan.edits.clear()
         }
         if plan.tree.is_some() {
-            return self.apply_tree(plan, policy);
+            return self.apply_tree(plan, policy, prior_paths);
         }
         let mut claims = Claims::new();
         self.claim_rename(&plan, true, false, &mut claims)?;
@@ -511,6 +617,7 @@ impl Vault {
             access::preflight(&path, &path).map_err(|e| format!("{e} · {}", edit.path))?;
         }
         let mut j = Journal {
+            prior_paths,
             plan,
             phase: Phase::Prepared,
             skipped: policy == LinkPolicy::Skip,
@@ -542,11 +649,6 @@ impl Vault {
                     "{e} · проверьте журнал, откат остановлен · {reason}"
                 )),
             };
-        }
-        if policy == LinkPolicy::Always
-            && let Err(e) = self.write_state("links", b"always")
-        {
-            return Err(format!("Файл переименован. Настройка не сохранена · {e}"));
         }
         Ok(())
     }
@@ -602,11 +704,17 @@ impl Vault {
             .ok_or_else(|| "Нет переименований".into())
     }
     pub fn undo_moves(&mut self) -> Result<Vec<(String, String)>> {
+        self.undo_moves_checked(None)
+    }
+    pub fn undo_moves_checked(&mut self, expected: Option<&str>) -> Result<Vec<(String, String)>> {
         let _lock = Self::writer(&self.rename_dir()?)?;
         if self.pending_composition()? {
             return Err("Сначала отмените прерванную компоновку".into());
         }
-        let mut j = self.last_rename()?.ok_or("Нет переименований")?;
+        let (revision, mut j) = self.rename_snapshot()?.ok_or("Нет переименований")?;
+        if expected.is_some_and(|r| r != revision) {
+            return Err("Журнал переименования изменился. Откройте его заново".into());
+        }
         if j.phase == Phase::Undone {
             return Err("Переименование уже отменено".into());
         }

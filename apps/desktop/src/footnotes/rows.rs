@@ -1,5 +1,5 @@
 use super::*;
-const EXCERPTS: usize = 12;
+use crate::sidebar::link_cursor::{Cursor, EXCERPTS, Step};
 pub(crate) enum Action {
     Jump(u32, std::ops::Range<usize>, bool),
     Duplicate(u32, std::ops::Range<usize>),
@@ -7,10 +7,15 @@ pub(crate) enum Action {
 }
 pub(crate) struct Entry {
     pub(crate) note: vault::Footnote,
-    pub(crate) title: String,
+    label: String,
+    preview: String,
     search: String,
 }
 impl Entry {
+    pub(crate) fn title(&self, index: usize, lang: vault::UiLanguage) -> String {
+        let label = if self.note.inline { lang.text("Встроенная", "Inline") } else { &self.label };
+        format!("{}. {}  {}", index + 1, label, self.preview)
+    }
     pub(crate) fn matches(&self, query: &str) -> bool {
         query.is_empty() || self.search.contains(query)
     }
@@ -36,19 +41,67 @@ impl Entries {
         }
         std::cell::Ref::map(self.filter.borrow(), |f| &f.1)
     }
-    pub(crate) fn first(&self, query: &str) -> Option<&Entry> {
-        if query.is_empty() {
-            return self.data.first();
+    pub(crate) fn action(
+        &self,
+        query: &str,
+        cursor: &Cursor,
+        start: usize,
+        limit: usize,
+        secondary: bool,
+    ) -> Option<Action> {
+        let hits = (!query.is_empty()).then(|| self.results(query));
+        let (id, occ) = cursor.selected.unwrap_or((
+            match &hits {
+                Some(h) => *h.get(start)?,
+                None => start,
+            },
+            None,
+        ));
+        let rank = match &hits {
+            Some(h) => h.binary_search(&id).ok()?,
+            None => id,
+        };
+        if !(start..start + limit).contains(&rank) {
+            return None;
         }
-        self.data.get(*self.results(query).first()?)
+        let n = &self.data.get(id)?.note;
+        Some(if let Some(j) = occ {
+            let (row, range) = n.uses.get(j)?;
+            Action::Jump(*row, range.clone(), secondary)
+        } else if secondary {
+            Action::Duplicate(n.row, n.body.clone())
+        } else {
+            Action::Jump(n.row, n.body.clone(), true)
+        })
+    }
+    pub(crate) fn step(
+        &self,
+        query: &str,
+        cursor: &Cursor,
+        start: usize,
+        limit: usize,
+        expanded: Option<(usize, usize)>,
+        scroll: &ScrollHandle,
+        direction: &str,
+    ) -> Option<Step> {
+        let hits = (!query.is_empty()).then(|| self.results(query));
+        cursor.group_step(
+            self.data.len(),
+            hits.as_deref().map(Vec::as_slice),
+            |id| self.data[id].note.uses.len(),
+            start,
+            limit,
+            expanded,
+            scroll,
+            direction,
+        )
     }
 }
 
 pub(crate) fn parse(text: &str) -> Entries {
     let data = vault::footnotes(text)
         .into_iter()
-        .enumerate()
-        .map(|(i, note)| {
+        .map(|note| {
             let label = if note.inline {
                 "Встроенная"
             } else {
@@ -59,15 +112,19 @@ pub(crate) fn parse(text: &str) -> Entries {
                     .trim_end_matches(':')
             };
             let body = &text[note.body.clone()];
-            let search = format!("{label} {body}").to_lowercase();
+            let search = if note.inline {
+                format!("{label} inline {body}").to_lowercase()
+            } else {
+                format!("{label} {body}").to_lowercase()
+            };
             let mut preview: String = body.chars().take(500).collect();
             if preview.len() < body.len() {
                 preview.push('…');
             }
-            let title = format!("{}. {}  {}", i + 1, label, preview);
             Entry {
                 note,
-                title,
+                label: label.to_owned(),
+                preview,
                 search,
             }
         })
@@ -82,18 +139,22 @@ impl Desk {
     pub(crate) fn render_footnotes(
         &self,
         notes: &Entries,
+        cursor: &Cursor,
+        scroll: &ScrollHandle,
+        display_start: usize,
         limit: usize,
         expanded: Option<(usize, usize)>,
         query: &str,
         action: impl Fn(&mut Desk, Action, &mut Window, &mut Context<Desk>) + Clone + 'static,
         cx: &Context<Self>,
     ) -> (Vec<Div>, usize) {
+        let lang = self.appearance.language;
         let accent = self.accent();
         let hover = self.chrome_hover();
         let mut rows = vec![];
         let hits = (!query.is_empty()).then(|| notes.results(query));
         let count = hits.as_ref().map_or(notes.data.len(), |v| v.len());
-        for pos in 0..limit.min(count) {
+        for pos in display_start..(display_start + limit).min(count) {
             let i = hits.as_ref().map_or(pos, |v| v[pos]);
             let entry = &notes.data[i];
             let n = &entry.note;
@@ -109,39 +170,54 @@ impl Desk {
                     action(d, target, w, cx)
                 })
             };
+            let title = entry.title(i, lang);
             let mut item = div()
                 .border_b_1()
                 .border_color(self.chrome_line())
                 .pb_2()
                 .child(
-                    div()
-                        .id(("window-footnote", i))
-                        .aria_label(entry.title.clone())
-                        .role(Role::Button)
-                        .p_2()
-                        .cursor_pointer()
-                        .rounded_md()
-                        .hover(move |d| d.bg(hover))
-                        .child(entry.title.clone())
-                        .on_click(jump(n.row, n.body.clone(), true)),
+                    cursor.row(
+                        div().child(
+                            div()
+                                .id(("window-footnote", i))
+                                .aria_label(title.clone())
+                                .role(Role::Button)
+                                .p_2()
+                                .cursor_pointer()
+                                .rounded_md()
+                                .hover(move |d| d.bg(hover))
+                                .child(title)
+                                .on_click(jump(n.row, n.body.clone(), true)),
+                        ),
+                        (i, None),
+                        scroll,
+                        self,
+                    ),
                 );
             let mut uses = div().flex().flex_wrap().gap_1().text_color(accent);
             let start = expanded.filter(|(k, _)| *k == i).map_or(0, |(_, at)| at);
             for (j, (row, range)) in n.uses.iter().enumerate().skip(start).take(EXCERPTS) {
                 uses = uses.child(
-                    div()
-                        .id((SharedString::from(format!("window-use-{i}")), j))
-                        .role(Role::Button)
-                        .px_1()
-                        .cursor_pointer()
-                        .hover(move |d| d.bg(hover))
-                        .aria_label(format!("Упоминание {} на строке {}", j + 1, row + 1))
-                        .child(format!("↩ {} · стр. {}", j + 1, row + 1))
-                        .on_click(jump(*row, range.clone(), false)),
+                    cursor.row(
+                        div().child(
+                            div()
+                                .id((SharedString::from(format!("window-use-{i}")), j))
+                                .role(Role::Button)
+                                .px_1()
+                                .cursor_pointer()
+                                .hover(move |d| d.bg(hover))
+                                .aria_label(format!("{} {} {} {}", lang.text("Упоминание", "Reference"), j + 1, lang.text("на строке", "on line"), row + 1))
+                                .child(format!("↩ {} · {} {}", j + 1, lang.text("стр.", "line"), row + 1))
+                                .on_click(jump(*row, range.clone(), false)),
+                        ),
+                        (i, Some(j)),
+                        scroll,
+                        self,
+                    ),
                 );
             }
             if n.uses.is_empty() {
-                item = item.child(div().text_xs().child("Нет упоминаний"));
+                item = item.child(div().text_xs().child(lang.text("Нет упоминаний", "No references")));
             }
             for (key, label, to) in [
                 ("prev", "←", start.checked_sub(EXCERPTS)),
@@ -157,9 +233,9 @@ impl Desk {
                         div()
                             .id((SharedString::from(format!("window-use-{key}")), i))
                             .aria_label(if key == "prev" {
-                                "Предыдущие упоминания"
+                                lang.text("Предыдущие упоминания", "Previous references")
                             } else {
-                                "Следующие упоминания"
+                                lang.text("Следующие упоминания", "Next references")
                             })
                             .role(Role::Button)
                             .px_1()

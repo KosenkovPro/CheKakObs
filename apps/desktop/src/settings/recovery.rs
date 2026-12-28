@@ -1,5 +1,49 @@
 use super::*;
 
+// Do not discard an active preview, import or shortcut capture in another window.
+pub(super) fn show_archive(
+    handle: AnyWindowHandle,
+    session: &Arc<()>,
+    path: String,
+    cx: &mut App,
+) -> Result<(), &'static str> {
+    handle.update(cx, |_, w, cx| {
+        let view = Root::read(w, cx).view().clone().downcast::<Preferences>()
+            .map_err(|_| "Settings unavailable")?;
+        w.activate_window();
+        view.update(cx, |panel, cx| {
+            if !Arc::ptr_eq(session, &panel.vault_session)
+                || panel.recovery.restoring || panel.recovery.selected.is_some()
+                || panel.recovery.request.is_some() || panel.capture.is_some()
+                || panel.transfer.is_some() || panel.shortcut_import.is_some()
+                || panel.editor_import.is_some() || panel.type_import.is_some()
+                || panel.appearance_import.is_some() || panel.css_review.is_some() || panel.css_pending.is_some()
+                || panel.query.read(cx).is_composing()
+                || panel.fields.iter().any(|field| field.read(cx).is_composing())
+            {
+                return Err("Finish current settings operation first");
+            }
+            panel.select_page(13, w, cx);
+            panel.recovery = Browser::default();
+            let stamp = panel.recovery.generation.clone();
+            panel.fields[14].update(cx, |input, cx| {
+                input.set_value(path, w, cx);
+                input.focus(w, cx);
+            });
+            // The caller still holds Desk mutably during the window update.
+            let target = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |s, cx| {
+                    if s.page == 13 && Arc::ptr_eq(&stamp, &s.recovery.generation) {
+                        s.browse_recovery(Action::Search, cx);
+                    }
+                });
+            });
+            Ok(())
+        })
+    }).map_err(|_| "Settings unavailable")?
+}
+
 const LIMIT: usize = 10;
 const CHUNK: usize = 8192;
 
@@ -19,7 +63,7 @@ pub(super) struct Browser {
     request: Option<Arc<()>>,
     message: String,
     saved: Option<String>,
-    restoring: bool,
+    pub(super) restoring: bool,
 }
 #[derive(Clone)]
 enum Action {
@@ -69,7 +113,7 @@ impl Preferences {
                 if i % 128 == 0 && cancel.strong_count() == 0 {
                     return None;
                 }
-                if path.to_lowercase().contains(&query) {
+                if catalog.matches_path(path, &query) {
                     hits.push(i);
                 }
             }
@@ -114,7 +158,10 @@ impl Preferences {
                 let raw = self.fields[14].read(cx).value();
                 let mut path = raw.trim().replace('\\', "/");
                 if path.is_empty() {
-                    b.message = "Укажите путь заметки".into();
+                    b.message = self
+                        .language
+                        .text("Укажите путь заметки", "Enter a note path")
+                        .into();
                     return;
                 }
                 if !path.to_ascii_lowercase().ends_with(".md")
@@ -146,7 +193,7 @@ impl Preferences {
             Action::Copy => {
                 if let Some((_, preview)) = &b.preview {
                     cx.write_to_clipboard(ClipboardItem::new_string(preview.text.clone()));
-                    b.message = "Текст скопирован".into();
+                    b.message = self.language.text("Текст скопирован", "Text copied").into();
                 }
                 return;
             }
@@ -297,25 +344,26 @@ impl Preferences {
             })
     }
     pub(super) fn recovery_view(&self, desk: &Desk, muted: Rgba, cx: &Context<Self>) -> Div {
+        let l = self.language;
         let b = &self.recovery;
         let mut area=div().flex().flex_col().gap_2().py_3().min_w_0()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Просмотр сохранённых версий"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(l.text("Просмотр сохранённых версий", "Saved versions")))
             .child(div().text_xs().text_color(muted).child(if desk.workspace.recovery_enabled{
-                "Доступны снимки заметок, черновики, корзина и предыдущие версии заменённых при синхронизации вложений."
-            }else{"Новые снимки заметок отключены. Архив вложений синхронизации, старые версии, черновики и корзина доступны."}));
+                l.text("Доступны снимки заметок, черновики, корзина и предыдущие версии заменённых при синхронизации вложений.", "Browse snapshots, drafts, trash and older copies of attachments replaced during sync.")
+            }else{l.text("Новые снимки заметок отключены. Архив вложений синхронизации, старые версии, черновики и корзина доступны.", "Snapshots are off. Previous versions, drafts, trash and synced attachment backups remain available.")}));
         if !b.message.is_empty() {
             area = area.child(div().text_color(desk.accent()).child(b.message.clone()))
         }
         if b.restoring {
-            return area.child("Проверяем и сохраняем копию…");
+            return area.child(l.text(
+                "Проверяем и сохраняем копию…",
+                "Verifying and saving a copy…",
+            ));
         }
         if b.request.is_some() {
-            return area.child("Загрузка…").child(self.recovery_button(
-                3,
-                "Отменить",
-                Action::Cancel,
-                cx,
-            ));
+            return area
+                .child(l.text("Загрузка…", "Loading…"))
+                .child(self.recovery_button(3, l.text("Отменить", "Cancel"), Action::Cancel, cx));
         }
         let skipped = if b.selected.is_some() {
             b.skipped
@@ -324,7 +372,12 @@ impl Preferences {
         };
         if skipped > 0 {
             area = area.child(div().text_sm().child(format!(
-                "При поиске в архиве пропущено записей · {skipped}. Не удалось прочитать или проверить данные. Список может быть неполным."
+                "{} · {skipped}. {}",
+                l.text("Пропущено записей", "Skipped entries"),
+                l.text(
+                    "Не удалось прочитать или проверить данные. Список может быть неполным.",
+                    "Some entries could not be verified. The list may be incomplete."
+                )
             )));
         }
         if let Some(path) = &b.selected {
@@ -332,21 +385,31 @@ impl Preferences {
                 .child(self.recovery_button(
                     4,
                     if b.preview.is_some() {
-                        "← К версиям"
+                        l.text("← К версиям", "← Versions")
                     } else {
-                        "← К поиску"
+                        l.text("← К поиску", "← Search")
                     },
                     Action::Back,
                     cx,
                 ))
                 .child(path.clone());
+            if let Some(current) = b.catalog.as_ref().and_then(|c| c.renamed_to(path)) {
+                area = area.child(div().text_xs().text_color(muted).child(format!(
+                    "{} · {current}. {}",
+                    l.text("Новое имя по журналу", "Recorded new path"),
+                    l.text(
+                        "Показаны версии по прежнему пути.",
+                        "Showing versions at the original path."
+                    )
+                )));
+            }
             if let Some((i, p)) = &b.preview {
                 let pages = p.text.len().div_ceil(CHUNK).max(1);
                 let page = b.text_page.min(pages - 1);
                 let start = p.text.floor_char_boundary(page * CHUNK);
                 let end = p.text.floor_char_boundary((page + 1) * CHUNK);
                 area = area
-                    .child(b.versions[*i].label())
+                    .child(b.versions[*i].label_in(l))
                     .child(self.recovery_pager(page, pages, cx))
                     .child(
                         div()
@@ -358,7 +421,7 @@ impl Preferences {
                             .overflow_scroll()
                             .font_family(crate::fonts::mono())
                             .child(if p.text.is_empty() {
-                                "Пустой файл".to_owned()
+                                l.text("Пустой файл", "Empty file").to_owned()
                             } else {
                                 p.text[start..end].to_owned()
                             }),
@@ -366,27 +429,41 @@ impl Preferences {
                     .child(self.recovery_button(
                         5,
                         if p.attachment() {
-                            "Скопировать сведения"
+                            l.text("Скопировать сведения", "Copy details")
                         } else {
-                            "Скопировать весь текст"
+                            l.text("Скопировать весь текст", "Copy full text")
                         },
                         Action::Copy,
                         cx,
                     ));
                 if let Some(saved) = &b.saved {
-                    return area.child(format!("Создана копия · {saved}"));
+                    return area.child(format!(
+                        "{} · {saved}",
+                        l.text("Создана копия", "Copy saved")
+                    ));
                 }
                 return area
-                    .child(format!("Папка для новой копии · {}", p.folder()))
+                    .child(format!(
+                        "{} · {}",
+                        l.text("Папка для новой копии", "Destination folder"),
+                        p.folder_path()
+                            .unwrap_or(l.text("Корень хранилища", "Vault root"))
+                    ))
                     .child(self.recovery_button(
                         6,
-                        "Восстановить в отдельную копию",
+                        l.text(
+                            "Восстановить в отдельную копию",
+                            "Restore as a separate copy",
+                        ),
                         Action::Restore,
                         cx,
                     ));
             }
             if b.versions.is_empty() {
-                return area.child("Для этого пути не найдено доступных версий.");
+                return area.child(l.text(
+                    "Для этого пути не найдено доступных версий.",
+                    "No versions available for this path.",
+                ));
             }
             area = area.child(self.recovery_pager(
                 b.version_page,
@@ -400,29 +477,36 @@ impl Preferences {
                 .skip(b.version_page * LIMIT)
                 .take(LIMIT)
             {
-                area =
-                    area.child(self.recovery_button(10 + i, item.label(), Action::Preview(i), cx))
+                area = area.child(self.recovery_button(
+                    10 + i,
+                    item.label_in(l),
+                    Action::Preview(i),
+                    cx,
+                ))
             }
             return area;
         }
-        area=area.child(div().text_xs().text_color(muted).child("Введите часть имени для фильтра. Если старая заметка отсутствует в списке, укажите её прежний путь от корня хранилища."))
+        area=area.child(div().text_xs().text_color(muted).child(l.text("Ищите по прежнему или новому имени. Стрелка показывает переименование по журналу. Для точного поиска укажите путь версии от корня хранилища.", "Search by old or new name. Arrows show recorded renames. For an exact match, enter the original vault-relative path.")))
             .child(Input::new(&self.fields[14]))
             .child(div().flex().flex_wrap().gap_2()
-                .child(self.recovery_button(7,if b.catalog.is_some(){"Обновить список"}else{"Показать файлы"},Action::Search,cx))
-                .child(self.recovery_button(8,"Открыть по пути",Action::Exact,cx)));
+                .child(self.recovery_button(7,if b.catalog.is_some(){l.text("Обновить список", "Refresh list")}else{l.text("Показать файлы", "List files")},Action::Search,cx))
+                .child(self.recovery_button(8,l.text("Открыть по пути", "Open exact path"),Action::Exact,cx)));
         let Some(catalog) = &b.catalog else {
             return area;
         };
         if b.filtering.is_some() {
-            return area.child("Поиск по пути…");
+            return area.child(l.text("Поиск по пути…", "Searching paths…"));
         }
         let paths = catalog.paths();
         let count = b.hits.as_ref().map_or(paths.len(), Vec::len);
         if count == 0 {
             return area.child(if paths.is_empty() && catalog.skipped() > 0 {
-                "Нет доступных путей. Проверьте архив и обновите список."
+                l.text(
+                    "Нет доступных путей. Проверьте архив и обновите список.",
+                    "No paths available. Check the archive and refresh the list.",
+                )
             } else {
-                "Нет совпадений"
+                l.text("Нет совпадений", "No matches")
             });
         }
         let pages = count.div_ceil(LIMIT);
@@ -430,12 +514,16 @@ impl Preferences {
         area = area.child(self.recovery_pager(page, pages, cx));
         for (i, row) in (page * LIMIT..count).take(LIMIT).enumerate() {
             let path = &paths[b.hits.as_ref().map_or(row, |hits| hits[row])];
-            area = area.child(self.recovery_button(
-                10 + i,
-                path.clone(),
-                Action::Versions(path.clone()),
-                cx,
-            ))
+            area = area.child(
+                self.recovery_button(
+                    10 + i,
+                    catalog
+                        .renamed_to(path)
+                        .map_or_else(|| path.clone(), |current| format!("{path} → {current}")),
+                    Action::Versions(path.clone()),
+                    cx,
+                ),
+            )
         }
         area
     }

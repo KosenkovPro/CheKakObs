@@ -1,4 +1,10 @@
 use super::*;
+mod changes;
+mod mcp;
+pub(super) use changes::Changes;
+pub(super) use mcp::versions;
+const LIMIT: usize = 32;
+
 use vault::{ComposeRequest, Composition, PlacementMode};
 
 impl Desk {
@@ -98,7 +104,9 @@ impl Desk {
         let Some(p) = self.picker.as_mut() else {
             return;
         };
+        p.composition_generation += 1;
         p.composition_diff = None;
+        p.composition_changes = None;
         p.pending = true;
         p.rows.clear();
         p.error.clear();
@@ -139,7 +147,6 @@ impl Desk {
         p: &picker::Picker,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let page = p.composition_page;
         let version = p.cancel.clone();
         let req = plan.request();
         let target = match req.mode {
@@ -156,112 +163,13 @@ impl Desk {
                 vault::Replacement::Empty => "Выделенный фрагмент будет удалён из источника",
             }
         };
-        const LIMIT: usize = 32;
-        let files = plan.files().len();
         let warnings = plan.warnings().len();
-        let count = warnings + files + plan.details().len();
-        let pages = count.div_ceil(LIMIT).max(1);
-        let page = page.min(pages - 1);
-        let start = page * LIMIT;
-        let mut pager = div().flex().items_center().gap_2().text_sm().child(format!(
-            "Файлов · {files}    Правок ссылок · {}",
-            plan.details().len()
-        ));
-        if pages > 1 {
-            pager = pager.child(format!("{} / {pages}", page + 1));
-            for (id, label, next) in [
-                ("compose-prev", "Назад", page.checked_sub(1)),
-                (
-                    "compose-next",
-                    "Далее",
-                    (page + 1 < pages).then_some(page + 1),
-                ),
-            ] {
-                if let Some(next) = next {
-                    pager = pager.child(
-                        div()
-                            .id(id)
-                            .cursor_pointer()
-                            .text_color(self.accent())
-                            .child(label)
-                            .on_click(cx.listener(move |s, _, _, cx| {
-                                if let Some(p) = &mut s.picker {
-                                    p.composition_page = next;
-                                    cx.notify();
-                                }
-                            })),
-                    );
-                }
-            }
-        }
-        let mut rows = div()
-            .id(("compose-changes", page))
-            .overflow_y_scroll()
-            .max_h(px(205.))
-            .p_2()
-            .bg(self.selected())
-            .rounded_md();
-        let alerts = plan.warnings().iter().skip(start).take(LIMIT);
-        let available = LIMIT - alerts.len();
-        for alert in alerts {
-            rows = rows.child(
-                div()
-                    .text_sm()
-                    .text_color(self.accent())
-                    .child(alert.clone()),
-            );
-        }
-        let paths = plan
-            .files()
-            .enumerate()
-            .skip(start.saturating_sub(warnings))
-            .take(available);
-        let rest = available - paths.len();
-        for (index, path) in paths {
-            let role = if path == req.to {
-                "Назначение"
-            } else if path == req.from {
-                "Источник"
-            } else {
-                "Ссылки"
-            };
-            rows = rows.child(self.compose_action(
-                ("compose-file", index),
-                format!("Сравнить · {role} · {path}"),
-                p,
-                ReviewAction::Open(index),
-                cx,
-            ));
-        }
-        for detail in plan
-            .details()
-            .iter()
-            .skip(start.saturating_sub(warnings + files))
-            .take(rest)
-        {
-            rows = rows.child(div().text_sm().child(detail.clone()))
-        }
-        let tail = req.mode == PlacementMode::Append;
-        let result = plan.preview();
-        let preview = if tail {
-            &result[result.char_indices().rev().nth(499).map_or(0, |(i, _)| i)..]
-        } else {
-            &result[..result
-                .char_indices()
-                .nth(500)
-                .map_or(result.len(), |(i, _)| i)]
-        };
-        rows = rows
-            .child(div().mt_2().text_color(self.accent()).child(if tail {
-                "Конец результата"
-            } else {
-                "Начало результата"
-            }))
-            .child(preview.to_owned());
-        let body = if let Some((index, part)) = p.composition_diff {
+        let body = if let Some(changes) = &p.composition_changes {
+            self.compose_changes(plan, p, changes, cx)
+        } else if let Some((index, part)) = p.composition_diff {
             self.compose_versions(plan, p, index, part, cx)
         } else {
-            div().flex().flex_col().min_h_0().child(pager).child(rows)
+            self.compose_summary(plan, p, cx)
         };
         div()
             .id("compose-review")
@@ -383,40 +291,60 @@ impl Desk {
                     )),
                 }
             },
-            move |s, result, w, cx| match result {
-                Ok(req) => s.composed(req, false, w, cx),
-                Err((e, true)) => {
-                    s.picker = dialog;
-                    s.filter_picker(query, 0, cx);
-                    if let Some(p) = &mut s.picker {
-                        p.error = format!("{e}. Выберите назначение ещё раз для новой проверки.");
-                        p.input.update(cx, |q, cx| q.focus(w, cx));
-                    }
-                    s.status = e;
+            move |s, result, w, cx| {
+                if let Some(receipt) = &mut s.composition_write
+                    && receipt.pending()
+                {
+                    receipt.finish(result.as_ref().map(|_| None).map_err(|(e, _)| e.clone()));
                 }
-                Err((e, false)) => {
-                    s.status = e;
-                    s.refresh(cx);
-                    s.focus_document(w, cx);
+                match result {
+                    Ok(req) => s.composed(req, false, w, cx),
+                    Err((e, true)) => {
+                        s.picker = dialog;
+                        s.filter_picker(query, 0, cx);
+                        if let Some(p) = &mut s.picker {
+                            p.error =
+                                format!("{e}. Выберите назначение ещё раз для новой проверки.");
+                            p.input.update(cx, |q, cx| q.focus(w, cx));
+                        }
+                        s.status = e;
+                    }
+                    Err((e, false)) => {
+                        s.status = e;
+                        s.refresh(cx);
+                        s.focus_document(w, cx);
+                    }
                 }
             },
             w,
             cx,
         )
     }
-    pub(super) fn undo_composition(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn undo_composition(
+        &mut self,
+        expected: Option<String>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.ready_to_compose(w, cx) {
             return;
         }
         self.write_vault(
             "Восстановление заметок и ссылок…".into(),
-            Vault::undo_composition,
-            |s, result, w, cx| match result {
-                Ok(req) => s.composed(req, true, w, cx),
-                Err(e) => {
-                    s.status = e;
-                    s.refresh(cx);
-                    s.focus_document(w, cx);
+            move |v| v.undo_composition_checked(expected.as_deref()),
+            |s, result, w, cx| {
+                if let Some(receipt) = &mut s.undo_write
+                    && receipt.pending()
+                {
+                    receipt.finish(result.as_ref().map(|_| None).map_err(Clone::clone));
+                }
+                match result {
+                    Ok(req) => s.composed(req, true, w, cx),
+                    Err(e) => {
+                        s.status = e;
+                        s.refresh(cx);
+                        s.focus_document(w, cx);
+                    }
                 }
             },
             w,
@@ -454,16 +382,17 @@ impl Desk {
 }
 
 #[derive(Clone, Copy)]
-enum ReviewAction {
+pub(crate) enum ReviewAction {
     Back,
     Summary,
     Open(usize),
+    Region(usize, usize, usize),
     Part(usize, usize),
     Placement(PlacementMode),
     Replace(vault::Replacement),
     Template(bool),
 }
-const PART: usize = 2048;
+pub(crate) const PART: usize = 2048;
 fn excerpt(text: Option<&str>, page: usize) -> String {
     let Some(text) = text else {
         return "Файла нет".into();
@@ -509,19 +438,21 @@ impl Desk {
                 let Some(plan) = &p.review else { return };
                 match action {
                     ReviewAction::Back => return s.back_to_destinations(cx),
-                    ReviewAction::Summary => p.composition_diff = None,
-                    ReviewAction::Part(index, page) => p.composition_diff = Some((index, page)),
+                    ReviewAction::Summary => {
+                        p.composition_diff = None;
+                        p.composition_changes = None;
+                    }
+                    ReviewAction::Part(index, page) => {
+                        p.composition_changes = None;
+                        p.composition_diff = Some((index, page));
+                    }
                     ReviewAction::Open(index) => {
-                        let Some((_, a, b)) = plan.change(index) else {
-                            return;
-                        };
-                        let common = match (a, b) {
-                            (Some(a), Some(b)) => {
-                                a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
-                            }
-                            _ => 0,
-                        };
-                        p.composition_diff = Some((index, common / PART));
+                        let _ = s.show_composition_change(index, 0, 0, cx);
+                        return;
+                    }
+                    ReviewAction::Region(file, index, page) => {
+                        let _ = s.show_composition_change(file, index, page, cx);
+                        return;
                     }
                     choice => {
                         let mut req = plan.request().clone();
@@ -601,6 +532,116 @@ impl Desk {
         }
         bar
     }
+    fn compose_summary(&self, plan: &Composition, p: &picker::Picker, cx: &Context<Self>) -> Div {
+        let req = plan.request();
+        let page = p.composition_page;
+        let files = plan.files().len();
+        let warnings = plan.warnings().len();
+        let count = warnings + files + plan.details().len();
+        let pages = count.div_ceil(LIMIT).max(1);
+        let page = page.min(pages - 1);
+        let start = page * LIMIT;
+        let mut pager = div().flex().items_center().gap_2().text_sm().child(format!(
+            "Файлов · {files}    Правок ссылок · {}",
+            plan.details().len()
+        ));
+        if pages > 1 {
+            pager = pager.child(format!("{} / {pages}", page + 1));
+            for (id, label, next) in [
+                ("compose-prev", "Назад", page.checked_sub(1)),
+                (
+                    "compose-next",
+                    "Далее",
+                    (page + 1 < pages).then_some(page + 1),
+                ),
+            ] {
+                if let Some(next) = next {
+                    let version = p.cancel.clone();
+                    pager = pager.child(
+                        div()
+                            .id(id)
+                            .cursor_pointer()
+                            .text_color(self.accent())
+                            .child(label)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some(p) = &mut s.picker
+                                    && Arc::ptr_eq(&version, &p.cancel)
+                                {
+                                    p.composition_page = next;
+                                    cx.notify();
+                                }
+                            })),
+                    );
+                }
+            }
+        }
+        let mut rows = div()
+            .id(("compose-changes", page))
+            .overflow_y_scroll()
+            .max_h(px(205.))
+            .p_2()
+            .bg(self.selected())
+            .rounded_md();
+        let alerts = plan.warnings().iter().skip(start).take(LIMIT);
+        let available = LIMIT - alerts.len();
+        for alert in alerts {
+            rows = rows.child(
+                div()
+                    .text_sm()
+                    .text_color(self.accent())
+                    .child(alert.clone()),
+            );
+        }
+        let paths = plan
+            .files()
+            .enumerate()
+            .skip(start.saturating_sub(warnings))
+            .take(available);
+        let rest = available - paths.len();
+        for (index, path) in paths {
+            let role = if path == req.to {
+                "Назначение"
+            } else if path == req.from {
+                "Источник"
+            } else {
+                "Ссылки"
+            };
+            rows = rows.child(self.compose_action(
+                ("compose-file", index),
+                format!("Сравнить · {role} · {path}"),
+                p,
+                ReviewAction::Open(index),
+                cx,
+            ));
+        }
+        for detail in plan
+            .details()
+            .iter()
+            .skip(start.saturating_sub(warnings + files))
+            .take(rest)
+        {
+            rows = rows.child(div().text_sm().child(detail.clone()))
+        }
+        let tail = req.mode == PlacementMode::Append;
+        let result = plan.preview();
+        let preview = if tail {
+            &result[result.char_indices().rev().nth(499).map_or(0, |(i, _)| i)..]
+        } else {
+            &result[..result
+                .char_indices()
+                .nth(500)
+                .map_or(result.len(), |(i, _)| i)]
+        };
+        rows = rows
+            .child(div().mt_2().text_color(self.accent()).child(if tail {
+                "Конец результата"
+            } else {
+                "Начало результата"
+            }))
+            .child(preview.to_owned());
+        div().flex().flex_col().min_h_0().child(pager).child(rows)
+    }
+
     fn compose_versions(
         &self,
         plan: &Composition,
@@ -609,21 +650,26 @@ impl Desk {
         page: usize,
         cx: &Context<Self>,
     ) -> Div {
-        let mut bar = div()
-            .flex()
-            .gap_2()
-            .items_center()
-            .text_sm()
-            .child(self.compose_action(
-                "summary",
-                "Все изменения".into(),
-                p,
-                ReviewAction::Summary,
-                cx,
-            ));
-        let Some((path, before, after)) = plan.change(index) else {
-            return bar;
+        let Some(pair) = plan.change(index) else {
+            return div();
         };
+        self.review_versions(pair, index, page, |id, label, action| {
+            self.compose_action(id, label, p, action, cx)
+        })
+    }
+
+    pub(crate) fn review_versions(
+        &self,
+        (path, before, after): (&str, Option<&str>, Option<&str>),
+        index: usize,
+        page: usize,
+        button: impl Fn(&'static str, String, ReviewAction) -> Stateful<Div>,
+    ) -> Div {
+        let mut bar = div().flex().gap_2().items_center().text_sm().child(button(
+            "summary",
+            "Все изменения".into(),
+            ReviewAction::Summary,
+        ));
         let pages = before
             .unwrap_or_default()
             .len()
@@ -631,7 +677,14 @@ impl Desk {
             .div_ceil(PART)
             .max(1);
         let page = page.min(pages - 1);
-        bar = bar.child(format!("{} / {pages}", page + 1));
+        bar = bar
+            .flex_wrap()
+            .child(button(
+                "compose-changes",
+                "По правкам".into(),
+                ReviewAction::Open(index),
+            ))
+            .child(format!("{} / {pages}", page + 1));
         for (id, label, next) in [
             ("head", "Первая", 0),
             ("prev", "Назад", page.saturating_sub(1)),
@@ -639,13 +692,7 @@ impl Desk {
             ("tail", "Последняя", pages - 1),
         ] {
             if next != page {
-                bar = bar.child(self.compose_action(
-                    id,
-                    label.into(),
-                    p,
-                    ReviewAction::Part(index, next),
-                    cx,
-                ));
+                bar = bar.child(button(id, label.into(), ReviewAction::Part(index, next)));
             }
         }
         let mut columns = div().flex().gap_2().min_h_0();

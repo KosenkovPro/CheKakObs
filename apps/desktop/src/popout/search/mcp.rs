@@ -40,7 +40,17 @@ impl Popout {
                             || s.groups.collapsed != d.workspace.search.collapsed));
                 Surface {
                     identity: s.input.entity_id(),
-                    query: text.trim(),
+                    editor: match target {
+                        Target::Editor(id) if !self.readers.contains_key(&id) =>
+                            d.window_tab(h).filter(|t|!t.opening).map(|t|t.e.clone()),
+                        Target::Blank(i) => d.linked_tab(h,i).and_then(|link|link.editor()),
+                        _ => None,
+                    },
+                    menu: s.menu,
+                    menu_cursor: &s.menu_cursor,
+                    suggestions: &s.suggestions,
+                    query: text.as_ref(),
+                    selection: s.input.read(cx).selected_range(),
                     visible: s.visible,
                     generation: s.generation,
                     case: s.case,
@@ -59,7 +69,35 @@ impl Popout {
             Step::Reply(v) => return Ok(v),
             Step::Query(term, case) => self.saved_search(term, case, w, cx),
             Step::Page(start) => self.start_search(start, start != self.search.page, cx),
+            Step::Suggest(choice) => {
+                if let Some((index,item)) = choice {
+                    self.search.suggestions.select(index,item);
+                } else {
+                    self.search.suggestions = Default::default();
+                }
+            }
+            Step::RunSuggestion(item) => self.pick_search_suggestion(search_panel::Pick::Run(item),w,cx),
+            Step::SelectText(range) => {
+                search_panel::select_text(&self.search.input,range,w,cx)?;
+                self.search.enter = None;
+            }
+            Step::InsertOperator(op) => {
+                op.insert(&self.search.input,w,cx)?;
+                self.search.menu = None;
+                self.start_search(0,true,cx);
+            }
+            Step::Menu(menu) => {
+                self.search.menu = menu;
+                self.search.menu_cursor = Default::default();
+                if menu.is_some() {
+                    self.search.enter = None;
+                    self.search.input.update(cx, |q, cx| q.focus(w, cx));
+                }
+            }
+            Step::MenuSelect(index, action) => self.search.menu_cursor.select(index, action),
             Step::Setting(action) => {
+                self.search.menu = None;
+                cx.notify();
                 let fold = if let search_panel::Action::FoldAll(v) = &action {
                     Some(*v)
                 } else {
@@ -79,9 +117,15 @@ impl Popout {
                 }
                 return Ok(reply);
             }
-            Step::Bookmark => self.bookmark_query(cx),
+            Step::Bookmark => {
+                self.search.menu = None;
+                self.bookmark_query(cx);
+                cx.notify();
+            }
             Step::Copy(text) => {
+                self.search.menu = None;
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.notify();
                 return Ok(json!({"state":"copied"}));
             }
             Step::Fold(path) => {

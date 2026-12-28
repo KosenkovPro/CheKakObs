@@ -32,7 +32,40 @@ pub struct Snapshot {
     pub bytes: u64,
 }
 
+pub struct SnapshotDay {
+    pub date: String,
+    pub first: usize,
+    pub count: usize,
+}
+
 impl Snapshot {
+    /// Keep original list indices and capture the system zone once per listing.
+    pub fn local_days(items: &[Self], cancelled: impl Fn() -> bool) -> Result<Vec<SnapshotDay>> {
+        let zone = jiff::tz::TimeZone::system();
+        let mut rows = Vec::<SnapshotDay>::new();
+        let mut days = std::collections::HashMap::<Option<jiff::civil::Date>, usize>::new();
+        for (index, item) in items.iter().enumerate() {
+            if cancelled() {
+                return Err("Загрузка отменена".into());
+            }
+            let date = jiff::Timestamp::try_from(item.modified)
+                .ok()
+                .map(|stamp| stamp.to_zoned(zone.clone()).date());
+            if let Some(&row) = days.get(&date) {
+                rows[row].count += 1;
+            } else {
+                days.insert(date, rows.len());
+                rows.push(SnapshotDay {
+                    date: date.map(|d| d.strftime("%d.%m.%Y").to_string())
+                        .unwrap_or_else(|| "Дата неизвестна".into()),
+                    first: index,
+                    count: 1,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
     pub fn local_time(&self) -> String {
         jiff::Timestamp::try_from(self.modified)
             .map(|stamp| {
@@ -54,11 +87,47 @@ impl Snapshot {
 pub struct Draft {
     source: PathBuf,
     digest: blake3::Hash,
+    record_digest: blake3::Hash,
+    record_size: u64,
+    raw_size: usize,
+    revision: String,
 }
 
 impl Draft {
+    /// Last published checkpoint, not a fresh filesystem verification.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Cheap rejection before encoding an editor buffer on the UI thread.
+    pub fn matches_size(&self, note: &Note, bytes: usize, line_feeds: usize) -> bool {
+        self.raw_size == bytes + usize::from(note.bom) * 3 + usize::from(note.crlf) * line_feeds
+    }
+
+    // A cached editor digest says nothing about the current file at this path.
+    // Bound the read even if the record is replaced while it is being checked.
+    fn intact(&self) -> Result<bool> {
+        use std::io::{ErrorKind, Read};
+        let meta = match self.source.symlink_metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(storage_error(DRAFT, e)),
+        };
+        if !meta.is_file() || meta.len() != self.record_size {
+            return Ok(false);
+        }
+        let file = fs::File::open(&self.source).map_err(|e| storage_error(DRAFT, e))?;
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(file.take(self.record_size + 1))
+            .map_err(|e| storage_error(DRAFT, e))?;
+        Ok(hash.finalize() == self.record_digest)
+    }
+
     pub fn clear(self) -> Result<()> {
-        fs::remove_file(self.source).map_err(err)
+        if !self.intact()? {
+            return Err("Черновик изменился или исчез. Удаление отменено".into());
+        }
+        fs::remove_file(self.source).map_err(|e| storage_error(DRAFT, e))
     }
 }
 #[derive(Serialize, serde::Deserialize)]
@@ -223,6 +292,79 @@ impl Vault {
         }
         Ok(r.raw)
     }
+    fn missing_original(&self, path: &str) -> bool {
+        self.missing.contains(path)
+            && fs::symlink_metadata(self.root.join(path))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Compare the already loaded alternate revision, including BOM and line endings.
+    /// The actual reconnect always reopens the file and checks both paths again.
+    pub fn reconnect_match(&self, base: &Note, alternate: &Note) -> bool {
+        if base.path == alternate.path || !self.missing_original(&base.path) {
+            return false;
+        }
+        base.encoded(&base.text).is_ok_and(|raw| {
+            self.revision(&base.path, raw.as_bytes()) == base.rev
+                && self.revision(&alternate.path, raw.as_bytes()) == alternate.rev
+        })
+    }
+
+    /// Byte equality is an offer to reconnect, never proof of file identity.
+    /// Search only during conflict review, never during the periodic rescan.
+    pub fn reconnect_candidates(
+        &self,
+        base: &Note,
+        after: Option<&str>,
+        limit: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Vec<(String, String)> {
+        let mut matches = Vec::new();
+        if !self.missing_original(&base.path) {
+            return matches;
+        }
+        let Ok(raw) = base.encoded(&base.text) else { return matches };
+        if self.revision(&base.path, raw.as_bytes()) != base.rev {
+            return matches;
+        }
+        use std::ops::Bound::{Excluded, Unbounded};
+        let lower = after.map_or(Unbounded, Excluded);
+        for path in self.paths.range::<str, _>((lower, Unbounded)) {
+            if cancelled() || matches.len() >= limit {
+                break;
+            }
+            if fs::symlink_metadata(self.root.join(path))
+                .is_ok_and(|m| m.is_file() && m.len() == raw.len() as u64)
+                && let Ok(file) = self.checked(path)
+                && let Ok(bytes) = fs::read(file)
+                && bytes == raw.as_bytes()
+            {
+                matches.push((path.clone(), self.revision(path, &bytes)));
+            }
+        }
+        matches
+    }
+
+    pub fn reconnect_note(
+        &self,
+        base: &Note,
+        path: &str,
+        expected: &str,
+        dirty: bool,
+    ) -> Result<Note> {
+        if dirty {
+            crate::access::writable(&self.checked(path)?)?;
+        }
+        let next = self.read(path)?;
+        if !self.missing_original(&base.path)
+            || next.rev != expected
+            || self.revision(&base.path, next.encoded(&next.text)?.as_bytes()) != base.rev
+        {
+            return Err("Исходный путь или выбранный файл изменился. Обновите сравнение".into());
+        }
+        Ok(next)
+    }
+
     /// Re-read even a cached checkpoint before detaching its editor.
     pub fn preserve_buffer(&self, n: &Note, text: &str, slot: &mut Option<Draft>) -> Result<()> {
         let raw = n.encoded(text)?;
@@ -250,7 +392,7 @@ impl Vault {
             {
                 return Err("Чужой черновик".into());
             }
-            if old.digest == digest && old.source.is_file() {
+            if old.digest == digest && old.intact()? {
                 return Ok(());
             }
         }
@@ -268,7 +410,13 @@ impl Vault {
         write_data(tmp.as_file_mut(), &data)
             .and_then(|_| sync_data(tmp.as_file()))
             .map_err(|e| storage_error(DRAFT, e))?;
-        let source = if let Some(old) = slot {
+        // Recheck immediately before replacement. If another writer changed
+        // the record, publish a separate checkpoint and keep both versions.
+        let displaced = match slot.as_ref() {
+            Some(old) => !old.intact()?,
+            None => false,
+        };
+        let source = if let Some(old) = slot.as_ref().filter(|_| !displaced) {
             tmp.persist(&old.source)
                 .map_err(|e| storage_error(DRAFT, e.error))?;
             old.source.clone()
@@ -281,7 +429,17 @@ impl Vault {
                 .map_err(|e| storage_error(DRAFT, e.error))?;
             target
         };
-        *slot = Some(Draft { source, digest });
+        *slot = Some(Draft {
+            source,
+            digest,
+            record_digest: blake3::hash(&data),
+            record_size: data.len() as u64,
+            raw_size: text.len(),
+            revision: record.rev,
+        });
+        if displaced {
+            return Err(format!("Черновик «{path}» изменился или исчез. Текущий текст сохранён в отдельном черновике"));
+        }
         Ok(())
     }
 
@@ -464,6 +622,10 @@ impl Vault {
     }
 
     // Create a sibling without replacing an existing file, even if it appeared after scanning.
+    pub fn create_graph_note(&mut self, plan: &crate::graph::MissingPlan) -> Result<()> {
+        self.create_checked(plan.destination(), "", None, |vault, _| plan.check(vault))
+    }
+
     pub fn create(&mut self, path: &str, text: &str) -> Result<()> {
         self.create_with_permissions(path, text, None)
     }
@@ -503,7 +665,7 @@ impl Vault {
         }
         self.insert_file(
             path,
-            "views:\n  - type: table\n    name: Таблица\n    order:\n      - file.name\n",
+            crate::bases::TABLE_TEMPLATE,
             None,
             |_, _| Ok(()),
         )?;
@@ -596,6 +758,34 @@ impl Vault {
             if &v.review_revision(&source.path) != expected {
                 stale = true;
                 return Err("Версия на диске изменилась".into());
+            }
+            Ok(())
+        });
+        if stale { Ok(None) } else { result.map(Some) }
+    }
+
+    /// The user selected another disk path after a move. Keep the original
+    /// buffer's encoding but place the copy beside the selected file, even
+    /// when the old parent directory has disappeared.
+    pub fn reviewed_moved_copy(
+        &mut self,
+        source: &Note,
+        text: &str,
+        destination: &str,
+        expected: &str,
+    ) -> Result<Option<Note>> {
+        if !self.missing_original(&source.path) || !self.paths.contains(destination) {
+            return Ok(None);
+        }
+        let mut template = source.clone();
+        template.path = destination.into();
+        let mut stale = false;
+        let result = self.write_conflict_copy(&template, text, |v| {
+            if !v.missing_original(&source.path)
+                || v.review_revision(destination).as_deref() != Ok(expected)
+            {
+                stale = true;
+                return Err("Исходный путь или выбранный файл изменился".into());
             }
             Ok(())
         });
@@ -859,10 +1049,42 @@ mod copy_tests {
         let n = v.read("A.md").unwrap();
         let mut slot = None;
         v.preserve_buffer(&n, "edit", &mut slot).unwrap();
-        fs::write(&slot.as_ref().unwrap().source, "corrupt").unwrap();
+        let original = slot.as_ref().unwrap().source.clone();
+        fs::write(&original, "corrupt").unwrap();
         assert!(v.preserve_buffer(&n, "edit", &mut slot).is_err());
+        assert_ne!(slot.as_ref().unwrap().source, original);
+        assert_eq!(fs::read(&original).unwrap(), b"corrupt");
+        v.preserve_buffer(&n, "edit", &mut slot).unwrap();
         slot.unwrap().clear().unwrap();
+        fs::remove_file(original).unwrap();
     }
+    #[test]
+    fn changed_draft_is_not_overwritten_or_cleared() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("A.md"), "disk").unwrap();
+        let v = Vault::open(d.path()).unwrap();
+        let mut first = None;
+        let mut second = None;
+        v.checkpoint("A.md", "one", &mut first).unwrap();
+        v.checkpoint("A.md", "two", &mut second).unwrap();
+        let displaced = first.as_ref().unwrap().source.clone();
+        let other = fs::read(&second.as_ref().unwrap().source).unwrap();
+        assert_eq!(other.len() as u64, first.as_ref().unwrap().record_size);
+        fs::write(&displaced, &other).unwrap();
+        assert!(v.checkpoint("A.md", "three", &mut first).is_err());
+        assert_eq!(fs::read(&displaced).unwrap(), other);
+        let fresh = first.as_ref().unwrap().source.clone();
+        assert_ne!(fresh, displaced);
+        assert_eq!(v.read_draft(&fresh).unwrap().raw, "three");
+        fs::write(&fresh, &other).unwrap();
+        assert!(first.unwrap().clear().is_err());
+        assert_eq!(fs::read(&fresh).unwrap(), other);
+        assert_eq!(fs::read(d.path().join("A.md")).unwrap(), b"disk");
+        second.unwrap().clear().unwrap();
+        fs::remove_file(displaced).unwrap();
+        fs::remove_file(fresh).unwrap();
+    }
+
     #[test]
     fn conflict_buffer_keeps_format_and_revision() {
         let d = tempfile::tempdir().unwrap();

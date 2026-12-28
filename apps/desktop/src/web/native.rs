@@ -378,11 +378,13 @@ impl Browser {
                         0x26 => "up".to_owned(),
                         0x27 => "right".to_owned(),
                         0x28 => "down".to_owned(),
-                        0xbc => "comma".to_owned(),
-                        0xbf => "slash".to_owned(),
-                        0x30..=0x39 | 0x41..=0x5a => (code as u8 as char).to_string(),
-                        0x70..=0x7b => format!("F{}", code - 0x6f),
-                        _ => return Ok(()),
+                        0x21 => "pageup".to_owned(),
+                        0x22 => "pagedown".to_owned(),
+                        0x70..=0x87 => format!("F{}", code - 0x6f),
+                        _ => match crate::hotkeys::printable_vk(code) {
+                            Some(key) => key,
+                            None => return Ok(()),
+                        },
                     };
                     if let Some(chord) = crate::hotkeys::named_chord(&key, modifiers)
                         && handle(chord, status.WasKeyDown.as_bool())
@@ -447,12 +449,12 @@ impl Browser {
         &self,
         action: super::mcp::Action,
         time: vault::MediaTime,
-        reply: std::sync::mpsc::SyncSender<chekakobs_mcp::Reply>,
+        complete: impl FnOnce(chekakobs_mcp::Reply) + 'static,
     ) -> Result<()> {
         use super::mcp::Action;
         // Only numeric literals and fixed expressions enter this script.
         let command = match action {
-            Action::Inspect => String::new(),
+            Action::Inspect | Action::CopyTime => String::new(),
             Action::Play => "v.play().catch(()=>{});".into(),
             Action::Pause => "v.pause();".into(),
             Action::Restart => format!(
@@ -462,6 +464,17 @@ impl Browser {
             Action::Seek(ms) => format!(
                 "if(v.readyState<1 || {ms}/1000>=v.duration)return null;v.currentTime={ms}/1000;"
             ),
+            Action::Jump { forward } => {
+                let (start, end) = time.milliseconds();
+                let limit = end.map_or_else(|| "Infinity".to_owned(), |ms| ms.to_string());
+                let delta = if forward { 10_000 } else { -10_000 };
+                format!(
+                    "if(v.readyState<1 || !Number.isFinite(v.currentTime))return null;
+                     const stop=Math.min(v.duration*1000,{limit});
+                     if(!(stop>{start}))return null;
+                     v.currentTime=Math.max({start},Math.min(stop-1,v.currentTime*1000+({delta})))/1000;"
+                )
+            }
             Action::Speed(percent) => format!("v.playbackRate={percent}/100;"),
             Action::Volume(percent) => format!("v.volume={percent}/100;"),
             Action::Mute(muted) => format!("v.muted={muted};"),
@@ -474,7 +487,7 @@ impl Browser {
                 speedPercent:Math.round(v.playbackRate*100),volumePercent:Math.round(v.volume*100),muted:v.muted,seeking:v.seeking,
                 readyState:v.readyState,error:v.error?.code??null};})()"#.replace("COMMAND",&command);
         // SAFETY: this controller belongs to the GPUI thread. The completion
-        // handler owns only the reply channel and never borrows the window.
+        // handler forwards the result without borrowing the window.
         unsafe {
             self.0.CoreWebView2()?.ExecuteScript(
                 &HSTRING::from(script),
@@ -483,11 +496,39 @@ impl Browser {
                         .ok()
                         .and_then(|_| serde_json::from_str::<serde_json::Value>(&json).ok())
                         .filter(|value| value.is_object())
+                        .map(|mut state| {
+                            let timestamp = video_timestamp(&state, time);
+                            state["timestampMs"] = serde_json::json!(timestamp);
+                            state
+                        })
                         .ok_or("Video not ready or position unavailable");
-                    let _ = reply.try_send(state);
+                    complete(state);
                     Ok(())
                 })),
             )
         }
     }
+}
+
+// Media endpoints are exclusive. A stopped player can report exactly the
+// endpoint even though the last frame is still displayed.
+fn video_timestamp(state: &serde_json::Value, time: vault::MediaTime) -> Option<u64> {
+    if state["seeking"] != false
+        || state["readyState"].as_u64()? < 2
+        || !state["error"].is_null()
+    {
+        return None;
+    }
+    let (start, end) = time.milliseconds();
+    let mut at = state["positionMs"].as_u64()?;
+    let limit = end.into_iter().chain(state["durationMs"].as_u64()).min();
+    if let Some(stop) = limit {
+        if at > stop {
+            return None;
+        }
+        if at == stop {
+            at = stop.checked_sub(1)?;
+        }
+    }
+    (at >= start).then_some(at)
 }

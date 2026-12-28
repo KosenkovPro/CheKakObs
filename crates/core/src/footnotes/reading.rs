@@ -8,7 +8,8 @@ use crate::{
 use pulldown_cmark::{Event, Parser};
 use std::collections::BTreeSet;
 
-fn body<'a>(source: &'a str, note: &Footnote, document: &Defined<'a>) -> (String, Defined<'a>) {
+fn body<'a>(source: &'a str, note: &Footnote, document: &Defined<'a>) -> (String, Defined<'a>, Vec<(usize,usize)>) {
+    let mut origins=Vec::new();
     let mut text = String::new();
     let mut local = Defined::default();
     let mut index = document
@@ -35,9 +36,10 @@ fn body<'a>(source: &'a str, note: &Footnote, document: &Defined<'a>) -> (String
             }
             index += 1;
         }
+        origins.push((start,line.len()));
         text.push_str(line);
     }
-    (text, local)
+    (text, local, origins)
 }
 
 fn plain(row: &ReadingLine) -> bool {
@@ -55,7 +57,7 @@ impl Explanation<'_> {
     pub fn append(&self, rows: &mut Vec<ReadingLine>, note: &Footnote, index: usize, uses: &[u32]) {
         let first = rows.len();
         let depth = self.depth;
-        let (text, defined) = body(self.source, note, self.document);
+        let (text, defined, origins) = body(self.source, note, self.document);
         let (text, comments) = crate::delimiters::project(&text);
         let mut blocks = Vec::new();
         let visible = references::scan_code(&text, Some(&mut blocks));
@@ -95,6 +97,10 @@ impl Explanation<'_> {
                         source_row: at as u32,
                         depth,
                         text: content.to_owned(),
+                        source_map: origins.get(at).and_then(|&(start,len)|{
+                            let raw=&self.source[start..start+len];
+                            (!content.is_empty() && raw.ends_with(content)).then(||vec![(0..content.len(),start+len-content.len())])
+                        }).unwrap_or_default(),
                         code: Some(CodeLine { info: info.clone(), header: None, last }),
                         ..Default::default()
                     });
@@ -145,6 +151,7 @@ impl Explanation<'_> {
                 source_row: row as u32,
                 depth,
                 text: output.text,
+                source_map: output.source_map.into_iter().map(|(r,pos)|(r,origins[row].0+(pos-start))).collect(),
                 spans: output.spans,
                 formats: output.formats,
                 ..Default::default()
@@ -168,16 +175,25 @@ impl Explanation<'_> {
                 break;
             }
             let join = j > 0
-                && wraps.contains(&part.source_row)
+                && (wraps.contains(&part.source_row) || rows.last().is_some_and(|p|p.layout.code_break.is_some()))
                 && plain(&part)
                 && rows.last().is_some_and(plain);
             part.source_row += note.row;
             part.layout.fold_end = None;
             if join {
                 let prev = rows.last_mut().unwrap();
-                prev.text.push(' ');
+                if prev.layout.code_break != Some(false) {
+                    let at = prev.text.len();
+                    prev.text.push(' ');
+                    if prev.layout.code_break == Some(true) {
+                        prev.formats.push((at..at+1, crate::Format::Code));
+                    }
+                }
+                prev.layout.code_break = part.layout.code_break;
                 let offset = prev.text.len();
                 prev.text.push_str(&part.text);
+                prev.source_map.extend(part.source_map.into_iter().map(|(r,at)|(r.start+offset..r.end+offset,at)));
+                prev.layout.last_source_row=Some(part.source_row);
                 for (r, action) in part.spans {
                     prev.spans.push((r.start + offset..r.end + offset, action));
                 }
@@ -193,6 +209,7 @@ impl Explanation<'_> {
                         .iter_mut()
                         .map(|(r, _)| r)
                         .chain(part.formats.iter_mut().map(|(r, _)| r))
+                        .chain(part.source_map.iter_mut().map(|(r, _)| r))
                     {
                         r.start += prefix.len();
                         r.end += prefix.len();

@@ -42,10 +42,19 @@ impl Heading {
         menu: gpui_component::menu::PopupMenu,
         desk: &WeakEntity<Desk>,
         row: usize,
-        cx: &App,
+        w: &mut Window,
+        cx: &mut Context<gpui_component::menu::PopupMenu>,
     ) -> gpui_component::menu::PopupMenu {
         let Some(entity) = desk.upgrade() else {
             return menu;
+        };
+        let d = entity.read(cx);
+        let menu = match outline::actions::Target::from_menu(self, d, cx) {
+            Some(target) => {
+                let menu = target.menu(menu, d, desk, row, w, cx);
+                target.level_menu(menu, desk, row, w, cx)
+            }
+            None => menu,
         };
         let d = entity.read(cx);
         let Some(t) = self.source(d, cx) else {
@@ -55,9 +64,9 @@ impl Heading {
             return menu;
         };
         let label = if d.workspace.targets.contains(&mark) {
-            "Изменить закладку…"
+            d.appearance.language.text("Изменить закладку…", "Edit bookmark…")
         } else {
-            "Добавить в закладки…"
+            d.appearance.language.text("Добавить в закладки…", "Bookmark…")
         };
         let origin = self.clone();
         let desk = desk.clone();

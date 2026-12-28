@@ -235,6 +235,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .iter()
             .map(|sel| {
                 let (offset, anchor, line_end_affinity) = f(self, sel);
+                let offset = offset.max(self.visible_start());
                 if sel.id == self.active_selection().id {
                     active_affinity = line_end_affinity;
                 }
@@ -497,7 +498,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.move_to(0, None, cx);
+        self.move_to(self.visible_start(), None, cx);
     }
 
     pub(super) fn move_to_end(&mut self, _: &MoveToEnd, _: &mut Window, cx: &mut Context<Self>) {

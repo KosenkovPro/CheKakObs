@@ -20,9 +20,11 @@ impl Page {
 
 impl WindowBlocks {
     pub(crate) fn live_in(&self, t: &Tab, cx: &App) -> bool {
-        self.active
-            && t.popout == Some(self.window)
-            && !t.opening
+        t.popout == Some(self.window) && self.linked_live_in(t, cx)
+    }
+
+    pub(crate) fn linked_live_in(&self, t: &Tab, cx: &App) -> bool {
+        self.active && !t.opening
             && matches!(&self.page,Page::Live(text) if !t.e.read(cx).is_composing()
                 && ropes_are_instances(text,t.e.read(cx).text()) && self.blocks.owner==t.n.path)
     }
@@ -35,6 +37,7 @@ impl Desk {
         &mut self,
         window: AnyWindowHandle,
         owner: AnyWindowHandle,
+        popout: WeakEntity<crate::popout::Popout>,
         current: Option<(EntityId, &[vault::ReadingLine], &Arc<vault::ReadingSources>)>,
         live: Option<EntityId>,
         cx: &mut Context<Self>,
@@ -42,6 +45,18 @@ impl Desk {
         let modules = (self.workspace.bases, self.workspace.search_enabled);
         let enabled = modules.0 || modules.1;
         let allow_live = self.workspace.live && enabled;
+        let mirror = self.window_blanks.get(&window.window_id())
+            .and_then(|b| b.iter().position(|v| *v))
+            .and_then(|i| self.linked_tab(window, i))
+            .filter(|_| allow_live && current.is_none() && live.is_none()
+                && !self.window_slides.contains_key(&window.window_id()))
+            .and_then(|link| {
+                let id = link.editor()?.entity_id();
+                let t = self.link_source(link.source)?;
+                let (text, true) = t.window_block_snapshot(modules, cx)? else {return None};
+                if link.inline_preview(cx) != Some(true) || self.linked_input(&link, cx).is_err() {return None;}
+                Some((id, link.source, Page::Live(text)))
+            });
         let mut empty = None;
         let selected = current
             .filter(|_| enabled)
@@ -55,7 +70,7 @@ impl Desk {
                     return None;
                 }
                 Some((id, Page::Live(text)))
-            });
+            }).or_else(|| mirror.as_ref().map(|(id, _, page)| (*id, page.clone())));
         let mut changed = false;
         self.window_blocks.retain(|id, v| {
             if v.window != window {
@@ -65,10 +80,8 @@ impl Desk {
                 || !enabled
                 || empty == Some(*id)
                 || (!allow_live && matches!(v.page, Page::Live(_)))
-                || !self
-                    .tabs
-                    .iter()
-                    .any(|t| t.e.entity_id() == *id && t.popout == Some(window))
+                || (!mirror.as_ref().is_some_and(|(m, _, _)| m == id)
+                    && !self.tabs.iter().any(|t| t.e.entity_id() == *id && t.popout == Some(window)))
             {
                 changed = true;
                 return false;
@@ -97,7 +110,8 @@ impl Desk {
         let Some((id, page)) = selected else {
             return BTreeMap::new();
         };
-        let Some(t) = self.window_tab(window).filter(|t| t.e.entity_id() == id) else {
+        let Some(t) = mirror.as_ref().and_then(|(_, source, _)| self.link_source(*source))
+            .or_else(|| self.window_tab(window).filter(|t| t.e.entity_id() == id)) else {
             return BTreeMap::new();
         };
         if !self.window_blocks.get(&id).is_some_and(|v| {
@@ -135,6 +149,7 @@ impl Desk {
             self.window_blocks.insert(
                 id,
                 WindowBlocks {
+                    popout,
                     window,
                     owner,
                     page,
@@ -172,9 +187,13 @@ impl Desk {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let v = self.window_blocks.get(&id)?;
-        let tab = self.window_tab(v.window)?;
-        if tab.e.entity_id() != id || !v.live_in(tab, cx) {
-            return None;
+        if let Some((tab, _)) = self.linked_block_host(Host::Window(id), cx) {
+            if !v.blocks.belongs_to(&tab.n.path, &self.window_epoch)
+                || !matches!(&v.page, Page::Live(text) if ropes_are_instances(text, tab.e.read(cx).text()))
+            { return None; }
+        } else {
+            let tab = self.window_tab(v.window)?;
+            if tab.e.entity_id() != id || !v.live_in(tab, cx) { return None; }
         }
         Some(self.inline_panel(&v.blocks, Host::Window(id), row, cx))
     }
@@ -198,6 +217,7 @@ impl Desk {
         let owner = v.owner;
         let page = v.page.clone();
         let desk = cx.weak_entity();
+        let main_group = Arc::downgrade(&self.main_links[0].group);
         let checked = match &action {
             WindowAction::Search(_, Some(hit), _, _) if self.v.contains_note(&path) => Some(
                 crate::search_navigation::WindowHit::start(self, path.clone(), hit.clone(), cx),
@@ -215,7 +235,9 @@ impl Desk {
                 let _ = desk.update(cx, |s, cx| {
                     if !match action {
                         WindowAction::Base(_) | WindowAction::Computed(_) => s.workspace.bases,
-                        WindowAction::Search(_, _, _, ref version) => {
+                        WindowAction::QueryBookmark(_, ref version)
+                        | WindowAction::QueryPanel(_, ref version)
+                        | WindowAction::Search(_, _, _, ref version) => {
                             s.workspace.search_enabled
                                 && version.strong_count() > 0
                                 && vault.ptr_eq(&Arc::downgrade(&s.v))
@@ -231,28 +253,63 @@ impl Desk {
                                 && v.window == window
                                 && v.page.same(&page)
                                 && match &v.page {
-                                    Page::Reader(sources) => sources.strong_count() > 0,
-                                    Page::Live(_) => {
-                                        s.workspace.live
-                                            && s.window_tab(window)
-                                                .is_some_and(|t| v.live_in(t, cx))
+                                    Page::Reader(sources) => sources.strong_count() > 0
+                                        && s.window_tab(window).is_some_and(|t| t.e.entity_id() == id),
+                                    Page::Live(text) => {
+                                        s.workspace.live && (s.window_tab(window)
+                                            .is_some_and(|t| t.e.entity_id() == id && v.live_in(t, cx))
+                                            || s.linked_block_host(Host::Window(id), cx)
+                                                .is_some_and(|(t, _)| ropes_are_instances(text, t.e.read(cx).text())))
                                     }
                                 }
                         })
-                        || !s.window_tab(window).is_some_and(|t| t.e.entity_id() == id)
                     {
                         return;
                     }
-                    if let WindowAction::Search(_, hit, separate, _) = &action
+                    if let WindowAction::QueryBookmark(term, _) = action {
+                        if s.workspace.bookmarks_enabled && !s.mcp_dialog_open() {
+                            main.activate_window();
+                            s.action(Cmd::ToggleMark(vault::Bookmark::Search {
+                                term,
+                                case_sensitive: false,
+                            }), main, cx);
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if let WindowAction::QueryPanel(term, _) = action {
+                        main.activate_window();
+                        s.visit_mark(
+                            vault::Bookmark::Search { term, case_sensitive: false },
+                            main,
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    if let WindowAction::Search(_, hit, opening, _) = &action
                         && (checked.is_some() || s.v.contains_note(&path))
                     {
+                        if let crate::search_panel::SearchOpen::Split { down } = opening {
+                            if !main_group.ptr_eq(&Arc::downgrade(&s.main_links[0].group))
+                                || s.mcp_dialog_open() || (hit.is_some() && checked.is_none())
+                            {
+                                return;
+                            }
+                            match s.split_search_result(&path, *down, checked, main, cx) {
+                                Ok(()) => main.activate_window(),
+                                Err(message) => s.status = message,
+                            }
+                            cx.notify();
+                            return;
+                        }
                         if let Err(message) = crate::popout::open_result(
                             s,
                             window,
                             path,
                             hit.clone(),
                             checked,
-                            *separate,
+                            *opening == crate::search_panel::SearchOpen::Duplicate,
                             true,
                             main,
                             cx,
@@ -262,8 +319,8 @@ impl Desk {
                         cx.notify();
                         return;
                     }
-                    if let WindowAction::Search(_, _, separate, _) = &action
-                        && s.search_viewer(&path, *separate, main, cx)
+                    if let WindowAction::Search(_, _, opening, _) = &action
+                        && s.search_viewer(&path, *opening != crate::search_panel::SearchOpen::Current, main, cx)
                     {
                         return;
                     }
@@ -300,7 +357,12 @@ impl Desk {
                             let target = match &action {
                                 WindowAction::Search(row, _, _, _) => *row,
                                 WindowAction::Computed(part) if !part.is_empty() => {
-                                    vault::fragment_row(&t.e.read(cx).value(), part)
+                                    let id = t.e.entity_id();
+                                    if let Err(message) = s.window_fragment(h, id, part, cx) {
+                                        s.status = message;
+                                        cx.notify();
+                                    }
+                                    return;
                                 }
                                 _ => None,
                             };

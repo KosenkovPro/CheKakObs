@@ -527,9 +527,25 @@ pub fn cursor_link(src: &str, selections: &[(Range<usize>, bool)]) -> Result<Str
 impl crate::Vault {
     /// A suggestion only. The normal create command rechecks the destination.
     pub fn missing_note_path(&self, from: &str, link: &str) -> Option<String> {
-        if !self.paths.contains(from) || self.resolve(from, link).is_some() {
+        if !self.paths.contains(from) {
             return None;
         }
+        self.missing_markdown_target(from, link)
+    }
+
+    pub(crate) fn missing_markdown_target(&self, from: &str, link: &str) -> Option<String> {
+        self.missing_candidates(from, link)?.into_iter().find(|path| {
+            self.destination(path)
+                .is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
+        })
+    }
+
+    pub(crate) fn missing_candidates(&self, from: &str, link: &str) -> Option<[String; 2]> {
+        let paths = self.unresolved_paths(from, link)?;
+        self.resolve(from, link).is_none().then_some(paths)
+    }
+
+    pub(crate) fn unresolved_paths(&self, from: &str, link: &str) -> Option<[String; 2]> {
         let raw = crate::references::path_part(link);
         let decoded = percent_encoding::percent_decode_str(raw)
             .decode_utf8()
@@ -558,17 +574,12 @@ impl crate::Vault {
                 s => local.push(s),
             }
         }
-        for mut path in [local.join("/"), decoded.into_owned()] {
-            if !md {
-                path.push_str(".md")
-            }
-            if self
-                .destination(&path)
-                .is_ok_and(|p| matches!(p.try_exists(), Ok(false)))
-            {
-                return Some(path);
+        let mut paths = [local.join("/"), decoded.into_owned()];
+        if !md {
+            for path in &mut paths {
+                path.push_str(".md");
             }
         }
-        None
+        Some(paths)
     }
 }

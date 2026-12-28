@@ -4,6 +4,25 @@ pub enum CanvasMatch {
     Node(String),
     Edge(String),
 }
+impl CanvasMatch {
+    /// Only fields whose editor can replace a substring without retargeting a file or URL.
+    pub fn editable_field<'a>(&self, board: &'a board::Board) -> Option<(&'static str, &'a str)> {
+        match self {
+            Self::Node(id) => match &board.nodes.get(*board.index.get(id)?)?.kind {
+                board::Kind::Text { text } => Some(("text", text)),
+                board::Kind::Group {
+                    label: Some(label), ..
+                } => Some(("group", label)),
+                _ => None,
+            },
+            Self::Edge(id) => {
+                let edge = board.edges.iter().find(|e| &e.id == id)?;
+                Some(("label", edge.label.as_deref()?))
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SearchDocument {
     pub text: String,
@@ -44,6 +63,16 @@ impl Vault {
     /// Check the exact searchable projection, then display this same parsed
     /// board. Moving or styling a card must not invalidate a search result.
     pub fn board_for_hit(&self, path: &str, hit: &Hit) -> Result<board::Board> {
+        self.board_for_hit_with_range(path, hit)
+            .map(|(board, _)| board)
+    }
+
+    /// Only expose an editable range fully contained in one editable field.
+    pub fn board_for_hit_with_range(
+        &self,
+        path: &str,
+        hit: &Hit,
+    ) -> Result<(board::Board, Option<std::ops::Range<usize>>)> {
         let stale = "Объект холста изменился · повторите поиск";
         let target = hit.canvas.as_ref().ok_or(stale)?;
         let board = self.board(path)?;
@@ -51,7 +80,18 @@ impl Vault {
         if doc.canvas_revision != Some(hit.revision) || doc.target(hit.row) != Some(target) {
             return Err(stale.into());
         }
-        Ok(board)
+        let location = (|| {
+            let (_, text) = target.editable_field(&board)?;
+            let (_, _, field) = doc.anchors.iter().find(|(_, key, _)| key == target)?;
+            let raw = hit.canvas_raw_span.as_ref()?;
+            if raw.is_empty() || raw.start < field.start || raw.end > field.end {
+                return None;
+            }
+            let span = raw.start - field.start..raw.end - field.start;
+            text.get(span.clone())?;
+            Some(span)
+        })();
+        Ok((board, location))
     }
 
     pub(crate) fn canvas_document(
@@ -63,6 +103,7 @@ impl Vault {
         use board::Kind;
         let mut doc = SearchDocument::default();
         let mut row = 0;
+        let mut offset = 0;
         // A query can span multiple nodes. Include ordering, types and edge
         // endpoints as well as text, so reusing an ID cannot redirect a hit.
         let mut state = blake3::Hasher::new();
@@ -87,9 +128,11 @@ impl Vault {
                     doc.text.push_str("\n\n");
                 }
                 row += 2;
+                offset += 2;
             }
-            let start = doc.text.len();
-            doc.anchors.push((row, target, start..start + value.len()));
+            doc.anchors
+                .push((row, target, offset..offset + value.len()));
+            offset += value.len();
             row += value.bytes().filter(|&b| b == b'\n').count() as u32;
             if collect_text {
                 doc.text.push_str(value);

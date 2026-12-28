@@ -16,9 +16,10 @@ pub(super) enum Closed {
     ),
     Note(Box<View>, Place),
     File(FileView, Place),
-    Graph(Box<GraphState>),
-    Web(String),
-    Video(String, vault::MediaTime),
+    Graph(Box<GraphState>, Option<Place>),
+    Suspended(vault::PageState, bool),
+    Web(String, bool),
+    Video(String, vault::MediaTime, bool),
 }
 impl Closed {
     pub(super) fn relocate(&mut self, old: &str, new: &str) {
@@ -45,11 +46,14 @@ impl Closed {
                 place.relocate(old, new);
                 relocate(view.path_mut());
             }
-            Self::Graph(g) => {
+            Self::Graph(g, _) => {
                 g.options.relocate(old, new);
             }
-            Self::Video(p, _) => relocate(p),
-            Self::Web(_) => {}
+            Self::Video(p, ..) => relocate(p),
+            Self::Suspended(page, _) => {
+                if page.video_time.is_some() { relocate(&mut page.target); }
+            }
+            Self::Web(..) => {}
         }
     }
 }
@@ -73,17 +77,23 @@ impl Desk {
         self.remember_closed(Closed::Note(Box::new(view), place));
         visual
     }
-    pub(super) fn remember_others(&mut self, cx: &App) {
+    pub(super) fn close_group_page(&self, i: usize) -> bool {
+        !self.web.items[i].pinned
+            && self.web.items[i].host.is_none()
+            && !self.parked_pages().any(|page| page == i)
+    }
+    pub(super) fn remember_others(&mut self, keep: &str, cx: &App) {
         let notes = self
             .group_tabs()
             .iter()
             .enumerate()
-            .filter(|(_, t)| !t.pinned && t.n.path != self.tabs[self.active].n.path)
+            .filter(|(_, t)| !t.survives_close_others(keep))
             .map(|(i, t)| (t.capture_main(cx), i))
             .collect::<Vec<_>>();
         let mut entries = Vec::new();
         let local = self.group_file_slots(false);
-        let closing = |path: &str| local.iter().any(|(p, _)| p == path);
+        let closing =
+            |path: &str| !self.keep_file_tab(path, keep) && local.iter().any(|(p, _)| p == path);
         entries.extend(
             self.board_states()
                 .into_iter()
@@ -103,9 +113,18 @@ impl Desk {
                 .filter(|v| closing(&v.path))
                 .map(|v| Closed::File(FileView::Pdf(v.clone()), Place::file(self, &v.path))),
         );
-        entries.extend(self.web.items.iter().map(|p| p.closed()));
-        if let Some(g) = &self.graph_tab {
-            entries.push(Closed::Graph(Box::new(g.state(true, cx))))
+        entries.extend(
+            self.web
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.close_group_page(*i))
+                .map(|(_, p)| p.closed()),
+        );
+        for id in self.graphs_to_close() {
+            if let Some(g) = self.graph_by_id(id) {
+                entries.push(Closed::Graph(Box::new(g.state(true, cx)), Some(Place::graph(self, g))));
+            }
         }
         for entry in entries.into_iter().rev() {
             self.remember_closed(entry)
@@ -140,16 +159,28 @@ impl Desk {
             }
             Closed::Note(view, place) => self.reopen_note(view, place, w, cx),
             Closed::File(view, place) => self.reopen_file(view, place, w, cx),
-            Closed::Video(path, time) => {
+            Closed::Suspended(page, remember) => self.reopen_suspended(page, *remember, w, cx),
+            Closed::Video(path, time, pinned) => {
+                let count = self.web.items.len();
                 self.open_video(path.clone(), *time, w, cx);
-                if self.video_index(path, *time).is_some() {
+                if let Some(i) = self.video_index(path, *time) {
+                    if i >= count {
+                        self.web.items[i].pinned = *pinned;
+                    }
                     Ok(())
                 } else {
                     Err(self.status.clone())
                 }
             }
-            Closed::Web(url) => self.try_open_web(url, w, cx),
-            Closed::Graph(state)
+            Closed::Web(url, pinned) => {
+                let count = self.web.items.len();
+                self.try_open_web(url, w, cx).map(|()| {
+                    if let Some(page) = self.web.items.get_mut(count) {
+                        page.pinned = *pinned;
+                    }
+                })
+            }
+            Closed::Graph(state, place)
                 if self.workspace.graph
                     && state
                         .options
@@ -157,14 +188,13 @@ impl Desk {
                         .as_ref()
                         .is_none_or(|p| self.v.contains_note(p)) =>
             {
-                if self.graph_tab.is_some() {
-                    self.resume_graph(w, cx)
-                } else if self.graph.is_none() {
-                    self.leave_board();
-                    self.leave_base();
-                    self.restore_graph(*state.clone(), w, cx)
-                }
-                Ok(())
+                let focus = place.as_ref().map_or(Ok(()), |p| p.focus(self, w, cx));
+                focus.map(|()| {
+                    self.open_graph_tab(*state.clone(), w, cx);
+                    if let Some(place) = place {
+                        self.graph_slot = place.graph_slot(self);
+                    }
+                })
             }
             _ => Err("Документ недоступен или модуль отключён".into()),
         };
@@ -186,6 +216,7 @@ impl Desk {
         let path = self.active_file_path()?;
         let view = FileView::get(self, &path)?;
         let place = Place::file(self, &path);
+        self.main_links[0].file_pins.remove(&path);
         let visual = place.visual;
         self.remember_closed(Closed::File(view, place));
         Some(visual)
@@ -219,6 +250,7 @@ impl Desk {
                 p.state.shared.push(other);
             }
             place.insert_file(self, path);
+            if place.file_pinned {self.main_links[0].file_pins.insert(path.to_owned());}
             view.clone()
                 .put(&mut self.boards, &mut self.bases, &mut self.pdf.tabs);
         }

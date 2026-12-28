@@ -1,6 +1,39 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone)]
+struct PageDrag {
+    source: std::sync::Weak<()>,
+    start: usize,
+    key: std::rc::Weak<()>,
+    title: String,
+}
+
+impl Render for PageDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .py_1()
+            .px_3()
+            .bg(rgb(0x513b74))
+            .text_color(rgb(0xffffff))
+            .max_w(px(280.))
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
+pub(super) fn file_label(s: &Desk, path: &str) -> Div {
+    let stem = s.labels.captions.stem(path);
+    let ext = path.rsplit_once('.').map_or("", |(_,ext)|ext);
+    let label = div().flex().flex_1().min_w_0().items_center().gap_1();
+    match ext.to_ascii_lowercase().as_str() {
+        "canvas" => label.child(s.glyph(Icon::Canvas, 15.)),
+        "base" => label.child(s.glyph(Icon::Table, 15.)),
+        _ => label.child(div().flex_none().text_xs().child("PDF")),
+    }.child(div().min_w_0().truncate().child(stem.to_owned()))
+}
+
 pub(super) fn file_title(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap();
     let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
@@ -138,27 +171,20 @@ impl Row<'_> {
     ) -> Stateful<Div> {
         let k = self.file(index).unwrap();
         let (path, active) = self.files[k];
-        let hover = s.chrome_hover();
+        let active = active && (!self.other || s.row_graph(&s.main_links[1]).is_none());
         let title = path.to_owned();
         let tip = title.clone();
         let other = self.other;
-        let d = div()
-            .id(("file-tab", k))
-            .flex_none()
-            .max_w(px(210.))
-            .truncate()
-            .px_2()
-            .mt_1()
-            .h(px(36.))
-            .py_2()
-            .rounded_t_md()
-            .cursor_pointer()
-            .when(active, |d| d.bg(s.tab_surface()))
-            .when(!active, |d| {
-                d.text_color(s.muted_text()).hover(move |d| d.bg(hover))
-            })
+        let d = s.horizontal_tab(div().id(("file-tab", k)).aria_label(title.clone()), active)
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
-            .child(file_title(path))
+            .when(s.main_links[other as usize].file_pins.contains(path), |d| {
+                d.child(s.glyph(Icon::PinView, 14.))
+            })
+            .child(file_label(s, path))
+            .when(!s.files_out.contains_key(path), |d| d.child(s.group_close_button(
+                div().id(("close-file-tab", k)), &s.main_links[other as usize],
+                grid::Pick::File(path.into()), active, cx,
+            )))
             .on_click(cx.listener(move |s, _, w, cx| s.activate_file(title.clone(), other, w, cx)));
         if !enabled {
             return d;
@@ -174,7 +200,9 @@ impl Row<'_> {
         cx: &Context<Desk>,
     ) -> Stateful<Div> {
         let desk = cx.weak_entity();
-        d.on_drag(
+        d.on_mouse_down(MouseButton::Middle, s.middle_close(
+            &s.main_links[self.other as usize], grid::Pick::File(path.into()), cx,
+        )).on_drag(
             Drag {
                 epoch: s.window_epoch.clone(),
                 other: self.other,
@@ -188,6 +216,76 @@ impl Row<'_> {
     }
 }
 impl Desk {
+    pub(super) fn file_context(
+        &self,
+        tab: Stateful<Div>,
+        path: &str,
+        other: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        let group = Arc::downgrade(&self.main_links[other as usize].group);
+        let path = path.to_owned();
+        tab.context_menu(move |menu, w, cx| Self::file_pin_menu(menu, &owner, &group, &path, w, cx))
+    }
+
+    // A detached file has exactly one parked tab. A shared file cannot
+    // detach until it has a single owner.
+    pub(super) fn detached_file_row(&self, path: &str) -> &tabs::WindowRow {
+        if let Some((_, pane)) = self
+            .grid
+            .branches
+            .iter()
+            .find(|(_, p)| p.state.file_slots.iter().any(|(s, _)| s == path))
+        {
+            return &pane.branch_links;
+        }
+        let other = self
+            .split
+            .as_ref()
+            .is_some_and(|p| p.state.file_slots.iter().any(|(s, _)| s == path));
+        &self.main_links[other as usize]
+    }
+    pub(super) fn set_file_pin(
+        &mut self,
+        group: &Arc<()>,
+        path: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(row) = self
+            .main_links
+            .iter_mut()
+            .chain(
+                self.grid
+                    .branches
+                    .iter_mut()
+                    .map(|(_, p)| &mut p.branch_links),
+            )
+            .find(|r| Arc::ptr_eq(&r.group, group))
+        else {
+            return false;
+        };
+        if enabled {
+            row.file_pins.insert(path.to_owned());
+        } else {
+            row.file_pins.remove(path);
+        }
+        if let Some(link) = self.files_out.get(path) {
+            link.view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn move_file_pin(&mut self, path: &str, from_other: bool) {
+        if self.main_links[from_other as usize].file_pins.remove(path) {
+            self.main_links[(!from_other) as usize]
+                .file_pins
+                .insert(path.to_owned());
+        }
+    }
+
     pub(super) fn file_items(&self) -> Vec<(&str, bool)> {
         self.boards
             .iter()
@@ -275,7 +373,9 @@ impl Desk {
                 order.push(items.next().unwrap().2);
             }
             if rank == tail {
-                order.extend((0..web).map(|i| notes + 1 + files.len() + i));
+                // Preserve global logical indices when filtering the current group.
+                order.extend((0..web).filter(|&i| Arc::ptr_eq(self.page_owner(i), &self.main_links[0].group))
+                    .map(|i| notes + 1 + files.len() + i));
             }
             if rank < total {
                 let i = slots.logical(rank, notes, 0);
@@ -294,25 +394,119 @@ impl Desk {
             order: Arc::new(order),
         }
     }
-    pub(super) fn web_header(&self, i: usize, cx: &Context<Self>) -> Div {
+    pub(super) fn page_drop_target(
+        &self, nav: Stateful<Div>, group: &Arc<()>, cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let over = Arc::downgrade(group);
+        let target = group.clone();
+        let accent = self.accent();
+        nav.drag_over::<PageDrag>(move |d, drag, _, _| {
+            if drag.source.ptr_eq(&over) { d } else { d.border_b_2().border_color(accent) }
+        }).on_drop(cx.listener(move |s, drag: &PageDrag, w, cx| {
+            cx.stop_propagation();
+            let Some(i) = s.web.locate(&drag.key) else { return };
+            if drag.source.ptr_eq(&Arc::downgrade(s.page_owner(i)))
+                && !Arc::ptr_eq(s.page_owner(i), &target)
+                && let Err(message) = s.place_page(i, &target, w, cx)
+            {
+                s.status = message.into();
+                cx.notify();
+            }
+        }))
+    }
+
+    pub(super) fn page_title(&self, i: usize) -> &str {
         let p = &self.web.items[i];
-        let name = if p.title.is_empty() { &p.url } else { &p.title };
-        div()
-            .flex_none()
-            .mt_1()
-            .h(px(36.))
-            .rounded_t_md()
-            .when(self.web.active == Some(i), |d| d.bg(self.tab_surface()))
-            .child(self.btn(
-                145000 + i,
-                format!(
-                    "{}  {}",
-                    if p.video.is_some() { "▶" } else { "↗" },
-                    name.chars().take(24).collect::<String>()
-                ),
-                Cmd::WebTab(i),
-                cx,
-            ))
+        if p.title.is_empty() { &p.url } else { &p.title }
+    }
+
+    pub(super) fn web_header(&self, i: usize, spine: Option<usize>, cx: &Context<Self>) -> AnyElement {
+        let p = &self.web.items[i];
+        let name = self.page_title(i);
+        let key = self.web.key(i).unwrap();
+        let target = key.clone();
+        let owner = cx.weak_entity();
+        let drag = PageDrag {
+            source: Arc::downgrade(self.page_owner(i)),
+            start: i,
+            key: key.clone(),
+            title: name.chars().take(48).collect(),
+        };
+        let accent = self.selected();
+        let select_key = key.clone();
+        let label = name.chars().take(256).collect::<String>();
+        let tip = label.clone();
+        let close_key = key.clone();
+        let host = p.host;
+        let active = self.web.active == Some(i) || self.parked_pages().any(|page| page == i);
+        let close = move |s: &mut Desk, w: &mut Window, cx: &mut Context<Desk>| {
+            if tab_search::Views::guard_tabs(s, cx).is_err()
+                || s.move_progress.is_some() || !s.guard_file_edit(cx)
+            {
+                return;
+            }
+            if let Some(page) = s.web.locate(&close_key)
+                && s.web.items[page].host == host
+            {
+                s.page_op(page, web::Op::Close, w, cx);
+            }
+        };
+        let middle = close.clone();
+        let close_button = self.tab_close_button(div().id(("close-web", i)), active, false)
+            .on_click(cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                close(s, w, cx);
+            }));
+        let hover = self.chrome_hover();
+        let tab = if spine.is_some() {
+            let d = div().id(("web-spine", i)).role(Role::Button).aria_label(label.clone())
+                .flex_none().flex().flex_col().items_center().w(px(32.)).h_full().pt_3()
+                .gap_2().overflow_hidden().cursor_pointer();
+            self.labels.palette.spine(d, active)
+                .when(!active, |d| d.hover(move |d| d.bg(hover)))
+        } else {
+            self.horizontal_tab(div().id(("web-tab", i)), active)
+        };
+        tab
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |s, _, w, cx| {
+                cx.stop_propagation();
+                w.prevent_default();
+                middle(s, w, cx);
+            }))
+            .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+            .drag_over::<PageDrag>(move |d, drag, _, _| match drag.start.cmp(&i) {
+                std::cmp::Ordering::Less => d.border_r_2().border_color(accent),
+                std::cmp::Ordering::Greater => d.border_l_2().border_color(accent),
+                _ => d,
+            })
+            .on_drop(cx.listener(move |s, drag: &PageDrag, w, cx| {
+                cx.stop_propagation();
+                if let (Some(from), Some(to)) = (s.web.locate(&drag.key), s.web.locate(&target)) {
+                    if !drag.source.ptr_eq(&Arc::downgrade(s.page_owner(from))) { return; }
+                    let group = s.page_owner(to).clone();
+                    if !Arc::ptr_eq(s.page_owner(from), &group)
+                        && s.place_page(from, &group, w, cx).is_err() { return; }
+                    let (Some(from), Some(to)) = (s.web.locate(&drag.key), s.web.locate(&target)) else { return };
+                    s.web.move_page(from, to);
+                    cx.notify();
+                }
+            }))
+            .when(p.pinned, |d| d.child(self.glyph(Icon::PinView, 14.)))
+            .when(p.video.is_none(), |d| d.child(self.glyph(Icon::Globe, 15.)))
+            .when(p.video.is_some(), |d| d.child("▶"))
+            .map(|d| if let Some(pos) = spine {
+                d.child(close_button).child(self.labels.caption(name, pos, active))
+            } else {
+                d.child(div().flex_1().min_w_0().truncate().child(label)).child(close_button)
+            })
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+            .on_click(cx.listener(move |s, _, w, cx| {
+                if let Some(page) = s.web.locate(&select_key) {
+                    s.action(Cmd::WebTab(page), w, cx);
+                }
+            }))
+            .context_menu(move |menu, _, cx| Self::page_pin_menu(menu, &owner, &key, cx))
+            .into_any_element()
     }
     fn forget_rank(&mut self, rank: usize) {
         for (_, n) in &mut self.file_slots {
@@ -416,12 +610,7 @@ impl Desk {
         {
             return;
         }
-        let site = if other {
-            self.main_drop(w.mouse_position()).filter(|site| site.other)
-        } else {
-            self.local_drop(w.mouse_position())
-        };
-        let Some(site) = site else { return };
+        let Some(site) = self.pane_drop(w.mouse_position(), other) else { return };
         self.move_file_to_site(&drag.path, k, drag.other, site, w, cx);
     }
     pub(super) fn move_file_to_site(
@@ -434,8 +623,14 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> bool {
         let crossing = site.other != from_other;
+        if let Some(ok) = self.move_graph_document((from_other, site.other), grid::Pick::File(path.into()), site.pos, w, cx) {
+            return ok;
+        }
         if crossing && !self.sync(w, cx) {
             return false;
+        }
+        if crossing {
+            self.move_file_pin(path, from_other);
         }
         if crossing && let Some(p) = &mut self.split {
             p.state.shared.retain(|v| v.path() != path);

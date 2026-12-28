@@ -79,6 +79,24 @@ pub trait SpacerProvider {
         false
     }
 
+    /// CheKakObs: the provider may hold projections from an older buffer.
+    /// Check once per frame before painting any of its row backgrounds.
+    fn has_row_backgrounds(&self, _source: &ropey::Rope) -> bool {
+        false
+    }
+
+    /// The bounds cover every visual wrap of this buffer line, excluding the
+    /// gutter and spacer widgets. next is the first line outside a closed fold.
+    fn paint_row_background(
+        &self,
+        _line: usize,
+        _next: usize,
+        _bounds: gpui::Bounds<gpui::Pixels>,
+        _em: gpui::Pixels,
+        _window: &mut gpui::Window,
+    ) {
+    }
+
     /// CheKakObs: resolve byte offsets against the current shaped and scrolled row.
     fn paint_inline(
         &self,

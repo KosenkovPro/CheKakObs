@@ -121,6 +121,7 @@ impl Desk {
             return;
         }
         let Some(i) = drag.node else {
+            g.link_offset = None;
             g.focused = None;
             return;
         };
@@ -128,6 +129,7 @@ impl Desk {
             return;
         }
         if e.modifiers.shift {
+            g.link_offset = None;
             g.focused = if g.focused == Some(i) { None } else { Some(i) };
             return;
         }
@@ -145,9 +147,35 @@ impl Desk {
         let node = &index.nodes[g.layout.nodes[i].id];
         let path = node.path.clone();
         let kind = node.kind;
+        if kind == Kind::Missing {
+            self.click_missing_node(i, w, cx);
+            return;
+        }
+        if kind == Kind::Note {
+            self.click_graph_note(path, None, w, cx);
+            return;
+        }
+        if let Some(host) = &self.graph_host {
+            host.route(
+                move |owner, w, cx| {
+                    if kind == Kind::Tag {
+                        owner.select_tag(path.trim_start_matches('#'), toggle, w, cx);
+                    } else if kind == Kind::Canvas
+                        || (kind == Kind::Attachment && owner.v.local_media(&path).is_some())
+                    {
+                        owner.action(Cmd::Open(path), w, cx);
+                    } else {
+                        return;
+                    }
+                    w.activate_window();
+                },
+                cx,
+            );
+            return;
+        }
         if kind == Kind::Tag {
             self.select_tag(path.trim_start_matches('#'), toggle, w, cx)
-        } else if matches!(kind, Kind::Note | Kind::Canvas)
+        } else if kind == Kind::Canvas
             || (kind == Kind::Attachment && self.v.local_media(&path).is_some())
         {
             self.action(Cmd::Open(path), w, cx)

@@ -6,16 +6,16 @@ use gpui_component::{
 use vault::TreeOrder;
 
 impl Desk {
-    pub(super) fn tree_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn tree_sort_menu(&self, desk: WeakEntity<Desk>) -> impl IntoElement {
+        let lang = self.appearance.language;
         use TreeOrder::*;
-        let desk = cx.weak_entity();
-        let sort = Button::new("tree-sort")
+        Button::new("tree-sort")
             .ghost()
             .compact()
             .w(px(28.))
             .child(self.glyph(Icon::SortFiles, 17.))
-            .tooltip("Сортировка файлов")
-            .accessibility_label("Сортировка файлов")
+            .tooltip(lang.text("Сортировка файлов", "Sort files"))
+            .accessibility_label(lang.text("Сортировка файлов", "Sort files"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, cx| {
                 let Some(owner) = desk.upgrade() else {
                     return menu;
@@ -24,12 +24,12 @@ impl Desk {
                 let current = state.workspace.tree_order.unwrap_or_default();
                 let source = Arc::downgrade(&state.v);
                 for (order, title) in [
-                    (Name, "Имя · А–Я"),
-                    (Reverse, "Имя · Я–А"),
-                    (ModifiedNewest, "Изменены · сначала новые"),
-                    (ModifiedOldest, "Изменены · сначала старые"),
-                    (CreatedNewest, "Созданы · сначала новые"),
-                    (CreatedOldest, "Созданы · сначала старые"),
+                    (Name, lang.text("Имя · А–Я", "Name · A to Z")),
+                    (Reverse, lang.text("Имя · Я–А", "Name · Z to A")),
+                    (ModifiedNewest, lang.text("Изменены · сначала новые", "Modified · Newest first")),
+                    (ModifiedOldest, lang.text("Изменены · сначала старые", "Modified · Oldest first")),
+                    (CreatedNewest, lang.text("Созданы · сначала новые", "Created · Newest first")),
+                    (CreatedOldest, lang.text("Созданы · сначала старые", "Created · Oldest first")),
                 ] {
                     let desk = desk.clone();
                     let source = source.clone();
@@ -48,7 +48,7 @@ impl Desk {
                 let follow = state.workspace.follow_active_file;
                 let desk = desk.clone();
                 menu.item(
-                    PopupMenuItem::new("Показывать активный файл автоматически")
+                    PopupMenuItem::new(lang.text("Показывать активный файл автоматически", "Auto-reveal active file"))
                         .checked(follow)
                         .on_click(move |_, _, cx| {
                             let _ = desk.update(cx, |s, cx| {
@@ -60,7 +60,12 @@ impl Desk {
                             });
                         }),
                 )
-            });
+            })
+    }
+
+    pub(super) fn tree_controls(&self, cx: &Context<Self>) -> impl IntoElement {
+        let lang = self.appearance.language;
+        let sort = self.tree_sort_menu(cx.weak_entity());
         div()
             .flex()
             .items_center()
@@ -77,14 +82,14 @@ impl Desk {
                     .compact()
                     .w(px(28.))
                     .child(self.glyph(Icon::LocateFile, 17.))
-                    .tooltip("Показать активный файл")
-                    .accessibility_label("Показать активный файл")
+                    .tooltip(lang.text("Показать активный файл", "Reveal active file"))
+                    .accessibility_label(lang.text("Показать активный файл", "Reveal active file"))
                     .on_click(cx.listener(|s, _, w, cx| s.reveal_current(w, cx))),
             )
             .children(
                 [
-                    (true, Icon::FoldFolders, "Свернуть все папки"),
-                    (false, Icon::UnfoldFolders, "Развернуть все папки"),
+                    (true, Icon::FoldFolders, lang.text("Свернуть все папки", "Collapse all folders")),
+                    (false, Icon::UnfoldFolders, lang.text("Развернуть все папки", "Expand all folders")),
                 ]
                 .into_iter()
                 .map(|(fold, icon, title)| {
@@ -216,13 +221,33 @@ impl Desk {
             || self.search_open
             || self.bookmarks
             || !self.left
-            || m.alt
-            || m.platform
             || self.paths.is_empty()
         {
             return false;
         }
-        if m.control && k.key == "space" {
+        if k.key == "enter" && m.secondary(cx) && (m.alt || !m.shift) {
+            let path = self.tree_cursor.as_deref().or_else(|| self.active_tree_path())
+                .filter(|p| self.v.contains_note(p) && self.paths.iter().any(|r| r == p))
+                .map(str::to_owned);
+            let Some(path) = path else { return false };
+            if !e.is_held {
+                let result = if m.alt {
+                    self.note_in_split(&path, m.shift, w, cx)
+                } else {
+                    self.new_note_tab(path, w, cx)
+                };
+                match result {
+                    Ok(()) => self.selection = Default::default(),
+                    Err(message) => self.status = message,
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if m.alt || ((m.control || m.platform) && !m.secondary(cx)) {
+            return false;
+        }
+        if m.secondary(cx) && k.key == "space" {
             if !e.is_held
                 && let Some(path) = self.tree_cursor.clone().filter(|p| self.paths.contains(p))
             {
@@ -230,7 +255,7 @@ impl Desk {
             }
             return true;
         }
-        if m.control {
+        if m.secondary(cx) {
             let cmd = match k.key.as_str() {
                 "a" if !m.shift => Cmd::SelectTreeFiles,
                 "c" if m.shift => Cmd::CopyTreeLinks,
@@ -252,7 +277,7 @@ impl Desk {
                         self.copy_tree_files(&[&path], m.shift, cx)
                     }
                 } else {
-                    self.status = "Для ссылок выберите только заметки".into();
+                    self.status = self.appearance.language.text("Для ссылок выберите файлы без папок", "Select files without folders to copy links").into();
                     cx.notify()
                 }
             }

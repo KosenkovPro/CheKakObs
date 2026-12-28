@@ -5,6 +5,8 @@ pub(in crate::bases) struct Drag {
     start: Pixels,
     initial: u16,
     pub current: u16,
+    pub(in crate::bases) focus: Option<FocusHandle>,
+    previous: Option<FocusHandle>,
 }
 impl Drag {
     fn value(&self, x: Pixels) -> u16 {
@@ -17,6 +19,7 @@ impl Desk {
     pub(in crate::bases) fn width_handle(
         &self,
         view: &View,
+        at: Option<(Host, usize)>,
         column: usize,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -37,13 +40,13 @@ impl Desk {
                 cx.listener(move |s, e: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
                     let Some(v) = s
-                        .base
-                        .as_mut()
+                        .panel_mut(at, &id)
                         .filter(|v| id.ptr_eq(&Arc::downgrade(&v.generation)))
                     else {
                         return;
                     };
-                    if v.edit.is_some()
+                    if (at.is_some() && (v.interrupted_range || !v.mcp_idle() || v.checking))
+                        || v.edit.is_some()
                         || v.source
                         || v.cell.is_some()
                         || v.empty.is_some()
@@ -58,26 +61,60 @@ impl Desk {
                     };
                     let initial = width.round() as u16;
                     v.cell_load = None;
+                    let previous = w.focused(cx);
+                    let focus = at.map(|_| cx.focus_handle());
+                    if let Some(handle) = &focus {
+                        handle.focus(w, cx);
+                    }
                     v.resize = Some(Drag {
+                        focus,
+                        previous,
                         column,
                         start: e.position.x,
                         initial,
                         current: initial,
                     });
-                    s.view_focus.focus(w, cx);
+                    if at.is_none() {
+                        s.view_focus.focus(w, cx);
+                    }
                     cx.notify();
                 }),
             )
     }
 
-    pub(in crate::bases) fn width_events(&self, area: Div, view: &View, cx: &Context<Self>) -> Div {
+    pub(in crate::bases) fn width_events(
+        &self,
+        area: Div,
+        view: &View,
+        at: Option<(Host, usize)>,
+        cx: &Context<Self>,
+    ) -> Div {
         let id = Arc::downgrade(&view.generation);
         let moved = id.clone();
+        let escape = id.clone();
+        let area = if let Some(focus) = view.resize.as_ref().and_then(|d| d.focus.as_ref()) {
+            area.track_focus(focus).on_key_down(cx.listener(
+                move |desk, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape"
+                        && let Some(drag) =
+                            desk.panel_mut(at, &escape).and_then(|v| v.resize.take())
+                    {
+                        cx.stop_propagation();
+                        w.prevent_default();
+                        if let Some(previous) = drag.previous {
+                            previous.focus(w, cx);
+                        }
+                        cx.notify();
+                    }
+                },
+            ))
+        } else {
+            area
+        };
         let finish =
             move |s: &mut Self, e: &MouseUpEvent, w: &mut Window, cx: &mut Context<Self>| {
                 let Some(drag) = s
-                    .base
-                    .as_mut()
+                    .panel_mut(at, &id)
                     .filter(|v| id.ptr_eq(&Arc::downgrade(&v.generation)))
                     .and_then(|v| v.resize.take())
                 else {
@@ -85,6 +122,13 @@ impl Desk {
                 };
                 let pixels = drag.value(e.position.x);
                 let changed = pixels != drag.initial;
+                if at.is_some() {
+                    if let Some(previous) = drag.previous {
+                        previous.focus(w, cx);
+                    }
+                    s.finish_embedded_width(at, &id, drag.column, pixels, changed, w, cx);
+                    return;
+                }
                 s.rename_step(Step::Width(drag.column, Some(pixels)), w, cx);
                 if changed
                     && s.base
@@ -96,26 +140,32 @@ impl Desk {
                 }
                 cx.notify();
             };
-        area.on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
-            let Some(v) = s
-                .base
-                .as_mut()
-                .filter(|v| moved.ptr_eq(&Arc::downgrade(&v.generation)))
-            else {
-                return;
-            };
-            let Some(drag) = &mut v.resize else { return };
-            if !e.dragging() {
-                v.resize = None;
-            } else {
-                let next = drag.value(e.position.x);
-                if drag.current == next {
+        area.when(view.resize.is_some(), |area| {
+            area.on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, w, cx| {
+                let Some(v) = s
+                    .panel_mut(at, &moved)
+                    .filter(|v| moved.ptr_eq(&Arc::downgrade(&v.generation)))
+                else {
                     return;
+                };
+                let Some(drag) = &mut v.resize else { return };
+                if !e.dragging() {
+                    if at.is_some()
+                        && let Some(previous) = &drag.previous
+                    {
+                        previous.focus(w, cx);
+                    }
+                    v.resize = None;
+                } else {
+                    let next = drag.value(e.position.x);
+                    if drag.current == next {
+                        return;
+                    }
+                    drag.current = next;
                 }
-                drag.current = next;
-            }
-            cx.notify();
-        }))
+                cx.notify();
+            }))
+        })
         .on_mouse_up(MouseButton::Left, cx.listener(finish.clone()))
         .on_mouse_up_out(MouseButton::Left, cx.listener(finish))
     }

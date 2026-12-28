@@ -1,21 +1,111 @@
 use super::*;
 use vault::ListMarker;
 
+pub(crate) fn hidden_rows(rows: &[vault::ReadingLine]) -> Vec<bool> {
+    let mut hidden = vec![false; rows.len()];
+    let mut until = 0;
+    for (i, row) in rows.iter().enumerate() {
+        hidden[i] = i < until
+            || row.parent_callout.is_some_and(|p| {
+                hidden[p] || rows[p].callout.as_ref().and_then(|c| c.fold) == Some(true)
+            });
+        if !hidden[i]
+            && row.layout.folded
+            && let Some(end) = row.layout.fold_end
+        {
+            until = end;
+        }
+    }
+    hidden
+}
+
+const STEP: f32 = 23.;
+
+pub(crate) fn plain_indent(layout: vault::ReadingLayout, font: u8) -> f32 {
+    layout.indent_columns.unwrap_or(0).min(48) as f32 * f32::from(font) * 0.45
+}
+
+pub(crate) fn indent(depth: usize) -> f32 {
+    depth.saturating_sub(1).min(16) as f32 * STEP
+}
+
+// A single decoration spans the entire row, including wrapped content. It does
+// not take part in flex layout, text selection or the row's pointer handling.
+pub(crate) fn guides(layout: vault::ReadingLayout, font: u8, light: bool) -> impl IntoElement {
+    let count = layout.list_depth.saturating_sub(1).min(16);
+    let color = colors::color(light, "--indentation-guide-color",
+        rgba(if light { 0x00000022 } else { 0xffffff24 }));
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, w, _| {
+            let mut columns = layout.plain_guides;
+            while columns != 0 {
+                let at = columns.trailing_zeros();
+                columns &= columns - 1;
+                let left = bounds.left() + px(15. + at as f32 * f32::from(font) * 0.45);
+                w.paint_quad(fill(Bounds::new(point(left, bounds.top()), size(px(1.), bounds.size.height)), color));
+            }
+            for level in 0..count {
+                let left = bounds.left() + px(32. + STEP * level as f32);
+                w.paint_quad(fill(Bounds::new(point(left, bounds.top()), size(px(1.), bounds.size.height)), color));
+            }
+        },
+    )
+    .absolute()
+    .left(px(-indent(layout.list_depth) - plain_indent(layout, font)))
+    .right_0()
+    .top_0()
+    .bottom_0()
+}
+
+pub(crate) fn marker(style: vault::ReadingLayout, light: bool) -> Div {
+    let normal = colors::list_marker(light, style.folded);
+    let hover = colors::color(light, "--list-marker-color-hover", normal);
+    div()
+        .min_w(px(STEP))
+        .flex_none()
+        .pr_2()
+        .text_right()
+        .text_color(normal)
+        .hover(move |el| el.text_color(hover))
+        .child(marker_label(style))
+}
+
 pub(crate) fn marker_label(style: vault::ReadingLayout) -> String {
     match style.marker {
         Some(ListMarker::Number(n)) => format!("{n}."),
-        Some(ListMarker::Bullet) => ["•", "◦", "▪"][style.list_depth.saturating_sub(1) % 3].into(),
+        Some(ListMarker::Bullet) => vault::list_bullet(style.list_depth).to_string(),
         None => String::new(),
     }
 }
 
-pub(crate) fn heading_size(level: usize) -> f32 {
-    match level {
+pub(crate) fn heading_size(level: usize, font: u8) -> f32 {
+    heading_scale(level) * f32::from(font)
+}
+
+pub(crate) fn heading_scale(level: usize) -> f32 {
+    let nominal = match level {
         1 => 26.,
         2 => 23.,
         3 => 20.,
         4 => 18.,
         _ => 16.,
+    };
+    nominal / 16.
+}
+
+// A replacement block may have the same first line. Only restore a code
+// fold if the hidden body and the opening fence still match too.
+fn same_fold(a: &vault::ReadingLine, b: &vault::ReadingLine) -> bool {
+    match (&a.code, &b.code) {
+        (None, None) => true,
+        (Some(old), Some(new)) => {
+            old.info.start == new.info.start
+                && old.info.fenced == new.info.fenced
+                && old.info.language == new.info.language
+                && old.info.contents == new.info.contents
+        }
+        _ => false,
     }
 }
 
@@ -61,11 +151,11 @@ pub(super) fn retain_reflow(old: &[vault::ReadingLine], new: &mut [vault::Readin
         if b.source_row != a.source_row {
             continue;
         }
-        if a.layout.folded && b.layout.fold_end.is_some() {
+        if a.layout.folded && b.layout.fold_end.is_some() && same_fold(a, b) {
             b.layout.folded = true;
         }
         if let (Some(first), Some(second)) = (&a.callout, &mut b.callout)
-            && first.kind == second.kind
+            && first.identifier == second.identifier
             && first.fold.is_some()
             && second.fold.is_some()
         {
@@ -84,6 +174,7 @@ pub(super) fn retain(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine])
             && a.depth == b.depth
             && a.heading_level == b.heading_level
             && a.text == b.text
+            && same_fold(a, b)
             && a.layout.list_depth == b.layout.list_depth
             && a.origin
                 .as_ref()
@@ -92,6 +183,52 @@ pub(super) fn retain(old: &[vault::ReadingLine], new: &mut [vault::ReadingLine])
         {
             b.layout.folded = true;
         }
+    }
+}
+
+// Compute exclusive ends for callouts from their parent links, including
+// non-collapsible intermediate callouts. Only foldable ancestors add a level.
+pub(crate) fn levels(rows: &[vault::ReadingLine]) -> Vec<usize> {
+    let mut depths: Vec<_> = (1..=rows.len()).collect();
+    for (i, row) in rows.iter().enumerate().rev() {
+        if let Some(parent) = row.parent_callout.filter(|&p| p < i) {
+            depths[parent] = depths[parent].max(depths[i]);
+        }
+    }
+    let mut open = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        let end = row
+            .layout
+            .fold_end
+            .or_else(|| row.callout.as_ref()?.fold.map(|_| depths[i]));
+        depths[i] = 0;
+        if let Some(end) = end {
+            while open.last().is_some_and(|&e| e <= i || e < end) {
+                open.pop();
+            }
+            depths[i] = open.len() + 1;
+            open.push(end);
+        }
+    }
+    depths
+}
+
+pub(crate) fn set_level(rows: &mut [vault::ReadingLine], depths: &[usize], level: usize) {
+    for (row, &depth) in rows.iter_mut().zip(depths) {
+        if row.layout.fold_end.is_some() {
+            row.layout.folded = depth == level;
+        }
+        if let Some(fold) = row.callout.as_mut().and_then(|c| c.fold.as_mut()) {
+            *fold = depth == level;
+        }
+    }
+}
+
+pub(crate) fn apply_command(rows: &mut [vault::ReadingLine], command: &Cmd) {
+    match *command {
+        Cmd::FoldAll(closed) => set_all(rows, closed),
+        Cmd::FoldLevel(level) => set_level(rows, &levels(rows), level),
+        _ => {}
     }
 }
 
@@ -124,14 +261,6 @@ pub(crate) fn set_block(rows: &mut [vault::ReadingLine], index: usize, nested: b
 }
 
 impl Desk {
-    pub(crate) fn fold_reading(&mut self, closed: bool, cx: &mut Context<Self>) {
-        if !self.enabled(&Cmd::FoldAll(closed)) {
-            return;
-        }
-        set_all(&mut self.page, closed);
-        cx.notify();
-    }
-
     pub(super) fn block_gutter(
         &self,
         line: &vault::ReadingLine,
@@ -173,22 +302,18 @@ impl Desk {
                             return;
                         };
                         toggle_block(rows, index, e.modifiers().shift);
+                        s.remember_reader_folds(target);
+                        if let Some(find) = s.pane_find(target) {
+                            find.invalidate_layout();
+                        }
                         cx.notify();
                     })),
             );
         } else {
             gutter = gutter.child(toggle)
         }
-        if line.task.is_none() && !line.heading {
-            let label = marker_label(style);
-            gutter = gutter.child(
-                div()
-                    .min_w(px(23.))
-                    .pr_2()
-                    .text_right()
-                    .text_color(dim)
-                    .child(label),
-            );
+        if line.task.is_none() && !line.heading && style.list_depth > 0 {
+            gutter = gutter.child(marker(style, self.appearance.light));
         }
         gutter
     }

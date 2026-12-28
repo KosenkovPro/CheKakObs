@@ -129,8 +129,7 @@ impl Desk {
         change: Change,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.graph.is_some()
-            || self.resize.is_some()
+        if self.resize.is_some()
             || self.cuts().any(|(_, p)| p.resizing.is_some())
         {
             return false;
@@ -222,7 +221,6 @@ impl Desk {
             .ok_or("Refresh groups")?
             + 1;
         let busy = self.v.name().is_none()
-            || self.graph.is_some()
             || self.mcp_dialog_open()
             || self.jump_busy(cx)
             || self.resize.is_some()
@@ -245,7 +243,7 @@ impl Desk {
                 "size": p.measured()
             }));
         }
-        let mut data = json!({"busy":busy,"visible":self.graph.is_none(),"groups":order.len(),"active":current,"dividers":dividers});
+        let mut data = json!({"busy":busy,"visible":true,"groups":order.len(),"active":current,"dividers":dividers});
         let token = mcp_session::digest_hex(
             &json!([
                 format!("{:p}", Arc::as_ptr(&self.v)),

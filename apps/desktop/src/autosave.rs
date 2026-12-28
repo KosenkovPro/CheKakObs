@@ -1,5 +1,9 @@
 use std::time::{Duration, Instant};
 
+pub(super) fn saved_message(path: &str, language: vault::UiLanguage) -> String {
+    format!("{path} · {}", language.text("сохранено", "saved"))
+}
+
 pub(super) const TICK: Duration = Duration::from_millis(225);
 const LARGE: usize = 512 * 1024;
 const NORMAL: u8 = 4;
@@ -38,7 +42,7 @@ impl Schedule {
     }
 }
 
-use super::{Arc, Desk, Draft, Note, Vault};
+use super::{Arc, Desk, Draft, Note, RightTab, Vault};
 use gpui::{Context, EntityId, Window};
 use std::thread;
 
@@ -111,7 +115,11 @@ impl Write {
         }
     }
 }
+mod state;
+pub(super) use state::BufferCache;
+
 pub(super) struct Pending {
+    snapshots: Vec<(EntityId, gpui_component::input::Rope, bool)>,
     task: thread::JoinHandle<Vec<Outcome>>,
     ids: Vec<EntityId>,
     token: Arc<()>,
@@ -222,11 +230,12 @@ impl Desk {
                     // in the editor. Only the comparison base advances.
                     let editor = t.e.read(cx);
                     if !editor.is_composing() && editor.value().as_ref() == t.n.text {
-                        if let Some(d) = t.draft.take() {
-                            let _ = d.clear();
-                        }
-                        if active == Some(id) {
-                            saved = Some(format!("{} · сохранено", t.n.path));
+                        if let Some(d) = t.draft.take()
+                            && let Err(e) = d.clear()
+                        {
+                            self.status = format!("{} · {e}", saved_message(&t.n.path, self.appearance.language));
+                        } else if active == Some(id) {
+                            saved = Some(saved_message(&t.n.path, self.appearance.language));
                         }
                     }
                     if let Some(tags) = &mut self.tags {
@@ -265,7 +274,7 @@ impl Desk {
             }
         }
         if full {
-            self.sync(w, cx)
+            self.sync_notes(&[], super::outline::dragging_draft(cx), w, cx)
         } else {
             self.checkpoint(cx)
         }
@@ -281,7 +290,9 @@ impl Desk {
             self.finish_periodic(cx);
         }
         let mut writes = Vec::new();
-        let outline = self.workspace.outline && self.outline_panel.is_some() && self.right;
+        let mut snapshots = Vec::new();
+        let drag = super::outline::dragging_draft(cx);
+        let outline = self.workspace.outline && self.inspector_shows(RightTab::Outline) && self.right;
         for (index, t) in self.tabs.iter_mut().enumerate() {
             let editor = t.e.read(cx);
             let composing = editor.is_composing();
@@ -305,18 +316,20 @@ impl Desk {
             }
             let mut note = t.n.clone();
             note.text = value;
+            let draft_only = composing || drag == Some(t.e.entity_id());
+            snapshots.push((t.e.entity_id(), text.clone(), full && !draft_only));
             writes.push(Write {
                 id: t.e.entity_id(),
                 note,
                 draft: t.draft.take(),
                 outline: outline && index == self.active,
-                draft_only: composing,
+                draft_only,
             });
         }
-        let composing = writes.iter().any(|j| j.draft_only);
+        let deferred = writes.iter().any(|j| j.draft_only);
         let ids: Vec<_> = writes.iter().map(|j| j.id).collect();
         let ok = if full {
-            self.sync_except(&ids, w, cx) && !composing
+            self.sync_notes(&ids, drag, w, cx) && !deferred
         } else {
             self.checkpoint_except(&ids, cx)
         };
@@ -349,11 +362,13 @@ impl Desk {
             Err(_) => return self.retry_inline(writes, full, w, cx),
         };
         self.pending_save = Some(Pending {
+            snapshots,
             task,
             ids,
             token: token.clone(),
             status: self.status.clone(),
         });
+        cx.notify();
         cx.spawn(async move |desk, cx| {
             let _ = signal.recv().await;
             let _ = desk.update(cx, |s, cx| {

@@ -6,8 +6,26 @@ pub(super) struct Palette {
     pub name: &'static str,
     pub button: u32,
     pub hover: u32,
-    text: [u32; 2],
-    selected: [u32; 2],
+    pub(super) text: [u32; 2],
+    pub(super) selected: [u32; 2],
+}
+
+impl Palette {
+    pub(super) fn label(self, lang: vault::UiLanguage) -> &'static str {
+        lang.text(
+            self.name,
+            match self.id {
+                "blue" => "Blue",
+                "green" => "Green",
+                "amber" => "Amber",
+                "teal" => "Teal",
+                "slate" => "Slate",
+                "rose" => "Rose",
+                "custom" => "Custom",
+                _ => "Lilac",
+            },
+        )
+    }
 }
 
 // Pairs are light and dark. Keep labels readable independently of the
@@ -70,7 +88,95 @@ pub(super) const PALETTES: [Palette; 7] = [
         selected: [0xe0e5ed, 0x394251],
     },
 ];
+pub(super) fn hex(value: &str) -> Option<u32> {
+    let digits = value.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    let channel = |shift: u32| {
+        (((a >> shift) & 255) * (100 - percent) + ((b >> shift) & 255) * percent + 50) / 100
+    };
+    channel(16) << 16 | channel(8) << 8 | channel(0)
+}
+
+pub(super) fn luminance(color: u32) -> f32 {
+    let linear = |shift: u32| {
+        let v = ((color >> shift) & 255) as f32 / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+}
+
+fn custom(color: u32) -> Palette {
+    let white = 0xffffff;
+    let shade = |target, light: bool| {
+        (0..=20)
+            .map(|i| mix(color, target, 5 * i))
+            .find(|&c| {
+                if light {
+                    luminance(c) >= 0.50
+                } else {
+                    luminance(c) <= 0.115
+                }
+            })
+            .unwrap_or(target)
+    };
+    let dark = shade(0, false);
+    let bright = shade(white, true);
+    let button = if luminance(color) <= 0.18 {
+        color
+    } else {
+        dark
+    };
+    Palette {
+        id: "custom",
+        name: "Свой цвет",
+        button,
+        hover: if luminance(button) < 0.02 {
+            mix(button, white, 20)
+        } else {
+            mix(button, 0, 18)
+        },
+        text: [dark, bright],
+        selected: [mix(white, dark, 14), mix(0x19181f, bright, 18)],
+    }
+}
+
 pub(super) fn palette(a: &vault::Appearance) -> Palette {
+    resolve(a, hex(&a.accent))
+}
+pub(super) fn themed(a: &vault::Appearance) -> Palette {
+    resolve(
+        a,
+        a.theme_colors
+            .get(a.light, "--interactive-accent")
+            .map(|c| c >> 8)
+            .or_else(|| hex(&a.accent)),
+    )
+}
+fn resolve(a: &vault::Appearance, color: Option<u32>) -> Palette {
+    if let Some(color) = color {
+        // Buttons and labels request the same palette many times per frame.
+        thread_local! {static LAST:std::cell::Cell<Option<(u32,Palette)>>=const{std::cell::Cell::new(None)};}
+        return LAST.with(|cache| {
+            if let Some((id, palette)) = cache.get()
+                && id == color
+            {
+                return palette;
+            }
+            let palette = custom(color);
+            cache.set(Some((color, palette)));
+            palette
+        });
+    }
     PALETTES
         .iter()
         .find(|p| p.id == a.accent)
@@ -79,9 +185,15 @@ pub(super) fn palette(a: &vault::Appearance) -> Palette {
 }
 impl Desk {
     pub(super) fn accent(&self) -> Rgba {
-        rgb(palette(&self.appearance).text[usize::from(!self.appearance.light)])
+        self.css_color(
+            "--text-accent",
+            themed(&self.appearance).text[usize::from(!self.appearance.light)],
+        )
     }
     pub(super) fn selected(&self) -> Rgba {
-        rgb(palette(&self.appearance).selected[usize::from(!self.appearance.light)])
+        self.css_color(
+            "--text-selection",
+            themed(&self.appearance).selected[usize::from(!self.appearance.light)],
+        )
     }
 }

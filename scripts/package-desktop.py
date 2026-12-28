@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import platform
 import plistlib
 import re
 import shutil
@@ -14,9 +15,10 @@ import tempfile
 import tomllib
 import zipfile
 
+from release_set import BINS, TARGETS, TLS_NOTICES, check_image, check_notices, filename
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ["-p", "chekakobs-desktop", "-p", "chekakobs-mcp"]
-BINS = ("CheKakObs", "ckobs", "chekakobs-mcp")
 LOCAL = {"chekakobs-desktop", "chekakobs-mcp", "vault"}
 
 
@@ -98,6 +100,7 @@ def notices(target, destination, offline):
     destination.mkdir(parents=True)
     index = notice_index()
     records, missing = [], []
+    hashes = {}
     for package, license_id in dependencies(target, offline):
         base = Path(package["manifest_path"]).parent
         name, version = package["name"], package["version"]
@@ -107,6 +110,8 @@ def notices(target, destination, offline):
                                                "copyright", "authors", "chekakobs.md"))}
         if package["license_file"]:
             paths.add(base / package["license_file"])
+        for relative in TLS_NOTICES.get(folder, {}):
+            paths.add(base / relative)
         files = set()
         for path in paths:
             if path.is_symlink() or not path.resolve().is_relative_to(base.resolve()):
@@ -133,12 +138,15 @@ def notices(target, destination, offline):
             has_license = bool(upstream and upstream["license"])
         if not license_id or not has_license:
             missing.append(folder)
+        for relative in included:
+            hashes[f"licenses/{folder}/{relative}"] = sha(destination / folder / relative)
         source_url = (f"https://crates.io/api/v1/crates/{name}/{version}/download"
                       if package["source"] == "registry+https://github.com/rust-lang/crates.io-index"
                       else None)
         records.append(dict(name=name, version=version, license=license_id,
                             repository=package["repository"], files=included,
                             source_url=source_url, upstream=upstream))
+    check_notices(records, hashes)
     report = dict(target=target, manual_review=missing, packages=records)
     (destination / "dependencies.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
@@ -155,6 +163,8 @@ def app_bundle(root, version):
     info = dict(CFBundleName="CheKakObs", CFBundleDisplayName="CheKakObs",
                 CFBundleExecutable="CheKakObs", CFBundlePackageType="APPL",
                 CFBundleIdentifier="pro.kosenkov.chekakobs",
+                CFBundleURLTypes=[dict(CFBundleURLName="pro.kosenkov.chekakobs",
+                                       CFBundleURLSchemes=["chekakobs"], CFBundleTypeRole="Viewer")],
                 CFBundleShortVersionString=numeric, CFBundleVersion=numeric,
                 CFBundleInfoDictionaryVersion="6.0", NSHighResolutionCapable=True,
                 NSMicrophoneUsageDescription="Запись аудио по команде пользователя для вставки в заметку.")
@@ -178,11 +188,18 @@ def quick_start(root, bindir, version, host, windows, mac):
         "Просмотр и печать используют системный WebKit. Для печати из окна просмотра нужна macOS 11 или новее." if mac else
         "Для запуска графического клиента нужны GTK 3 и WebKitGTK 4.1. Для сохранения PDF выберите печать в файл в системном диалоге."
     )
+    uri_hint = (
+        "Для регистрации ссылок chekakobs:// у текущего пользователя запустите в PowerShell .\\chekakobs-uri.ps1 -Action Register. Перед переносом папки выполните .\\chekakobs-uri.ps1 -Action Unregister." if windows else
+        "Обработчик chekakobs:// объявлен в CheKakObs.app. Для открытия ссылки выберите хранилище в приложении." if mac else
+        "Для ссылок chekakobs:// добавьте bin в PATH графической сессии и установите файл из share/applications по инструкции docs/AUTOMATION.md."
+    )
     guide = f"""# CheKakObs {version}
 
 Сборка {host}. Распакуйте весь архив в новую папку. Для запуска откройте {launch}.
 Автосохранение включено. Используйте отдельную папку с тестовыми копиями заметок.
 {preview}
+
+{uri_hint}
 
 ## Командная строка
 
@@ -233,10 +250,38 @@ def archive(root, dest, windows):
                         tar.addfile(info, stream)
 
 
+def release_revision():
+    paths = ["Cargo.toml", "Cargo.lock", "apps", "crates", "vendor", "prototypes",
+             "examples/extensions", "scripts/package-desktop.py", "scripts/release_set.py", "scripts/chekakobs-uri.ps1",
+             "LICENSE", "README.md", "README.ru.md", "docs/upstream", "docs/*LICENSE*",
+             "docs/DISTRIBUTION.md", "docs/EXTENSIONS.md", "docs/AUTOMATION.md",
+             "docs/MCP.md", "docs/KNOWN-ISSUES.md"]
+    changes = output("git", "status", "--porcelain", "--untracked-files=normal", "--", *paths)
+    if changes:
+        raise ValueError(f"Uncommitted release inputs. Use local mode for development:\n{changes}")
+    return output("git", "rev-parse", "--verify", "HEAD").strip()
+
+
+def require_native(key, host):
+    target = TARGETS[key]
+    os_name = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
+    machine = platform.machine().lower()
+    cpu = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    if host != target or key.split("-")[0] != os_name or cpu != target.split("-")[0]:
+        raise ValueError(f"{key} requires native {target}, found {host} on {sys.platform}/{machine}")
+    if sys.platform == "darwin":
+        translated = output("/usr/sbin/sysctl", "-in", "sysctl.proc_translated").strip()
+        if translated == "1":
+            raise ValueError("Use native macOS hardware for this candidate, not Rosetta")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
-    parser.add_argument("--notices-only", metavar="TARGET", help="Only collect Cargo notices for this target")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--release-target", choices=TARGETS,
+                      help="Prepare a versioned archive for a native four-platform release set")
+    mode.add_argument("--notices-only", metavar="TARGET", help="Only collect Cargo notices for this target")
     options = parser.parse_args()
     offline = ["--offline"] if options.offline else []
     rust = output("rustc", "-vV")
@@ -252,10 +297,16 @@ def main():
         print(folder)
         return
     version = tomllib.loads((ROOT / "apps/desktop/Cargo.toml").read_text("utf-8"))["package"]["version"]
+    key = options.release_target
+    if key:
+        require_native(key, host)
+        revision = release_revision()
     windows = sys.platform == "win32"
     mac = sys.platform == "darwin"
-    name = f"CheKakObs-{version}-local-{target}"
+    name = f"CheKakObs-v{version}-{key}" if key else f"CheKakObs-{version}-local-{target}"
     suffix = ".zip" if windows else ".tar.gz"
+    if key and (dist / filename(version, key)).exists():
+        parser.error("Versioned candidate already exists. Preserve it separately before rebuilding.")
     build = ROOT / "target" / "candidate-build"
     subprocess.run(["cargo", "build", "--release", "--locked", *offline, *PACKAGES,
                     "--target", host, "--target-dir", build], cwd=ROOT, check=True)
@@ -267,15 +318,24 @@ def main():
             exe = binary + (".exe" if windows else "")
             shutil.copyfile(build / host / "release" / exe, bindir / exe)
             (bindir / exe).chmod(0o755)
+            if key:
+                with (bindir / exe).open("rb") as stream:
+                    check_image(stream, key, exe)
         if mac:
             for binary in BINS[1:]:
                 subprocess.run(["codesign", "--force", "--sign", "-", bindir / binary], check=True)
             subprocess.run(["codesign", "--force", "--sign", "-", root / "CheKakObs.app"], check=True)
-        elif not windows:
+            for item in [*(bindir / binary for binary in BINS), root / "CheKakObs.app"]:
+                subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", item], check=True)
+        elif windows:
+            shutil.copyfile(ROOT / "scripts/chekakobs-uri.ps1", root / "chekakobs-uri.ps1")
+        else:
             desktop = root / "share/applications/pro.kosenkov.chekakobs.desktop"
             desktop.parent.mkdir(parents=True)
             desktop.write_text("[Desktop Entry]\nType=Application\nName=CheKakObs\n"
-                               "Exec=CheKakObs\nTryExec=CheKakObs\nTerminal=false\n"
+                               "Exec=CheKakObs --open-uri %u\nTryExec=CheKakObs\nTerminal=false\n"
+                               "StartupWMClass=pro.kosenkov.chekakobs\n"
+                               "MimeType=x-scheme-handler/chekakobs;\n"
                                "Categories=Office;TextEditor;\n", encoding="utf-8")
         quick_start(root, bindir, version, host, windows, mac)
         for file in ("LICENSE", "Cargo.lock", "README.md", "README.ru.md", "docs/DISTRIBUTION.md",
@@ -291,13 +351,21 @@ def main():
                 shutil.copyfile(ROOT / folder / file, root / folder / file)
         notices(host, root / "licenses", offline)
         (root / "BUILD.txt").write_text(rust + output("cargo", "-V"), encoding="utf-8", newline="\n")
+        if key:
+            if release_revision() != revision:
+                raise ValueError("Source revision changed during packaging")
+            mcp = tomllib.loads((ROOT / "apps/mcp/Cargo.toml").read_text("utf-8"))
+            manifest = dict(version=version, target=target, commit=revision,
+                            mcp_version=mcp["package"]["version"])
+            (root / "CANDIDATE.json").write_text(
+                json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
         sums = "".join(f"{sha(p)}  {p.relative_to(root).as_posix()}\n"
                        for p in sorted(root.rglob("*")) if p.is_file())
         (root / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
         temp = Path(work) / (name + suffix)
         archive(root, temp, windows)
         digest = sha(temp)
-        result = dist / (name + "-" + digest[:16] + suffix)
+        result = dist / (filename(version, key) if key else name + "-" + digest[:16] + suffix)
         if result.exists():
             if sha(result) != digest:
                 raise ValueError("Existing archive has a different hash")

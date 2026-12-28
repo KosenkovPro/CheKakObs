@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const FUNCTIONS: [(&str, &str); 14] = [
+pub(in crate::bases) const FUNCTIONS: [(&str, &str); 14] = [
     ("Empty", "Пустые"),
     ("Filled", "Заполненные"),
     ("Unique", "Уникальные"),

@@ -2,16 +2,45 @@ use super::*;
 use std::collections::BTreeMap;
 use vault::bases::Columns;
 
-pub(super) struct Active {
-    key: String,
-    input: Entity<InputState>,
+pub(in crate::bases) struct Active {
+    pub key: String,
+    pub input: Entity<InputState>,
+    pub focus: FocusHandle,
 }
 #[derive(Default)]
-pub(super) struct Editor {
+pub(in crate::bases) struct Editor {
     pub changes: BTreeMap<String, String>,
     pub active: Option<Active>,
 }
 impl Editor {
+    pub fn finish(&mut self, cols: &mut Columns, apply: bool, cx: &App) -> vault::Result<()> {
+        let Some(active) = self.active.as_ref() else {
+            return Ok(());
+        };
+        if apply {
+            let key = &active.key;
+            let name = active.input.read(cx).value().trim().to_owned();
+            if name.chars().count()>128 || name.chars().any(|c|c.is_control()||matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){
+                return Err("Подпись должна занимать одну строку до 128 символов".into());
+            }
+            let display = if name.is_empty() {
+                Columns::default_title(key).to_owned()
+            } else {
+                name.clone()
+            };
+            cols.titles.insert(key.clone(), display);
+            if cols.custom_titles.get(key).map(String::as_str)
+                == (!name.is_empty()).then_some(name.as_str())
+            {
+                self.changes.remove(key);
+            } else {
+                self.changes.insert(key.clone(), name);
+            }
+        }
+        self.active = None;
+        Ok(())
+    }
+
     pub fn begin(&mut self, cols: &Columns, key: String, w: &mut Window, cx: &mut Context<Desk>) {
         let initial = self
             .changes
@@ -26,7 +55,11 @@ impl Editor {
                 .placeholder(fallback)
         });
         input.update(cx, |field, cx| field.focus(w, cx));
-        self.active = Some(Active { key, input });
+        self.active = Some(Active {
+            key,
+            focus: input.read(cx).focus_handle(cx),
+            input,
+        });
     }
     pub fn composing(&self, cx: &App) -> bool {
         self.active
@@ -58,32 +91,11 @@ impl Desk {
         let (Some(t), Some(cols)) = (&mut edit.titles, &mut edit.columns) else {
             return;
         };
-        let Some(active) = t.active.as_ref() else {
+        if let Err(message) = t.finish(cols, apply, cx) {
+            edit.error = Some(message);
+            cx.notify();
             return;
-        };
-        if apply {
-            let key = &active.key;
-            let name = active.input.read(cx).value().trim().to_owned();
-            if name.chars().count()>128 || name.chars().any(|c|c.is_control()||matches!(c,'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')){
-                edit.error=Some("Подпись должна занимать одну строку до 128 символов".into());
-                cx.notify();
-                return
-            }
-            let display = if name.is_empty() {
-                Columns::default_title(key).to_owned()
-            } else {
-                name.clone()
-            };
-            cols.titles.insert(key.clone(), display);
-            if cols.custom_titles.get(key).map(String::as_str)
-                == (!name.is_empty()).then_some(name.as_str())
-            {
-                t.changes.remove(key);
-            } else {
-                t.changes.insert(key.clone(), name);
-            }
         }
-        t.active = None;
         edit.error = None;
         edit.stage = Arc::new(());
         edit.input.update(cx, |field, cx| field.focus(w, cx));

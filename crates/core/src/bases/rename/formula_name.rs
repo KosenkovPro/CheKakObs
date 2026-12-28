@@ -165,6 +165,17 @@ impl Vault {
         {
             return Err("Обновите базу и откройте поддерживаемое представление".into());
         }
+        Self::rename_formula_update(path, doc, name, new, rev)
+    }
+
+    pub(super) fn rename_formula_update(
+        path: &str,
+        doc: &Document,
+        name: &str,
+        new: &str,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
         if new.is_empty()
             || new.trim() != new
             || new.chars().any(char::is_control)

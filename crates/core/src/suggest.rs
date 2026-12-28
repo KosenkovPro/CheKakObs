@@ -1,6 +1,9 @@
-//! Read-only wikilink completion. The editor owns replacement and undo.
+//! Read-only wikilink and inline tag completion. The editor owns replacement and undo.
 use super::*;
 use index::{Scan, Stamp};
+mod ranking;
+mod base_views;
+mod tag_completion;
 use std::{
     collections::HashMap,
     ops::Range,
@@ -13,12 +16,54 @@ pub struct Query {
     at: usize,
     pub range: Range<usize>,
     input: String,
+    tag: bool,
     names_only: bool,
+    existing_only: bool,
     label: Option<String>,
 }
 impl Query {
+    /// Complete a whole YAML value without proposing edits to another file.
+    pub fn property(text: &str) -> Option<Self> {
+        text.strip_prefix('!').unwrap_or(text).strip_prefix("[[")?;
+        if text.len() > 1027 {
+            return None;
+        }
+        let mut query = Self::parse(text, text.len())?;
+        if query.range.start != usize::from(text.starts_with('!')) {
+            return None;
+        }
+        query.existing_only = true;
+        Some(query)
+    }
+
+    /// A tag property edits a separate form field. The empty range keeps it
+    /// distinct from an inline token and never addresses Markdown source.
+    pub fn property_tag(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let name = value.strip_prefix('#').unwrap_or(value);
+        if name.len() > 1024 || name.contains('#') {
+            return None;
+        }
+        let probe = format!("#{name}");
+        let mut query = tag_completion::query(&probe, probe.len())?;
+        query.range = 0..0;
+        query.at = 0;
+        Some(query)
+    }
+
+    pub fn editor(text: &str, at: usize) -> Option<Self> {
+        Self::parse(text, at).or_else(|| tag_completion::query(text, at))
+    }
+    pub fn is_tag(&self) -> bool {
+        self.tag
+    }
+
+    pub fn searches_fragments(&self) -> bool {
+        self.input.contains('#') || self.input.starts_with("^^")
+    }
+
     pub fn first_pass(&self) -> Option<Self> {
-        (!self.input.is_empty() && !self.input.contains('#') && !self.input.starts_with("^^")).then(
+        (!self.tag && !self.input.is_empty() && !self.searches_fragments()).then(
             || Self {
                 names_only: true,
                 ..self.clone()
@@ -65,7 +110,9 @@ impl Query {
             at,
             range: start..end,
             input: input.trim_start().to_owned(),
+            tag: false,
             names_only: false,
+            existing_only: false,
             label,
         })
     }
@@ -76,12 +123,22 @@ pub struct Choice {
     pub label: String,
     pub link: String,
     pub excluded: bool,
+    pub tag_count: Option<usize>,
     alias: Option<String>,
     fragment: Option<String>,
     anchor: Option<block_links::Anchor>,
     rev: Option<String>,
 }
 impl Choice {
+    pub fn source_revision(&self) -> Option<&str> {
+        self.rev.as_deref()
+    }
+
+    pub fn base_view(&self) -> Option<&str> {
+        (self.fragment.is_some() && self.path.to_ascii_lowercase().ends_with(".base"))
+            .then_some(self.label.as_str())
+    }
+
     pub fn needs_id(&self) -> bool {
         self.anchor.is_some()
     }
@@ -93,23 +150,14 @@ impl Choice {
         q: &Query,
         format: LinkFormat,
     ) -> Result<block_links::Edit> {
-        if !Query::parse(draft, q.at)
-            .is_some_and(|now| now.range == q.range && now.input == q.input && now.label == q.label)
+        if !Query::editor(draft, q.at)
+            .is_some_and(|now| now.tag == q.tag && now.range == q.range && now.input == q.input && now.label == q.label)
             || !self.valid(v, &source.path, draft)
             || v.changed(&source.path, &source.rev)
         {
             return Err("Файл изменился · обновите подсказки".into());
         }
-        let mut rendered = self.render(v, &source.path, format)?;
-        if rendered.contains('|') && draft.contains('|') {
-            let rows = markdown_rows(draft);
-            if let Some(row) = rows.iter().find(|r| r.source.contains(&q.range.start)) {
-                if !row.contains_span(&q.range) {
-                    return Err("Ссылка должна находиться в одной ячейке".into());
-                }
-                rendered = table_edit::escape_pipes(&rendered);
-            }
-        }
+        let rendered = self.render_in_draft(v, &source.path, draft, q, format)?;
         block_links::Edit::prepare(
             v,
             source,
@@ -121,11 +169,50 @@ impl Choice {
         )
     }
 
+    /// Exact link or tag and optional block marker in pre-edit byte coordinates.
+    pub fn preview(&self, v: &Vault, from: &str, draft: &str, q: &Query, format: LinkFormat)
+        -> Result<(String, Option<(usize, String)>)>
+    {
+        if !self.valid(v, from, draft) {
+            return Err("Цель ссылки изменилась".into());
+        }
+        let marker = match &self.anchor {
+            None => None,
+            Some(a) if from == self.path => Some(a.preview(draft)?),
+            Some(a) => Some(a.preview(&v.read(&self.path)?.text)?),
+        };
+        Ok((self.render_in_draft(v, from, draft, q, format)?, marker))
+    }
+
+    fn render_in_draft(&self, v: &Vault, from: &str, draft: &str, q: &Query, format: LinkFormat) -> Result<String> {
+        if q.tag != self.tag_count.is_some() {
+            return Err("Тип подсказки изменился".into());
+        }
+        let mut rendered = self.render(v, from, format)?;
+        if rendered.contains('|') && draft.contains('|') {
+            let rows = markdown_rows(draft);
+            if let Some(row) = rows.iter().find(|r| r.source.contains(&q.range.start)) {
+                if !row.contains_span(&q.range) {
+                    return Err("Ссылка должна находиться в одной ячейке".into());
+                }
+                rendered = table_edit::escape_pipes(&rendered);
+            }
+        }
+        Ok(rendered)
+    }
+
     pub fn render(&self, v: &Vault, from: &str, format: LinkFormat) -> Result<String> {
+        if self.tag_count.is_some() {
+            return Ok(self.link.clone());
+        }
         let caption = self.link.split_once('|').map(|(_, s)| s);
         let Some(fragment) = &self.fragment else {
             return v.new_link(from, &self.path, "", caption, format);
         };
+        if let Some(name) = self.base_view() {
+            let encoded = link_format::encode_trail(["", name], format.markdown);
+            return v.link_with_fragment(from, &self.path, &format!("#{name}"), &encoded, caption, format);
+        }
         // Completion stores a wiki address. Decode each segment once so the
         // Markdown label is readable and the destination retains its boundaries.
         let parts = fragment
@@ -144,9 +231,14 @@ impl Choice {
         )
     }
     pub fn replacement(&self) -> String {
+        if self.tag_count.is_some() { return self.link.clone(); }
         format!("[[{}]]", self.link)
     }
     pub fn valid(&self, v: &Vault, from: &str, draft: &str) -> bool {
+        if self.tag_count.is_some() {
+            return self.path == from && self.link.starts_with('#')
+                && tags::property_tag("tags", &self.link).is_some();
+        }
         let name = self.link.split(['#', '|']).next().unwrap();
         if v.paths.contains(&self.path) {
             if v.resolve(from, &self.link).as_deref() != Some(&self.path) {
@@ -178,6 +270,12 @@ impl Choice {
         {
             return false;
         }
+        if let Some(view) = self.base_view()
+            && (self.rev.as_ref().is_none_or(|rev| v.base_changed(&self.path, rev))
+                || bases::view_fragment(&self.link).ok().flatten().as_deref() != Some(view))
+        {
+            return false;
+        }
         let file = v.root.join(&self.path);
         file.canonicalize().is_ok_and(|p| p == file && p.is_file())
     }
@@ -189,7 +287,6 @@ fn aliases(text: &str) -> Vec<String> {
     properties::aliases(text)
         .into_iter()
         .filter(|s| safe(s) && s.len() <= 1024)
-        .take(100)
         .collect()
 }
 struct Entry {
@@ -204,11 +301,12 @@ struct State {
     items: HashMap<String, Entry>,
 }
 #[derive(Clone, Default)]
-pub struct Cache(Arc<Mutex<State>>);
+pub struct Cache(Arc<Mutex<State>>, Arc<Mutex<tag_completion::Cache>>);
 #[derive(Default)]
 pub struct Suggestions {
     pub choices: Vec<Choice>,
     pub more: bool,
+    pub matched: usize,
 }
 fn address(v: &Vault, from: &str, path: &str, duplicate: bool) -> String {
     let note = v.paths.contains(path);
@@ -319,19 +417,10 @@ enum Mode<'a> {
     File,
     Fragment(Option<&'a str>, bool),
 }
-impl Cache {
-    pub fn complete(
-        &self,
-        v: &Vault,
-        from: &str,
-        draft: &str,
-        q: &Query,
-        excluded: &Exclusions,
-        cancel: impl Fn() -> bool,
-    ) -> Suggestions {
-        let mut out = Suggestions::default();
-        let input = q.input.trim();
-        let (mode, key) = if let Some(key) = input.strip_prefix("##") {
+impl Query {
+    fn parts(&self) -> (Mode<'_>, &str) {
+        let input = self.input.trim();
+        if let Some(key) = input.strip_prefix("##") {
             (Mode::Fragment(None, false), key)
         } else if let Some(key) = input.strip_prefix("^^") {
             (Mode::Fragment(None, true), key)
@@ -342,10 +431,82 @@ impl Cache {
             )
         } else {
             (Mode::File, input)
+        }
+    }
+
+    /// The term used for ranking, without the file qualifier or fragment syntax.
+    pub fn search_term(&self) -> &str {
+        if self.tag { return &self.input; }
+        if let Some((path, term)) = self.input.split_once('#')
+            && path.trim().to_ascii_lowercase().ends_with(".base")
+        {
+            return term.trim();
+        }
+        self.parts().1.trim()
+    }
+}
+
+type Ranked<'a> = (usize, Box<dyn Iterator<Item = Choice> + 'a>);
+
+impl Cache {
+    pub fn complete(
+        &self,
+        v: &Vault,
+        from: &str,
+        draft: &str,
+        q: &Query,
+        excluded: &Exclusions,
+        cancel: impl Fn() -> bool,
+    ) -> Suggestions {
+        let Some((matched, rows)) = self.ranked(v, from, draft, q, excluded, &cancel) else {
+            return Suggestions::default();
         };
+        let mut choices = Vec::with_capacity(rows.size_hint().0);
+        for row in rows {
+            if cancel() { return Suggestions::default(); }
+            choices.push(row);
+        }
+        Suggestions { matched, more: choices.len() < matched, choices }
+    }
+
+    /// Render destinations only until the property form has enough distinct, valid choices.
+    pub fn property_choices<'a>(
+        &self,
+        v: &'a Vault,
+        from: &'a str,
+        draft: &str,
+        q: &'a Query,
+        excluded: &Exclusions,
+        cancel: impl Fn() -> bool + 'a,
+    ) -> impl Iterator<Item = Choice> + 'a {
+        self.ranked(v, from, draft, q, excluded, &cancel)
+            .into_iter()
+            .flat_map(|(_, rows)| rows)
+            .take_while(move |_| !cancel())
+    }
+
+    fn ranked<'a>(
+        &self,
+        v: &'a Vault,
+        from: &'a str,
+        draft: &str,
+        q: &'a Query,
+        excluded: &Exclusions,
+        cancel: impl Fn() -> bool,
+    ) -> Option<Ranked<'a>> {
+        if q.tag {
+            return self.1.lock().unwrap().complete(v, from, draft, q, excluded, cancel);
+        }
+        let (mode, key) = q.parts();
+        if let Mode::Fragment(Some(target), _) = mode
+            && let Some(resolved) = v.base_target(from, target)
+        {
+            return base_views::choices(v, from, q, target, resolved, excluded, cancel);
+        }
         let needle = key.trim().to_lowercase();
-        let mut state = self.0.lock().unwrap();
-        if state.root != v.root {
+        let mut aliases_cache = (matches!(mode, Mode::File) && !needle.is_empty() && !q.names_only)
+            .then(|| self.0.lock().unwrap());
+        if let Some(state) = aliases_cache.as_deref_mut() && state.root != v.root {
             *state = State {
                 root: v.root.clone(),
                 items: Default::default(),
@@ -353,10 +514,7 @@ impl Cache {
         }
         let mut scan = Scan::default();
         let mut counts = HashMap::new();
-        let mut ranked = Vec::new();
-        let order = |(a, x): &(u8, Choice), (b, y): &(u8, Choice)| {
-            (x.excluded, a, &x.path).cmp(&(y.excluded, b, &y.path))
-        };
+        let mut ranked = ranking::Ranking::default();
         let mut push = |path: &str,
                         label: String,
                         rank: u8,
@@ -365,28 +523,25 @@ impl Cache {
                         rev: Option<String>| {
             let (fragment, anchor) = item.map_or((None, None), |(f, a)| (Some(f), a));
             let excluded = excluded.matches(path);
-            ranked.push((
+            ranked.push(
                 rank,
                 Choice {
                     path: path.into(),
                     label,
                     link: String::new(),
+                    tag_count: None,
                     excluded,
                     alias,
                     fragment,
                     anchor,
                     rev,
                 },
-            ));
-            if ranked.len() >= 512 {
-                ranked.sort_by(order);
-                ranked.truncate(101)
-            }
+                from,
+                q.label.as_deref(),
+            );
         };
         for path in v.paths.iter().chain(&v.canvases).chain(&v.assets) {
-            if cancel() {
-                return out;
-            }
+            if cancel() { return None; }
             let base = path.rsplit('/').next().unwrap();
             *counts.entry(base).or_insert(0usize) += 1;
             if !safe(path) {
@@ -408,11 +563,11 @@ impl Cache {
                         };
                         push(path, name.into(), rank, None, None, None)
                     }
-                    if !note || needle.is_empty() || q.names_only {
-                        continue;
-                    }
+                    if !note { continue; }
+                    let Some(state) = aliases_cache.as_deref_mut() else { continue };
                     let mut add_alias = |names: &[String], rev: Option<&String>| {
                         for alias in names {
+                            if cancel() { return; }
                             let a = alias.to_lowercase();
                             if a.contains(&needle) && a != lower {
                                 push(
@@ -469,7 +624,9 @@ impl Cache {
                         Some(hasher.finalize().to_hex().to_string())
                     };
                     add_alias(&names, rev.as_ref());
+                    // Large alias lists participate in ranking without displacing the cache.
                     if let Some(stamp) = stamp
+                        && names.len() <= 100
                         && (state.items.len() < 200000 || state.items.contains_key(path))
                     {
                         state.items.insert(
@@ -513,33 +670,36 @@ impl Cache {
                         (n.text.as_str(), Some(n.rev))
                     };
                     for (fragment, label) in fragments(text, blocks, &needle) {
+                        if cancel() { return None; }
                         push(path, label, 1, None, Some((fragment, None)), rev.clone())
                     }
-                    if blocks {
-                        for (anchor, label) in block_links::candidates(
+                    if blocks && !q.existing_only {
+                        block_links::visit_candidates(
                             text,
                             &needle,
                             (path == from).then_some(&q.range),
-                        ) {
-                            push(
-                                path,
-                                label,
-                                2,
-                                None,
-                                Some((anchor.fragment().to_owned(), Some(anchor))),
-                                rev.clone(),
-                            )
-                        }
+                            None,
+                            |anchor, label| {
+                                if cancel() { return false; }
+                                push(
+                                    path,
+                                    label,
+                                    2,
+                                    None,
+                                    Some((anchor.fragment().to_owned(), Some(anchor))),
+                                    rev.clone(),
+                                );
+                                true
+                            },
+                        );
                     }
                 }
             }
         }
-        ranked.sort_by(order);
-        out.more = ranked.len() > 100;
-        for (_, mut choice) in ranked.into_iter().take(100) {
-            if cancel() {
-                return Suggestions::default();
-            }
+        drop(aliases_cache);
+        if cancel() { return None; }
+        let (matched, choices) = ranked.finish();
+        let rows = choices.map(move |mut choice| {
             let base = choice.path.rsplit('/').next().unwrap();
             let local = choice.path == from && choice.fragment.is_some();
             let mut link = if local {
@@ -555,8 +715,8 @@ impl Cache {
                 link.push_str(alias)
             }
             choice.link = link;
-            out.choices.push(choice)
-        }
-        out
+            choice
+        });
+        Some((matched, Box::new(rows)))
     }
 }

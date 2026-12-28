@@ -5,6 +5,8 @@ pub struct Results {
     pub files: usize,
     pub paths: Vec<String>,
     pub explanation: String,
+    pub explanation_en: String,
+    pub path_digest: Option<[u8;32]>,
     pub total: usize,
     pub groups: Vec<Group>,
 }
@@ -25,6 +27,9 @@ pub struct Hit {
     pub(super) span: std::ops::Range<usize>,
     pub(super) revision: blake3::Hash,
     pub canvas: Option<CanvasMatch>,
+    // Keep normalized offsets for saved search positions. Editing needs the
+    // original byte range in the concatenated, decoded Canvas fields.
+    pub(crate) canvas_raw_span: Option<std::ops::Range<usize>>,
     pub row: u32,
     pub before: String,
     pub matched: String,
@@ -54,6 +59,10 @@ mod document;
 pub use document::CanvasMatch;
 pub(super) use document::SearchDocument;
 mod eval;
+mod selection;
+pub use selection::selected_query;
+mod clipboard;
+pub use clipboard::SearchCopy;
 mod panel;
 mod position;
 pub use position::SearchPosition;
@@ -85,6 +94,9 @@ impl GraphExpr {
         parser::Expr::parse(query, false)
             .map(Self)
             .map_err(str::to_owned)
+    }
+    pub fn needs_tags(&self) -> bool {
+        self.0.graph_needs_tags()
     }
     pub fn indexed(&self, path: &str, tags: &[&str]) -> Option<bool> {
         self.0.graph_match(path, tags)
@@ -150,8 +162,12 @@ impl Vault {
         let only_path = expr.path_only();
         let literal = expr.necessary();
         let mut paths = Vec::new();
+        // Embedded results keep a fingerprint instead of retaining every matched
+        // filename. A later export can verify membership and sort order.
+        let mut path_digest = order.map(|_| blake3::Hasher::new());
         if order.is_some() && !embedded {
-            results.explanation = expr.describe()
+            results.explanation = expr.describe(crate::UiLanguage::Ru);
+            results.explanation_en = expr.describe(crate::UiLanguage::En);
         }
         let all_files = expr.includes_files();
         let entries = || {
@@ -204,6 +220,10 @@ impl Vault {
                 continue;
             };
             let count = found.count.max(1);
+            if let Some(hash) = &mut path_digest {
+                hash.update(&(path.len() as u64).to_le_bytes());
+                hash.update(path.as_bytes());
+            }
             if order.is_some() && !embedded {
                 paths.push(path.to_owned())
             }
@@ -224,6 +244,7 @@ impl Vault {
                 }
             }
         }
+        results.path_digest = path_digest.map(|h| *h.finalize().as_bytes());
         results.paths = paths;
         results
     }
@@ -310,8 +331,23 @@ impl Group {
             hit.line_offset = offset;
         }
         if let Some(revision) = doc.canvas_revision {
+            // Map the excerpt page in one pass, even for overlapping ranges.
+            let mut offsets: Vec<_> = lines.iter().flat_map(|h| [h.span.start, h.span.end]).collect();
+            offsets.sort_unstable();
+            offsets.dedup();
+            let mut shift = if doc.text.starts_with('\u{feff}') { 3 } else { 0 };
+            let mut crlf = doc.text.match_indices("\r\n").peekable();
+            let mut raw = std::collections::BTreeMap::new();
+            for offset in offsets {
+                while crlf.peek().is_some_and(|(at, _)| *at < offset + shift) {
+                    crlf.next();
+                    shift += 1;
+                }
+                raw.insert(offset, offset + shift);
+            }
             for hit in &mut lines {
                 hit.canvas = doc.target(hit.row).cloned();
+                hit.canvas_raw_span = Some(raw[&hit.span.start]..raw[&hit.span.end]);
                 hit.revision = revision;
             }
         }

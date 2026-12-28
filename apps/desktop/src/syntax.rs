@@ -1,6 +1,7 @@
 //! Parse complete immutable Markdown code blocks off the UI thread.
 //! Cache only the style ranges. A weak identity never keeps note contents alive.
 use super::*;
+pub(super) mod editor;
 use gpui_component::{
     highlighter::{HighlightTheme, Language, SyntaxHighlighter},
     input::Rope,

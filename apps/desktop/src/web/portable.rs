@@ -148,6 +148,12 @@ fn audio(
         .map_err(|e| e.to_string())?;
     Ok((sound, child))
 }
+enum Tick {
+    Pending,
+    Frame(Vec<u8>),
+    End,
+}
+
 struct Session {
     video: Decoder,
     sound: Option<(VideoSound, Decoder)>,
@@ -200,7 +206,7 @@ impl Session {
             progress: Instant::now(),
         })
     }
-    fn tick(&mut self) -> vault::Result<Option<Vec<u8>>> {
+    fn tick(&mut self) -> vault::Result<Tick> {
         let now = Instant::now();
         if self.progress.elapsed() > Duration::from_secs(20) {
             return Err("Декодер не отвечает".into());
@@ -243,11 +249,11 @@ impl Session {
                                 .into(),
                         );
                     }
-                    return Err("Воспроизведение завершено".into());
+                    return Ok(Tick::End);
                 }
             }
         }
-        Ok(latest)
+        Ok(latest.map_or(Tick::Pending, Tick::Frame))
     }
 }
 // The stream and both decoders stay on one owner thread. Superseded seeks
@@ -274,7 +280,12 @@ impl Request {
         }
         let mut session = Session::start(self)?;
         while !self.output.is_closed() {
-            if let Some(bytes) = session.tick()? {
+            let tick = session.tick()?;
+            if matches!(tick, Tick::End) {
+                // Dropping the sender lets the UI drain the last queued frames.
+                break;
+            }
+            if let Tick::Frame(bytes) = tick {
                 let offset = session
                     .next
                     .saturating_sub(1)
@@ -299,6 +310,7 @@ impl Request {
     }
 }
 struct Feed {
+    waiting: bool,
     updates: async_channel::Receiver<vault::Result<Update>>,
     volume: Arc<AtomicU32>,
 }
@@ -329,6 +341,7 @@ fn worker() -> vault::Result<async_channel::Sender<Request>> {
 }
 #[derive(Clone, Copy)]
 enum Op {
+    Seek(u64),
     Speed,
     CopyTime,
     Louder,
@@ -349,9 +362,14 @@ pub(super) struct Player {
     has_audio: bool,
     obscured: Rc<Cell<bool>>,
     paused: Cell<bool>,
+    ended: bool,
     action: Rc<Cell<Option<Op>>>,
     preview: bool,
     position: u64,
+    displayed_at: Option<u64>,
+    segment: (u64, Option<u64>),
+    duration: Option<u64>,
+    metadata: Option<mpsc::Receiver<Option<u64>>>,
     image: Option<Arc<RenderImage>>,
     message: String,
 }
@@ -367,13 +385,76 @@ impl Player {
             has_audio: true,
             obscured: Rc::default(),
             paused: Cell::new(false),
+            ended: false,
             action: Rc::default(),
             preview: false,
             position: time.milliseconds().0,
+            displayed_at: None,
+            segment: time.milliseconds(),
+            duration: None,
+            metadata: None,
             image: None,
             message: String::new(),
         }
     }
+    pub(super) fn prepare(&mut self, v: Arc<Vault>, path: String, cx: &App) {
+        // Fetch only the first video frame. Never open the audio device until Play.
+        self.paused.set(true);
+        self.preview = true;
+        if let Err(message) = self.start(&v, &path, self.position, self.segment.1) {
+            self.preview = false;
+            self.message = message;
+        }
+        let _ = self.wake.try_send(());
+        let (tx, rx) = mpsc::channel();
+        self.metadata = Some(rx);
+        let wake = self.wake.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let duration = v.video_duration_ms(&path);
+                if tx.send(duration).is_ok() {
+                    let _ = wake.try_send(());
+                }
+            })
+            .detach();
+    }
+
+    fn jump_position(&self, forward: bool) -> u64 {
+        let start = self.segment.0;
+        if !forward {
+            return self.position.saturating_sub(10_000).max(start);
+        }
+        let target = self.position.max(start).saturating_add(10_000);
+        self.timeline_end().map_or(target, |end| {
+            target.min(self.last_seek_position(end).max(self.position))
+        })
+    }
+
+    fn timeline_end(&self) -> Option<u64> {
+        let (start, end) = self.segment;
+        let duration = self.duration.filter(|&ms| ms > start && ms > self.position);
+        match (duration, end) {
+            (Some(ms), Some(limit)) => Some(ms.min(limit)),
+            _ => duration.or(end),
+        }
+        .filter(|&ms| ms > start)
+    }
+
+    fn last_seek_position(&self, end: u64) -> u64 {
+        // Leave one output frame for the decoder before EOF.
+        let frame_ms = (10 * u64::from(self.speed)).div_ceil(FPS);
+        end.saturating_sub(frame_ms).max(self.segment.0)
+    }
+
+    pub(super) fn timestamp(&self) -> Option<u64> {
+        self.displayed_at.filter(|&at| {
+            at == self.position
+                && self.action.get().is_none()
+                && !self.obscured.get()
+                && !self.session.as_ref().is_some_and(|s| s.waiting)
+        })
+    }
+
     pub(super) fn running(&self) -> bool {
         self.session.is_some()
     }
@@ -393,7 +474,9 @@ impl Player {
     }
     pub(super) fn pause(&self) {
         self.action.take();
-        if self.session.is_none() {
+        // An in-flight still has no audio and ends after one frame. Closing
+        // its receiver here would be indistinguishable from decoder failure.
+        if self.session.is_none() || self.preview {
             return;
         }
         self.paused.set(true);
@@ -431,7 +514,12 @@ impl Player {
             .unwrap()
             .force_send(request)
             .map_err(|_| "Поток проигрывателя завершён")?;
-        self.session = Some(Feed { updates, volume });
+        self.ended = false;
+        self.session = Some(Feed {
+            waiting: true,
+            updates,
+            volume,
+        });
         if !self.preview {
             self.has_audio = true;
         }
@@ -465,6 +553,18 @@ impl Player {
         cx: &mut Context<Desk>,
     ) -> bool {
         let (start, end) = time.milliseconds();
+        let mut metadata_changed = false;
+        if let Some(rx) = &self.metadata {
+            match rx.try_recv() {
+                Ok(duration) => {
+                    self.duration = duration;
+                    self.metadata = None;
+                    metadata_changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.metadata = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let op = self.action.take();
         if self.obscured.replace(false) {
             self.pause();
@@ -485,7 +585,11 @@ impl Player {
                 return true;
             }
             if matches!(command, Op::CopyTime) {
-                self.message = match v.clipboard_video_time(path, self.position, markdown) {
+                let Some(at) = self.timestamp() else {
+                    self.message = "Дождитесь загрузки кадра".into();
+                    return true;
+                };
+                self.message = match v.clipboard_video_time(path, at, markdown) {
                     Ok(link) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(link));
                         "Ссылка на текущий кадр скопирована".into()
@@ -524,16 +628,14 @@ impl Player {
                 return true;
             } else {
                 let at = match command {
-                    Op::Toggle if self.paused.get() => self.position.max(start),
-                    Op::Back => self.position.saturating_sub(10000).max(start),
-                    Op::Forward => self
-                        .position
-                        .max(start)
-                        .saturating_add(10000)
-                        .min(end.unwrap_or(u64::MAX).saturating_sub(1)),
+                    Op::Toggle if self.paused.get() && !self.ended => self.position.max(start),
+                    Op::Seek(ms) => ms.max(start).min(end.unwrap_or(u64::MAX).saturating_sub(1)),
+                    Op::Back => self.jump_position(false),
+                    Op::Forward => self.jump_position(true),
                     _ => start,
                 };
-                let preview = matches!(command, Op::Forward | Op::Back) && self.paused.get();
+                let preview = matches!(command, Op::Forward | Op::Back | Op::Seek(_))
+                    && (self.paused.get() || !self.running());
                 self.session = None;
                 self.position = at;
                 self.preview = preview;
@@ -547,13 +649,15 @@ impl Player {
             }
         }
         if self.paused.get() && !self.preview {
-            return self.session.take().is_some() || op.is_some();
+            return self.session.take().is_some() || op.is_some() || metadata_changed;
         }
         let Some(s) = self.session.as_mut() else {
-            return op.is_some();
+            return op.is_some() || metadata_changed;
         };
         match s.updates.try_recv() {
             Ok(Ok(Update { bytes, at, audio })) => {
+                s.waiting = false;
+                self.displayed_at = Some(at);
                 self.position = at;
                 if self.preview {
                     self.session = None;
@@ -569,12 +673,16 @@ impl Player {
                 }
                 true
             }
-            Err(async_channel::TryRecvError::Empty) => false,
+            Err(async_channel::TryRecvError::Empty) => metadata_changed,
             terminal => {
+                let received_frame = !s.waiting;
                 self.preview = false;
                 self.session = None;
+                self.ended =
+                    matches!(terminal, Err(async_channel::TryRecvError::Closed)) && received_frame;
                 self.message = match terminal {
                     Ok(Err(e)) => e,
+                    _ if self.ended => "Воспроизведение завершено".into(),
                     _ => "Декодер остановлен".into(),
                 };
                 true
@@ -598,6 +706,7 @@ impl Player {
         let (start, end) = time.milliseconds();
         match action {
             Action::Inspect => {}
+            Action::CopyTime => return Err("Use the video timestamp handler"),
             Action::Pause => {
                 self.pause();
                 self.session = None;
@@ -605,14 +714,15 @@ impl Player {
                 self.paused.set(true);
             }
             Action::Play if playing => {}
-            Action::Play | Action::Seek(_) | Action::Restart => {
+            Action::Play | Action::Seek(_) | Action::Jump { .. } | Action::Restart => {
                 let at = match action {
                     Action::Seek(ms) => ms,
-                    Action::Play if self.paused.get() => self.position.max(start),
+                    Action::Jump { forward } => self.jump_position(forward),
+                    Action::Play if self.paused.get() && !self.ended => self.position.max(start),
                     _ => start,
                 };
                 self.session = None;
-                self.preview = matches!(action, Action::Seek(_)) && !playing;
+                self.preview = matches!(action, Action::Seek(_) | Action::Jump { .. }) && !playing;
                 self.paused.set(self.preview);
                 self.position = at;
                 self.message.clear();
@@ -637,18 +747,75 @@ impl Player {
         }
         Ok(
             serde_json::json!({"playing":self.running() && !self.paused.get(),"positionMs":self.position,
+            "durationMs":self.duration,"durationPending":self.metadata.is_some(),
+            "timelineEndMs":self.timeline_end(),"seeking":self.session.as_ref().is_some_and(|s| s.waiting),
+            "ended":self.ended,"timestampMs":self.timestamp(),
             "speedPercent":self.speed,"volumePercent":self.volume,"muted":self.muted,"message":self.message,"previewPending":self.preview}),
         )
     }
 
+    fn timeline(&self, end: u64) -> impl IntoElement + use<> {
+        let start = self.segment.0;
+        let span = end - start;
+        let last = self.last_seek_position(end) - start;
+        let progress =
+            (self.position.saturating_sub(start) as f64 / span as f64).clamp(0., 1.) as f32;
+        let bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+        let measure = bounds.clone();
+        let wake = self.wake.clone();
+        let action = self.action.clone();
+        div()
+            .id("video-timeline")
+            .relative()
+            .w_full()
+            .h(px(20.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(
+                canvas(move |b, _, _| measure.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .inset_0(),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(5.))
+                    .rounded_full()
+                    .bg(rgb(0x45454e))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(rgb(0xa58af9)),
+                    ),
+            )
+            .on_click(move |event, _, cx| {
+                cx.stop_propagation();
+                let b = bounds.get();
+                if b.size.width > px(0.) {
+                    let ratio = (f32::from(event.position().x - b.left())
+                        / f32::from(b.size.width))
+                    .clamp(0., 1.);
+                    let offset = (f64::from(ratio) * span as f64) as u64;
+                    action.set(Some(Op::Seek(start + offset.min(last))));
+                    let _ = wake.try_send(());
+                }
+            })
+    }
+
     pub(super) fn view(&self) -> Div {
         let mut controls = div().flex().flex_wrap().gap_2().items_center().text_sm();
-        let label = if self.paused.get() {
-            "▶ Далее"
-        } else if self.session.is_none() {
+        let label = if self.running() && !self.paused.get() {
+            "Пауза"
+        } else if self.ended {
+            "▶ Повторить"
+        } else if self.position == self.segment.0 {
             "▶ Старт"
         } else {
-            "Пауза"
+            "▶ Далее"
         };
         let speed = match self.speed {
             50 => "0,5×",
@@ -696,9 +863,22 @@ impl Player {
                     }),
             );
         }
-        let sec = self.position / 1000;
-        controls = controls.child(format!("{}:{:02}", sec / 60, sec % 60));
-        if self.session.is_some() && !self.has_audio {
+        let clock = |ms: u64| {
+            let sec = ms / 1000;
+            if sec >= 3600 {
+                format!("{}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
+            } else {
+                format!("{}:{:02}", sec / 60, sec % 60)
+            }
+        };
+        let end = self.timeline_end();
+        let mut stamp = clock(self.position);
+        if let Some(limit) = end {
+            stamp.push_str(" / ");
+            stamp.push_str(&clock(limit));
+        }
+        controls = controls.child(stamp);
+        if self.session.is_some() && !self.preview && !self.has_audio {
             controls = controls.child("Без звука")
         } else {
             controls = controls.child(format!("{}%", self.gain()))
@@ -726,6 +906,9 @@ impl Player {
             .bg(rgb(0x111111))
             .text_color(rgb(0xeeeeee))
             .child(screen)
+            .when_some(end, |d, limit| {
+                d.child(div().px_2().flex_shrink_0().child(self.timeline(limit)))
+            })
             .when(!self.message.is_empty(), |d| d.child(self.message.clone()))
             .child(controls.p_2())
     }

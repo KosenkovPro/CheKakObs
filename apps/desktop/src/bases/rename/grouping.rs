@@ -1,12 +1,13 @@
 use super::*;
 use vault::bases::Grouping;
 
-pub(super) struct Editor {
+pub(in crate::bases) struct Editor {
     pub property: String,
     descending: bool,
     order: Entity<InputState>,
     _watch: Subscription,
     limit: Entity<InputState>,
+    handles: [FocusHandle; 2],
 }
 impl Editor {
     pub fn new(value: Grouping, w: &mut Window, cx: &mut Context<Desk>) -> Self {
@@ -28,16 +29,71 @@ impl Editor {
                 }
             },
         );
+        let limit = cx.new(|cx| {
+            InputState::new(w, cx)
+                .default_value(limit)
+                .placeholder("Без ограничения")
+        });
         Self {
+            handles: [
+                order.read(cx).focus_handle(cx),
+                limit.read(cx).focus_handle(cx),
+            ],
             property: value.property,
             descending: value.descending,
             order,
             _watch: watch,
-            limit: cx.new(|cx| {
-                InputState::new(w, cx)
-                    .default_value(limit)
-                    .placeholder("Без ограничения")
+            limit,
+        }
+    }
+    pub fn inputs(&self) -> [Entity<InputState>; 2] {
+        [self.order.clone(), self.limit.clone()]
+    }
+    pub fn focused(&self, w: &Window) -> bool {
+        self.handles.iter().any(|h| h.is_focused(w))
+    }
+    pub fn change(
+        &mut self,
+        input: &Entity<InputState>,
+        action: Action,
+        w: &mut Window,
+        cx: &mut Context<Desk>,
+    ) {
+        let g = self;
+        match &action {
+            Action::Pick(key) => input.update(cx, |field, cx| {
+                field.set_value(key.clone(), w, cx);
+                field.focus(w, cx);
             }),
+            Action::Move(expected, from, to) => {
+                let current = g.order.read(cx).value();
+                if &current != expected {
+                    return;
+                }
+                let Ok(mut items) = serde_json::from_str::<Vec<serde_json::Value>>(&current) else {
+                    return;
+                };
+                if *from >= items.len() {
+                    return;
+                }
+                match to {
+                    Some(i) if *i < items.len() => items.swap(*from, *i),
+                    None => {
+                        items.remove(*from);
+                    }
+                    _ => return,
+                }
+                let text = serde_json::json!(items).to_string();
+                g.order.update(cx, |field, cx| field.set_value(text, w, cx));
+            }
+            Action::Reverse => g.descending = !g.descending,
+            Action::Clear => {
+                input.update(cx, |field, cx| field.set_value("", w, cx));
+                g.order.update(cx, |field, cx| field.set_value("", w, cx));
+                g.descending = false;
+            }
+            Action::ClearOrder => g.order.update(cx, |field, cx| field.set_value("", w, cx)),
+            Action::Unlimited => g.limit.update(cx, |field, cx| field.set_value("", w, cx)),
         }
     }
     pub fn composing(&self, cx: &App) -> bool {
@@ -77,7 +133,7 @@ impl Editor {
     }
 }
 #[derive(Clone)]
-enum Action {
+pub(in crate::bases) enum Action {
     Pick(String),
     Reverse,
     Clear,
@@ -93,9 +149,45 @@ impl Desk {
         cols: &vault::bases::Columns,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let stage = edit.stage.clone();
+        self.grouping_controls(
+            &edit.input,
+            &edit.scroll,
+            g,
+            cols,
+            cx,
+            move |s, action, w, cx| {
+                let Some(e) = s.base.as_mut().and_then(|v| v.edit.as_mut()) else {
+                    return;
+                };
+                let Some(g) = &mut e.grouping else { return };
+                if !Arc::ptr_eq(&stage, &e.stage)
+                    || e.plan.is_some()
+                    || g.composing(cx)
+                    || e.input.read(cx).is_composing()
+                {
+                    return;
+                }
+                g.change(&e.input, action, w, cx);
+                e.stage = Arc::new(());
+                e.error = None;
+                cx.notify()
+            },
+        )
+    }
+
+    pub(in crate::bases) fn grouping_controls(
+        &self,
+        input: &Entity<InputState>,
+        scroll: &ScrollHandle,
+        g: &Editor,
+        cols: &vault::bases::Columns,
+        cx: &Context<Self>,
+        handler: impl Fn(&mut Desk, Action, &mut Window, &mut Context<Desk>) + Clone + 'static,
+    ) -> AnyElement {
         let tint = self.selected();
         let button = |id: usize, label: String, action: Action| {
-            let stage = edit.stage.clone();
+            let handle = handler.clone();
             div()
                 .id(("grouping-action", id))
                 .role(Role::Button)
@@ -107,68 +199,15 @@ impl Desk {
                 .hover(move |d| d.bg(tint))
                 .child(label)
                 .on_click(cx.listener(move |s, _, w, cx| {
-                    let Some(e) = s.base.as_mut().and_then(|v| v.edit.as_mut()) else {
-                        return;
-                    };
-                    let Some(g) = &mut e.grouping else { return };
-                    if !Arc::ptr_eq(&stage, &e.stage)
-                        || e.plan.is_some()
-                        || g.composing(cx)
-                        || e.input.read(cx).is_composing()
-                    {
-                        return;
-                    }
-                    match &action {
-                        Action::Pick(key) => e.input.update(cx, |field, cx| {
-                            field.set_value(key.clone(), w, cx);
-                            field.focus(w, cx);
-                        }),
-                        Action::Move(expected, from, to) => {
-                            let current = g.order.read(cx).value();
-                            if &current != expected {
-                                return;
-                            }
-                            let Ok(mut items) =
-                                serde_json::from_str::<Vec<serde_json::Value>>(&current)
-                            else {
-                                return;
-                            };
-                            if *from >= items.len() {
-                                return;
-                            }
-                            match to {
-                                Some(i) if *i < items.len() => items.swap(*from, *i),
-                                None => {
-                                    items.remove(*from);
-                                }
-                                _ => return,
-                            }
-                            let text = serde_json::json!(items).to_string();
-                            g.order.update(cx, |field, cx| field.set_value(text, w, cx));
-                        }
-                        Action::Reverse => g.descending = !g.descending,
-                        Action::Clear => {
-                            e.input.update(cx, |field, cx| field.set_value("", w, cx));
-                            g.order.update(cx, |field, cx| field.set_value("", w, cx));
-                            g.descending = false;
-                        }
-                        Action::ClearOrder => {
-                            g.order.update(cx, |field, cx| field.set_value("", w, cx))
-                        }
-                        Action::Unlimited => {
-                            g.limit.update(cx, |field, cx| field.set_value("", w, cx))
-                        }
-                    }
-                    e.stage = Arc::new(());
-                    e.error = None;
-                    cx.notify()
+                    cx.stop_propagation();
+                    handle(s, action.clone(), w, cx);
                 }))
         };
-        let query = edit.input.read(cx).value();
+        let query = input.read(cx).value();
         let needle = query.trim().to_lowercase();
         let mut list = div()
             .id("grouping-suggestions")
-            .track_scroll(&edit.scroll)
+            .track_scroll(scroll)
             .max_h(px(130.))
             .overflow_y_scroll();
         for (i, (key, label)) in cols
@@ -237,6 +276,6 @@ impl Desk {
                 .child("Лимит строк всего представления · 0 скроет все строки")
                 .child(Input::new(&g.limit))
                 .child(button(4,"Снять ограничение".into(),Action::Unlimited))
-        )
+        ).into_any_element()
     }
 }

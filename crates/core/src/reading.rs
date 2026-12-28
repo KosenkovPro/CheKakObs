@@ -7,8 +7,10 @@ pub use live_cards::{LiveAsset, LiveCard, LiveCode, LiveLink, LiveMarker, LiveMa
 
 #[derive(Clone, Default)]
 pub struct ReadingSources {
+    pub folding: Folding,
     pub strict_line_breaks: bool,
     revisions: BTreeMap<String, Option<String>>,
+    base_paths: BTreeMap<usize, Vec<String>>,
     drafts: std::collections::BTreeSet<String>,
 }
 
@@ -16,6 +18,7 @@ pub struct ReadingSources {
 // were actually reached via an unambiguous link in this vault.
 #[derive(Default)]
 pub struct ReadingBuffers {
+    folding: Folding,
     drafts: BTreeMap<String, Buffer>,
     strict_line_breaks: bool,
 }
@@ -26,6 +29,19 @@ struct Buffer {
     text: Box<dyn Fn() -> String + Send + Sync>,
 }
 impl ReadingBuffers {
+    fn paragraphs(&self, rows: Vec<ReadingLine>) -> Vec<ReadingLine> {
+        if self.strict_line_breaks || rows.iter().any(|r| r.layout.code_break.is_some()) {
+            crate::reading_layout::paragraphs(rows, |_, _, _| {})
+        } else {
+            rows
+        }
+    }
+
+    pub fn with_folding(mut self, folding: Folding) -> Self {
+        self.folding = folding;
+        self
+    }
+
     pub fn with_strict_line_breaks(mut self, enabled: bool) -> Self {
         self.strict_line_breaks = enabled;
         self
@@ -107,6 +123,49 @@ pub struct ReadingPage {
 }
 
 impl ReadingSources {
+    pub fn fold_digest(&self, revision: &str, rows: &[ReadingLine]) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"reading-folds-v1");
+        let mut field = |s: &str| {
+            hash.update(&(s.len() as u64).to_le_bytes());
+            hash.update(s.as_bytes());
+        };
+        field(revision);
+        for (path, rev) in &self.revisions {
+            field(path);
+            field(rev.as_deref().unwrap_or_default());
+        }
+        hash.update(&(rows.len() as u64).to_le_bytes());
+        for (i, row) in rows.iter().enumerate() {
+            let callout = row.callout.as_ref().is_some_and(|c| c.fold.is_some());
+            if row.layout.fold_end.is_none() && !callout { continue; }
+            for n in [i, row.depth, row.source_row as usize, row.layout.fold_end.unwrap_or(0),
+                row.parent_callout.map_or(0, |p| p + 1)] {
+                hash.update(&(n as u64).to_le_bytes());
+            }
+            hash.update(&[callout as u8, row.heading_level as u8, row.code.is_some() as u8]);
+            if let Some(origin) = &row.origin {
+                hash.update(origin.path.as_bytes());
+                hash.update(&[0]);
+                hash.update(origin.revision.as_bytes());
+            }
+            hash.update(&[0]);
+        }
+        *hash.finalize().as_bytes()
+    }
+
+    /// Preserve the particular route to a block even for repeated excerpts.
+    pub fn base_route(&self, row: usize, root: &str, rev: &str, origin: &str) -> Option<Vec<(String, String)>> {
+        let path = self.base_paths.get(&row)?;
+        if path.first()? != root || path.last()? != origin {
+            return None;
+        }
+        path.iter().map(|p| {
+            let revision = if p == root { rev } else { self.revisions.get(p)?.as_deref()? };
+            Some((p.clone(), revision.to_owned()))
+        }).collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.revisions.is_empty()
     }
@@ -214,6 +273,65 @@ pub struct Task {
     checked_mark: char,
 }
 impl Task {
+    pub fn file_revision(&self) -> &str {
+        &self.rev
+    }
+
+    pub(crate) fn for_card(
+        note: &Note,
+        start: usize,
+        blocks: &[crate::board::CardBlock],
+    ) -> Vec<(usize, Self)> {
+        use crate::board::CardStyle;
+        if !blocks
+            .iter()
+            .any(|b| matches!(b.style, CardStyle::Task { .. }))
+        {
+            return Vec::new();
+        }
+        let (source, _) = crate::delimiters::project(&note.text);
+        let visible = references::mask_code(&source);
+        let mut desired = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                if let CardStyle::Task { line, done } = b.style {
+                    Some((start + line - 1, i, done))
+                } else {
+                    None
+                }
+            })
+            .peekable();
+        let mut result = Vec::new();
+        for (row, line, offset, status) in task_rows(&source, &visible) {
+            while desired.next_if(|(r, ..)| *r < row).is_some() {}
+            if desired.peek().is_none() {
+                break;
+            }
+            if let Some((_, index, done)) = desired.next_if(|(r, ..)| *r == row)
+                && matches!(status, ' ' | 'x' | 'X')
+                && done == (status != ' ')
+                && note
+                    .text
+                    .as_bytes()
+                    .get(line.as_ptr() as usize - source.as_ptr() as usize + offset)
+                    == Some(&(status as u8))
+            {
+                result.push((
+                    index,
+                    Self {
+                        path: note.path.clone(),
+                        rev: note.rev.clone(),
+                        row: row as u32,
+                        done,
+                        checked_mark: status,
+                    },
+                ));
+            }
+        }
+        result
+    }
+
     // The undo entry remembers the original x/X even after unchecking.
     // The rendered unchecked row only contains a space in that position.
     pub fn same_snapshot(&self, other: &Self) -> bool {
@@ -261,6 +379,7 @@ impl CodeHeader {
 }
 #[derive(Debug)]
 pub struct ReadingOrigin {
+    pub base_path: Option<Vec<String>>,
     pub path: String,
     pub revision: String,
 }
@@ -309,6 +428,8 @@ pub struct ReadingLine {
     pub code: Option<CodeLine>,
     pub source_row: u32,
     pub text: String,
+    /// Unchanged UTF-8 runs in display order and their offsets in the owning note.
+    pub source_map: Vec<(std::ops::Range<usize>, usize)>,
     pub spans: Vec<(std::ops::Range<usize>, Inline)>,
     pub task: Option<Task>,
     pub depth: usize,
@@ -317,8 +438,23 @@ pub struct ReadingLine {
     pub heading_level: usize,
 }
 
+impl ReadingLine {
+    /// A match crossing removed markup or a synthetic paragraph space has
+    /// no single literal source range. Leave it to the row-based fallback.
+    pub fn literal_source(&self, range:std::ops::Range<usize>)->Option<std::ops::Range<usize>> {
+        if range.is_empty() || self.text.get(range.clone()).is_none() {return None}
+        let i=self.source_map.partition_point(|(r,_)|r.end<=range.start);
+        let (span,at)=self.source_map.get(i)?;
+        if range.start<span.start || range.end>span.end {return None}
+        let start=at+(range.start-span.start);
+        Some(start..start+range.len())
+    }
+}
+
 fn append_block(
     from: &str,
+    source: &str,
+    block_start: usize,
     rows: &mut Vec<ReadingLine>,
     block: references::Block,
     depth: usize,
@@ -331,6 +467,7 @@ fn append_block(
         language: block.language,
         contents: info.contents.clone(),
     });
+    let mut original = source[block_start..].lines().skip(block.content_start.saturating_sub(block.start));
     let mut lines = block.text.lines().peekable();
     let mut row = if block.text.is_empty() {
         block.start
@@ -345,10 +482,16 @@ fn append_block(
         let raw = lines.next().unwrap_or_default();
         info.offset = if raw.is_empty() {0} else {raw.as_ptr() as usize - block.text.as_ptr() as usize};
         let text = raw.to_string();
+        let source_map = original.next().filter(|s| !raw.is_empty() && s.ends_with(raw))
+            .map(|s| {
+                let start = s.as_ptr() as usize - source.as_ptr() as usize + s.len() - raw.len();
+                vec![(0..raw.len(),start)]
+            }).unwrap_or_default();
         let last = lines.peek().is_none();
         info.last = last;
         rows.push(ReadingLine {
             source_row: row as u32,
+            source_map,
             text,
             base: header.as_ref().filter(|h| h.language == "base").map(|h| {
                 crate::bases::Embed::Block {
@@ -400,7 +543,7 @@ fn checkbox(line: &str) -> Option<(usize, char)> {
     Some((m.start(), m.as_str().chars().next()?))
 }
 
-fn task_rows<'a>(
+pub(super) fn task_rows<'a>(
     text: &'a str,
     filtered: &'a str,
 ) -> impl Iterator<Item = (usize, &'a str, usize, char)> {
@@ -533,14 +676,27 @@ impl Vault {
 
     // Only the bounded excerpt enters the parser. Never resolve dependencies
     // or expose a task operation against a row relative to the excerpt.
-    pub(crate) fn preview_lines(&self, note: Note) -> Vec<ReadingLine> {
+    pub(crate) fn preview_lines(&self, note: Note, buffers: &ReadingBuffers) -> Vec<ReadingLine> {
         let n = Rc::new(note);
-        let buffers = ReadingBuffers::default();
-        let mut documents = Documents::new(n.clone(), &buffers);
+        let mut documents = Documents::new(n.clone(), buffers);
         documents.expand_embeds = false;
         let mut rows = vec![];
         self.render_note(&n, 0..usize::MAX, &mut vec![], &mut rows, &mut documents);
+        // Excerpt offsets must never become editable source coordinates.
+        // Give the paragraph pass a single temporary identity, then remove it.
+        if buffers.strict_line_breaks || rows.iter().any(|r| r.layout.code_break.is_some()) {
+            let origin = std::sync::Arc::new(ReadingOrigin {
+                path: n.path.clone(),
+                revision: n.rev.clone(),
+                base_path: None,
+            });
+            for line in &mut rows {
+                line.origin = Some(origin.clone());
+            }
+        }
+        let mut rows = buffers.paragraphs(rows);
         for line in &mut rows {
+            line.origin = None;
             line.task = None;
             line.base = None;
         }
@@ -563,8 +719,14 @@ impl Vault {
         let mut changed_tags = Vec::new();
         sources.drafts = documents.drafts;
         sources.strict_line_breaks = buffers.strict_line_breaks;
-        if buffers.strict_line_breaks {
-            rows = crate::reading_layout::paragraphs(rows);
+        sources.folding = buffers.folding;
+        let rows = buffers.paragraphs(rows);
+        for (row, line) in rows.iter().enumerate() {
+            if line.base.is_some()
+                && let Some(path) = line.origin.as_ref().and_then(|o| o.base_path.as_ref())
+            {
+                sources.base_paths.insert(row, path.clone());
+            }
         }
         for (name, doc) in documents.notes {
             let rev = doc.as_ref().map(|n| n.rev.clone());
@@ -727,6 +889,17 @@ impl Vault {
                     continue;
                 }
                 if let Some(label) = markup::link_caption(&source[r.clone()], raw) {
+                    if documents.expand_embeds
+                        && source[r.clone()].contains("![")
+                    {
+                        for (image,picture) in self.caption_pictures(
+                            &n.path, &source[r.clone()], raw, |at,image| defined.embed(at,image), &r, tables.peek().filter(|t| t.row == row),
+                        ) {
+                            if visible.get(image.clone()) == Some(&source[image.clone()]) {
+                                tokens.push((image, "\u{fffc}".into(), Inline::Picture(picture)));
+                            }
+                        }
+                    }
                     tokens.push((
                         r,
                         label,
@@ -795,9 +968,10 @@ impl Vault {
             }
             if let Some(f) = formula_block {
                 block_end = f.last + 1;
-                let text = source[f.range].to_owned();
+                let text = source[f.range.clone()].to_owned();
                 rows.push(ReadingLine {
                     source_row: row as u32,
+                    source_map: vec![(0..text.len(),f.range.start)],
                     spans: vec![(0..text.len(), Inline::Formula(f.figure))],
                     text,
                     depth,
@@ -809,7 +983,7 @@ impl Vault {
             if let Some(block) = block {
                 block_end = block.end;
                 let first = rows.len();
-                append_block(&n.path, rows, block, depth, diagram);
+                append_block(&n.path, &source, start, rows, block, depth, diagram);
                 for l in &mut rows[first..] {
                     l.parent_callout = quote.parent
                 }
@@ -899,6 +1073,7 @@ impl Vault {
                     let text = format!("Несколько заметок · {short}");
                     rows.push(ReadingLine {
                         origin: None,
+                    source_map: Vec::new(),
                         layout: Default::default(),
                         base: None,
                         media: None,
@@ -929,10 +1104,17 @@ impl Vault {
                 }
                 let fragment = short.contains('#');
                 let child = documents.child(self, &p);
+                let mut fragment_error = None;
                 let selection = if fragment {
-                    child
-                        .as_ref()
-                        .and_then(|c| references::fragment_range(&c.text, target))
+                    child.as_ref().and_then(|c| {
+                        match crate::resolve_fragment(&c.text, target).into_range(crate::UiLanguage::Ru) {
+                            Ok(rows) => Some(rows),
+                            Err(reason) => {
+                                fragment_error = Some(reason);
+                                None
+                            }
+                        }
+                    })
                 } else {
                     Some(0..usize::MAX)
                 };
@@ -952,13 +1134,14 @@ impl Vault {
                     format!("↻ {label}")
                 } else if child.is_none() {
                     format!("Не удалось прочитать · {label}")
-                } else if selection.is_none() {
-                    format!("Фрагмент не найден · {label}")
+                } else if let Some(reason) = fragment_error {
+                    format!("{reason} · {label}")
                 } else {
                     label
                 };
                 rows.push(ReadingLine {
                     origin: None,
+                    source_map: Vec::new(),
                     layout: Default::default(),
                     base: None,
                     media: None,
@@ -1045,7 +1228,11 @@ impl Vault {
             let output = markup.render(&line[cursor..], start + cursor, prefix, tokens);
             rows.push(ReadingLine {
                 origin: None,
-                layout: Default::default(),
+                source_map: output.source_map,
+                layout: crate::ReadingLayout {
+                    heading_rows: title.map(|h| (h.row as u32, (h.underline.unwrap_or(h.row) + 1) as u32)),
+                    ..Default::default()
+                },
                 base: None,
                 media,
                 pdf: None,
@@ -1067,7 +1254,21 @@ impl Vault {
             })
         }
         structure.apply(&source, rows, first_row, depth);
-        crate::reading_layout::sections(rows, first_row, depth);
+        let folding = documents.buffers.folding;
+        if folding.indents {
+            let indents = crate::indent_folds::projected(&source, &n.text, folding.tab_size);
+            crate::reading_layout::plain_indents(rows, first_row, depth, &indents);
+        }
+        if folding.headings {
+            crate::reading_layout::sections(rows, first_row, depth);
+        }
+        if !folding.indents {
+            for line in &mut rows[first_row..] {
+                if line.depth == depth && line.layout.list_depth > 0 && line.code.is_none() {
+                    line.layout.fold_end = None;
+                }
+            }
+        }
         // Some syntactically valid uses are consumed by a block renderer.
         // Never offer a return link to a row with no rendered reference.
         let mut rendered = vec![Vec::new(); notes.len()];
@@ -1103,6 +1304,8 @@ impl Vault {
             let origin = std::sync::Arc::new(ReadingOrigin {
                 path: n.path.clone(),
                 revision: n.rev.clone(),
+                base_path: rows[first_row..].iter().any(|r| r.origin.is_none() && r.base.is_some())
+                    .then(|| stack.iter().map(|(p, _, _)| p.clone()).collect()),
             });
             for row in &mut rows[first_row..] {
                 if row.origin.is_none() {

@@ -6,8 +6,9 @@ pub use edit::{
     ObjectDraft, StyleDraft, TargetDraft,
 };
 mod card;
+pub use edit::{CardTasks, CardTask};
 use super::{Result, Vault, err};
-pub use card::{CardBlock, CardPreview, CardStyle};
+pub use card::{CardBlock, CardCode, CardPreview, CardStyle};
 use serde::Deserialize;
 use std::{
     collections::{HashMap, HashSet},
@@ -200,7 +201,7 @@ impl Vault {
     }
     /// Bounded previews for a single view. Only indexed Markdown may be read.
     pub fn board_previews(&self, board: &Board) -> HashMap<String, String> {
-        self.board_snippets(board, |_, raw| super::markup::plain_snippet(raw))
+        self.board_snippets(board, false, |_, raw, _, _| super::markup::plain_snippet(raw))
     }
 
     pub fn board_cards(&self, path: &str, board: &Board) -> HashMap<String, crate::ReadingLine> {
@@ -211,7 +212,7 @@ impl Vault {
     }
 
     pub fn board_card_layouts(&self, path: &str, board: &Board) -> HashMap<String, CardPreview> {
-        let mut cards = self.board_snippets(board, |kind, raw| {
+        let mut cards = self.board_snippets(board, true, |kind, raw, source, truncated| {
             if let Kind::Text { text } = kind
                 && raw == text
                 && let Some(line) = self.card_embed(path, text)
@@ -219,13 +220,24 @@ impl Vault {
                 return CardPreview::from(line);
             }
             if let Kind::File { file, subpath } = kind {
-                if subpath.as_deref().is_none_or(str::is_empty) {
+                let mut preview = if subpath.as_deref().is_none_or(str::is_empty) {
                     let clean = raw.replace("\r\n", "\n");
-                    return card::render(file, crate::properties::body(&clean));
+                    card::render_with(Some(self), file, crate::properties::body(&clean))
+                } else {
+                    card::render_with(Some(self), file, raw)
+                };
+                if let Some((note, start)) = source {
+                    preview.note_tasks = crate::Task::for_card(note, start, &preview.blocks);
                 }
-                return card::render(file, raw);
+                preview.truncated = truncated;
+                return preview;
             }
-            card::render(path, raw)
+            let mut preview = card::render_with(Some(self), path, raw);
+            if let Kind::Text { text } = kind {
+                preview.tasks = CardTasks::parse(text);
+                preview.truncated = truncated;
+            }
+            preview
         });
         // Canvas file nodes are vault-root paths, not Markdown links.
         // Never reinterpret a literal percent escape or '#' in the filename.
@@ -317,20 +329,25 @@ impl Vault {
     fn board_snippets<T>(
         &self,
         board: &Board,
-        render: impl Fn(&Kind, &str) -> T,
+        link_tasks: bool,
+        render: impl Fn(&Kind, &str, Option<(&crate::Note, usize)>, bool) -> T,
     ) -> HashMap<String, T> {
         let mut files = 0;
         let mut fragment_budget = 2 * 1024 * 1024usize;
+        let mut extra_chars = if link_tasks { 2 * 1024 * 1024usize } else { 0 };
+        let mut task_budget = if link_tasks { 2 * 1024 * 1024usize } else { 0 };
         let mut output = HashMap::new();
         for n in &board.nodes {
-            let raw = match &n.kind {
-                Kind::Text { text } => text.chars().take(1024).collect(),
+            let mut source = None;
+            let cap = 1024 + extra_chars.min(15 * 1024);
+            let mut raw = match &n.kind {
+                Kind::Text { text } => text.chars().take(cap + 1).collect(),
                 Kind::File { file, subpath } if files < 64 => {
                     let Ok(path) = self.checked(file) else {
                         continue;
                     };
                     files += 1;
-                    let Ok(f) = fs::File::open(path) else {
+                    let Ok(mut f) = fs::File::open(path) else {
                         continue;
                     };
                     let mut buf = Vec::new();
@@ -349,7 +366,8 @@ impl Vault {
                         let Ok(raw) = std::str::from_utf8(&buf) else {
                             continue;
                         };
-                        let Ok(note) = Self::decode_note(file, raw, String::new()) else {
+                        let Ok(note) = Self::decode_note(file, raw, self.revision(file, &buf))
+                        else {
                             continue;
                         };
                         let Some(rows) = super::references::fragment_range(&note.text, fragment)
@@ -378,26 +396,78 @@ impl Vault {
                                 };
                                 (i > 0).then_some('\n').into_iter().chain(text.chars())
                             })
-                            .take(1024)
+                            .take(cap + 1)
                             .collect();
+                        source = Some((note, rows.start));
                         snippet
                     } else {
-                        if f.take(4096).read_to_end(&mut buf).is_err() || buf.contains(&0) {
+                        if f.by_ref().take((4 * (cap+1)) as u64).read_to_end(&mut buf).is_err() || buf.contains(&0)
+                        {
                             continue;
+                        }
+                        if link_tasks
+                            && buf
+                                .windows(3)
+                                .any(|s| matches!(s, b"[ ]" | b"[x]" | b"[X]"))
+                        {
+                            let limit = task_budget.min(256 * 1024);
+                            if limit >= buf.len() {
+                                let mut full = buf.clone();
+                                let read = f
+                                    .take((limit + 1 - buf.len()) as u64)
+                                    .read_to_end(&mut full);
+                                task_budget = task_budget.saturating_sub(full.len());
+                                if read.is_ok()
+                                    && full.len() <= limit
+                                    && let Ok(raw) = std::str::from_utf8(&full)
+                                    && let Ok(note) =
+                                        Self::decode_note(file, raw, self.revision(file, &full))
+                                {
+                                    let body = crate::properties::body(&note.text);
+                                    let start =
+                                        note.text[..note.text.len() - body.len()].lines().count();
+                                    let prefix = raw
+                                        .trim_start_matches('\u{feff}')
+                                        .chars()
+                                        .take(cap)
+                                        .collect::<String>()
+                                        .replace("\r\n", "\n");
+                                    let shown = crate::properties::body(&prefix);
+                                    if start == prefix[..prefix.len() - shown.len()].lines().count()
+                                        && body.starts_with(shown)
+                                    {
+                                        source = Some((note, start));
+                                    }
+                                }
+                            }
                         }
                         String::from_utf8_lossy(&buf)
                             .trim_start_matches('\u{feff}')
                             .chars()
-                            .take(1024)
+                            .take(cap + 1)
                             .collect::<String>()
                     }
                 }
                 _ => continue,
             };
-            output.insert(n.id.clone(), render(&n.kind, &raw));
+            let truncated = if let Some((end,_)) = raw.char_indices().nth(cap) {
+                raw.truncate(end);
+                true
+            } else {false};
+            extra_chars = extra_chars.saturating_sub(raw.chars().count().saturating_sub(1024));
+            output.insert(
+                n.id.clone(),
+                render(
+                    &n.kind,
+                    &raw,
+                    source.as_ref().map(|(note, row)| (note, *row)),
+                    truncated,
+                ),
+            );
         }
         output
     }
+
     pub fn is_board(&self, path: &str) -> bool {
         self.canvases.contains(path)
     }

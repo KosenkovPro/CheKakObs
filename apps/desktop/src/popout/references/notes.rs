@@ -8,9 +8,9 @@ impl Desk {
         cx: &App,
     ) -> Option<Arc<Vec<crate::footnotes::rows::Entry>>> {
         let r = self.window_mentions.get(&t.popout?.window_id())?;
-        let index = &r.index;
+        let index = &r.index[RightTab::Footnotes];
         (r.visible
-            && r.kind == RightTab::Footnotes
+            && r.shows(RightTab::Footnotes)
             && index.pending.is_none()
             && index.source.as_ref()?.matches(t, RightTab::Footnotes, cx))
         .then(|| index.notes.data.clone())
@@ -148,6 +148,9 @@ impl Desk {
         let token = source.token.clone();
         let (rows, count) = self.render_footnotes(
             &index.notes,
+            &index.link_cursor,
+            &index.scroll,
+            index.link_start,
             index.limit,
             index.expanded,
             query,
@@ -158,9 +161,10 @@ impl Desk {
                 Action::Jump(row, range, edit) => {
                     d.note_position(h, token.clone(), row, range, edit, cx)
                 }
-                Action::Page(i, to) => {
-                    d.index_action(h, &token, cx, |x| x.expanded = Some((i, to)))
-                }
+                Action::Page(i, to) => d.index_action(h, &token, cx, |x| {
+                    x.link_cursor.select(None);
+                    x.expanded = Some((i, to))
+                }),
             },
             cx,
         );

@@ -1,6 +1,31 @@
 use super::*;
 use std::collections::BTreeSet;
 
+/// Translate an explorer destination into the rename dialog's syntax.
+/// Callers validate visibility against their own window's snapshot.
+pub(crate) fn drop_destination<'a>(
+    source: &str,
+    group: bool,
+    paths: impl IntoIterator<Item = &'a str>,
+    folder: &str,
+) -> Result<String, &'static str> {
+    let folder = if folder == "/" { "" } else { folder };
+    if paths.into_iter().any(|p| p.ends_with('/') && folder.starts_with(p)) {
+        return Err("Cannot move a folder into itself");
+    }
+    if group {
+        return Ok(if folder.is_empty() { "/".into() } else { folder.to_owned() });
+    }
+    let trimmed = source.trim_end_matches('/');
+    let name = trimmed.rsplit('/').next().ok_or("Missing source name")?;
+    let new = format!("{folder}{name}");
+    if new == trimmed {
+        return Err("Already in destination");
+    }
+    Ok(format!("./{new}"))
+}
+
+
 // Arc::make_mut dissociates weak references even when this is the last
 // strong owner. A rescanned vault or an in-place index edit invalidates rows.
 pub(super) struct Snapshot {
@@ -69,7 +94,14 @@ impl Selection {
         let rows: Vec<_> = v.visible_paths(collapsed).cloned().collect();
         self.select_rows(&rows, v, collapsed, path, m)
     }
-    fn select_rows(
+    pub(super) fn all_files(&mut self, rows: &[String], v: &Vault, folds: &BTreeSet<String>) {
+        *self = Self::default();
+        for path in rows.iter().filter(|p| v.visible_file(p, folds)) {
+            self.anchor.get_or_insert_with(|| path.clone());
+            self.files.insert(path.clone());
+        }
+    }
+    pub(super) fn select_rows(
         &mut self,
         rows: &[String],
         v: &Vault,
@@ -78,7 +110,7 @@ impl Selection {
         m: Modifiers,
     ) -> bool {
         self.revealed_folder = None;
-        let toggle = m.alt || m.control;
+        let toggle = m.alt || m.control || m.platform;
         if !toggle && !m.shift {
             self.files.clear();
             self.anchor = Some(path.into());
@@ -174,6 +206,12 @@ pub(super) fn dragging(w: &Window, cx: &App) -> bool {
         s.owner.window_id() == w.window_handle().window_id() && s.preview.upgrade().is_some()
     })
 }
+#[derive(Clone)]
+pub(crate) enum TreeAim {
+    Pointer(Point<Pixels>),
+    Canvas { path: String, revision: String },
+    Editor,
+}
 pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
     if event.button != MouseButton::Left || !cx.has_active_drag() {
         return;
@@ -191,7 +229,7 @@ pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
     let drag = preview.read(cx).clone();
     let desk = session.desk.clone();
     let paths = session.paths.clone();
-    let Some(target) = tabs::destination(w, event.position, cx) else {
+    let Some((target, screen)) = tabs::tree_hit(w, event.position, cx) else {
         return;
     };
     cx.stop_active_drag(w);
@@ -199,11 +237,20 @@ pub(super) fn outside(event: &MouseUpEvent, w: &mut Window, cx: &mut App) {
     cx.defer(move |cx| {
         let _ = owner.update(cx, |_, main, cx| {
             let _ = desk.update(cx, |s, cx| {
-                if s.accept_tree_drag(&drag)
+                if s.accept_tree_transfer(&drag)
                     && paths.contains(&drag.source)
                     && (drag.count == 1 || paths == s.selection.files)
                 {
-                    s.send_tree_notes(&paths, &drag.source, target, main, cx);
+                    if s.receive_tree_drop(
+                        &paths,
+                        &drag.source,
+                        target,
+                        TreeAim::Pointer(screen),
+                        main,
+                        cx,
+                    ) {
+                        s.selection = Default::default();
+                    }
                     cx.notify()
                 }
             });
@@ -307,13 +354,12 @@ impl Desk {
                 .collect(),
         )
     }
-    fn accept_tree_drag(&self, drag: &FileDrag) -> bool {
+    fn accept_tree_transfer(&self, drag: &FileDrag) -> bool {
         self.workspace.files_enabled
             && drag.vault.ptr_eq(&Arc::downgrade(&self.v))
             && self.move_progress.is_none()
             && self.rename.is_none()
             && self.review.is_none()
-            && !self.special_view()
             && self.term.is_empty()
             && self.tree_drag(&drag.source).count == drag.count
     }
@@ -324,7 +370,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.accept_tree_drag(drag)
+        if self.special_view() || !self.accept_tree_transfer(drag)
             || (drag.count > 1
                 && cx
                     .try_global::<Session>()
@@ -332,25 +378,11 @@ impl Desk {
         {
             return;
         }
-        let name = drag
-            .source
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap();
-        let value = if drag.count > 1 {
-            if folder.is_empty() {
-                "/".into()
-            } else {
-                folder.into()
-            }
-        } else {
-            if format!("{folder}{name}") == drag.source.trim_end_matches('/')
-                || (drag.source.ends_with('/') && folder.starts_with(&drag.source))
-            {
-                return;
-            }
-            format!("./{folder}{name}")
+        let group = drag.count > 1;
+        let sources = self.selection.files.iter().filter(|_| group).map(String::as_str)
+            .chain(std::iter::once(drag.source.as_str()));
+        let Ok(value) = drop_destination(&drag.source, group, sources, folder) else {
+            return;
         };
         self.action(Cmd::RenameEntry(drag.source.clone()), w, cx);
         if let Some(r) = &self.rename {

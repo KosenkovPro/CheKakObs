@@ -11,12 +11,13 @@ pub(super) fn folder_items(
         return menu;
     };
     let s = owner.read(cx);
+    let lang = s.appearance.language;
     let source = Arc::downgrade(&s.v);
     for (title, cmd) in [
-        ("Новая заметка…", Cmd::New),
-        ("Новая папка…", Cmd::NewFolder),
-        ("Новый холст…", Cmd::NewCanvas),
-        ("Новая база…", Cmd::NewBase),
+        (lang.text("Новая заметка…", "New note…"), Cmd::New),
+        (lang.text("Новая папка…", "New folder…"), Cmd::NewFolder),
+        (lang.text("Новый холст…", "New canvas…"), Cmd::NewCanvas),
+        (lang.text("Новая база…", "New base…"), Cmd::NewBase),
     ] {
         if !s.enabled(&cmd) {
             continue;
@@ -32,12 +33,25 @@ pub(super) fn folder_items(
             });
         }));
     }
+    if s.quick_tree_query(folder).is_some() {
+        let desk=desk.clone();
+        let folder=folder.to_owned();
+        let source=source.clone();
+        menu=menu.item(PopupMenuItem::new(lang.text("Быстрый переход в папке…","Quick switch in folder…"))
+            .on_click(move|_,w,cx|{
+                let _=desk.update(cx,|s,cx|{
+                    if source.ptr_eq(&Arc::downgrade(&s.v)) {
+                        s.quick_tree_folder(&folder,w,cx);
+                    }
+                });
+            }));
+    }
     if s.workspace.search_enabled && s.v.folder_query(folder).is_some() {
         let desk = desk.clone();
         let folder = folder.to_owned();
         let source = source.clone();
         menu = menu.item(
-            PopupMenuItem::new("Искать в папке…").on_click(move |_, w, cx| {
+            PopupMenuItem::new(lang.text("Искать в папке…", "Search in folder…")).on_click(move |_, w, cx| {
                 let _ = desk.update(cx, |s, cx| {
                     if !source.ptr_eq(&Arc::downgrade(&s.v))
                         || !s.workspace.search_enabled
@@ -50,7 +64,7 @@ pub(super) fn folder_items(
             }),
         );
     }
-    for (title, fold) in [("Свернуть ветку", true), ("Развернуть ветку", false)]
+    for (title, fold) in [(lang.text("Свернуть ветку", "Collapse branch"), true), (lang.text("Развернуть ветку", "Expand branch"), false)]
     {
         let desk = desk.clone();
         let folder = folder.to_owned();
@@ -65,7 +79,7 @@ pub(super) fn folder_items(
     }
     let path = folder.trim_end_matches('/').to_owned();
     menu.item(
-        PopupMenuItem::new("Копировать путь в хранилище").on_click(move |_, _, cx| {
+        PopupMenuItem::new(lang.text("Копировать путь в хранилище", "Copy vault-relative path")).on_click(move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
         }),
     )
@@ -116,7 +130,7 @@ impl Desk {
             || self.move_progress.is_some()
             || self.rename.is_some()
             || self.picker.is_some()
-            || !self.v.all_folder_paths().contains(folder)
+            || (!folder.is_empty() && !self.v.all_folder_paths().contains(folder))
         {
             return;
         }
@@ -159,6 +173,8 @@ impl Desk {
 #[derive(Clone, Copy)]
 enum FileAction {
     Open,
+    NewTab,
+    SplitNote(bool),
     Window,
     Paths,
     Links(bool),
@@ -181,6 +197,7 @@ pub(super) fn file_items(
         return menu;
     };
     let s = owner.read(cx);
+    let lang = s.appearance.language;
     let note = s.v.contains_note(path);
     let group = s.selection.files.contains(path) && s.selection.files.len() > 1;
     let selected = std::rc::Rc::new(group.then(|| s.selection.files.clone()));
@@ -203,7 +220,7 @@ pub(super) fn file_items(
                         .is_some_and(|files| *files != s.selection.files)
                     || (!group && s.selection.files.contains(&path) && s.selection.files.len() > 1)
                 {
-                    s.status = "Список изменился. Откройте меню заново".into();
+                    s.status = lang.text("Список изменился. Откройте меню заново", "List changed. Reopen the menu").into();
                     cx.notify();
                     return;
                 }
@@ -212,6 +229,19 @@ pub(super) fn file_items(
                 }
                 match action {
                     Open => s.action(Cmd::Open(path.clone()), w, cx),
+                    NewTab | SplitNote(_) => {
+                        let result = if let SplitNote(down) = action {
+                            s.note_in_split(&path, down, w, cx)
+                        } else {
+                            s.new_note_tab(path.clone(), w, cx)
+                        };
+                        if let Err(message) = result {
+                            s.status = message;
+                        } else {
+                            s.selection = Default::default();
+                        }
+                        cx.notify();
+                    }
                     Window => s.open_tree_window(path.clone(), w, cx),
                     Links(markdown) => {
                         let paths = s.paths.clone();
@@ -270,50 +300,55 @@ pub(super) fn file_items(
         let preferred = s.workspace.links.markdown;
         let label = |markdown| {
             if markdown {
-                "Копировать как Markdown"
+                lang.text("Копировать как Markdown", "Copy as Markdown")
             } else {
-                "Копировать как вики-ссылку"
+                lang.text("Копировать как вики-ссылку", "Copy as Wikilink")
             }
         };
         menu.item(item(label(preferred), Links(preferred)))
             .item(item(label(!preferred), Links(!preferred)))
     };
     if group {
-        menu = menu.item(item("Копировать выбранные пути", Paths));
+        menu = menu.item(item(lang.text("Копировать выбранные пути", "Copy selected paths"), Paths));
         if s.enabled(&Cmd::CopyTreeLinks) {
             menu = links(menu)
         }
         if s.enabled(&Cmd::MarkSelection) {
             menu = menu.item(item(
-                &format!("Добавить в закладки · {}", s.selection.files.len()),
+                &format!("{} · {}", lang.text("Добавить в закладки", "Bookmark selection"), s.selection.files.len()),
                 Bookmark,
             ))
         }
         if s.enabled(&Cmd::MoveTreeFiles) {
-            menu = menu.item(item("Переместить выбранные…", Move))
+            menu = menu.item(item(lang.text("Переместить выбранные…", "Move selected items…"), Move))
         }
-        return menu.item(item("Снять выделение", Clear));
+        return menu.item(item(lang.text("Снять выделение", "Clear selection"), Clear));
     }
-    menu = menu.item(item("Открыть", Open));
-    if s.tree_window_available(path) {
-        menu = menu.item(item("Открыть в новом окне", Window));
-    }
+    menu = menu.item(item(lang.text("Открыть", "Open"), Open));
     if note {
+        menu = menu.item(item(lang.text("Открыть в новой вкладке", "Open in new tab"), NewTab))
+            .item(item(lang.text("Открыть справа", "Open to the right"), SplitNote(false)))
+            .item(item(lang.text("Открыть снизу", "Open below"), SplitNote(true)));
+    }
+    if s.tree_window_available(path) {
+        menu = menu.item(item(lang.text("Открыть в новом окне", "Open in new window"), Window));
+    }
+    if s.v.visible_file(path, &s.collapsed) {
         menu = links(menu)
     }
-    menu = menu.item(item("Копировать путь в хранилище", Paths));
+    menu = menu.item(item(lang.text("Копировать путь в хранилище", "Copy vault-relative path"), Paths));
     if s.workspace.bookmarks_enabled {
         menu = menu.item(item(
             if s.workspace.bookmarks.contains(path) {
-                "Изменить закладку…"
+                lang.text("Изменить закладку…", "Edit bookmark…")
             } else {
-                "Добавить в закладки…"
+                lang.text("Добавить в закладки…", "Add bookmark…")
             },
             Bookmark,
         ))
     }
     if !s.special_view() && (note || s.v.movable_entry(path)) {
-        menu = menu.item(item("Переименовать или переместить…", Move));
+        menu = menu.item(item(lang.text("Переименовать или переместить…", "Rename or move…"), Move));
     }
     if note
         && !s
@@ -321,11 +356,11 @@ pub(super) fn file_items(
             .iter()
             .any(|t| t.n.path == path && t.popout.is_some())
     {
-        menu = menu.item(item("Создать дубликат", Duplicate));
+        menu = menu.item(item(lang.text("Создать дубликат", "Duplicate"), Duplicate));
         if s.workspace.composer {
-            menu = menu.item(item("Объединить с другой заметкой…", Merge))
+            menu = menu.item(item(lang.text("Объединить с другой заметкой…", "Merge with another note…"), Merge))
         }
-        menu = menu.item(item("Переместить в корзину…", Delete));
+        menu = menu.item(item(lang.text("Переместить в корзину…", "Move to trash…"), Delete));
     }
     menu
 }
@@ -344,7 +379,7 @@ impl Desk {
             return false;
         }
         let result = if let Some(markdown) = markdown {
-            self.v.clipboard_links(files, markdown)
+            self.v.clipboard_file_links(files, markdown)
         } else if files.iter().any(|p| p.contains(['\n', '\r'])) {
             Err("Имя файла содержит перевод строки".into())
         } else {
@@ -374,20 +409,8 @@ impl Desk {
             return;
         }
         if matches!(cmd, Cmd::SelectTreeFiles) {
-            self.selection = Default::default();
-            self.selection.files.extend(
-                self.paths
-                    .iter()
-                    .filter(|p| self.v.visible_file(p, &self.collapsed))
-                    .cloned(),
-            );
-            if let Some(first) = self
-                .paths
-                .iter()
-                .find(|p| self.selection.files.contains(*p))
-            {
-                self.selection.set_anchor_if_missing(first.clone());
-            }
+            self.selection
+                .all_files(&self.paths, &self.v, &self.collapsed);
             self.status = format!("Выбрано файлов · {}", self.selection.files.len());
             self.tree_focus.focus(w, cx);
             cx.notify();

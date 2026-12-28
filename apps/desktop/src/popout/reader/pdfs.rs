@@ -181,8 +181,8 @@ impl Popout {
                     Action::Step(0) => {
                         let _ = p.owner.update(cx, |_, main, cx| {
                             let _ = p.desk.update(cx, |desk, cx| {
-                                desk.open_pdf(t.clone(), main, cx);
                                 main.activate_window();
+                                desk.open_pdf(t.clone(), main, cx);
                             });
                         });
                     }

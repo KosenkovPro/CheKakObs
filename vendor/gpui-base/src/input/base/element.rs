@@ -267,7 +267,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.font_spans_key = Some(key);
         let changes_font =
-            |d: &&TextDecoration| d.style.font_weight.is_some() || d.style.font_style.is_some();
+            |d: &&TextDecoration| d.style.font_weight.is_some() || d.style.font_style.is_some() || d.font_family.is_some() || d.line_scale.is_some();
         // A masked input draws no decorations.
         let layers: Vec<Vec<TextDecoration>> = if self.masked {
             Vec::new()
@@ -285,14 +285,35 @@ impl<M: InputModeKind> InputBaseState<M> {
                 layers.iter().map(Vec::as_slice),
                 0..self.text.len(),
             );
+            // The same layer order and endpoints as compose_decoration_collections.
+            // A family override survives overlapping emphasis and search marks.
+            let families: Vec<_> = layers.iter().rev().flatten()
+                .filter(|d| (d.font_family.is_some() || d.line_scale.is_some()) && !d.range.is_empty()).collect();
+            let mut events = Vec::with_capacity(families.len() * 2);
+            for (i, d) in families.iter().enumerate() {
+                events.push((d.range.start, i, true));
+                events.push((d.range.end, i, false));
+            }
+            events.sort_unstable();
+            let mut events = events.into_iter().peekable();
+            let mut active = BTreeSet::new();
             for (range, style) in styles.unwrap_or_default() {
+                while events.peek().is_some_and(|event| event.0 <= range.start) {
+                    let (_, i, start) = events.next().unwrap();
+                    if start { active.insert(i); } else { active.remove(&i); }
+                }
+                let family = active.iter().rev().find_map(|&i| families[i].font_family.clone());
+                let scale = active.iter().rev().find_map(|&i| families[i].line_scale)
+                    .unwrap_or(100).clamp(100, 150);
                 let (weight, font_style) = (style.font_weight, style.font_style);
-                if weight.is_none() && font_style.is_none() {
+                if scale == 100 && family.is_none() && weight.is_none() && font_style.is_none() {
                     continue;
                 }
                 match spans.last_mut() {
                     Some(last)
                         if last.range.end == range.start
+                            && last.scale == scale
+                            && last.family == family
                             && last.weight == weight
                             && last.style == font_style =>
                     {
@@ -300,6 +321,8 @@ impl<M: InputModeKind> InputBaseState<M> {
                     }
                     _ => spans.push(FontSpan {
                         range,
+                        family,
+                        scale,
                         weight,
                         style: font_style,
                     }),
@@ -307,7 +330,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
         let rows = self.display_map.wrap_row_count();
-        self.display_map.set_font_spans(spans.into(), cx);
+        let spans: Rc<[FontSpan]> = spans.into();
+        self.paint_fonts = if spans.iter().any(|s| s.family.is_some() || s.scale != 100) {
+            spans.clone()
+        } else {
+            Rc::from([])
+        };
+        self.display_map.set_font_spans(spans, cx);
         // This frame's height was set from the rows before; an auto-growing field takes the
         // new count on the next.
         if self.mode.is_auto_grow() && self.display_map.wrap_row_count() != rows {
@@ -2453,12 +2482,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 .on_mouse_down(MouseButton::Left, {
                     let state = self.state.clone();
                     let buffer_line = info.buffer_line;
-                    move |_, _: &mut Window, cx: &mut App| {
+                    move |event: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App| {
                         cx.stop_propagation();
-
                         state.update(cx, |state, cx| {
-                            state.display_map.toggle_fold(buffer_line);
-                            cx.notify();
+                            if let Some(click) = state.fold_click.clone() {
+                                click(state, buffer_line, event.modifiers.shift, cx);
+                            } else {
+                                state.display_map.toggle_fold(buffer_line);
+                                cx.notify();
+                            }
                         });
                     }
                 })
@@ -3411,6 +3443,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 let ix = inlays.partition_point(|inlay| inlay.offset < start);
                 inlays.get(ix).is_some_and(|inlay| inlay.offset <= end)
             };
+            let font_size = FontSpan::line_size(
+                &state.paint_fonts, last_layout.visible_line_byte_offsets[vi],
+                state.display_map.line(buffer_line).map_or(0, |line| line.len()), font_size,
+            );
             if let Some(visible) = text_window
                 && !has_inlays
                 && let Some(line) = Self::layout_windowed_line(
@@ -3684,44 +3720,29 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         let text = &state.text;
         let is_multi_line = state.is_multi_line();
 
-        let (mut highlighter, diagnostics) = match &state.mode {
-            LayoutMode::CodeEditor {
-                highlighter,
-                diagnostics,
-                ..
-            } => (highlighter.borrow_mut(), diagnostics),
-            _ => {
-                // The words misspelled, under every decoration the app set.
-                let style = diagnostic_highlight_style(
-                    DiagnosticSeverity::Error,
-                    &[],
-                    state.editor_style.diagnostics,
-                );
-                let misspelled: Vec<_> = (state.misspellings_shown(cx).into_iter())
-                    .map(|range| crate::input::TextDecoration::new(range, style))
-                    .collect();
-                return (!state.masked)
-                    .then(|| {
-                        compose_decoration_collections(
-                            Vec::new(),
-                            (state.extras.decoration_layers().into_iter())
-                                .chain(std::iter::once(&misspelled[..])),
-                            visible_byte_range,
-                        )
-                    })
-                    .flatten();
-            }
+        // A Markdown input is a code editor even before its highlighter
+        // arrives. Both paths use the same spelling and decoration layers.
+        let spelling_style = diagnostic_highlight_style(
+            DiagnosticSeverity::Error, &[], state.editor_style.diagnostics,
+        );
+        let misspelled: Vec<_> = state.visible_misspellings(visible_byte_range.clone(), cx)
+            .into_iter().map(|range| crate::input::TextDecoration::new(range, spelling_style))
+            .collect();
+        let decorate = |styles| {
+            if state.masked { return None; }
+            compose_decoration_collections(
+                styles,
+                state.extras.decoration_layers().into_iter()
+                    .chain(std::iter::once(&misspelled[..])),
+                visible_byte_range.clone(),
+            )
         };
+        let LayoutMode::CodeEditor { highlighter, diagnostics, .. } = &state.mode else {
+            return decorate(Vec::new());
+        };
+        let mut highlighter = highlighter.borrow_mut();
         let Some(highlighter) = highlighter.as_mut() else {
-            return (!state.masked)
-                .then(|| {
-                    compose_decoration_collections(
-                        Vec::new(),
-                        state.extras.decoration_layers().into_iter(),
-                        visible_byte_range,
-                    )
-                })
-                .flatten();
+            return decorate(Vec::new());
         };
 
         let mut styles = Vec::with_capacity(visible_buffer_lines.len());
@@ -3810,12 +3831,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         // Compose tree-sitter, semantic, application, then diagnostic styles.
         styles = combine_highlights(styles, custom_styles);
         if !state.masked {
-            styles = compose_decoration_collections(
-                styles,
-                state.extras.decoration_layers().into_iter(),
-                visible_byte_range,
-            )
-            .unwrap_or_default();
+            styles = decorate(styles).unwrap_or_default();
         }
         styles = combine_highlights(styles, diagnostic_styles);
 
@@ -4365,6 +4381,15 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
             for (range, style) in &highlight_styles {
                 let mut run = text_style.clone().highlight(*style).to_run(range.len());
+                if !state.paint_fonts.is_empty() {
+                    let index = state.paint_fonts.partition_point(|span| span.range.end <= range.start);
+                    if let Some(span) = state.paint_fonts.get(index)
+                        && span.range.start <= range.start && range.end <= span.range.end
+                        && let Some(family) = &span.family
+                    {
+                        run.font.family = family.clone();
+                    }
+                }
                 if disabled {
                     run.color = run.color.opacity(0.5);
                 }
@@ -4725,9 +4750,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         let line_numbers = if state.mode.line_number() {
             let mut line_numbers = Vec::with_capacity(last_layout.visible_buffer_lines.len());
             let mut other_line_style = text_style.clone();
-            other_line_style.color = state.editor_style.muted_foreground;
+            other_line_style.color = state.note_colors
+                .and_then(|resolve| resolve("lineNumber"))
+                .unwrap_or(state.editor_style.muted_foreground);
             let mut current_line_style = text_style.clone();
-            current_line_style.color = state.editor_style.foreground;
+            current_line_style.color = state.note_colors
+                .and_then(|resolve| resolve("activeNumber"))
+                .unwrap_or(state.editor_style.foreground);
 
             // build line numbers
             for (line, &buffer_line) in last_layout
@@ -5027,7 +5056,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // CheKakObs: use the same scrolled, folded and wrapped coordinates as the caret.
         if let Some(provider) = self.state.read(cx).extras.spacer_provider() {
             let layout = &prepaint.last_layout;
+            let state = self.state.read(cx);
+            let backgrounds = !state.is_composing() && provider.has_row_backgrounds(state.text());
+            let em = window.text_style().font_size.to_pixels(window.rem_size());
             for (ix, (&line, (top, height))) in layout.visible_buffer_lines.iter().zip(layout.row_extents()).enumerate() {
+                if backgrounds && layout.text_width > px(0.) && height > px(0.) {
+                    let folds = self.state.read(cx).display_map.folded_ranges();
+                    let next = folds.binary_search_by_key(&line, |r| r.start_line)
+                        .map_or(line + 1, |i| folds[i].end_line.max(line + 1));
+                    let at = origin + point(layout.text_origin_x, top);
+                    provider.paint_row_background(line, next,
+                        Bounds::new(at, size(layout.text_width, height)), em, window);
+                }
                 let below = layout.spacers(ix).1;
                 if below > px(0.) {
                     let ghost = layout.ghost_lines.filter(|(row, _)| *row == line).map_or(px(0.), |(_, h)| h);
@@ -5037,25 +5077,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
         }
 
-        // Paint active line
-        if let Some(line_numbers) = prepaint.line_numbers.as_ref() {
-            // Each item is the normal lines, painted where its row is laid out.
-            for (((_, rows), &buffer_line), (top, _)) in line_numbers
+        // A document can hide its gutter without hiding the active line.
+        if (prepaint.line_numbers.is_some() || self.state.read(cx).note_colors.is_some())
+            && let (Some(row), Some(color)) = (prepaint.active_row, active_line_color)
+        {
+            for (&buffer_line, (top, height)) in prepaint.last_layout.visible_buffer_lines
                 .iter()
-                .zip(prepaint.last_layout.visible_buffer_lines.iter())
                 .zip(prepaint.last_layout.row_extents())
             {
-                let is_active = prepaint.active_row == Some(buffer_line);
-                let p = point(input_bounds.origin.x, origin.y + top);
-                let height = line_height * *rows as f32;
-                // Paint the current line background
-                if is_active {
-                    if let Some(bg_color) = active_line_color {
-                        window.paint_quad(fill(
-                            Bounds::new(p, size(bounds.size.width, height)),
-                            bg_color,
-                        ));
-                    }
+                if row == buffer_line {
+                    let p = point(input_bounds.origin.x, origin.y + top);
+                    window.paint_quad(fill(Bounds::new(p, size(bounds.size.width, height)), color));
+                    break;
                 }
             }
         }
@@ -5117,11 +5150,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
             // Paint indent guides
             if let Some(guides) = prepaint.indent_guides_path.take() {
+                let resolve = self.state.read(cx).guide_color;
                 if let Some(path) = guides.normal {
-                    window.paint_path(path, editor_style.border.opacity(0.85));
+                    window.paint_path(path, resolve.and_then(|f| f(false)).unwrap_or_else(|| editor_style.border.opacity(0.85)));
                 }
                 if let Some(path) = guides.active {
-                    window.paint_path(path, editor_style.muted_foreground.opacity(0.6));
+                    window.paint_path(path, resolve.and_then(|f| f(true)).unwrap_or_else(|| editor_style.muted_foreground.opacity(0.6)));
                 }
             }
 
@@ -5264,6 +5298,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 .editor_gutter_background
                 .unwrap_or(editor_background);
             window.paint_quad(fill(gutter_bounds, gutter_bg));
+            let active_gutter_color = self.state.read(cx).note_colors
+                .and_then(|resolve| resolve("activeGutter"))
+                .map(|color| if disabled { color.opacity(0.5) } else { color })
+                .or(active_line_color);
             for &(y, height, color) in &line_backgrounds {
                 window.paint_quad(fill(
                     Bounds::new(
@@ -5288,7 +5326,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                 let height = line_height * *rows as f32;
                 // paint active line number background
                 if is_active {
-                    if let Some(bg_color) = active_line_color {
+                    if let Some(bg_color) = active_gutter_color {
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(gutter_bounds.origin.x, y),

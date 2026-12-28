@@ -5,11 +5,14 @@ use std::collections::BTreeSet;
 impl Document {
     pub fn sorting(&self) -> Result<(Columns, BTreeSet<String>)> {
         let (_, index) = self.origin.as_ref().ok_or("Откройте файл базы")?;
+        self.sorting_at(index)
+    }
+    pub fn sorting_at(&self, index: &usize) -> Result<(Columns, BTreeSet<String>)> {
         let def: Definition = parse(self.source.trim_start_matches('\u{feff}'))?;
         let view: View =
             serde_json::from_value(def.views.get(*index).ok_or("Нет представления")?.clone())
                 .map_err(err)?;
-        let mut cols = self.columns()?;
+        let mut cols = self.columns_at(index)?;
         cols.order.clear();
         let mut descending = BTreeSet::new();
         for rule in view.sort {
@@ -42,6 +45,20 @@ impl Vault {
         {
             return Err("Обновите базу и выберите поддерживаемое представление".into());
         }
+        Self::update_sort(path, doc, index, keys, descending, rev)
+    }
+    pub(super) fn update_sort(
+        path: &str,
+        doc: &Document,
+        index: &usize,
+        keys: &[String],
+        descending: &BTreeSet<String>,
+        rev: &String,
+    ) -> Result<RenamePlan> {
+        let raw = &doc.source;
+        if descending.iter().any(|key| !keys.contains(key)) {
+            return Err("Проверьте направления сортировки".into());
+        }
         if raw.replace("\r\n", "\n").contains(['\r', '\0'])
             || (raw.contains("\r\n") && raw.matches('\n').count() != raw.matches("\r\n").count())
         {
@@ -50,7 +67,7 @@ impl Vault {
         if keys.len() > 16 {
             return Err("Доступно до 16 уровней сортировки".into());
         }
-        let (previous, dirs) = doc.sorting()?;
+        let (previous, dirs) = doc.sorting_at(index)?;
         if previous.order == keys && &dirs == descending {
             return Err("Сортировка не изменилась".into());
         }

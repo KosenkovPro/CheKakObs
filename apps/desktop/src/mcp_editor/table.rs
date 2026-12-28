@@ -13,12 +13,64 @@ fn tables(rows: &[MarkdownRow]) -> Vec<&[MarkdownRow]> {
     rows.chunk_by(|a, b| a.header == b.header).collect()
 }
 
-pub(super) fn page(src: &str, path: &str, token: &str, editable: bool, a: &Value) -> Reply {
+// Keep theme metadata outside paged records. Changing the palette must not
+// change fragment offsets for Markdown read from the same buffer.
+pub(super) fn styles(light: bool, colors: &vault::theme_colors::Colors) -> Value {
+    use crate::reading::colors::TablePalette;
+    let css = |name: &str| colors.get(light, name).map(gpui::rgba);
+    let hex = |color: Option<gpui::Rgba>| color.map(|c| format!("#{:08x}", u32::from(c)));
+    let row = |header, alternate| {
+        let p = TablePalette::resolve(header, alternate, css);
+        json!({
+            "text": hex(p.text),
+            "border": hex(p.border),
+            "background": hex(p.cell(0)),
+            "alternateColumnBackground": hex(p.cell(1)),
+            "hover": hex(p.hover),
+        })
+    };
+    json!({
+        "theme": if light { "light" } else { "dark" },
+        "header": row(true, false),
+        "body": row(false, false),
+        "alternateBody": row(false, true),
+        "selection": hex(css("--table-selection")),
+        "selectionBorder": hex(css("--table-selection-border-color")),
+        "gridHoverAlphaLimit": TablePalette::GRID_HOVER_ALPHA,
+        "gridSelectionAlphaLimit": TablePalette::GRID_SELECTION_ALPHA,
+    })
+}
+
+pub(super) fn page(
+    src: &str,
+    path: &str,
+    token: &str,
+    editable: bool,
+    selection: Option<&(std::ops::Range<usize>, bool)>,
+    a: &Value,
+) -> Reply {
     let rows = vault::markdown_rows(src);
     let list = tables(&rows);
     let offset = num(a, "offset").unwrap_or(0);
     let limit = num(a, "limit").unwrap_or(25);
     let mut out = json!({"path":path,"token":token,"editable":editable,"tables":list.len()});
+    out["selection"] = Value::Null;
+    if let Some((sel, reversed)) = selection
+        && let Some((lines, columns)) = vault::table_selection_bounds(&rows, sel)
+    {
+        let table = list.partition_point(|t| t[0].row <= lines.start) - 1;
+        let header = list[table][0].row;
+        // The delimiter occupies a physical source row but has no MCP row.
+        let logical = |physical: usize| (physical - header).saturating_sub(1);
+        let whole = crate::live::grips::whole_selection(list[table], &lines, &columns, sel, |r| {
+            vault::cell_content(src, r.clone())
+        });
+        out["selection"] = json!({
+            "table":table,"row":logical(lines.start),"endRow":logical(lines.end-1),
+            "column":columns.start,"endColumn":columns.end-1,
+            "caret":sel.is_empty(),"wholeCells":whole,"reversed":reversed
+        });
+    }
     let (total, (items, next)) = if a.get("table").is_some() {
         let index = num(a, "table")?;
         let table = list.get(index).ok_or("Unknown table")?;
@@ -70,17 +122,24 @@ pub(super) fn control(
     src: &str,
     a: &Value,
     editable: bool,
+    linked: bool,
+    focus: bool,
+    transfer: Option<(&Desk, WeakEntity<Desk>)>,
     w: &mut Window,
     cx: &mut App,
 ) -> Reply {
     let op = a["operation"].as_str().ok_or("Specify operation")?;
     let fields: &[&str] = match op {
-        "select" | "copy" => &["endRow", "endColumn", "scope"],
+        "nextCell" | "previousCell" | "tab" | "shiftTab" => &[],
+        "select" => &["endRow", "endColumn", "scope", "reversed"],
+        "copy" => &["endRow", "endColumn", "scope"],
         "export" => &["endRow", "endColumn", "scope", "itemOffset"],
         "cut" | "clear" => &["endRow", "endColumn"],
         "paste" => &["endRow", "endColumn", "tsv"],
-        "moveRow" | "moveColumn" => &["to"],
-        "command" => &["id"],
+        "pasteHtml" => &["endRow", "endColumn", "html"],
+        "moveRow" | "moveColumn" => &["to", "dropOn", "endRow", "endColumn"],
+        "command" => &["id", "endRow", "endColumn"],
+        "appendRows" | "appendColumns" => &["count"],
         _ => return Err("Unknown table operation"),
     };
     if !a.as_object().is_some_and(|obj| {
@@ -93,9 +152,15 @@ pub(super) fn control(
     }) {
         return Err("Unexpected table argument");
     }
-    let y = num(a, "row")?;
-    let x = num(a, "column")?;
-    let (first, last) = {
+    let (y, x) = if matches!(op, "appendRows" | "appendColumns") {
+        if a.get("row").is_some() || a.get("column").is_some() {
+            return Err("Append uses only table and optional count");
+        }
+        (0, 0)
+    } else {
+        (num(a, "row")?, num(a, "column")?)
+    };
+    let (first, last, data_rows, columns) = {
         let rows = vault::markdown_rows(src);
         let list = tables(&rows);
         let table = list.get(num(a, "table")?).ok_or("Unknown table")?;
@@ -113,6 +178,29 @@ pub(super) fn control(
                 .ok_or("Cell outside table")
         };
         let first = cell(y, x)?;
+        if matches!(op, "nextCell" | "previousCell" | "tab" | "shiftTab") {
+            let back = matches!(op, "previousCell" | "shiftTab");
+            let step = if (!linked || transfer.is_some()) && matches!(op, "tab" | "shiftTab") {
+                live_table::next(editor.read(cx).text(), table, first.clone(), back)
+            } else {
+                vault::adjacent_cell(src, table, first.clone(), back).map(live_table::Step::Select)
+            };
+            match step {
+                None => return Ok(json!({"state":"boundary"})),
+                Some(live_table::Step::Select(target)) => {
+                    editor.update(cx, |field, cx| {
+                        groups::reveal_selection(field, &target, cx);
+                        if focus { field.focus(w, cx); }
+                        field.set_selected_range(target, cx);
+                    });
+                    w.refresh();
+                    return Ok(json!({"state":"selected"}));
+                }
+                Some(live_table::Step::Append)
+                    if op == "tab" && (!linked || transfer.is_some()) => {}
+                _ => return Err("Unexpected table navigation"),
+            }
+        }
         let last = if a.get("endRow").is_some() || a.get("endColumn").is_some() {
             let (bottom, right) = (num(a, "endRow")?, num(a, "endColumn")?);
             if bottom < y || right < x {
@@ -122,7 +210,12 @@ pub(super) fn control(
         } else {
             first.clone()
         };
-        (first, last)
+        (
+            first,
+            last,
+            table.len().saturating_sub(2),
+            table[0].cells.len(),
+        )
     };
     let span = first.start..last.end;
     let scope = match a.get("scope").map(Value::as_str) {
@@ -145,11 +238,16 @@ pub(super) fn control(
         return Ok(json!({"state":"exported","items":items}));
     }
     if op == "select" {
+        let reversed = match a.get("reversed") {
+            Some(v) => v.as_bool().ok_or("Expected boolean reversed")?,
+            None => false,
+        };
         let span =
             vault::table_selection(src, span, scope).map_err(|_| "Cannot select table range")?;
         editor.update(cx, |field, cx| {
-            field.focus(w, cx);
-            field.set_selected_range(span, cx);
+            groups::reveal_selection(field, &span, cx);
+            if focus { field.focus(w, cx); }
+            field.set_selected_range_with_direction(span, reversed, cx);
         });
         w.refresh();
         return Ok(json!({"state":"selected"}));
@@ -166,6 +264,15 @@ pub(super) fn control(
         None
     };
     let edit = match op {
+        "pasteHtml" => {
+            let html = a["html"].as_str().ok_or("Specify HTML text")?;
+            vault::web::html_to_markdown(html).and_then(|paste| {
+                let tsv = paste
+                    .table_tsv
+                    .ok_or("Выберите одну таблицу без сопроводительного текста")?;
+                vault::replace_cells(src, span, Some(&tsv))
+            })
+        }
         "paste" => vault::replace_cells(
             src,
             span,
@@ -174,30 +281,91 @@ pub(super) fn control(
         "cut" | "clear" => vault::replace_cells(src, span, None),
         _ => {
             let action = match op {
-                "moveRow" => {
-                    let to = num(a, "to")?
-                        .checked_sub(1)
-                        .ok_or("Row zero is the header")?;
-                    vault::TableAction::RowTo(to)
+                "tab" => vault::TableAction::AppendRow,
+                "appendRows" | "appendColumns" => {
+                    let count = if a.get("count").is_some() {
+                        num(a, "count")?
+                    } else {
+                        1
+                    };
+                    if op == "appendRows" {
+                        vault::TableAction::ExtendRows(count)
+                    } else {
+                        vault::TableAction::ExtendColumns(count)
+                    }
                 }
-                "moveColumn" => vault::TableAction::ColumnTo(num(a, "to")?),
+                "moveRow" | "moveColumn" => {
+                    if a.get("to").is_some() == a.get("dropOn").is_some() {
+                        return Err("Supply exactly one of to or dropOn");
+                    }
+                    let row = op == "moveRow";
+                    let slot = |n: usize| {
+                        n.checked_sub(usize::from(row))
+                            .ok_or("Row zero is the header")
+                    };
+                    let to = if a.get("dropOn").is_some() {
+                        let (start, end, count) = if row {
+                            (y, num(a, "endRow").unwrap_or(y), data_rows)
+                        } else {
+                            (x, num(a, "endColumn").unwrap_or(x), columns)
+                        };
+                        crate::live::grips::drop_index(
+                            slot(start)?..slot(end)? + 1,
+                            slot(num(a, "dropOn")?)?,
+                            count,
+                        )
+                        .ok_or("Drop outside the selected block on a valid handle")?
+                    } else {
+                        slot(num(a, "to")?)?
+                    };
+                    if row {
+                        vault::TableAction::RowTo(to)
+                    } else {
+                        vault::TableAction::ColumnTo(to)
+                    }
+                }
                 "command" => match hotkeys::COMMANDS
                     .iter()
                     .find(|c| c.id == a["id"].as_str().unwrap_or(""))
                     .map(|c| c.action())
                 {
-                    Some(Cmd::Table(action)) if action != vault::TableAction::InsertTable => action,
+                    Some(Cmd::Table(action))
+                        if !matches!(
+                            action,
+                            vault::TableAction::InsertTable | vault::TableAction::InsertSized(..)
+                        ) =>
+                    {
+                        action
+                    }
                     _ => return Err("Expected a structural table command ID"),
                 },
                 _ => return Err("Unknown table action"),
             };
-            vault::edit_table(src, &[(first, false)], action)
+            vault::edit_table(src, &[(span, false)], action)
         }
     };
     let edit = match edit {
         Ok(e) => e,
         Err(message) => return Ok(json!({"state":"refused","message":message})),
     };
+    if linked {
+        if edit.range.is_empty() && edit.text.is_empty() {
+            editor.update(cx, |field, cx| {
+                field.focus(w, cx);
+                field.set_selections(edit.selections, cx);
+            });
+            w.refresh();
+            return Ok(json!({"state":"selected"}));
+        }
+        if clipboard.is_none() && src.get(edit.range.clone()) == Some(edit.text.as_str()) {
+            return Ok(json!({"state":"unchanged"}));
+        }
+        let (desk, owner) = transfer.ok_or("Linked editor unavailable")?;
+        if !desk.queue_link_table(owner, editor, edit, clipboard, w, cx) {
+            return Err("Cannot transfer this table. Refresh desktop_table");
+        }
+        return Ok(json!({"state":"queued","linked":true,"dispatched":true}));
+    }
     let changed = match live_table::apply_edit(editor, src, edit, w, cx) {
         Ok(changed) => changed,
         Err(message) => return Ok(json!({"state":"refused","message":message})),

@@ -5,6 +5,7 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 pub(super) enum Axis {
     Tree,
     Outline(EntityId),
+    GraphGroups(EntityId),
     Tabs,
 }
 
@@ -18,7 +19,7 @@ impl Motion {
     }
 }
 
-fn edge_speed(x: f32, width: f32) -> f32 {
+pub(super) fn edge_speed(x: f32, width: f32) -> f32 {
     if width <= 0. || x < 0. || x > width {
         return 0.;
     }
@@ -36,15 +37,18 @@ fn advance(scroll: ScrollHandle, moving: Motion, axis: Axis, previous: Instant, 
         if !cx.has_active_drag()
             || !bounds.contains(&pointer)
             || !match axis {
-                Axis::Tree => tree_selection::dragging(w, cx),
+                Axis::Tree => tree_selection::dragging(w, cx) || popout::files_dragging(w, cx),
                 Axis::Outline(owner) => outline::dragging(owner, w, cx),
+                Axis::GraphGroups(owner) => graph::dragging_group(owner, w, cx),
                 Axis::Tabs => tabs::dragging(w, cx),
             }
         {
             return;
         }
         let (distance, extent) = match axis {
-            Axis::Tree | Axis::Outline(_) => (pointer.y - bounds.top(), bounds.size.height),
+            Axis::Tree | Axis::Outline(_) | Axis::GraphGroups(_) => {
+                (pointer.y - bounds.top(), bounds.size.height)
+            }
             Axis::Tabs => (pointer.x - bounds.left(), bounds.size.width),
         };
         let speed = edge_speed(distance.into(), extent.into());
@@ -54,7 +58,9 @@ fn advance(scroll: ScrollHandle, moving: Motion, axis: Axis, previous: Instant, 
         let mut next = offset;
         let max = scroll.max_offset();
         match axis {
-            Axis::Tree | Axis::Outline(_) => next.y = (offset.y + px(delta)).clamp(-max.y, px(0.)),
+            Axis::Tree | Axis::Outline(_) | Axis::GraphGroups(_) => {
+                next.y = (offset.y + px(delta)).clamp(-max.y, px(0.))
+            }
             Axis::Tabs => next.x = (offset.x + px(delta)).clamp(-max.x, px(0.)),
         }
         if next != offset {

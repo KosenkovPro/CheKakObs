@@ -70,12 +70,19 @@ impl Desk {
                         let single = v.multi.is_empty();
                         if single {
                             if let Some(target) = v.card_destination(&v.data.nodes[i], &s.v) {
-                                actions.push(("Открыть", Open(open::OpenMode::Default)));
+                                let label = if matches!(target, open::Destination::PrepareNote(_)) {
+                                    "Создать заметку…"
+                                } else {
+                                    "Открыть"
+                                };
+                                actions.push((label, Open(open::OpenMode::Default)));
                                 if matches!(target, open::Destination::Note(..)) {
                                     actions.push((
                                         "Открыть в новой вкладке",
                                         Open(open::OpenMode::Beside),
                                     ));
+                                }
+                                if target.modes().contains(&"window") {
                                     actions.push((
                                         "Открыть в отдельном окне",
                                         Open(open::OpenMode::Window),
@@ -202,7 +209,7 @@ impl Desk {
                                 Command::Fit => {
                                     v.frame_selection();
                                 }
-                                Command::All => v.set_nodes((0..v.data.nodes.len()).collect()),
+                                Command::All => v.select_all_nodes(),
                                 Command::Object(Tool::Arrange) => {
                                     v.arrange = Some(Default::default())
                                 }

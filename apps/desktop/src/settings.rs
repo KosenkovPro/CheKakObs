@@ -1,9 +1,22 @@
 use super::*;
 mod palette;
+mod dictionary;
+mod shortcut_import;
+pub(crate) mod editor_import;
+mod journal_import;
+mod font_picker;
+pub(crate) mod css;
+pub(crate) mod appearance_import;
+pub(crate) mod type_import;
+use journal_import::{journal_section, date_languages};
 mod recovery;
-mod updates;
+mod agent;
+pub(crate) mod updates;
 mod editor;
 pub(crate) use editor::EditorDisplay;
+
+mod scheme;
+pub(crate) use scheme::{Scheme,resolve_theme};
 
 pub(super) fn theme(light: bool, cx: &mut App) {
     Theme::change(
@@ -19,21 +32,41 @@ pub(super) fn theme(light: bool, cx: &mut App) {
 }
 #[derive(Clone)]
 pub(super) enum Setting {
+    Language(vault::UiLanguage),
     Theme,
+    SetScheme(Scheme),
     Accent(&'static str),
+    CustomAccent(String),
+    ImportAppearance(Box<appearance_import::Plan>),
+    ImportColors(Box<css::Review>),
     Font(i8),
+    FontWheel,
     Mono,
+    Family(crate::fonts::Family,String),
+    FontOrder(Box<font_picker::Order>),
     Ribbon,
     RibbonItem(ribbon::Edit),
     Status,
+    DefaultView(vault::DefaultView),
     Live,
+    ImportEditor(Box<editor_import::Plan>),
     Numbers,
     IndentGuides,
     Whitespace,
     CursorMargin(Option<u8>),
     ScrollPastEnd,
     StrictLineBreaks,
+    DocumentProperties(vault::PropertyDisplay),
     AutoClose,
+    PairMarkdown,
+    ConvertHtml,
+    SmartLists,
+    Spellcheck,
+    SpellingLanguages(vault::SpellingLanguages),
+    Dictionary,
+    SpellingNotices,
+    FoldHeading,
+    FoldIndent,
     AutoSurround,
     Wrap,
     ScrollTogether,
@@ -107,11 +140,28 @@ pub(super) enum Setting {
 }
 impl Desk {
     pub(super) fn settings_window(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_preferences(None, w, cx);
+    }
+
+    pub(crate) fn history_archive(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        if self.preferences_pending || !self.workspace.recovery_enabled {
+            return Err("Settings unavailable");
+        }
+        if let Some(handle) = self.preferences_window {
+            return recovery::show_archive(handle, &self.vault_session, path, cx);
+        }
+        self.open_preferences(Some(path), w, cx);
+        self.preferences_pending.then_some(()).ok_or("Settings unavailable")
+    }
+
+    fn open_preferences(&mut self, archive: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.preferences_pending { return; }
         if let Some(window) = self.preferences_window
             && window.update(cx, |_, w, _| w.activate_window()).is_ok()
         {
             return;
         }
+        self.preferences_window = None;
         let display_id = w.display(cx).map(|d| d.id());
         if std::env::var_os("CK_SECOND").is_some()
             && (display_id.is_none() || display_id == cx.primary_display().map(|d| d.id()))
@@ -121,7 +171,9 @@ impl Desk {
         }
         let desk = cx.weak_entity();
         let vault_session = self.vault_session.clone();
-        let owner = w.window_handle();
+        // Settings can be opened from a detached history panel.
+        let owner = self.settings_owner;
+        let language = self.appearance.language;
         let journal = self.workspace.journal.clone();
         let excluded = self.workspace.search.excluded.clone();
         let canvas_folder = self.workspace.canvas_folder.clone();
@@ -130,7 +182,9 @@ impl Desk {
         let web_folder = self.workspace.web_folder.clone();
         let web_domains = self.workspace.web_domains.clone();
         let pair_folders = self.workspace.pair_selection.excluded.clone();
+        let updates = self.update_panel.clone();
         let options = WindowOptions {
+            app_id: Some(crate::APP_ID.into()),
             window_min_size: Some(size(px(520.), px(360.))),
             display_id,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -139,16 +193,29 @@ impl Desk {
                 cx,
             ))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Настройки — CheKakObs".into()),
+                title: Some(language.text("Настройки — CheKakObs", "Settings — CheKakObs").into()),
                 ..Default::default()
             }),
             ..Default::default()
         };
+        self.preferences_pending = true;
+        let opening_session = self.vault_session.clone();
         let pending = cx.open_window(options, move |win, app| {
             let view = app.new(|cx| {
                 // Tab can be consumed by Root's binding before raw key listeners run.
                 // Reveal the resulting focus after action dispatch in this window only.
                 let settings_id = win.window_handle().window_id();
+                cx.on_release(move |s: &mut Preferences, cx| {
+                    let owner = s.desk.clone();
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |d, cx| {
+                            if d.preferences_window.is_some_and(|h| h.window_id() == settings_id) {
+                                d.preferences_window = None;
+                                cx.notify();
+                            }
+                        });
+                    });
+                }).detach();
                 let view = cx.weak_entity();
                 let tab_navigation = cx.intercept_keystrokes(move |event, window, cx| {
                     if window.window_handle().window_id() == settings_id
@@ -161,10 +228,11 @@ impl Desk {
                         });
                     }
                 });
-                let query = cx.new(|cx| InputState::new(win, cx).placeholder("Поиск настроек"));
+                let query = cx.new(|cx| InputState::new(win, cx).placeholder(language.text("Поиск настроек", "Search settings")));
                 cx.observe(&query, |_, _, cx| cx.notify()).detach();
                 query.update(cx, |q, cx| q.focus(win, cx));
                 let journal_base = journal_fields(&journal).map(str::to_owned);
+                let destination_base = [attachment_folder.clone(), new_note_folder.clone()];
                 let fields = [
                     journal.format,
                     journal.folder,
@@ -200,12 +268,31 @@ impl Desk {
                     },
                 )
                 .detach();
+                let font_query=cx.new(|cx|InputState::new(win,cx).placeholder(language.text("Найти установленный шрифт","Find installed font")));
+                cx.subscribe(&font_query, |s,_,ev:&gpui_component::input::InputEvent,cx|{
+                    if matches!(ev,gpui_component::input::InputEvent::Change) {
+                        s.font_cursor=0;
+                        s.body_scroll.set_offset(Point::default());
+                        cx.notify();
+                    }
+                }).detach();
+                cx.observe(&updates, |_, _, cx| cx.notify()).detach();
                 Preferences {
+                    dictionary: dictionary::Panel::new(win,cx),
+                    font_query,
+                    font_slot:None,
+                    font_cursor:0,
+                    font_focus:std::array::from_fn(|_| cx.focus_handle()),
+                    language,
                     recovery: Default::default(),
-                    updates: Default::default(),
+                    updates,
                     suggestions: None,
                     fields,
                     journal_base,
+                    destination_base,
+                    saved_autorun: journal.autorun,
+                    daily_autorun: journal.autorun,
+                    saved_locales: [journal.daily_locale, journal.template_locale, journal.unique_locale],
                     journal_locales: [
                         journal.daily_locale,
                         journal.template_locale,
@@ -221,11 +308,18 @@ impl Desk {
                     nav_scroll: ScrollHandle::new(),
                     body_scroll: ScrollHandle::new(),
                     row_focus: Vec::new(),
+                    navigation: Default::default(),
                     last_query: String::new(),
                     filter: 0,
                     capture: None,
                     transfer: None,
                     chord_filter: None,
+                    shortcut_import: None,
+                    editor_import: None,
+                    type_import: None,
+                    appearance_import: None,
+                    css_review:None,
+                    css_pending:None,
                     capture_focus: cx.focus_handle(),
                     error: String::new(),
                 }
@@ -235,8 +329,23 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             let result = pending.await;
             let _ = this.update(cx, |s, cx| {
+                if !Arc::ptr_eq(&opening_session, &s.vault_session) {
+                    if let Ok(handle) = result {
+                        let _ = handle.update(cx, |_, w, _| w.remove_window());
+                    }
+                    return;
+                }
+                s.preferences_pending = false;
                 match result {
-                    Ok(handle) => s.preferences_window = Some(handle.into()),
+                    Ok(handle) => {
+                        let handle = handle.into();
+                        s.preferences_window = Some(handle);
+                        if let Some(path) = archive
+                            && recovery::show_archive(handle, &s.vault_session, path, cx).is_err()
+                        {
+                            s.status = language.text("Не удалось открыть архив", "Could not open archive").into();
+                        }
+                    }
                     Err(e) => s.status = e.to_string(),
                 }
                 cx.notify()
@@ -259,7 +368,7 @@ impl Desk {
                 self.offset = 0;
                 self.refresh(cx)
             }
-            self.build_graph(true, cx);
+            self.refresh_visible_graphs(cx);
             cx.notify()
         }
         Ok(())
@@ -291,19 +400,91 @@ impl Desk {
         let mut a = self.appearance.clone();
         let mut p = self.workspace.clone();
         match change {
-            Theme => a.light = !a.light,
+            Language(language) => a.language = language,
+            Theme => {
+                a.system_theme=false;
+                a.light=!a.light;
+            }
+            SetScheme(scheme)=>scheme.set(&mut a),
             Accent(id) => a.accent = id.into(),
+            CustomAccent(value) => {
+                let color = accent::hex(&value).ok_or("Expected #RRGGBB")?;
+                a.accent = format!("#{color:06x}");
+            }
+            ImportColors(plan)=>{
+                if !plan.changed() || !Arc::ptr_eq(&plan.session,&self.vault_session) || plan.before!=a.theme_colors || self.picker.is_some()
+                    || self.review.is_some() || self.recovery_in_progress() || self.move_progress.is_some() {
+                    return Err(a.language.text("Завершите текущую операцию и повторите просмотр.","Finish current operation and review again.").into());
+                }
+                a.theme_colors=plan.after;
+            }
+            ImportAppearance(plan) => {
+                if !Arc::ptr_eq(&plan.session,&self.vault_session) || self.picker.is_some()
+                    || self.review.is_some() || self.move_progress.is_some() || self.recovery_in_progress()
+                    || self.tabs.iter().chain(self.linked_sources.values()).any(|t|t.e.read(cx).is_composing())
+                    || self.split.iter().chain(self.grid.branches.iter().map(|(_,pane)|pane)).any(|p|p.mirror.read(cx).is_composing())
+                {
+                    return Err(a.language.text("Завершите ввод или текущую операцию.","Finish the current input or operation.").into());
+                }
+                plan.apply(&mut a)?;
+            }
             Font(d) => a.font = a.font.saturating_add_signed(d).clamp(10, 32),
+            FontWheel => a.font_wheel = !a.font_wheel,
             Mono => a.mono = !a.mono,
+            FontOrder(order) => {
+                if !self.can_change_font(cx) {
+                    return Err(a.language.text("Завершите ввод или текущую операцию.", "Finish current input or operation.").into());
+                }
+                order.apply(&mut a)?;
+            }
+            Family(family,name) => {
+                if !self.can_change_font(cx) {
+                    return Err(a.language.text("Завершите ввод или текущую операцию.", "Finish current input or operation.").into());
+                }
+                let name=crate::fonts::resolve(&name).ok_or("Font unavailable")?;
+                family.set(&mut a,name);
+            }
             Ribbon => a.ribbon = !a.ribbon,
             RibbonItem(edit) => return self.edit_ribbon(edit, cx),
             Status => a.status = !a.status,
+            DefaultView(mode) => p.default_view = mode,
             Live => p.live = !p.live,
+            ImportEditor(plan) => {
+                if !Arc::ptr_eq(&plan.session,&self.vault_session) || self.picker.is_some()
+                    || self.review.is_some() || self.move_progress.is_some() || self.recovery_in_progress()
+                    || self.tabs.iter().chain(self.linked_sources.values()).any(|t|t.e.read(cx).is_composing())
+                    || self.split.iter().chain(self.grid.branches.iter().map(|(_,pane)|pane)).any(|p|p.mirror.read(cx).is_composing())
+                {
+                    return Err(a.language.text("Проверьте хранилище и завершите ввод или текущую операцию.","Check the vault and finish the current input or operation.").into());
+                }
+                plan.preview.apply(&mut p).map_err(|_|a.language.text("Настройки изменились. Откройте импорт заново.","Settings changed. Preview again.").to_owned())?;
+                if (p.search_enabled != self.workspace.search_enabled && self.q.read(cx).is_composing())
+                    || (p.recorder != self.workspace.recorder && self.audio.busy())
+                    || (!p.bookmarks_enabled && self.workspace.bookmarks_enabled
+                        && (self.mark_edit.is_some() || self.mark_transfer.is_some()))
+                    || (!p.workspaces && self.workspace.workspaces && self.manager.is_some())
+                {
+                    return Err(a.language.text("Завершите работу с модулем перед импортом.", "Finish the active module operation before importing.").into());
+                }
+            }
+            DocumentProperties(mode) => p.property_display = mode,
             Numbers => p.numbers = !p.numbers,
             IndentGuides => p.indent_guides = p.show_indent_guides().then_some(false),
             Whitespace => p.show_whitespace = !p.show_whitespace,
             CursorMargin(lines) => p.cursor_margin = lines,
             ScrollPastEnd => p.scroll_past_end = p.allow_scroll_past_end().then_some(false),
+            SpellingNotices => {
+                cx.write_to_clipboard(ClipboardItem::new_string(crate::spelling::NOTICES.into()));
+                return Ok(());
+            }
+            SpellingLanguages(languages) => p.spelling_languages = languages,
+            Dictionary => return Ok(()),
+            Spellcheck => p.spellcheck = !p.spellcheck,
+            FoldHeading => p.fold_heading = p.folding().headings.then_some(false),
+            FoldIndent => p.fold_indent = p.folding().indents.then_some(false),
+            SmartLists => p.smart_lists = p.smart_lists_enabled().then_some(false),
+            ConvertHtml => p.auto_convert_html = p.convert_html().then_some(false),
+            PairMarkdown => p.auto_pair_markdown = p.pair_markdown().then_some(false),
             AutoClose => p.auto_close = !p.auto_close,
             AutoSurround => p.auto_surround = !p.auto_surround,
             Wrap => p.wrap = !p.wrap,
@@ -420,19 +601,38 @@ impl Desk {
             SetPackage(key, remove) => extensions::change(&mut p, key, remove)?,
             Store => cx.open_url("https://chekak.store/"),
         }
-        let refresh_live = a.light != self.appearance.light
+        if a.system_theme && !self.appearance.system_theme {
+            resolve_theme(&mut a,cx.window_appearance());
+        }
+        // Font metrics are resolved during layout, independently of Markdown parsing.
+        // Keep the current reading page, its query workers and its selection alive.
+        let refresh_live = a.font != self.appearance.font || a.mono != self.appearance.mono
+            || a.font_orders != self.appearance.font_orders
+            || a.text_font != self.appearance.text_font || a.code_font != self.appearance.code_font
+            || a.interface_font != self.appearance.interface_font
+            || a.light != self.appearance.light || a.theme_colors!=self.appearance.theme_colors
             || p.live != self.workspace.live
+            || p.folding() != self.workspace.folding()
+            || p.properties != self.workspace.properties
+            || p.property_display != self.workspace.property_display
             || p.page_preview != self.workspace.page_preview;
         if a != self.appearance {
             self.v.save_appearance(&self.appearance, &a)?;
             if a.light != self.appearance.light {
                 theme(a.light, cx)
             }
-            let recolor = self.appearance.accent != a.accent;
-            self.appearance = a;
-            if recolor {
-                cx.refresh_windows()
+            let language_changed = self.appearance.language != a.language;
+            if language_changed {
+                self.translate_link_filters(a.language, w, cx);
+                self.q.update(cx, |input, cx| {
+                    input.set_placeholder(a.language.text("Поиск по заметкам", "Search notes"), w, cx);
+                });
             }
+            crate::fonts::configure(&a);
+            crate::reading::colors::configure(&a.theme_colors, a.light);
+            self.appearance = a;
+            self.sync_child_appearance(cx);
+            cx.refresh_windows();
         }
         if palette_only {
             if p != self.workspace {
@@ -472,9 +672,11 @@ impl Desk {
             }
             let old = EditorDisplay::from(&self.workspace);
             let display = EditorDisplay::from(&p);
-            if old != display {
+            let spelling_changed = p.spellcheck != self.workspace.spellcheck
+                || p.spelling_languages != self.workspace.spelling_languages;
+            if old != display || spelling_changed {
                 for pane in self.split.iter().chain(self.grid.branches.iter().map(|(_, pane)| pane)) {
-                    pane.mirror.update(cx, |e, cx| display.update(old, e, w, cx));
+                    pane.mirror.update(cx, |e, cx| { display.update(old, e, w, cx); if spelling_changed { e.set_spell_checker(None, cx); } });
                 }
             }
             for t in self.tabs.iter().chain(self.linked_sources.values()) {
@@ -482,10 +684,16 @@ impl Desk {
                     if p.auto_close != self.workspace.auto_close {
                         e.set_auto_close(p.auto_close, w, cx);
                     }
-                    if p.auto_surround != self.workspace.auto_surround {
-                        e.set_selection_pair(p.auto_surround.then_some(formatting::selection_pair));
+                    if p.pair_markdown() != self.workspace.pair_markdown() {
+                        e.set_markdown_pairing(p.pair_markdown(), formatting::markdown_body);
+                    }
+                    if p.auto_surround != self.workspace.auto_surround
+                        || p.pair_markdown() != self.workspace.pair_markdown()
+                    {
+                        e.set_selection_pair(formatting::surround_policy(&p));
                     }
                     display.update(old, e, w, cx);
+                    if spelling_changed { e.set_spell_checker(None,cx); }
                 })
             }
             if !p.bases {
@@ -506,10 +714,7 @@ impl Desk {
                 }
             }
             if !p.recovery_enabled && self.workspace.recovery_enabled {
-                self.history = None;
-                self.sidebar.cleanup = None;
-                self.sidebar.interrupted = None;
-                self.sidebar.history_request = None;
+                self.dismiss_history();
             }
             if !p.outgoing {
                 self.sidebar.outgoing = false;
@@ -523,8 +728,14 @@ impl Desk {
             }
             if !p.backlinks {
                 self.linked_backlinks.clear();
-                self.window_mentions.retain(|_, r| !r.is_mentions());
+                // Keep the other inspector tabs, their placements and the note pin.
+                // The window selects an enabled tab on its next render.
+                for rail in self.window_mentions.values_mut() {
+                    rail.panel.reset();
+                    rail.plain.reset();
+                }
                 self.backlinks = None;
+                self.park_companion_links(cx);
                 self.sidebar.plain = false;
             }
             if !p.backlinks && !p.outgoing {
@@ -534,9 +745,12 @@ impl Desk {
                 self.manage(Cmd::DismissLayouts, w, cx);
             }
             if !p.graph && self.workspace.graph {
+                self.clear_graph_windows(cx);
                 let active = self.graph.is_some();
                 self.leave_graph();
                 self.graph_tab = None;
+        self.extra_graphs.clear();
+        self.graph_slot = 0;
                 if active {
                     self.focus_document(w, cx);
                 }
@@ -587,15 +801,19 @@ impl Desk {
                 self.web = Default::default()
             }
             let removed_files = disable_canvas || disable_bases;
-            if p.retention != self.workspace.retention && self.history.is_some() {
-                self.load_history(true, cx);
+            if p.retention != self.workspace.retention || p.recovery_enabled != self.workspace.recovery_enabled {
+                self.invalidate_window_history(None);
+                if self.history.is_some() {
+                    self.load_history(true, cx);
+                }
             }
             let panels_changed = p.files_enabled != self.workspace.files_enabled
                 || p.search_enabled != self.workspace.search_enabled;
             if !p.live && self.live_task_origin.take().is_some() {
                 self.task_trail = Default::default();
             }
-            let reflow = p.strict_line_breaks != self.workspace.strict_line_breaks;
+            let reflow = p.strict_line_breaks != self.workspace.strict_line_breaks
+                || p.folding() != self.workspace.folding();
             self.workspace = p;
             if reflow {
                 self.reflow_readers(cx);
@@ -626,63 +844,73 @@ impl Desk {
             }
         }
         if refresh_live {
-            for editor in self
-                .tabs
-                .iter()
-                .map(|t| &t.e)
-                .chain(self.split.iter().map(|p| &p.mirror))
-            {
-                editor.update(cx, |_, cx| cx.notify());
-            }
+            self.refresh_theme_editors(cx);
         }
         cx.notify();
         Ok(())
     }
 }
 struct Preferences {
+    dictionary: dictionary::Panel,
+    language: vault::UiLanguage,
     suggestions: Option<usize>,
     fields: [Entity<InputState>; 19],
     recovery: recovery::Browser,
-    updates: updates::Panel,
+    updates: Entity<updates::Panel>,
     journal_base: [String; 11],
+    destination_base: [String; 2],
+    saved_autorun: bool,
+    daily_autorun: bool,
+    saved_locales: [vault::DateLocale; 3],
     journal_locales: [vault::DateLocale; 3],
     desk: WeakEntity<Desk>,
     vault_session: Arc<()>,
     owner: AnyWindowHandle,
     query: Entity<InputState>,
+    font_query: Entity<InputState>,
+    font_slot: Option<crate::fonts::Family>,
+    font_cursor:usize,
+    font_focus: [FocusHandle; font_picker::PAGE],
     page: usize,
     _tab_navigation: Subscription,
     page_focus: FocusHandle,
     nav_scroll: ScrollHandle,
     body_scroll: ScrollHandle,
     row_focus: Vec<(FocusHandle, Option<usize>)>,
+    navigation: agent::Navigation,
     last_query: String,
     filter: usize,
     capture: Option<hotkeys::Binding>,
     transfer: Option<hotkeys::Transfer>,
     chord_filter: Option<String>,
+    shortcut_import: Option<(String, hotkeys::import::Plan)>,
+    editor_import: Option<editor_import::Plan>,
+    type_import: Option<type_import::Plan>,
+    appearance_import: Option<appearance_import::Plan>,
+    css_review:Option<css::Review>,
+    css_pending:Option<Arc<()>>,
     capture_focus: FocusHandle,
     error: String,
 }
-const PAGES: [&str; 18] = [
-    "Общие",
-    "Оформление",
-    "Интерфейс",
-    "Редактор",
-    "Файлы и ссылки",
-    "Сочетания клавиш",
-    "Встроенные модули",
-    "Ежедневные заметки",
-    "Шаблоны",
-    "Уникальная заметка",
-    "Случайная заметка",
-    "Палитра команд",
-    "Компоновщик заметок",
-    "Восстановление файлов",
-    "Веб-просмотр",
-    "Сторонние расширения",
-    "Обновления",
-    "Синхронизация",
+const PAGES: [(&str, &str); 18] = [
+    ("Общие", "General"),
+    ("Оформление", "Appearance"),
+    ("Интерфейс", "Interface"),
+    ("Редактор", "Editor"),
+    ("Файлы и ссылки", "Files and links"),
+    ("Сочетания клавиш", "Hotkeys"),
+    ("Встроенные модули", "Core plugins"),
+    ("Ежедневные заметки", "Daily notes"),
+    ("Шаблоны", "Templates"),
+    ("Уникальная заметка", "Unique note creator"),
+    ("Случайная заметка", "Random note"),
+    ("Палитра команд", "Command palette"),
+    ("Компоновщик заметок", "Note composer"),
+    ("Восстановление файлов", "File recovery"),
+    ("Веб-просмотр", "Web viewer"),
+    ("Сторонние расширения", "Community plugins"),
+    ("Обновления", "Updates"),
+    ("Синхронизация", "Sync"),
 ];
 impl Preferences {
     fn update_keys(
@@ -713,26 +941,30 @@ impl Preferences {
     }
 
     fn shortcuts(
-        &self,
+        &mut self,
         layouts: &vault::Layouts,
         p: &vault::Workspace,
         q: &str,
         selected: Rgba,
         muted: Rgba,
         cx: &Context<Self>,
-    ) -> (Div, usize) {
+    ) -> (Vec<AnyElement>, usize) {
+        let lang = self.language;
         use hotkeys::*;
-        let mut list = div();
+        let mut list = Vec::new();
         let mut count = 0;
         if q.is_empty() {
+            if self.shortcut_import.is_some(){return (vec![self.import_review(selected,muted,cx).into_any_element()],1)}
+            list.push(self.import_button(selected,cx).into_any_element());
             let mut filters = div().flex().flex_wrap().gap_1().mb_2();
-            for (i, title) in ["Все", "Назначенные", "Пользовательские", "Свободные"]
+            for (i, title) in [lang.text("Все", "All"), lang.text("Назначенные", "Assigned"), lang.text("Пользовательские", "Customized"), lang.text("Свободные", "Unassigned")]
                 .into_iter()
                 .enumerate()
             {
                 filters = filters.child(
                     div()
-                        .id(("key-filter", i))
+                        .id(("key-filter", i)).tab_index(0).role(Role::Button).aria_label(title)
+                        .focus_visible(|d| d.underline())
                         .cursor_pointer()
                         .px_2()
                         .py_1()
@@ -741,39 +973,36 @@ impl Preferences {
                         .hover(move |d| d.bg(selected))
                         .child(title)
                         .on_click(cx.listener(move |s, _, _, cx| {
-                            s.filter = i;
-                            s.chord_filter = None;
-                            s.capture = None;
-                            s.error.clear();
-                            cx.notify()
+                            s.filter_shortcuts(i, None, cx)
                         })),
                 );
             }
             let label = match self.chord_filter.as_deref() {
-                None => "По сочетанию…".to_owned(),
-                Some("") => "Нажмите клавиши · Esc для отмены".to_owned(),
+                None => lang.text("По сочетанию…", "Filter by hotkey…").to_owned(),
+                Some("") => lang.text("Нажмите клавиши · Esc для отмены", "Press keys · Esc to cancel").to_owned(),
                 Some(chord) => format!("{}  ×", display_chord(chord)),
             };
-            filters = filters.child(div().id("key-search-chord").cursor_pointer().px_2().py_1()
+            filters = filters.child(div().id("key-search-chord").tab_index(0).role(Role::Button)
+                .aria_label(label.clone()).focus_visible(|d| d.underline()).cursor_pointer().px_2().py_1()
                 .rounded_md().when(self.chord_filter.is_some(), |d|d.bg(selected))
                 .hover(move |d|d.bg(selected)).child(label)
                 .on_click(cx.listener(|s,_,w,cx| {
-                    s.capture = None;
-                    s.transfer = None;
-                    s.filter = 0;
-                    s.error.clear();
-                    s.chord_filter = if s.chord_filter.is_none() {Some(String::new())} else {None};
+                    let chord = s.chord_filter.is_none().then(String::new);
+                    s.filter_shortcuts(0, chord, cx);
                     s.capture_focus.focus(w,cx);
                     cx.notify();
                 })));
-            list = list.child(filters).child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("Нажмите + для назначения. Нажмите на сочетание, чтобы убрать его."),
-            );
+            let hint = match self.chord_filter.as_deref().filter(|s| !s.is_empty()).map(|key|usage(p,layouts,key)) {
+                Some("free") => lang.text("Сочетание свободно. Снимите фильтр и нажмите + у команды.", "Hotkey available. Clear the filter and click + next to a command."),
+                Some("reserved") => lang.text("Сочетание зарезервировано редактором или системой.", "This hotkey is reserved by the editor or system."),
+                Some("disabledLayout") => lang.text("Сочетание назначено раскладке. Включите модуль рабочих пространств для изменения.", "A workspace uses this hotkey. Enable Workspaces to change it."),
+                Some("conflict") => lang.text("Сочетание назначено несколько раз. Удалите лишние назначения.", "Multiple assignments. Remove duplicate bindings."),
+                _ => lang.text("Нажмите + для назначения. Нажмите на сочетание, чтобы убрать его.", "Click + to assign a hotkey. Click a hotkey to remove it."),
+            };
+            list.push(filters.into_any_element());
+            list.push(div().text_xs().text_color(muted).child(hint).into_any_element());
         }
-        for (i, (cmd, title, keys, custom)) in shortcut_rows(layouts, p).enumerate() {
+        for (i, (cmd, title, keys, custom)) in shortcut_rows(layouts, p, self.language).enumerate() {
             if q.is_empty() {
                 if let Some(chord) = self.chord_filter.as_deref()
                     && !chord.is_empty() && !keys.contains(&chord) {
@@ -787,30 +1016,40 @@ impl Preferences {
                 } {
                     continue;
                 }
-            } else if !matches!(&cmd, Binding::Command(c) if c.id.to_lowercase().contains(q)) && !format!("{} {} {} {}", PAGES[5], title, keys.join(" "), display_keys(&keys))
+            } else if !matches!(&cmd, Binding::Command(c) if c.id.to_lowercase().contains(q) || c.title_in(self.language.other()).to_lowercase().contains(q)) && !format!("{} {} {} {}", "Сочетания клавиш Hotkeys", title, keys.join(" "), display_keys(&keys))
                 .to_lowercase()
                 .contains(q)
             {
                 continue;
             }
             count += 1;
-            let mut row = div().py_3().border_b_1().border_color(selected);
+            let (kind, id) = match &cmd {
+                Binding::Command(c) => ("command", c.id),
+                Binding::Layout(name) => ("layout", name.as_str()),
+            };
+            let (container, label) = self.command_result(serde_json::json!({
+                "page":5,"kind":kind,"id":id,"title":title,"keys":keys,
+                "displayKeys":display_keys(&keys),"custom":custom
+            }), q.is_empty(), selected, cx);
+            let mut row = container.py_3().border_b_1().border_color(selected);
             let mut line = div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(div().min_w_0().flex_1().child(title));
+                .child(label);
             let capturing = self.capture.as_ref() == Some(&cmd);
             let add = cmd.clone();
             if custom {
                 let reset = cmd.clone();
                 line = line.child(
                     div()
-                        .id(("key-reset", i))
+                        .id(("key-reset", i)).tab_index(0).role(Role::Button)
+                        .aria_label(format!("{} · {title}", lang.text("Сбросить", "Reset")))
+                        .focus_visible(|d| d.underline())
                         .cursor_pointer()
                         .text_xs()
                         .text_color(muted)
-                        .child("Сбросить")
+                        .child(lang.text("Сбросить", "Reset"))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.capture = None;
                             s.update_keys(reset.clone(), Change::Reset, cx)
@@ -819,13 +1058,15 @@ impl Preferences {
             }
             line = line.child(
                 div()
-                    .id(("key-add", i))
+                    .id(("key-add", i)).tab_index(0).role(Role::Button)
+                    .aria_label(format!("{} · {title}", if capturing { lang.text("Отмена", "Cancel") } else { lang.text("Назначить сочетание", "Add hotkey") }))
+                    .focus_visible(|d| d.underline())
                     .px_2()
                     .py_1()
                     .rounded_md()
                     .bg(selected)
                     .cursor_pointer()
-                    .child(if capturing { "Отмена" } else { "＋" })
+                    .child(if capturing { lang.text("Отмена", "Cancel") } else { "＋" })
                     .on_click(cx.listener(move |s, _, w, cx| {
                         s.transfer = None;
                         if s.chord_filter.as_deref() == Some("") { s.chord_filter = None; }
@@ -841,21 +1082,23 @@ impl Preferences {
             );
             row = row.child(line);
             if custom && let Binding::Command(c) = &cmd {
-                let defaults = if c.defaults.is_empty() { "нет".into() } else { display_keys(c.defaults) };
-                row = row.child(div().text_xs().text_color(muted).child(format!("По умолчанию · {defaults}")));
+                let defaults = if c.defaults.is_empty() { lang.text("нет", "none").into() } else { display_keys(c.defaults) };
+                row = row.child(div().text_xs().text_color(muted).child(format!("{} · {defaults}", lang.text("По умолчанию", "Default"))));
             }
             if capturing {
                 row = row.child(
                     div()
                         .text_color(muted)
-                        .child("Нажмите сочетание клавиш или Esc для отмены"),
+                        .child(lang.text("Нажмите сочетание клавиш или Esc для отмены", "Press a hotkey or Esc to cancel")),
                 );
                 if let Some(plan) = self.transfer.as_ref().filter(|plan| plan.target == cmd) {
                     let expected = plan.clone();
                     row = row.child(div().flex().flex_wrap().items_center().gap_2().py_1()
-                        .child(format!("{} уже назначено «{}»",display_chord(&plan.chord),plan.owner))
-                        .child(div().id(("key-transfer", i)).cursor_pointer().rounded_md().bg(selected)
-                            .px_2().py_1().child("Переназначить")
+                        .child(format!("{} {} «{}»",display_chord(&plan.chord),lang.text("уже назначено", "is assigned to"),plan.owner))
+                        .child(div().id(("key-transfer", i)).tab_index(0).role(Role::Button)
+                            .aria_label(format!("{} · {} · {title}", lang.text("Переназначить", "Reassign"), display_chord(&plan.chord)))
+                            .focus_visible(|d| d.underline()).cursor_pointer().rounded_md().bg(selected)
+                            .px_2().py_1().child(lang.text("Переназначить", "Reassign"))
                             .on_click(cx.listener(move |s,_,_,cx| {
                                 if s.transfer.as_ref()!=Some(&expected) || s.capture.as_ref()!=Some(&expected.target) {return;}
                                 let Some(desk)=s.desk.upgrade() else {return;};
@@ -879,6 +1122,9 @@ impl Preferences {
                     chips = chips.child(
                         div()
                             .id(SharedString::from(format!("binding-{i}-{j}")))
+                            .tab_index(0).role(Role::Button)
+                            .aria_label(format!("{} · {} · {title}", lang.text("Удалить сочетание", "Remove hotkey"), display_chord(&key)))
+                            .focus_visible(|d| d.underline())
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -893,20 +1139,30 @@ impl Preferences {
                 }
                 row = row.child(chips)
             }
-            list = list.child(row);
+            list.push(row.into_any_element());
         }
         (list, count)
     }
     fn select_page(&mut self, page: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.navigation = Default::default();
         if page != 13 {
             self.recovery = Default::default();
         }
         self.page = page;
+        self.editor_import = None;
+        self.type_import = None;
+        self.appearance_import = None;
+        self.css_review=None; self.css_pending=None;
+        self.font_slot=None;
+        self.shortcut_import = None;
         self.suggestions = None;
         self.capture = None;
         self.filter = 0;
         self.chord_filter = None;
         self.transfer = None;
+        // This transition already cleared the previous search's panels. Keep
+        // a picker or filter opened by the caller before the next render.
+        self.last_query.clear();
         self.query.update(cx, |q, cx| q.set_value("", w, cx));
         self.error.clear();
         self.nav_scroll.scroll_to_item(2 + page);
@@ -925,14 +1181,20 @@ impl Preferences {
             .find(|(handle, row)| row.is_some() && handle.contains_focused(w, cx))
         {
             self.body_scroll.scroll_to_item(*index);
-        } else {
+        } else if !self.reveal_font_focus(w, cx) && !self.reveal_command_focus(w, cx) {
             return;
         }
         w.refresh();
     }
     fn apply(&mut self, change: Setting, cx: &mut Context<Self>) {
+        if matches!(change, Setting::Dictionary) {
+            self.dictionary.open = !self.dictionary.open;
+            self.dictionary.generation = None;
+            cx.notify();
+            return;
+        }
         if let Setting::UpdateTask(task) = change {
-            self.update_task(task, cx);
+            self.updates.update(cx, |panel, cx| panel.update_task(task, cx));
             return;
         }
         if let Some(desk) = self.desk.upgrade() {
@@ -944,6 +1206,14 @@ impl Preferences {
                     vault::Destination::Web => 12,
                 };
                 if self.fields[index].read(cx).is_composing() { return; }
+                let owner = desk.read(cx);
+                if !Arc::ptr_eq(&self.vault_session, &owner.vault_session)
+                    || (index >= 17 && self.destination_base[index - 17] != kind.path(&owner.workspace))
+                {
+                    self.error = self.language.text("Папка изменилась. Обновите поле.", "Folder changed. Reload the field.").into();
+                    cx.notify();
+                    return;
+                }
                 self.suggestions = None;
             }
             if let Setting::SaveCanvasFolder = change {
@@ -1049,27 +1319,26 @@ impl Preferences {
                 if journal_range(page).any(|i| self.fields[i].read(cx).is_composing()) {
                     return;
                 }
+                if page == 7 && self.saved_autorun != current.workspace.journal.autorun {
+                    self.error = self.language.text("Автооткрытие изменилось. Выберите значение заново.", "Auto-open changed. Review the current value.").into();
+                    cx.notify();
+                    return;
+                }
+                if (7..=9).contains(&page) && self.saved_locales[page-7] != date_languages(&current.workspace.journal)[page-7] {
+                    self.error = self.language.text("Язык дат изменился. Выберите значение.", "Date language changed. Choose a value.").into();
+                    cx.notify();
+                    return;
+                }
                 if journal_range(page).any(|i| self.journal_base[i] != values[i]) {
                     self.error =
-                        "Пути изменились. Выберите значение для каждого изменённого поля".into();
+                        self.language.text("Настройки изменились. Выберите значение для каждого изменённого поля","Settings changed. Resolve each changed field.").into();
                     cx.notify();
                     return;
                 }
                 let journal = self.edited(&current.workspace.journal, page, cx);
                 self.error = desk
                     .update(cx, |s, cx| {
-                        match page {
-                            12 => {
-                                if !journal.composer_template.is_empty() {
-                                    s.v.read(&journal.composer_template)?;
-                                }
-                            }
-                            9 => s.v.validate_unique(&journal)?,
-                            10 => {
-                                journal.exclusion_count()?;
-                            }
-                            _ => s.v.validate_journal(&journal)?,
-                        }
+                        journal_section(page).validate(&s.v, &s.workspace.journal, &journal)?;
                         let mut next = s.workspace.clone();
                         next.journal = journal;
                         s.v.save_workspace(&s.workspace, &next)?;
@@ -1080,6 +1349,10 @@ impl Preferences {
                     .err()
                     .unwrap_or_default();
                 if self.error.is_empty() {
+                    if (7..=9).contains(&page) {
+                        if page == 7 { self.saved_autorun = self.daily_autorun; }
+                        self.saved_locales[page-7] = self.journal_locales[page-7];
+                    }
                     let values = journal_fields(&desk.read(cx).workspace.journal);
                     for i in journal_range(page) {
                         self.journal_base[i] = values[i].to_owned();
@@ -1121,7 +1394,7 @@ impl Preferences {
                     let title = hotkeys::COMMANDS
                         .iter()
                         .find(|c| c.id == id)
-                        .map_or(id, |c| c.title);
+                        .map_or(id, |c| c.title_in(self.language));
                     format!(
                         "{} · {title}",
                         if down {
@@ -1135,7 +1408,7 @@ impl Preferences {
                     let title = hotkeys::COMMANDS
                         .iter()
                         .find(|c| c.id == id)
-                        .map_or(id, |c| c.title);
+                        .map_or(id, |c| c.title_in(self.language));
                     format!("{label} · {title}")
                 }
                 Setting::PaletteAction(_,ref title,_) => title.clone(),
@@ -1166,12 +1439,51 @@ impl Preferences {
 thread_local! {
     pub(super) static GENERAL_ROWS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
+fn destination_input(raw: &str) -> String {
+    let path = raw.trim().replace('\\', "/");
+    match path.trim_end_matches('/') {
+        "" => "/".to_owned(),
+        "." => "./".to_owned(),
+        value => value.to_owned(),
+    }
+}
+
 impl Render for Preferences {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use Setting::*;
         let Some(d) = self.desk.upgrade() else {
             return div();
         };
+        let lang = d.read(cx).appearance.language;
+        if self.language != lang {
+            self.language = lang;
+            window.set_window_title(lang.text("Настройки — CheKakObs", "Settings — CheKakObs"));
+            self.font_query.update(cx, |input, cx| {
+                input.set_placeholder(lang.text("Найти установленный шрифт", "Find installed font"), window, cx);
+            });
+            self.query.update(cx, |input, cx| {
+                input.set_placeholder(lang.text("Поиск настроек", "Search settings"), window, cx);
+            });
+        }
+        let pages = PAGES.map(|(ru, en)| lang.text(ru, en));
+        // Refresh clean inputs after an import, MCP change or folder rename.
+        // Leave drafts intact until the owner explicitly reloads the field.
+        if Arc::ptr_eq(&self.vault_session, &d.read(cx).vault_session) {
+            for (slot, kind) in [vault::Destination::Attachment, vault::Destination::Note].into_iter().enumerate() {
+                let current = kind.path(&d.read(cx).workspace);
+                let base = &mut self.destination_base[slot];
+                if current == base { continue; }
+                let field = &self.fields[17 + slot];
+                if field.read(cx).is_composing() { continue; }
+                let value = field.read(cx).value();
+                if value.as_str() == current || (!value.trim().is_empty() && destination_input(&value) == current) {
+                    *base = current.to_owned();
+                } else if value.as_str() == base {
+                    *base = current.to_owned();
+                    field.update(cx, |input, cx| input.set_value(base.clone(), window, cx));
+                }
+            }
+        }
         let desk = d.read(cx);
         if let Some(hotkeys::Binding::Layout(name)) = &self.capture
             && (!desk.workspace.workspaces || !desk.layouts.named.contains_key(name))
@@ -1185,9 +1497,9 @@ impl Render for Preferences {
         let bg = rgb(if light { 0xffffff } else { 0x19181f });
         let fg = rgb(if light { 0x292634 } else { 0xeeeaf6 });
         let muted = rgb(if light { 0x675f75 } else { 0xb4aebe });
-        let selected = desk.selected();
         let colors = accent::palette(a);
-        let focus_color = desk.accent();
+        let selected = rgb(colors.selected[usize::from(!light)]);
+        let focus_color = rgb(colors.text[usize::from(!light)]);
         let compact = window.viewport_size().width < px(700.);
         let mut nav = div()
             .flex_none()
@@ -1217,10 +1529,16 @@ impl Render for Preferences {
                     .px_2()
                     .text_xs()
                     .text_color(muted)
-                    .child("НАСТРОЙКИ"),
+                    .child(lang.text("НАСТРОЙКИ", "SETTINGS")),
             );
         let q = self.query.read(cx).value().trim().to_lowercase();
         if q != self.last_query {
+            self.editor_import = None;
+            self.type_import = None;
+            self.appearance_import = None;
+            self.css_review=None; self.css_pending=None;
+            self.font_slot=None;
+            self.shortcut_import = None;
             self.chord_filter = None;
             self.capture = None;
             self.transfer = None;
@@ -1228,7 +1546,7 @@ impl Render for Preferences {
             self.last_query.clone_from(&q);
         }
         let normalized = q.replace('ё', "е");
-        for (i, title) in PAGES.iter().enumerate() {
+        for (i, title) in pages.iter().enumerate() {
             let item = div();
             #[cfg(all(test, windows))]
             let item = item.when(i == 6, |d| {
@@ -1263,15 +1581,15 @@ impl Render for Preferences {
             .overflow_y_scroll()
             .map(|d| if compact { d.p_3() } else { d.p_6() })
             .child(div().text_xl().mb_2().child(if q.is_empty() {
-                PAGES[self.page]
+                pages[self.page]
             } else {
-                "Результаты поиска"
+                lang.text("Результаты поиска", "Search results")
             }))
             .child(
                 div().text_xs().text_color(muted).mb_3().child(
                     vault
                         .clone()
-                        .unwrap_or_else(|| "Хранилище не открыто".into()),
+                        .unwrap_or_else(|| lang.text("Хранилище не открыто", "No vault open").into()),
                 ),
             );
         #[cfg(all(test, windows))]
@@ -1279,53 +1597,69 @@ impl Render for Preferences {
         if !self.error.is_empty() && self.capture.is_none() {
             body = body.child(div().text_color(rgb(0xdf647b)).child(self.error.clone()))
         }
-        let on = |b| if b { "Вкл." } else { "Выкл." };
+        let on = |b| if b { lang.text("Вкл.", "On") } else { lang.text("Выкл.", "Off") };
         let mut rows = vec![
             (
                 0,
+                lang.text("Язык интерфейса", "Interface language"),
+                lang.text(
+                    "Для всех хранилищ. Английский перевод пока неполный.",
+                    "Applies to all vaults. Some controls are still in Russian.",
+                ).into(),
+                lang.text("Русский → English", "English → Русский").to_owned(),
+                Some(Language(lang.other())),
+            ),
+            (
+                0,
                 "CheKakObs",
-                format!("Версия {} · MIT · Rust + GPUI", env!("CARGO_PKG_VERSION")),
+                format!("{} {} · MIT · Rust + GPUI", lang.text("Версия", "Version"), env!("CARGO_PKG_VERSION")),
                 "CheKakStore ↗".to_owned(),
                 Some(Store),
             ),
-            (0,"MCP · Только чтение","Скопировать JSON для доверенного клиента. Он получит доступ к заметкам выбранной папки при запуске сервера.".into(),"Выбрать папку…".into(),Some(Mcp)),
+            (0,lang.text("MCP · Только чтение", "MCP · Read only"),lang.text("Скопировать JSON для доверенного клиента. Он получит доступ к заметкам выбранной папки при запуске сервера.", "Copy the JSON configuration for a trusted client. When the server starts, the client can read notes in the selected folder.").into(),lang.text("Выбрать папку…", "Choose folder…").into(),Some(Mcp)),
             (
                 1,
-                "Тема",
-                "Для всех хранилищ".into(),
-                if light {
-                    "Светлая"
-                } else {
-                    "Тёмная"
-                }
-                .into(),
-                Some(Theme),
+                lang.text("Тема", "Theme"),
+                lang.text("Для всех хранилищ", "All vaults").into(),
+                Scheme::current(a).label(lang).into(),
+                Some(SetScheme(Scheme::current(a))),
             ),
             (
                 1,
-                "Размер текста",
-                "Заметки в режимах правки и чтения".into(),
+                lang.text("Размер текста", "Font size"),
+                lang.text("Заметки в режимах правки и чтения", "Text in editing and reading views").into(),
                 format!("{} px", a.font),
                 Some(Font(1)),
             ),
             (
                 1,
-                "Шрифт заметки",
-                "Для всех хранилищ".into(),
-                crate::fonts::label(a.mono).into(),
+                lang.text("Изменять размер текста колесом", "Adjust font size with mouse wheel"),
+                if cfg!(target_os = "macos") {
+                    lang.text("Cmd + колесо в заметке", "Cmd + wheel over a note")
+                } else {
+                    lang.text("Ctrl + колесо в заметке", "Ctrl + wheel over a note")
+                }.into(),
+                on(a.font_wheel).into(),
+                Some(FontWheel),
+            ),
+            (
+                1,
+                lang.text("Моноширинная заметка", "Monospace note"),
+                lang.text("Для всех хранилищ", "All vaults").into(),
+                on(a.mono).into(),
                 Some(Mono),
             ),
             (
                 2,
-                "Лента",
-                "Показывать панель действий слева".into(),
+                lang.text("Лента", "Ribbon"),
+                lang.text("Показывать панель действий слева", "Show the action bar on the left").into(),
                 on(a.ribbon).into(),
                 Some(Ribbon),
             ),
             (
                 2,
-                "Строка состояния",
-                "Режим и статистика заметки".into(),
+                lang.text("Строка состояния", "Status bar"),
+                lang.text("Режим и статистика заметки", "Note mode and statistics").into(),
                 on(a.status).into(),
                 Some(Status),
             ),
@@ -1334,435 +1668,520 @@ impl Render for Preferences {
             rows.extend([
                 (
                     2,
-                    "Заголовок вкладки",
-                    "Путь к заметке и переход к папкам в дереве файлов".into(),
+                    lang.text("Заголовок вкладки", "Tab title bar"),
+                    lang.text("Путь к заметке и переход к папкам в дереве файлов", "Show the note path and jump to folders in the file explorer").into(),
                     on(p.header).into(),
                     Some(Header),
                 ),
                 (
                     2,
-                    "Заголовок в заметке",
-                    "Показывать имя файла над текстом. Нажмите на заголовок, чтобы изменить имя.".into(),
+                    lang.text("Заголовок в заметке", "Inline title"),
+                    lang.text("Показывать имя файла над текстом. Нажмите на заголовок, чтобы изменить имя.", "Show the file name above the note. Click the title to rename it.").into(),
                     on(p.show_title()).into(),
                     Some(InlineTitle),
                 ),
                 (
                     3,
-                    "Читаемая ширина",
-                    "Ограничивать ширину текста".into(),
+                    lang.text("Читаемая ширина", "Readable line length"),
+                    lang.text("Ограничивать ширину текста", "Limit the width of the text area").into(),
                     on(p.readable).into(),
                     Some(Readable),
                 ),
                 (
                     3,
-                    "Ширина текста",
-                    "От 440 до 1440 пикселей. Нажмите на значение, чтобы вернуть 760. Изменение включает читаемую ширину.".into(),
+                    lang.text("Ширина текста", "Text width"),
+                    lang.text("От 440 до 1440 пикселей. Нажмите на значение, чтобы вернуть 760. Изменение включает читаемую ширину.", "Choose 440 to 1440 pixels. Click the value to restore 760. Changing this enables readable line length.").into(),
                     format!("{} px",p.readable_width()),
                     Some(TextWidth(0)),
                 ),
                 (
                     3,
-                    "Режим правки",
-                    "Live Preview скрывает маркеры вне активных строк".into(),
+                    lang.text("Режим новых вкладок", "Default view for new tabs"),
+                    lang.text("Как открывать существующие заметки. Новые заметки открываются для правки.", "Choose how existing notes open. Newly created notes open for editing.").into(),
+                    editor_import::view_label(p.default_view, lang).into(),
+                    Some(DefaultView(p.default_view)),
+                ),
+                (
+                    3,
+                    lang.text("Режим правки", "Editing mode"),
+                    lang.text("Live Preview скрывает маркеры вне активных строк", "Live Preview hides Markdown syntax outside active lines").into(),
                     if p.live {
                         "Live Preview"
                     } else {
-                        "Исходник"
+                        lang.text("Исходник", "Source mode")
                     }
                     .into(),
                     Some(Live),
                 ),
                 (
                     3,
-                    "Перенос строк",
-                    "Переносить длинные строки по ширине окна".into(),
+                    lang.text("Свойства в документе", "Properties in document"),
+                    lang.text("Отображение над текстом в Live Preview и режиме чтения. Боковая панель настраивается отдельно.", "Choose how properties appear above the text in Live Preview and reading view. The sidebar has a separate setting.").into(),
+                    match p.property_display {
+                        vault::PropertyDisplay::Visible => lang.text("Показывать", "Show"),
+                        vault::PropertyDisplay::Hidden => lang.text("Скрывать", "Hide"),
+                        vault::PropertyDisplay::Source => lang.text("Исходный YAML", "Source YAML"),
+                    }.into(),
+                    Some(DocumentProperties(p.property_display)),
+                ),
+                (
+                    3,
+                    lang.text("Перенос строк", "Word wrap"),
+                    lang.text("Переносить длинные строки по ширине окна", "Wrap long lines to fit the window").into(),
                     on(p.wrap).into(),
                     Some(Wrap),
                 ),
                 (
                     3,
-                    "Строгие переносы строк",
-                    "В режиме чтения объединять строки одного абзаца. Для явного переноса оставьте два пробела или обратную косую черту в конце строки.".into(),
+                    lang.text("Строгие переносы строк", "Strict line breaks"),
+                    lang.text("Объединять строки одного абзаца в режиме чтения, встроенных заметках и всплывающем просмотре. Для явного переноса оставьте два пробела или обратную косую черту в конце строки.", "Join lines in the same paragraph in reading view, embedded notes and page previews. End a line with two spaces or a backslash to force a line break.").into(),
                     on(p.strict_line_breaks).into(),
                     Some(StrictLineBreaks),
                 ),
                 (
                     3,
-                    "Синхронная прокрутка",
-                    "Прокручивать вместе видимые представления одной заметки в группах, связанных вкладках и отдельных окнах.".into(),
+                    lang.text("Синхронная прокрутка", "Sync scrolling"),
+                    lang.text("Прокручивать вместе видимые представления одной заметки в группах, связанных вкладках и отдельных окнах.", "Scroll visible views of the same note together across groups, linked tabs and separate windows.").into(),
                     on(p.sync_scroll).into(),
                     Some(ScrollTogether),
                 ),
                 (
                     3,
-                    "Номера строк",
-                    "Показывать номера в редакторе".into(),
+                    lang.text("Номера строк", "Line numbers"),
+                    lang.text("Показывать номера в редакторе", "Show line numbers in the editor").into(),
                     on(p.numbers).into(),
                     Some(Numbers),
                 ),
                 (
                     3,
-                    "Показывать направляющие отступов",
-                    "Вертикальные линии помогают различать уровни вложенности.".into(),
+                    lang.text("Показывать направляющие отступов", "Show indentation guides"),
+                    lang.text("Вертикальные линии помогают различать уровни вложенности.", "Vertical lines mark the levels of indentation.").into(),
                     on(p.show_indent_guides()).into(),
                     Some(IndentGuides),
                 ),
                 (
                     3,
-                    "Показывать пробелы и табуляцию",
-                    "Отмечать пробелы точками, а табуляцию стрелками.".into(),
+                    lang.text("Проверка орфографии", "Spellcheck"),
+                    lang.text("Подчёркивать ошибки в русском и английском тексте. Правый щелчок открывает варианты исправления.", "Underline Russian and English spelling errors. Right-click for suggestions.").into(),
+                    on(p.spellcheck).into(),
+                    Some(Spellcheck),
+                ),
+                (
+                    3,
+                    lang.text("Языки проверки орфографии", "Spellcheck languages"),
+                    lang.text("Слова на отключённом языке пропускаются.", "Words in the other language are skipped.").into(),
+                    dictionary::label(p.spelling_languages,lang).into(),
+                    Some(SpellingLanguages(p.spelling_languages)),
+                ),
+                (
+                    3,
+                    lang.text("Личный словарь", "Personal dictionary"),
+                    lang.text("Управляйте словами, которые проверка орфографии принимает в этом хранилище.", "Manage words accepted by spellcheck in this vault.").into(),
+                    if self.dictionary.open {lang.text("Скрыть","Hide")} else {lang.text("Изменить","Manage")}.into(),
+                    vault.is_some().then_some(Dictionary),
+                ),
+                (
+                    3,
+                    lang.text("Лицензии словарей", "Spelling licenses"),
+                    lang.text("Spellbook и словари русского и английского языков.", "Spellbook and the Russian and English dictionaries.").into(),
+                    lang.text("Копировать", "Copy").into(),
+                    Some(SpellingNotices),
+                ),
+                (
+                    3,
+                    lang.text("Сворачивание заголовков", "Fold heading"),
+                    lang.text("Сворачивать содержимое раздела стрелкой у заголовка.", "Collapse a section with the arrow beside its heading.").into(),
+                    on(p.folding().headings).into(),
+                    Some(FoldHeading),
+                ),
+                (
+                    3,
+                    lang.text("Сворачивание отступов", "Fold indent"),
+                    lang.text("Сворачивать пункты списка и вложенные строки обычного текста.", "Collapse list items and indented lines of plain text.").into(),
+                    on(p.folding().indents).into(),
+                    Some(FoldIndent),
+                ),
+                (
+                    3,
+                    lang.text("Показывать пробелы и табуляцию", "Show whitespace"),
+                    lang.text("Отмечать пробелы точками, а табуляцию стрелками.", "Mark spaces with dots and tabs with arrows.").into(),
                     on(p.show_whitespace).into(),
                     Some(Whitespace),
                 ),
                 (
                     3,
-                    "Строки вокруг курсора",
-                    "Запас строк при прокрутке за курсором. Нажмите на значение для возврата к автоматическому отступу.".into(),
-                    p.cursor_margin.map_or_else(||"Авто".into(), |n|n.to_string()),
+                    lang.text("Строки вокруг курсора", "Lines around cursor"),
+                    lang.text("Запас строк при прокрутке за курсором. Нажмите на значение для возврата к автоматическому отступу.", "Keep this many lines visible around the cursor while scrolling. Click the value to restore automatic spacing.").into(),
+                    p.cursor_margin.map_or_else(||lang.text("Авто", "Auto").into(), |n|n.to_string()),
                     Some(CursorMargin(None)),
                 ),
                 (
                     3,
-                    "Прокрутка за последнюю строку",
-                    "Оставлять свободное место под концом заметки в редакторе.".into(),
+                    lang.text("Прокрутка за последнюю строку", "Scroll past end"),
+                    lang.text("Оставлять свободное место под концом заметки в редакторе.", "Leave space below the last line in the editor.").into(),
                     on(p.allow_scroll_past_end()).into(),
                     Some(ScrollPastEnd),
                 ),
                 (
                     3,
-                    "Автозакрытие скобок и кавычек",
-                    "При вводе открывающего символа добавлять закрывающий рядом с курсором.".into(),
+                    lang.text("Автозакрытие скобок и кавычек", "Auto-pair brackets and quotes"),
+                    lang.text("При вводе открывающего символа добавлять закрывающий рядом с курсором.", "Insert the closing character next to the cursor when you type the opening character.").into(),
                     on(p.auto_close).into(),
                     Some(AutoClose),
                 ),
                 (
                     3,
-                    "Обрамлять выделенный текст",
-                    "При вводе скобки, кавычки или обратного апострофа сохранять выделение внутри пары символов.".into(),
+                    lang.text("Парные символы Markdown", "Auto-pair Markdown syntax"),
+                    lang.text("Закрывать курсив, жирный текст, код, выделение и зачёркивание при вводе.", "Complete italic, bold, code, highlight and strikethrough markers as you type.").into(),
+                    on(p.pair_markdown()).into(),
+                    Some(PairMarkdown),
+                ),
+                (
+                    3,
+                    lang.text("Преобразовывать HTML в Markdown", "Convert pasted HTML to Markdown"),
+                    lang.text("При вставке из браузера сохранять форматирование и ссылки. Для обычного текста выберите «Вставить без преобразований».", "Keep formatting and links when pasting from a browser. Use Paste as plain text to skip conversion.").into(),
+                    on(p.convert_html()).into(),
+                    Some(ConvertHtml),
+                ),
+                (
+                    3,
+                    lang.text("Умные списки", "Smart lists"),
+                    lang.text("Автоматически продолжать списки и менять отступы пунктов.", "Continue lists and adjust item indentation automatically.").into(),
+                    on(p.smart_lists_enabled()).into(),
+                    Some(SmartLists),
+                ),
+                (
+                    3,
+                    lang.text("Обрамлять выделенный текст", "Surround selected text"),
+                    lang.text("Сохранять выделение внутри скобок, кавычек, обратных апострофов и включённых пар Markdown.", "Keep the selection inside brackets, quotes, backticks and enabled Markdown pairs.").into(),
                     on(p.auto_surround).into(),
                     Some(AutoSurround),
                 ),
                 (
                     3,
-                    "Ширина табуляции",
-                    "От 1 до 8 пробелов. Нажмите на значение, чтобы вернуть 4.".into(),
+                    lang.text("Ширина табуляции", "Tab size"),
+                    lang.text("От 1 до 8 пробелов. Нажмите на значение, чтобы вернуть 4.", "Choose 1 to 8 spaces. Click the value to restore 4.").into(),
                     p.indent.to_string(),
                     Some(SetIndent(4)),
                 ),
                 (
                     3,
-                    "Символ табуляции",
-                    "Использовать табуляцию вместо пробелов".into(),
+                    lang.text("Символ табуляции", "Indent with tabs"),
+                    lang.text("Использовать табуляцию вместо пробелов", "Use tab characters instead of spaces").into(),
                     on(p.hard_tabs).into(),
                     Some(Hard),
                 ),
                 (
                     13,
-                    "Срок хранения версий",
-                    "Для этого хранилища. Очистка запускается вручную из истории заметки. Последний снимок и черновики сохраняются.".into(),
-                    p.retention.label().into(),
+                    lang.text("Срок хранения версий", "Version retention"),
+                    lang.text("Для этого хранилища. Очистка запускается вручную из истории заметки. Последний снимок и черновики сохраняются.", "Applies to this vault. Clean up versions manually from note history. The latest snapshot and drafts are preserved.").into(),
+                    p.retention.label_in(lang).into(),
                     Some(Retention),
                 ),
                 (
                     4,
-                    "Формат новых ссылок",
-                    "Как указывать путь при вставке ссылки".into(),
-                    p.links.path.label().into(),
+                    lang.text("Формат новых ссылок", "New link format"),
+                    lang.text("Как указывать путь при вставке ссылки", "Choose the path format for new links").into(),
+                    lang.text(p.links.path.label(), match p.links.path {
+                        vault::LinkPath::Shortest => "Shortest unique path",
+                        vault::LinkPath::Relative => "Relative to note",
+                        vault::LinkPath::Vault => "Absolute path in vault",
+                    }).into(),
                     Some(LinkPath),
                 ),
                 (
                     4,
-                    "Использовать вики-ссылки",
-                    "Если выключено, вставлять ссылки Markdown".into(),
+                    lang.text("Использовать вики-ссылки", "Use Wikilinks"),
+                    lang.text("Если выключено, вставлять ссылки Markdown", "Use Markdown links when disabled").into(),
                     on(!p.links.markdown).into(),
                     Some(Wikilinks),
                 ),
                 (
                     4,
-                    "Обновлять внутренние ссылки",
-                    "При переименовании и переносе Markdown".into(),
+                    lang.text("Обновлять внутренние ссылки", "Automatically update internal links"),
+                    lang.text("При переименовании и переносе Markdown", "When renaming or moving Markdown files").into(),
                     if desk.v.auto_links().unwrap_or(false) {
-                        "Всегда"
+                        lang.text("Всегда", "Always")
                     } else {
-                        "Спрашивать"
+                        lang.text("Спрашивать", "Ask")
                     }
                     .into(),
                     Some(Links),
                 ),
                 (
                     4,
-                    "Удаление файлов",
-                    "Подтверждение и локальная корзина".into(),
+                    lang.text("Удаление файлов", "File deletion"),
+                    lang.text("Подтверждение и локальная корзина", "Confirmation and local trash").into(),
                     String::new(),
                     None,
                 ),
                 (
                     6,
-                    "Случайная заметка",
-                    "Открывать заметку наугад".into(),
+                    lang.text("Случайная заметка", "Random note"),
+                    lang.text("Открывать заметку наугад", "Open a random note").into(),
                     on(p.journal.random).into(),
                     Some(RandomNote),
                 ),
                 (
                     6,
-                    "Уникальная заметка",
-                    "Создавать заметку с отметкой времени".into(),
+                    lang.text("Уникальная заметка", "Unique note creator"),
+                    lang.text("Создавать заметку с отметкой времени", "Create a note with a timestamp").into(),
                     on(p.journal.unique).into(),
                     Some(UniqueNote),
                 ),
                 (
                     6,
-                    "Ежедневные заметки",
-                    "Открывать заметку за день".into(),
+                    lang.text("Ежедневные заметки", "Daily notes"),
+                    lang.text("Открывать заметку за день", "Open the note for a day").into(),
                     on(p.journal.daily).into(),
                     Some(Daily),
                 ),
                 (
                     6,
-                    "Шаблоны",
-                    "Вставлять шаблоны, дату и время".into(),
+                    lang.text("Шаблоны", "Templates"),
+                    lang.text("Вставлять шаблоны, дату и время", "Insert templates, dates and times").into(),
                     on(p.journal.templates).into(),
                     Some(Templates),
                 ),
                 (
                     6,
-                    "Свойства",
-                    "Показать свойства заметки справа".into(),
+                    lang.text("Свойства", "Properties"),
+                    lang.text("Показать свойства заметки справа", "Show note properties on the right").into(),
                     on(p.properties).into(),
                     Some(Properties),
                 ),
                 (
                     6,
-                    "Теги",
-                    "Дерево тегов и поиск по заметкам".into(),
+                    lang.text("Теги", "Tags"),
+                    lang.text("Дерево тегов и поиск по заметкам", "Browse the tag tree and search notes").into(),
                     on(p.tags).into(),
                     Some(Tags),
                 ),
                 (
                     6,
-                    "Палитра команд",
-                    "Поиск доступных команд и сочетаний клавиш".into(),
+                    lang.text("Палитра команд", "Command palette"),
+                    lang.text("Поиск доступных команд и сочетаний клавиш", "Find available commands and hotkeys").into(),
                     on(p.palette).into(),
                     Some(Palette),
                 ),
                 (
                     6,
-                    "Диктофон",
-                    "Записывать звук и добавлять WAV в активную заметку".into(),
+                    lang.text("Диктофон", "Audio recorder"),
+                    lang.text("Записывать звук и добавлять WAV в активную заметку", "Record audio and add a WAV file to the active note").into(),
                     on(p.recorder).into(),
                     Some(Recorder),
                 ),
                 (
                     6,
-                    "Публикация",
-                    "Собирать локальный сайт без отправки в сеть".into(),
+                    lang.text("Публикация", "Publish"),
+                    lang.text("Собирать локальный сайт без отправки в сеть", "Build a local site without uploading it").into(),
                     on(p.publish).into(),
                     Some(Publish),
                 ),
                 (
                     6,
-                    "Синхронизация",
-                    "Сравнивать заметки и выбранные вложения в двух локальных папках".into(),
+                    lang.text("Синхронизация", "Sync"),
+                    lang.text("Сравнивать заметки и выбранные вложения в двух локальных папках", "Compare notes and selected attachments in two local folders").into(),
                     on(p.pairing).into(),
                     Some(Pair),
                 ),
                 (
                     6,
-                    "Веб-просмотр",
-                    "Открывать веб-ссылки во вкладках".into(),
+                    lang.text("Веб-просмотр", "Web viewer"),
+                    lang.text("Открывать веб-ссылки во вкладках", "Open web links in tabs").into(),
                     on(p.web).into(),
                     Some(Web),
                 ),
                 (
                     6,
-                    "Слайды",
-                    "Показывать заметку как презентацию".into(),
+                    lang.text("Слайды", "Slides"),
+                    lang.text("Показывать заметку как презентацию", "Present a note as slides").into(),
                     on(p.slides).into(),
                     Some(Slides),
                 ),
                 (
                     6,
-                    "Компоновщик заметок",
-                    "Извлекать выделение и объединять файлы".into(),
+                    lang.text("Компоновщик заметок", "Note composer"),
+                    lang.text("Извлекать выделение и объединять файлы", "Extract selections and merge files").into(),
                     on(p.composer).into(),
                     Some(Composer),
                 ),
                 (
                     6,
-                    "После извлечения",
-                    "Что оставить вместо выделенного текста".into(),
+                    lang.text("После извлечения", "After extraction"),
+                    lang.text("Что оставить вместо выделенного текста", "Choose what replaces the selected text").into(),
                     match p.extract_replacement {
-                        vault::Replacement::Link => "Ссылка",
-                        vault::Replacement::Embed => "Встраивание",
-                        vault::Replacement::Empty => "Ничего",
+                        vault::Replacement::Link => lang.text("Ссылка", "Link"),
+                        vault::Replacement::Embed => lang.text("Встраивание", "Embed"),
+                        vault::Replacement::Empty => lang.text("Ничего", "Nothing"),
                     }
                     .into(),
                     Some(ExtractReplacement),
                 ),
                 (
                     6,
-                    "Слэш-команды",
-                    "Введите / в начале строки или после пробела".into(),
+                    lang.text("Слэш-команды", "Slash commands"),
+                    lang.text("Введите / в начале строки или после пробела", "Type / at the start of a line or after a space").into(),
                     on(p.slash).into(),
                     Some(Slash),
                 ),
                 (
                     6,
-                    "Предпросмотр страницы",
-                    "Показывать заметку при наведении на ссылку".into(),
+                    lang.text("Предпросмотр страницы", "Page preview"),
+                    lang.text("Показывать заметку при наведении на ссылку", "Preview notes when hovering over links").into(),
                     on(p.page_preview).into(),
                     Some(PagePreview),
                 ),
                 (
                     6,
-                    "Предпросмотр только с Ctrl",
-                    "В редакторе Ctrl нужен всегда".into(),
+                    lang.text("Предпросмотр только с Ctrl", "Require Ctrl for previews"),
+                    lang.text("В редакторе Ctrl нужен всегда", "The editor always requires Ctrl").into(),
                     on(p.preview_ctrl).into(),
                     Some(PreviewCtrl),
                 ),
                 (
                     6,
-                    "Сноски",
-                    "Список сносок активной заметки".into(),
+                    lang.text("Сноски", "Footnotes"),
+                    lang.text("Список сносок активной заметки", "List footnotes in the active note").into(),
                     on(p.footnotes).into(),
                     Some(Footnotes),
                 ),
                 (
                     6,
-                    "Структура",
-                    "Дерево заголовков текущей заметки".into(),
+                    lang.text("Структура", "Outline"),
+                    lang.text("Дерево заголовков текущей заметки", "Browse the headings in the current note").into(),
                     on(p.outline).into(),
                     Some(Outline),
                 ),
                 (
                     6,
-                    "Восстановление файлов",
-                    "Сохранять предыдущие версии заметок. При отключении старые снимки остаются, черновики и корзина работают.".into(),
+                    lang.text("Восстановление файлов", "File recovery"),
+                    lang.text("Сохранять предыдущие версии заметок. При отключении старые снимки остаются, черновики и корзина работают.", "Keep previous versions of notes. Turning this off keeps existing snapshots, drafts and trash available.").into(),
                     on(p.recovery_enabled).into(),
                     Some(Recovery),
                 ),
                 (
                     6,
-                    "Файловый менеджер",
-                    "Дерево заметок, папок и вложений".into(),
+                    lang.text("Файловый менеджер", "File explorer"),
+                    lang.text("Дерево заметок, папок и вложений", "Browse notes, folders and attachments").into(),
                     on(p.files_enabled).into(),
                     Some(FilesView),
                 ),
                 (
                     6,
-                    "Поиск",
-                    "Поиск по хранилищу и блоки query".into(),
+                    lang.text("Поиск", "Search"),
+                    lang.text("Поиск по хранилищу и блоки query", "Search the vault and use query blocks").into(),
                     on(p.search_enabled).into(),
                     Some(VaultSearch),
                 ),
                 (
                     6,
-                    "Исходящие ссылки",
-                    "Ссылки из текущей заметки".into(),
+                    lang.text("Исходящие ссылки", "Outgoing links"),
+                    lang.text("Ссылки из текущей заметки", "Links from the current note").into(),
                     on(p.outgoing).into(),
                     Some(OutgoingLinks),
                 ),
                 (
                     6,
-                    "Обратные ссылки",
-                    "Ссылки на заметку и упоминания без ссылки".into(),
+                    lang.text("Обратные ссылки", "Backlinks"),
+                    lang.text("Ссылки на заметку и упоминания без ссылки", "Links to this note and unlinked mentions").into(),
                     on(p.backlinks).into(),
                     Some(BackLinks),
                 ),
                 (
                     6,
-                    "Быстрый переход",
-                    "Открывать заметки по имени, пути или псевдониму".into(),
+                    lang.text("Быстрый переход", "Quick switcher"),
+                    lang.text("Открывать заметки по имени, пути или псевдониму", "Open notes by name, path or alias").into(),
                     on(p.quick_switcher).into(),
                     Some(QuickSwitcher),
                 ),
                 (
                     6,
-                    "Только существующие файлы",
-                    "Отключить создание заметок через Shift+Enter в быстром переходе".into(),
+                    lang.text("Только существующие файлы", "Existing files only"),
+                    lang.text("Отключить создание заметок через Shift+Enter в быстром переходе", "Disable creating notes with Shift+Enter in the quick switcher").into(),
                     on(p.quick_existing_only).into(),
                     Some(QuickExistingOnly),
                 ),
                 (
                     6,
-                    "Показывать вложения",
-                    "Включать PDF, изображения, аудио и видео в быстрый переход и его недавние файлы".into(),
+                    lang.text("Показывать вложения", "Show attachments"),
+                    lang.text("Включать PDF, изображения, аудио и видео в быстрый переход и его недавние файлы", "Include PDFs, images, audio and video in the quick switcher and its recent files").into(),
                     on(p.quick_attachments).into(),
                     Some(QuickAttachments),
                 ),
                 (
                     6,
-                    "Рабочие пространства",
-                    "Сохранять и открывать именованные раскладки".into(),
+                    lang.text("Рабочие пространства", "Workspaces"),
+                    lang.text("Сохранять и открывать именованные раскладки", "Save and open named layouts").into(),
                     on(p.workspaces).into(),
                     Some(Workspaces),
                 ),
                 (
                     6,
-                    "Граф",
-                    "Показывать связи хранилища или текущей заметки".into(),
+                    lang.text("Граф", "Graph view"),
+                    lang.text("Показывать связи хранилища или текущей заметки", "Explore connections in the vault or the current note").into(),
                     on(p.graph).into(),
                     Some(GraphView),
                 ),
                 (
                     6,
-                    "Закладки",
-                    "Файлы, папки, разделы, блоки и поисковые запросы".into(),
+                    lang.text("Закладки", "Bookmarks"),
+                    lang.text("Файлы, папки, разделы, блоки и поисковые запросы", "Files, folders, headings, blocks and searches").into(),
                     on(p.bookmarks_enabled).into(),
                     Some(Bookmarks),
                 ),
                 (
                     6,
-                    "Базы (Bases)",
-                    "Таблицы и фильтры из файлов .base".into(),
+                    lang.text("Базы (Bases)", "Bases"),
+                    lang.text("Таблицы и фильтры из файлов .base", "Tables and filters from .base files").into(),
                     on(p.bases).into(),
                     Some(Bases),
                 ),
                 (
                     6,
-                    "Холст (Canvas)",
-                    "Просмотр карточек и связей в файлах .canvas".into(),
+                    lang.text("Холст (Canvas)", "Canvas"),
+                    lang.text("Просмотр карточек и связей в файлах .canvas", "View cards and connections in .canvas files").into(),
                     on(p.canvas).into(),
                     Some(Canvas),
                 ),
                 (
                     6,
-                    "Счётчик слов",
-                    "Слова и символы в строке состояния".into(),
+                    lang.text("Счётчик слов", "Word count"),
+                    lang.text("Слова и символы в строке состояния", "Show word and character counts in the status bar").into(),
                     on(p.words).into(),
                     Some(Words),
                 ),
-                (3,"Обратные ссылки в документе","Показывать ссылки и упоминания под заметками при открытии. Требуется модуль «Обратные ссылки».".into(),on(p.document_backlinks).into(),Some(DocumentBacklinks)),
+                (3,lang.text("Обратные ссылки в документе", "Backlinks in document"),lang.text("Показывать ссылки и упоминания под заметками при открытии. Требуется модуль «Обратные ссылки».", "Show links and mentions below notes when opened. Requires the Backlinks plugin.").into(),on(p.document_backlinks).into(),Some(DocumentBacklinks)),
             ]);
         }
         if vault.is_some() {
             rows.push((
                 2,
-                "Кнопки ленты",
-                "Порядок и видимость для этого хранилища. Кнопки можно перетаскивать на самой ленте.".into(),
-                "Сбросить".into(),
+                lang.text("Кнопки ленты", "Ribbon buttons"),
+                lang.text("Порядок и видимость для этого хранилища. Кнопки можно перетаскивать на самой ленте.", "Set the order and visibility for this vault. You can also drag buttons on the ribbon.").into(),
+                lang.text("Сбросить", "Reset").into(),
                 Some(RibbonItem(ribbon::Edit::Reset)),
             ));
             for (position, item) in ribbon::items(p).into_iter().enumerate() {
                 let cmd = item.command;
                 let visible = !p.ribbon_hidden.contains(cmd.id);
                 let state = if !desk.enabled(&cmd.action()) {
-                    "Команда сейчас недоступна"
+                    lang.text("Команда сейчас недоступна", "Command currently unavailable")
                 } else if !a.ribbon {
-                    "Лента отключена"
+                    lang.text("Лента отключена", "Ribbon disabled")
                 } else if visible {
-                    "Показано"
+                    lang.text("Показано", "Visible")
                 } else {
-                    "Скрыто"
+                    lang.text("Скрыто", "Hidden")
                 };
                 rows.push((
                     2,
-                    cmd.title,
-                    format!("Лента · {} · {state}", position + 1),
+                    cmd.title_in(lang),
+                    format!("{} · {} · {state}", lang.text("Лента", "Ribbon"), position + 1),
                     if visible {
-                        "Скрыть"
+                        lang.text("Скрыть", "Hide")
                     } else {
-                        "Вернуть"
+                        lang.text("Вернуть", "Restore")
                     }
                     .into(),
                     Some(RibbonItem(ribbon::Edit::Show(cmd.id, !visible))),
@@ -1771,24 +2190,24 @@ impl Render for Preferences {
         }
         rows.push((
             1,
-            "Цвет акцента",
-            format!("Для всех хранилищ · {}", colors.name),
-            colors.name.into(),
-            Some(Accent(colors.id)),
+            lang.text("Цвет акцента", "Accent color"),
+            format!("{} · {}", lang.text("Для всех хранилищ", "All vaults"), if colors.id=="custom" {&a.accent} else {colors.label(lang)}),
+            colors.label(lang).into(),
+            Some(if colors.id=="custom" {CustomAccent(a.accent.clone())} else {Accent(colors.id)}),
         ));
         rows.push((
             15,
-            "Манифест Obsidian",
-            "Проверить поля manifest.json. Код плагина не загружается.".into(),
-            "Проверить…".into(),
+            lang.text("Манифест Obsidian", "Obsidian manifest"),
+            lang.text("Проверить поля manifest.json. Код плагина не загружается.", "Check manifest.json fields without loading plugin code.").into(),
+            lang.text("Проверить…", "Check…").into(),
             Some(InspectManifest),
         ));
         if vault.is_some() {
             rows.push((
                 15,
-                "Пакеты команд CheKakObs",
-                "Локальный JSON с командами для палитры. После импорта пакет выключен.".into(),
-                "Импорт…".into(),
+                lang.text("Пакеты команд CheKakObs", "CheKakObs command packages"),
+                lang.text("Локальный JSON с командами для палитры. После импорта пакет выключен.", "Import palette commands from a local JSON file. New packages are disabled by default.").into(),
+                lang.text("Импорт…", "Import…").into(),
                 Some(AddPackage),
             ));
             for item in &p.extensions {
@@ -1810,24 +2229,24 @@ impl Render for Preferences {
                 rows.push((
                     15,
                     if item.enabled {
-                        "Пакет включён"
+                        lang.text("Пакет включён", "Package enabled")
                     } else {
-                        "Пакет выключен"
+                        lang.text("Пакет выключен", "Package disabled")
                     },
                     desc,
                     if item.enabled {
-                        "Выключить"
+                        lang.text("Выключить", "Disable")
                     } else {
-                        "Включить"
+                        lang.text("Включить", "Enable")
                     }
                     .into(),
                     Some(SetPackage(key, false)),
                 ));
                 rows.push((
                     15,
-                    "Удалить пакет",
-                    format!("{} · Только из настроек хранилища", package.name),
-                    "Удалить…".into(),
+                    lang.text("Удалить пакет", "Remove package"),
+                    format!("{} · {}", package.name, lang.text("Только из настроек хранилища", "Only from vault settings")),
+                    lang.text("Удалить…", "Remove…").into(),
                     Some(SetPackage(key, true)),
                 ));
             }
@@ -1835,10 +2254,10 @@ impl Render for Preferences {
         if vault.is_some() {
             use vault::pair::MediaKind::*;
             for (kind, title, desc) in [
-                (Image, "Изображения", "JPEG, PNG, GIF, SVG, WebP, AVIF, BMP"),
-                (Pdf, "Документы PDF", "PDF"),
-                (Audio, "Аудио", "MP3, OGG, WAV, M4A, FLAC"),
-                (Video, "Видео", "MP4, WebM, 3GP, OGV, MOV, MKV"),
+                (Image, lang.text("Изображения", "Images"), "JPEG, PNG, GIF, SVG, WebP, AVIF, BMP"),
+                (Pdf, lang.text("Документы PDF", "PDF documents"), "PDF"),
+                (Audio, lang.text("Аудио", "Audio"), "MP3, OGG, WAV, M4A, FLAC"),
+                (Video, lang.text("Видео", "Video"), "MP4, WebM, 3GP, OGV, MOV, MKV"),
             ] {
                 rows.push((
                     17,
@@ -1849,61 +2268,72 @@ impl Render for Preferences {
                 ));
             }
         }
-        let check = |task| (!self.updates.busy).then_some(UpdateTask(task));
+        let updates = self.updates.read(cx);
+        let check = |task| (!updates.busy).then_some(UpdateTask(task));
         rows.push((
             16,
-            "Стабильные выпуски",
+            lang.text("Стабильные выпуски", "Stable releases"),
             format!(
-                "Версия {} · {}. Проверка вручную через GitHub. Файлы хранилища не отправляются.",
+                "{} {} · {}. {}",
+                lang.text("Версия", "Version"),
                 crate::updates::CURRENT,
-                crate::updates::TARGET
+                crate::updates::TARGET,
+                lang.text("Проверка вручную через GitHub. Файлы хранилища не отправляются.",
+                    "Check GitHub manually. Vault files stay on this device.")
             ),
-            "Проверить".into(),
+            lang.text("Проверить", "Check").into(),
             check(updates::Task::Check(false)),
         ));
         rows.push((
             16,
-            "Предварительные выпуски",
-            "Включить альфа- и бета-версии в эту проверку.".into(),
-            "Проверить все".into(),
+            lang.text("Предварительные выпуски", "Pre-releases"),
+            lang.text("Включить альфа- и бета-версии в эту проверку.", "Include alpha and beta releases in this check.").into(),
+            lang.text("Проверить все", "Check all").into(),
             check(updates::Task::Check(true)),
         ));
-        let status = if self.updates.message.is_empty() {
-            "Приложение не загружает и не устанавливает обновления автоматически.".to_owned()
+        let status = if updates.message.is_empty() {
+            lang.text("Приложение не загружает и не устанавливает обновления автоматически.", "The app does not download or install updates automatically.").to_owned()
         } else {
-            self.updates.message.clone()
+            updates.message.clone()
         };
         rows.push((
             16,
-            "Выпуски на GitHub",
+            lang.text("Выпуски на GitHub", "GitHub releases"),
             status,
-            "Открыть ↗".into(),
+            lang.text("Открыть ↗", "Open ↗").into(),
             check(updates::Task::Visit),
         ));
-        if let Some(report) = &self.updates.report
+        if let Some(report) = &updates.report
             && let Some(release) = &report.latest
         {
             if let Some(platform) = &report.fallback {
                 let channel = if platform.preview {
-                    "предварительный"
+                    lang.text("предварительный", "pre-release")
                 } else {
-                    "стабильный"
+                    lang.text("стабильный", "stable")
                 };
                 rows.push((
                     16,
-                    "Обновление для этой платформы",
+                    lang.text("Обновление для этой платформы", "Update for this platform"),
                     format!("{} · {channel} · {}", platform.tag, crate::updates::TARGET),
-                    "Открыть выпуск ↗".into(),
+                    lang.text("Открыть выпуск ↗", "Open release ↗").into(),
                     check(updates::Task::VisitPlatform),
                 ));
             }
             if let Some(asset) = report.platform_update().and_then(|r| r.recommended()) {
                 rows.push((
                     16,
-                    "Пакет для этой сборки",
-                    format!("{} · {:.1} МиБ", asset.name, asset.size as f64 / 1048576.0),
-                    "Копировать имя".into(),
+                    lang.text("Пакет для этой сборки", "Package for this build"),
+                    format!("{} · {:.1} {}", asset.name, asset.size as f64 / 1048576.0, lang.text("МиБ", "MiB")),
+                    lang.text("Копировать имя", "Copy name").into(),
                     check(updates::Task::CopyName),
+                ));
+                rows.push((
+                    16,
+                    lang.text("SHA-256 пакета", "Package SHA-256"),
+                    asset.digest.clone(),
+                    lang.text("Копировать SHA-256", "Copy SHA-256").into(),
+                    check(updates::Task::CopyDigest),
                 ));
             }
             let files = report
@@ -1918,17 +2348,19 @@ impl Render for Preferences {
                 .collect::<Vec<_>>()
                 .join("\n");
             let info = if files.is_empty() {
-                format!("{} · Нет установочных файлов с SHA-256.", release.tag)
+                format!("{} · {}", release.tag, lang.text("Нет установочных файлов с SHA-256.", "No installers with SHA-256 checksums."))
             } else {
                 format!(
-                    "Выберите скачанный файл с исходным именем. Сравнение с GitHub не подтверждает подпись издателя.\n{files}"
+                    "{}\n{files}",
+                    lang.text("Выберите скачанный файл с исходным именем. Сравнение с GitHub не подтверждает подпись издателя.",
+                        "Select the downloaded file with its original name. Comparing with GitHub does not verify the publisher’s signature.")
                 )
             };
             rows.push((
                 16,
-                "Проверка SHA-256",
+                lang.text("Проверка SHA-256", "SHA-256 verification"),
                 info,
-                "Выбрать файл…".into(),
+                lang.text("Выбрать файл…", "Choose file…").into(),
                 if files.is_empty() {
                     None
                 } else {
@@ -1936,28 +2368,66 @@ impl Render for Preferences {
                 },
             ));
         }
-        let heading_count = 2 + usize::from(!self.error.is_empty() && self.capture.is_none());
+        let show_appearance=self.page==1 && q.is_empty();
+        let show_fonts=!q.is_empty() && ("шрифт гарнитура интерфейс текст заметки код моноширинный font family typeface interface note text monospace code".contains(&q)
+            || crate::fonts::Family::ALL.iter().any(|f| f.current(a).to_lowercase().contains(&q)
+                || f.order(a).iter().any(|name| name.to_lowercase().contains(&q))));
+        let mut font_count=0;
+        if show_fonts {
+            body=body.child(self.font_panel(a,selected,muted,cx));
+        }
+        if show_appearance {
+            body=body.child(div().flex().flex_col().flex_none()
+                .when(self.font_slot.is_none() && self.appearance_import.is_none(),|el|el.child(self.css_panel(a,selected,muted,cx)))
+                .when(self.font_slot.is_none() && self.css_review.is_none() && self.css_pending.is_none(),|el|el.child(self.appearance_import_panel(selected,muted,cx)))
+                .when(self.appearance_import.is_none() && self.css_review.is_none() && self.css_pending.is_none(),|el|el.child(self.font_panel(a,selected,muted,cx))));
+            if let Some(slot)=self.font_slot {
+                let samples=self.font_samples(slot,a,selected,cx);
+                font_count=samples.len();
+                body=body.children(samples);
+            }
+        }
+        let show_import=matches!(self.page,3|6) && q.is_empty() && vault.is_some();
+        if show_import && self.page==6 {
+            body=body.child(self.editor_import_panel(selected,muted,cx));
+        } else if show_import {
+            body=body.child(div().flex().flex_col().flex_none()
+                .when(self.type_import.is_none(),|el|el.child(self.editor_import_panel(selected,muted,cx)))
+                .when(self.editor_import.is_none(),|el|el.child(self.type_import_panel(selected,muted,cx))));
+        }
+        let heading_count = 2 + usize::from(!self.error.is_empty() && self.capture.is_none()) + usize::from(show_import || show_appearance || show_fonts) + font_count;
         for (_, index) in &mut self.row_focus {
             *index = None;
         }
         self.row_focus
             .resize_with(rows.len(), || (cx.focus_handle(), None));
+        self.navigation.commands.clear();
+        self.navigation.rows.clear();
+        self.dictionary.row = None;
+        self.navigation.page = Some(self.page);
         let mut total = 0;
         for (i, (page, title, desc, value, action)) in rows.into_iter().enumerate() {
             if if q.is_empty() {
                 self.page != page
             } else {
-                !format!("{} {title} {desc} {value}", PAGES[page])
+                !(matches!(action, Some(Language(_))) && "язык интерфейса русский английский language russian english".contains(&normalized))
+                    && !format!("{} {title} {desc} {value}", pages[page])
                     .to_lowercase()
                     .replace('ё', "е")
                     .contains(&normalized)
             } {
                 continue;
             }
+            let dictionary_row = matches!(action, Some(Dictionary));
+            if dictionary_row { self.dictionary.row = Some(i); }
             self.row_focus[i].1 = Some(heading_count + total);
+            self.navigation.rows.push(agent::Row {
+                index: i, page, title: title.to_string(), has_control: action.is_some(),
+            });
             total += 1;
             let mut row = div()
                 .track_focus(&self.row_focus[i].0)
+                .when(self.row_focus[i].0.is_focused(window), |r| r.bg(selected))
                 .flex()
                 .w_full()
                 .map(|r| {
@@ -1975,6 +2445,18 @@ impl Render for Preferences {
                     div()
                         .min_w_0()
                         .when(!compact, |d| d.flex_1())
+                        .when(!q.is_empty(), |d| d.child(
+                            div().id(("prefs-result-page", i))
+                                .tab_index(0).role(Role::Button)
+                                .aria_label(format!("{} · {title}", pages[page]))
+                                .focus_visible(|d| d.underline())
+                                .text_xs().text_color(focus_color).cursor_pointer()
+                                .hover(|d| d.underline()).child(format!("{} ›", pages[page]))
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.show_result(i, w, cx);
+                                }))
+                        ))
                         .child(title)
                         .child(div().text_xs().text_color(muted).child(desc)),
                 );
@@ -1985,7 +2467,7 @@ impl Render for Preferences {
                     .items_center()
                     .gap_2()
                     .justify_end();
-                let editor_switch = matches!(action, Readable | Wrap | StrictLineBreaks | ScrollTogether | Numbers | IndentGuides | Whitespace | ScrollPastEnd | AutoClose | AutoSurround | Hard | InlineTitle | Header);
+                let editor_switch = matches!(action, Readable | Wrap | StrictLineBreaks | ScrollTogether | Numbers | IndentGuides | Whitespace | ScrollPastEnd | AutoClose | PairMarkdown | ConvertHtml | SmartLists | Spellcheck | FoldHeading | FoldIndent | AutoSurround | Hard | InlineTitle | Header);
                 let controls = if editor_switch || (page == 6 && !matches!(action, ExtractReplacement)) {
                     let checked = value == on(true);
                     let toggle = gpui_component::switch::Switch::new((if editor_switch {"editor-setting"} else {"module"}, i))
@@ -2007,9 +2489,85 @@ impl Render for Preferences {
                         );
                     });
                     controls.child(toggle)
-                } else if matches!(action, Accent(_)) {
+                } else if let SpellingLanguages(current) = action {
+                    controls.flex_wrap().max_w_full().children(vault::SpellingLanguages::ALL.into_iter().map(|mode| {
+                        let label = dictionary::label(mode, lang);
+                        let active = mode == current;
+                        div().id(("spell-language", mode as usize)).tab_index(0).role(Role::Button)
+                            .aria_label(format!("{title} · {label}{}",if active {lang.text(" · выбрано"," · selected")}else{""}))
+                            .text_sm().px_2().py_1().rounded_md().cursor_pointer()
+                            .when(active,|el|el.bg(rgb(colors.button)).text_color(rgb(0xffffff)))
+                            .when(!active,|el|el.hover(move |el|el.bg(selected)))
+                            .focus_visible(|el|el.underline()).child(label)
+                            .on_click(cx.listener(move|s,_,_,cx|s.apply(SpellingLanguages(mode),cx)))
+                    }))
+                } else if let SetScheme(current) = action {
+                    controls.flex_wrap().max_w_full().children([Scheme::System,Scheme::Light,Scheme::Dark].into_iter().map(|mode|{
+                        let active=mode==current;
+                        let label=mode.label(lang);
+                        div().id(mode.key()).tab_index(0).role(Role::Button)
+                            .aria_label(format!("{title} · {label}{}",if active {lang.text(" · выбрано"," · selected")}else{""}))
+                            .text_sm().px_2().py_1().rounded_md().cursor_pointer()
+                            .when(active,|el|el.bg(rgb(colors.button)).text_color(rgb(0xffffff)))
+                            .when(!active,|el|el.hover(move |el|el.bg(selected)))
+                            .focus_visible(|el|el.underline()).child(label)
+                            .on_click(cx.listener(move|s,_,_,cx|s.apply(SetScheme(mode),cx)))
+                    }))
+                } else if let DefaultView(current) = action {
+                    controls.flex_wrap().max_w_full().children([
+                        vault::DefaultView::Edit, vault::DefaultView::Read, vault::DefaultView::Inherit,
+                    ].into_iter().map(|mode| {
+                        let label = editor_import::view_label(mode, lang);
+                        let active = mode == current;
+                        div().id(("default-view", mode as usize))
+                            .tab_index(0).role(Role::Button)
+                            .aria_label(format!("{title} · {label}{}", if active { lang.text(" · выбрано", " · selected") } else { "" }))
+                            .text_sm().px_2().py_1().rounded_md().cursor_pointer()
+                            .when(active, |el| el.bg(rgb(colors.button)).text_color(rgb(0xffffff)))
+                            .when(!active, |el| el.hover(move |el| el.bg(selected)))
+                            .focus_visible(|el| el.underline()).child(label)
+                            .on_click(cx.listener(move |s,_,_,cx| {
+                                if !active { s.apply(DefaultView(mode),cx); }
+                            }))
+                    }))
+                } else if let DocumentProperties(current) = action {
+                    controls.flex_wrap().max_w_full().children([
+                        (vault::PropertyDisplay::Visible, lang.text("Показывать", "Show")),
+                        (vault::PropertyDisplay::Hidden, lang.text("Скрывать", "Hide")),
+                        (vault::PropertyDisplay::Source, "YAML"),
+                    ].into_iter().map(|(mode, label)| {
+                        let active = mode == current;
+                        div().id(("document-properties", mode as usize))
+                            .tab_index(0).role(Role::Button)
+                            .aria_label(format!("{title} · {label}{}", if active { lang.text(" · выбрано", " · selected") } else { "" }))
+                            .text_sm().px_2().py_1().rounded_md().cursor_pointer()
+                            .when(active, |el| el.bg(rgb(colors.button)).text_color(rgb(0xffffff)))
+                            .when(!active, |el| el.hover(move |el| el.bg(selected)))
+                            .focus_visible(move |el| el.underline())
+                            .child(label)
+                            .on_click(cx.listener(move |s,_,_,cx| {
+                                if !active {s.apply(DocumentProperties(mode),cx);}
+                            }))
+                    }))
+                } else if matches!(action, Accent(_) | CustomAccent(_)) {
                     controls
                         .flex_wrap()
+                        .when_some(accent::hex(&a.accent), |el,color|el.child(div().size(px(26.)).rounded_full().bg(rgb(color))
+                            .border_2().border_color(fg).flex().items_center().justify_center()
+                            .text_color(rgb(if accent::luminance(color)>0.18 {0}else{0xffffff})).child("✓")))
+                        .child(div().id("paste-accent").role(Role::Button).tab_index(0)
+                            .aria_label(lang.text("Вставить цвет #RRGGBB из буфера обмена","Paste #RRGGBB from clipboard"))
+                            .rounded_md().cursor_pointer().px_2().py_1().bg(selected)
+                            .child(lang.text("Вставить HEX","Paste HEX"))
+                            .on_click(cx.listener(|s,_,_,cx|{
+                                let input=cx.read_from_clipboard().and_then(|i|i.text()).unwrap_or_default();
+                                if accent::hex(input.trim()).is_some() {
+                                    s.apply(CustomAccent(input.trim().to_owned()),cx);
+                                } else {
+                                    s.error=s.language.text("Скопируйте цвет в формате #RRGGBB.","Copy a color in #RRGGBB format.").into();
+                                    cx.notify();
+                                }
+                            })))
                         .children(accent::PALETTES.into_iter().enumerate().map(|(index, p)| {
                             let active = colors.id == p.id;
                             div()
@@ -2017,9 +2575,10 @@ impl Render for Preferences {
                                 .tab_index(0)
                                 .role(Role::Button)
                                 .aria_label(format!(
-                                    "Цвет акцента · {}{}",
-                                    p.name,
-                                    if active { " · выбран" } else { "" }
+                                    "{} · {}{}",
+                                    lang.text("Цвет акцента","Accent color"),
+                                    p.label(lang),
+                                    if active { lang.text(" · выбран"," · selected") } else { "" }
                                 ))
                                 .size(px(26.))
                                 .rounded_full()
@@ -2033,7 +2592,7 @@ impl Render for Preferences {
                                 .focus_visible(move |d| d.border_2().border_color(fg))
                                 .when(active, |d| d.child("✓"))
                                 .tooltip(move |w, cx| {
-                                    gpui_component::tooltip::Tooltip::new(p.name).build(w, cx)
+                                    gpui_component::tooltip::Tooltip::new(p.label(lang)).build(w, cx)
                                 })
                                 .on_click(cx.listener(move |s, _, _, cx| s.apply(Accent(p.id), cx)))
                         }))
@@ -2090,15 +2649,20 @@ impl Render for Preferences {
                     } else {
                         assert!(label.right() <= controls.left());
                     }
-                    GENERAL_ROWS.set(GENERAL_ROWS.get() | (1 << (i + if compact { 2 } else { 0 })));
+                    GENERAL_ROWS.set(GENERAL_ROWS.get() | (1 << (i + if compact { 3 } else { 0 })));
                 });
+            }
+            if dictionary_row && self.dictionary.open && Arc::ptr_eq(&self.vault_session,&desk.vault_session) {
+                let panel = self.dictionary.render(desk,lang,selected,focus_color,cx);
+                row = div().flex().flex_col().child(row).child(panel);
             }
             body = body.child(row)
         }
+        self.navigation.command_start = heading_count + total;
         let all_commands = if q.is_empty() {
             self.page == 11
         } else {
-            "палитра команд закреплённые недавние".contains(&q)
+            "палитра команд закреплённые недавние command palette pinned recent commands".contains(&q)
         };
         let mut catalog = if vault.is_some() && (all_commands || !q.is_empty()) {
             desk.palette_settings()
@@ -2121,47 +2685,50 @@ impl Render for Preferences {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(format!("Недавние команды · {}", p.recent_commands.len())),
+                            .child(format!("{} · {}", lang.text("Недавние команды", "Recent commands"), p.recent_commands.len())),
                     )
-                    .child(self.button(4000, "Очистить".into(), PaletteAction(stamp.clone(), "Очистить все недавние команды".into(), Box::new(ClearRecent)), cx)),
+                    .child(self.button(4000, lang.text("Очистить", "Clear").into(), PaletteAction(stamp.clone(), lang.text("Очистить все недавние команды", "Clear all recent commands").into(), Box::new(ClearRecent)), cx)),
             );
             body = body.child(
                 div()
                     .py_3()
                     .text_color(muted)
-                    .child("Закреплённые команды идут первыми в палитре. Раскладки доступны только в палитре, остальные команды также доступны при вводе /."),
+                    .child(lang.text("Закреплённые команды идут первыми в палитре. Раскладки доступны только в палитре, остальные команды также доступны при вводе /.", "Pinned commands appear first. Workspaces are available in the palette only. Type / to access other commands.")),
             );
             for (i, row) in catalog.into_iter().enumerate() {
+                let (container, label) = self.command_result(serde_json::json!({
+                    "page":11,"kind":row.kind,"id":row.id,"title":row.title,"pin":row.pin,"recent":row.recent
+                }), q.is_empty(), selected, cx);
                 let palette::Row {pin, title, toggle, raise, lower, forget, recent, ..} = row;
                 let guarded = |label:&str, action: Setting| PaletteAction(stamp.clone(), format!("{label} · {title}"), Box::new(action));
                 body = body.child(
-                    div()
+                    container
                         .flex()
                         .items_center()
                         .gap_2()
                         .py_2()
                         .border_b_1()
                         .border_color(selected)
-                        .child(div().min_w_0().flex_1().child(title.clone()))
+                        .child(label)
                         .when_some(forget, |d, action| {
-                            d.child(self.button(100_002 + i * 4, format!("Недавняя №{} ×", recent.unwrap_or_default()+1), guarded("Убрать из недавних команд",action), cx))
+                            d.child(self.button(100_002 + i * 4, format!("{} {} ×", lang.text("Недавняя №", "Recent #"), recent.unwrap_or_default()+1), guarded(lang.text("Убрать из недавних команд", "Remove from recent commands"),action), cx))
                         })
                         .when_some(raise, |d, action| {
-                            d.child(self.button(100_000 + i * 4, "↑".into(), guarded("Переместить выше",action), cx))
+                            d.child(self.button(100_000 + i * 4, "↑".into(), guarded(lang.text("Переместить выше", "Move up"),action), cx))
                         })
                         .when_some(lower, |d, action| {
-                            d.child(self.button(100_003 + i * 4, "↓".into(), guarded("Переместить ниже",action), cx))
+                            d.child(self.button(100_003 + i * 4, "↓".into(), guarded(lang.text("Переместить ниже", "Move down"),action), cx))
                         })
                         .child(
                             self.button(
                                 100_001 + i * 4,
                                 if pin.is_some() {
-                                    "Открепить"
+                                    lang.text("Открепить", "Unpin")
                                 } else {
-                                    "Закрепить"
+                                    lang.text("Закрепить", "Pin")
                                 }
                                 .into(),
-                                guarded(if pin.is_some() {"Открепить"} else {"Закрепить"}, toggle),
+                                guarded(if pin.is_some() {lang.text("Открепить", "Unpin")} else {lang.text("Закрепить", "Pin")}, toggle),
                                 cx,
                             ),
                         ),
@@ -2172,7 +2739,7 @@ impl Render for Preferences {
             && (if q.is_empty() {
                 self.page == 4
             } else {
-                "файлы и ссылки исключения поиск граф быстрый переход регулярные выражения"
+                "файлы и ссылки исключения поиск граф быстрый переход регулярные выражения files and links excluded files and folders search graph quick switcher regex"
                     .contains(&q)
             })
         {
@@ -2180,10 +2747,10 @@ impl Render for Preferences {
             let changed =
                 self.fields[11].read(cx).value().as_ref() != desk.workspace.search.excluded;
             body=body.child(div().flex().flex_col().gap_2().py_3()
-                .child("Исключённые файлы и папки")
+                .child(lang.text("Исключённые файлы и папки", "Excluded files and folders"))
                 .child(div().text_xs().text_color(muted).child("Скрыть в поиске и графе, понизить в быстром переходе. Разделитель — точка с запятой. Пример — Архив; Личное/План.md; /черновик[0-9]+/"))
                 .child(Input::new(&self.fields[11]))
-                .child(self.button(985,if changed{"Сохранить исключения"}else{"Сохранено"}.into(),Setting::Exclusions,cx)));
+                .child(self.button(985,if changed{lang.text("Сохранить исключения", "Save exclusions")}else{lang.text("Сохранено", "Saved")}.into(),Setting::Exclusions,cx)));
         }
         if vault.is_some()
             && (if q.is_empty() {
@@ -2219,41 +2786,65 @@ impl Render for Preferences {
                 .child("Исключённые папки")
                 .child(div().text_sm().text_color(muted).child("Укажите пути от корня через |, например Личное | Проекты/Архив. Исключения действуют в обе стороны вместе с правилами второй папки. Для сравнения разрешённых типов включите «Вложения» в окне синхронизации."))
                 .child(Input::new(&self.fields[15]))
-                .child(self.button(987,if changed{"Сохранить исключения"}else{"Сохранено"}.into(),Setting::SavePairFolders,cx)));
+                .child(self.button(987,if changed{lang.text("Сохранить исключения", "Save exclusions")}else{lang.text("Сохранено", "Saved")}.into(),Setting::SavePairFolders,cx)));
         }
         for (index, title, keywords, help, current) in [
-            (18, "Папка новых заметок", "папка новых заметок создание new note folder",
-             "Укажите / для корня, ./ для папки активного документа или выберите существующую папку. Без активного документа ./ означает корень. Явный путь имеет приоритет.", p.new_note_folder.as_str()),
-            (17, "Папка новых вложений", "папка новых вложений изображений картинки диктофон записи attachment folder",
-             "Для картинок из буфера и записей диктофона. Укажите / для корня, ./ для папки заметки или ./Вложения для создания подпапки рядом с заметкой. Можно выбрать существующую папку.", p.attachment_folder.as_str()),
+            (18, lang.text("Папка новых заметок", "New note folder"), "папка новых заметок создание new note folder",
+             lang.text("Укажите / для корня, ./ для папки активного документа или выберите существующую папку. Без активного документа ./ означает корень. Явный путь имеет приоритет.", "Use / for the vault root, ./ for the active document’s folder, or choose an existing folder. Without an active document, ./ uses the root. An explicit path takes priority."), p.new_note_folder.as_str()),
+            (17, lang.text("Папка новых вложений", "New attachment folder"), "папка новых вложений изображений картинки диктофон записи attachment folder",
+             lang.text("Для картинок из буфера и записей диктофона. Укажите / для корня, ./ для папки заметки или ./Вложения для создания подпапки рядом с заметкой. Можно выбрать существующую папку.", "For pasted images and audio recordings, use / for the vault root, ./ for the note’s folder, ./Attachments for a subfolder beside the note, or select an existing folder."), p.attachment_folder.as_str()),
         ] {
             if vault.is_none() || !(if q.is_empty() { self.page == 4 } else { keywords.contains(&q) }) {
                 continue;
             }
             total += 1;
-            let value = self.fields[index].read(cx).value().trim().replace('\\', "/");
-            let path = match value.trim_end_matches('/') {
-                "" => "/".to_owned(),
-                "." => "./".to_owned(),
-                value => value.to_owned(),
-            };
+            let path = destination_input(&self.fields[index].read(cx).value());
             let changed = path != current;
             let form = div().flex().flex_col().gap_2().pb_4()
                 .child(title)
                 .when(changed, |d| d.child(div().text_sm().text_color(muted)
-                    .child(format!("Сейчас используется · {}", current))))
+                    .child(format!("{} · {}", lang.text("Сейчас используется", "Current folder"), current))))
                 .child(div().text_sm().text_color(muted)
                     .child(help))
                 .child(div().flex().gap_2().items_center()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.fields[index]).aria_label(title)))
                     .child(div().id(("destination-folder", index)).px_2().py_1().rounded_md().cursor_pointer().bg(desk.selected())
-                        .child(if self.suggestions == Some(index) {"Скрыть"} else {"Выбрать"})
+                        .child(if self.suggestions == Some(index) {lang.text("Скрыть", "Hide")} else {lang.text("Выбрать", "Choose")})
                         .on_click(cx.listener(move |s,_,_,cx| {
                             s.suggestions=if s.suggestions==Some(index){None}else{Some(index)};
                             cx.notify();
                         }))));
+            if self.destination_base[index - 17] != current {
+                let mut conflict = form.child(lang.text("Папка изменилась в другом окне.", "The folder changed elsewhere."));
+                for (reload, label) in [
+                    (true, lang.text("Загрузить текущее значение", "Reload current value")),
+                    (false, lang.text("Оставить черновик без сохранения", "Keep draft without saving")),
+                ] {
+                    let value = current.to_owned();
+                    let id = if reload { "reload-folder" } else { "keep-folder" };
+                    conflict = conflict.child(div().id((id, index)).px_2().py_1()
+                        .rounded_md().cursor_pointer().bg(desk.selected()).child(label)
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            if s.fields[index].read(cx).is_composing() { return; }
+                            let Some(owner) = s.desk.upgrade() else { return };
+                            let desk = owner.read(cx);
+                            let kind = if index == 17 { vault::Destination::Attachment } else { vault::Destination::Note };
+                            if !Arc::ptr_eq(&s.vault_session, &desk.vault_session)
+                                || kind.path(&desk.workspace) != value { return; }
+                            if reload {
+                                s.fields[index].update(cx, |input, cx| input.set_value(value.clone(), w, cx));
+                            }
+                            s.destination_base[index - 17] = value.clone();
+                            s.error.clear();
+                            s.suggestions = None;
+                            cx.notify();
+                        })));
+                }
+                body = body.child(conflict);
+                continue;
+            }
             body = body.child(self.path_choices(form, index, desk, cx).child(
-                self.button(972 + index, if changed { "Сохранить папку" } else { "Сохранено" }.into(),
+                self.button(972 + index, if changed { lang.text("Сохранить папку", "Save folder") } else { lang.text("Сохранено", "Saved") }.into(),
                     Setting::SetDestination(if index == 17 { vault::Destination::Attachment } else { vault::Destination::Note }, path), cx),
             ));
         }
@@ -2300,7 +2891,7 @@ impl Render for Preferences {
             );
         }
         for (page, keywords) in [
-            (7, "формат даты папка шаблон ежедневной заметки"),
+            (7, "формат даты папка шаблон ежедневной заметки автооткрытие при запуске autorun startup daily-notes.json"),
             (8, "папка шаблонов формат даты времени"),
             (9, "уникальная папка формат имени шаблон zettelkasten"),
             (10, "исключения пути папки случайная"),
@@ -2310,7 +2901,7 @@ impl Render for Preferences {
                 && if q.is_empty() {
                     self.page == page
                 } else {
-                    format!("{} {keywords}", PAGES[page])
+                    format!("{} {keywords}", pages[page])
                         .to_lowercase()
                         .contains(&q)
                 }
@@ -2322,15 +2913,17 @@ impl Render for Preferences {
         if vault.is_some() && (self.page == 5 || !q.is_empty()) {
             let (list, count) = self.shortcuts(&desk.layouts, p, &q, selected, muted, cx);
             total += count;
-            body = body.child(list);
+            body = body.children(list);
         }
-        if total == 0 {
+        self.navigation.command_focus.truncate(self.navigation.commands.len());
+        self.reveal_result(window, cx);
+        if total == 0 && !show_fonts && !(self.page==5 && q.is_empty() && vault.is_some() && self.chord_filter.as_ref().is_some_and(|s|!s.is_empty())) {
             body = body.child(if q.is_empty() && vault.is_some() {
-                "Нет команд для этого фильтра"
+                lang.text("Нет команд для этого фильтра", "No commands match this filter")
             } else if q.is_empty() {
-                "Откройте хранилище для настройки этого раздела"
+                lang.text("Откройте хранилище для настройки этого раздела", "Open a vault to configure this section")
             } else {
-                "Ничего не найдено"
+                lang.text("Ничего не найдено", "No results found")
             })
         }
         div()
@@ -2338,12 +2931,15 @@ impl Render for Preferences {
             .size_full()
             .bg(bg)
             .text_color(fg)
-            .font_family(crate::fonts::UI)
+            .font_family(crate::fonts::ui())
             .text_sm()
             .child(nav)
             .child(body)
             .track_focus(&self.capture_focus)
             .capture_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
+                if s.font_slot.is_some() && s.font_key(e,w,cx) {
+                    return;
+                }
                 if s.chord_filter.as_deref() == Some("") && s.capture_focus.is_focused(w) {
                     cx.stop_propagation();
                     w.prevent_default();
@@ -2354,7 +2950,7 @@ impl Render for Preferences {
                         } else if let Some(key)=hotkeys::chord(&e.keystroke) {
                             s.chord_filter=Some(key);
                         } else {
-                            s.error="Нажмите сочетание с Ctrl или Alt либо F1–F12".into();
+                            s.error=s.language.text("Нажмите сочетание с Ctrl или Alt либо F1–F24", "Press a Ctrl or Alt shortcut or F1–F24").into();
                         }
                         cx.notify();
                     }
@@ -2376,7 +2972,7 @@ impl Render for Preferences {
                         s.update_keys(cmd, hotkeys::Change::Add(key), cx);
                     } else {
                         s.error =
-                            "Используйте Ctrl или Alt с буквой, цифрой либо клавиши F1–F12".into();
+                            s.language.text("Используйте Ctrl или Alt с буквой, цифрой, знаком или Page Up/Down либо нажмите F1–F24", "Use Ctrl or Alt with a letter, digit, punctuation or Page Up/Down, or press F1–F24").into();
                     }
                     cx.notify();
                     return;
@@ -2474,6 +3070,7 @@ impl Preferences {
         } else if page == 10 {
             j.excluded = value(9);
         } else if page == 7 {
+            j.autorun = self.daily_autorun;
             j.daily_locale = self.journal_locales[0];
             j.format = value(0);
             j.folder = value(1);
@@ -2636,21 +3233,31 @@ impl Preferences {
         muted: Rgba,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let lang = self.language;
         let j = &desk.workspace.journal;
         let edited = self.edited(j, page, cx);
         let mut form=div().pb_4().child(div().text_color(muted).child(if page==12{
-            "Шаблон для нового файла. Переменные {{content}}, {{fromTitle}}, {{newTitle}}, {{date:YYYY-MM-DD}}."
+            lang.text("Шаблон для нового файла. Переменные {{content}}, {{fromTitle}}, {{newTitle}}, {{date:YYYY-MM-DD}}.", "Template for new files. Variables include {{content}}, {{fromTitle}}, {{newTitle}} and {{date:YYYY-MM-DD}}.")
         }else if page==9{
-            "При совпадении имени используется следующая свободная отметка времени."
+            lang.text("При совпадении имени используется следующая свободная отметка времени.", "If the name exists, the next available timestamp is used.")
         }else if page==10{
-            "Выберите файл или папку либо введите пути от корня через |. Чтобы найти следующий путь, добавьте | и часть имени. Исключения действуют только на случайный выбор, включая вложенные папки."
+            lang.text("Выберите файл или папку либо введите пути от корня через |. Чтобы найти следующий путь, добавьте | и часть имени. Исключения действуют только на случайный выбор, включая вложенные папки.", "Choose a file or folder or enter vault paths separated by |. Type | and part of the next name to search. Exclusions apply only to random notes and include nested folders.")
         }else if page==7{
-            "Путь относительно хранилища. Подпапки из формата даты создаются при первом открытии."
+            lang.text("Путь относительно хранилища. Подпапки из формата даты создаются при первом открытии.", "Paths are relative to the vault. Date-based subfolders are created on first use.")
         }else{
-            "Вставляйте {{title}}, {{date}}, {{time}} или укажите формат, например {{date:YYYYMMDD}}."
+            lang.text("Вставляйте {{title}}, {{date}}, {{time}} или укажите формат, например {{date:YYYYMMDD}}.", "Insert {{title}}, {{date}}, {{time}} or a custom format such as {{date:YYYYMMDD}}.")
         }));
         if (7..=9).contains(&page) {
             let slot = page - 7;
+            let saved = date_languages(j)[slot];
+            form = form.child(self.journal_import_row(desk, page, cx));
+            if page == 7 {
+                form = form.child(self.daily_startup_row(desk, muted, cx));
+            }
+            if self.saved_locales[slot] != saved {
+                let message = self.language.text("Язык дат изменился. Выберите язык ещё раз.", "Date language changed. Select the language again.");
+                form = form.child(div().mt_2().child(format!("{message} ({saved:?})")));
+            }
             let mut languages = div()
                 .flex()
                 .flex_wrap()
@@ -2658,9 +3265,9 @@ impl Preferences {
                 .gap_1()
                 .mt_3()
                 .child(if page == 8 {
-                    "Язык дат в шаблонах"
+                    lang.text("Язык дат в шаблонах", "Date language in templates")
                 } else {
-                    "Язык даты в имени"
+                    lang.text("Язык даты в имени", "File name date language")
                 });
             let bg = desk.selected();
             for (i, (locale, label)) in [
@@ -2672,7 +3279,7 @@ impl Preferences {
             {
                 languages = languages.child(
                     div()
-                        .id(("journal-locale", i))
+                        .id(("journal-locale", slot * 2 + i))
                         .px_3()
                         .py_1()
                         .rounded_md()
@@ -2681,6 +3288,7 @@ impl Preferences {
                         .hover(move |d| d.bg(bg))
                         .child(label)
                         .on_click(cx.listener(move |s, _, _, cx| {
+                            s.saved_locales[slot] = saved;
                             s.journal_locales[slot] = locale;
                             s.error.clear();
                             cx.notify();
@@ -2688,10 +3296,24 @@ impl Preferences {
                 );
             }
             form=form.child(languages).child(div().mt_1().text_xs().text_color(muted)
-                .child(if page==8 {"D MMMM YYYY · dddd · LL · LT · HH:mm:ss.SSS. Буквальный текст заключайте в [скобки]."}
-                else {"D MMMM YYYY · YYYY-DDDD · GGGG-[W]WW-E. Существующие файлы сохранят свои имена."}));
+                .child(if page==8 {lang.text("D MMMM YYYY · dddd · LL · LT · HH:mm:ss.SSS. Буквальный текст заключайте в [скобки].", "D MMMM YYYY · dddd · LL · LT · HH:mm:ss.SSS. Put literal text in [brackets].")}
+                else {lang.text("D MMMM YYYY · YYYY-DDDD · GGGG-[W]WW-E. Существующие файлы сохранят свои имена.", "D MMMM YYYY · YYYY-DDDD · GGGG-[W]WW-E. Existing files keep their names.")}));
         }
-        let labels = [
+        let labels = if lang == vault::UiLanguage::En {
+            [
+                ("File name format", "YYYY-MM-DD or YYYY/MM/YYYY-MM-DD"),
+                ("Daily note folder", "Leave empty for the vault root"),
+                ("Template for new notes", "Optional, e.g. Templates/Day.md"),
+                ("Template folder", "For example, Templates. Use / for the vault root"),
+                ("Date format", "YYYY-MM-DD"),
+                ("Time format", "HH:mm"),
+                ("Unique file name format", "YYYYMMDDHHmm"),
+                ("Unique note folder", "Leave empty for the vault root"),
+                ("Unique note template", "For example, Templates/Idea.md"),
+                ("Excluded files and folders", "For example, Archive | Drafts/Idea.md"),
+                ("Note composer template", "Leave empty to transfer text directly"),
+            ]
+        } else { [
             ("Формат имени", "YYYY-MM-DD или YYYY/MM/YYYY-MM-DD"),
             ("Папка ежедневных заметок", "Оставьте пустой для корня"),
             (
@@ -2715,7 +3337,7 @@ impl Preferences {
                 "Шаблон компоновщика",
                 "Оставьте пустым для прямого переноса",
             ),
-        ];
+        ] };
         let values = journal_fields(j);
         for i in journal_range(page) {
             let (label, hint) = labels[i];
@@ -2732,7 +3354,7 @@ impl Preferences {
                         .flex()
                         .gap_1()
                         .items_center()
-                        .child(div().flex_1().min_w_0().child(Input::new(&self.fields[i])))
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.fields[i]).aria_label(label)))
                         .when(matches!(i, 1..=3 | 7..=10), |d| {
                             d.child(
                                 div()
@@ -2743,9 +3365,9 @@ impl Preferences {
                                     .rounded_md()
                                     .bg(desk.selected())
                                     .child(if self.suggestions == Some(i) {
-                                        "Скрыть"
+                                        lang.text("Скрыть", "Hide")
                                     } else {
-                                        "Выбрать"
+                                        lang.text("Выбрать", "Choose")
                                     })
                                     .on_click(cx.listener(move |s, _, _, cx| {
                                         s.suggestions = if s.suggestions == Some(i) {
@@ -2758,16 +3380,21 @@ impl Preferences {
                             )
                         }),
                 );
+            if journal_fields(&edited)[i] != values[i] && self.journal_base[i] == values[i] {
+                let saved = if values[i].is_empty() { self.language.text("пусто","empty") } else { values[i] };
+                form = form.child(div().text_xs().text_color(muted)
+                    .child(format!("{} · {saved}",self.language.text("Сохранено","Saved"))));
+            }
             if self.journal_base[i] != values[i] {
                 let mut conflict = div()
                     .mt_1()
                     .text_sm()
-                    .child(format!("Сейчас в настройках · {}", values[i]));
+                    .child(format!("{} · {}",lang.text("Сейчас в настройках","Current value"), values[i]));
                 let bg = desk.selected();
                 let mut actions = div().flex().gap_2().flex_wrap();
                 for (use_saved, label) in [
-                    (true, "Подставить актуальное"),
-                    (false, "Оставить введённое"),
+                    (true, lang.text("Подставить актуальное", "Use saved value")),
+                    (false, lang.text("Оставить введённое", "Keep draft")),
                 ] {
                     let value = values[i].to_owned();
                     actions = actions.child(
@@ -2844,25 +3471,21 @@ impl Preferences {
             form = self.path_choices(form, i, desk, cx);
         }
         let example = match page {
-            12 => "Без {{content}} текст добавляется в конец шаблона".into(),
+            12 => lang.text("Без {{content}} текст добавляется в конец шаблона", "Without {{content}}, text is appended to the template").into(),
             9 => edited
                 .unique_example()
-                .map(|p| format!("Пример · {p}"))
+                .map(|p| format!("{} · {p}",lang.text("Пример","Example")))
                 .unwrap_or_else(|e| e),
             10 => edited
                 .exclusion_count()
-                .map(|n| format!("Исключений · {n}"))
+                .map(|n| format!("{} · {n}", lang.text("Исключений","Exclusions")))
                 .unwrap_or_else(|e| e),
-            _ => match edited.examples() {
-                Ok([path, date, time]) => {
-                    if page == 7 {
-                        format!("Сегодня · {path}")
-                    } else {
-                        format!("Пример · {date}   {time}")
-                    }
-                }
-                Err(e) => e,
-            },
+            7 => edited.daily_example()
+                .map(|path| format!("{} · {path}",self.language.text("Сегодня","Today")))
+                .unwrap_or_else(|e| e),
+            _ => edited.template_examples()
+                .map(|[date,time]| format!("{} · {date}   {time}",self.language.text("Пример","Example")))
+                .unwrap_or_else(|e| e),
         };
         form.child(div().mt_3().child(example)).child(
             div()
@@ -2873,14 +3496,14 @@ impl Preferences {
                 .items_center()
                 .child(self.button(
                     910 + page,
-                    "Сохранить".into(),
+                    self.language.text("Сохранить","Save").into(),
                     Setting::SaveJournal(page),
                     cx,
                 ))
                 .child(div().text_color(muted).child(if &edited == j {
-                    "Сохранено"
+                    self.language.text("Сохранено","Saved")
                 } else {
-                    "Есть изменения"
+                    self.language.text("Есть изменения","Unsaved changes")
                 })),
         )
     }

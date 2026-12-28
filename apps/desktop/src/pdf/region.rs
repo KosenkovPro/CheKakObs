@@ -102,35 +102,43 @@ impl Region {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(finish.clone()))
             .on_mouse_up_out(MouseButton::Left, cx.listener(finish))
-            .child(
-                canvas(
-                    move |b, _, _| {
-                        let width = b.size.width.min(b.size.height * ratio);
-                        let height = width / ratio;
-                        let fit = Bounds::new(
-                            b.center() - point(width * 0.5, height * 0.5),
-                            size(width, height),
-                        );
-                        bounds.set(fit);
-                        fit
-                    },
-                    move |_, fit, w, _| {
-                        let Some(rect) = rect else {
-                            return;
-                        };
-                        let [l, t, r, b] = rect.map(|v| v as f32 / 65535.);
-                        let origin = fit.origin + point(fit.size.width * l, fit.size.height * t);
-                        let area = Bounds::new(
-                            origin,
-                            size(fit.size.width * (r - l), fit.size.height * (b - t)),
-                        );
-                        w.paint_quad(fill(area, rgba(0x806aff55)));
-                        w.paint_quad(outline(area, rgb(0x6246cc), BorderStyle::Solid));
-                    },
-                )
-                .size_full(),
-            )
+            .child(layer(ratio, rect, Some(bounds)))
     }
+}
+
+pub(super) fn layer(
+    ratio: f32,
+    rect: Option<[u16; 4]>,
+    bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
+) -> impl IntoElement {
+    canvas(
+        move |b, _, _| {
+            let width = b.size.width.min(b.size.height * ratio);
+            let height = width / ratio;
+            let fit = Bounds::new(
+                b.center() - point(width * 0.5, height * 0.5),
+                size(width, height),
+            );
+            if let Some(bounds) = &bounds {
+                bounds.set(fit);
+            }
+            fit
+        },
+        move |_, fit, w, _| {
+            let Some(rect) = rect else {
+                return;
+            };
+            let [l, t, r, b] = rect.map(|v| v as f32 / 65535.);
+            let origin = fit.origin + point(fit.size.width * l, fit.size.height * t);
+            let area = Bounds::new(
+                origin,
+                size(fit.size.width * (r - l), fit.size.height * (b - t)),
+            );
+            w.paint_quad(fill(area, rgba(0x806aff55)));
+            w.paint_quad(outline(area, rgb(0x6246cc), BorderStyle::Solid));
+        },
+    )
+    .size_full()
 }
 
 impl Desk {

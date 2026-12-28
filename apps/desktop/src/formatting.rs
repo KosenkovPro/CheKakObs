@@ -1,5 +1,14 @@
 use super::*;
 
+const LINE_CLIP: &str = "CheKakObs/lines/v1";
+
+fn write_lines(text: String, cx: &mut App) {
+    live_table::write_clipboard(
+        ClipboardItem::new_string_with_metadata(text, LINE_CLIP.to_owned()),
+        cx,
+    );
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum RangeKey {
     Copy,
@@ -7,7 +16,7 @@ pub(super) enum RangeKey {
     Clear,
 }
 
-fn whole_rectangle(e: &EditorState) -> bool {
+pub(super) fn whole_rectangle(e: &EditorState) -> bool {
     let sel = e.selected_range();
     if sel.is_empty() || e.selections().len() != 1 {
         return false;
@@ -20,6 +29,36 @@ fn whole_rectangle(e: &EditorState) -> bool {
         return false;
     }
     vault::is_cell_rectangle(&src, sel)
+}
+
+pub(super) fn markdown_body(
+    text: &gpui_component::input::Rope,
+    ranges: &[std::ops::Range<usize>],
+) -> bool {
+    vault::markdown_pair_positions(text.to_string(), ranges)
+}
+
+fn markdown_selection_pair(
+    text: &gpui_component::input::Rope,
+    start: usize,
+    open: char,
+) -> Option<char> {
+    if matches!(open, '*' | '_' | '~' | '=') {
+        return Some(open);
+    }
+    selection_pair(text, start, open)
+}
+
+pub(super) fn surround_policy(
+    p: &vault::Workspace,
+) -> Option<fn(&gpui_component::input::Rope, usize, char) -> Option<char>> {
+    if !p.auto_surround {
+        None
+    } else if p.pair_markdown() {
+        Some(markdown_selection_pair)
+    } else {
+        Some(selection_pair)
+    }
 }
 
 pub(super) fn selection_pair(
@@ -44,7 +83,7 @@ pub(super) fn selection_pair(
 enum MarkdownEdit<'a> {
     Command(&'a Cmd),
     Toggle(usize),
-    Grip(usize, &'a Cmd),
+    Grip(&'a std::ops::Range<usize>, bool, &'a Cmd),
     Paste(&'a str),
 }
 impl Desk {
@@ -57,6 +96,10 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let smart_lists = self.workspace.smart_lists_enabled();
+        if !smart_lists && !matches!(key, vault::ListKey::Enter | vault::ListKey::Continue | vault::ListKey::Backspace) {
+            return false;
+        }
         let tab = if detached {
             self.window_tab(w.window_handle())
         } else {
@@ -83,6 +126,11 @@ impl Desk {
         {
             return false;
         }
+        // Let GPUI expand the generated fence before list continuation,
+        // including inside a blockquote.
+        if key == vault::ListKey::Enter && state.can_split_markdown_fence() {
+            return false;
+        }
         let selections = state.selections();
         let text = state.text();
         // Keep ordinary paragraphs on GPUI's fast path, including long lines.
@@ -90,6 +138,9 @@ impl Desk {
         for (r, _) in &selections {
             let row = text.byte_to_line_idx(r.start, LineType::LF);
             let start = text.line_to_byte_idx(row, LineType::LF);
+            if !smart_lists && text.slice(start..).chars().find(|c| !matches!(c, ' ' | '\t')) != Some('>') {
+                return false;
+            }
             if key == vault::ListKey::Backspace {
                 if !r.is_empty()
                     || start == r.start
@@ -119,12 +170,13 @@ impl Desk {
             }
         }
         let src = state.value();
-        let Some(edit) = vault::list_edit(
+        let Some(edit) = vault::list_key_edit(
             &src,
             &selections,
             key,
             self.workspace.indent as usize,
             self.workspace.hard_tabs,
+            smart_lists,
         ) else {
             return false;
         };
@@ -183,9 +235,6 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<bool> {
-        if !self.workspace.live {
-            return Ok(false);
-        }
         let tab = if detached {
             self.window_tab(w.window_handle())
         } else {
@@ -202,7 +251,19 @@ impl Desk {
             return Ok(false);
         };
         let e = t.e.read(cx);
-        if !e.focus_handle(cx).is_focused(w) || e.is_composing() || !whole_rectangle(e) {
+        if !e.focus_handle(cx).is_focused(w) || e.is_composing() {
+            return Ok(false);
+        }
+        if key != RangeKey::Clear && e.selections().iter().all(|(r, _)| r.is_empty()) {
+            self.edit_markdown(
+                t.e.entity_id(),
+                MarkdownEdit::Command(&Cmd::LineClipboard(key == RangeKey::Cut)),
+                w,
+                cx,
+            )?;
+            return Ok(true);
+        }
+        if !self.workspace.live || !whole_rectangle(e) {
             return Ok(false);
         }
         let clip = if key != RangeKey::Clear {
@@ -288,14 +349,33 @@ impl Desk {
         let e = t.e.read(cx);
         let ranges = e.selections();
         let content = item.text();
+        let rectangle = self.workspace.live && whole_rectangle(e);
+        let rich = ranges.len() == 1 && self.workspace.convert_html()
+            && item.metadata().is_none()
+            && content.as_ref().is_some_and(|s| !s.is_empty() && s.len() <= 1_048_576)
+            && paste_html::available();
+        // Keep the original table paste route if native HTML lookup fails.
+        if rich && (rectangle || (self.workspace.live && t.live.in_cell(e)
+            && content.as_deref().is_some_and(|s| s.contains(['\t','\n','\r']))))
+        {
+            self.paste_html(t.e.entity_id(), Some(item), w, cx)?;
+            return Ok(true);
+        }
         // Preserve the shape of copied rows even for one column or one empty cell.
         if self.workspace.live
-            && (whole_rectangle(e)
+            && (rectangle
                 || (item.metadata().map(String::as_str) == Some(live_table::TABLE_CLIP)
                     && t.live.in_cell(e)))
             && let Some(text) = content.as_deref()
         {
             self.edit_markdown(t.e.entity_id(), MarkdownEdit::Paste(text), w, cx)?;
+            return Ok(true);
+        }
+        if item.metadata().map(String::as_str) == Some(LINE_CLIP)
+            && ranges.iter().all(|(range, _)| range.is_empty())
+            && let Some(text) = content.as_deref()
+        {
+            self.paste_note_lines(t.e.entity_id(), text, w, cx)?;
             return Ok(true);
         }
         let prepared = content.as_deref().and_then(|value| {
@@ -325,6 +405,10 @@ impl Desk {
         if ranges.len() != 1 {
             return Ok(false);
         }
+        if rich {
+            self.paste_html(t.e.entity_id(), Some(item), w, cx)?;
+            return Ok(true);
+        }
         if !self.workspace.live || !t.live.in_cell(t.e.read(cx)) {
             return Ok(false);
         }
@@ -337,14 +421,25 @@ impl Desk {
     pub(super) fn table_grip_action(
         &mut self,
         id: EntityId,
-        at: usize,
+        span: &std::ops::Range<usize>,
+        reversed: bool,
         action: &Cmd,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
-        self.edit_markdown(id, MarkdownEdit::Grip(at, action), w, cx)
+        self.edit_markdown(id, MarkdownEdit::Grip(span, reversed, action), w, cx)
     }
-    fn apply_note_paste(
+    pub(super) fn paste_html_cells(
+        &mut self,
+        id: EntityId,
+        tsv: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        self.edit_markdown(id, MarkdownEdit::Paste(tsv), w, cx)
+    }
+
+    pub(super) fn apply_note_paste(
         &mut self,
         editor: Entity<EditorState>,
         edit: vault::FormatEdit,
@@ -361,10 +456,11 @@ impl Desk {
                 return Err("Вставка затрагивает свойства заметки".into());
             }
             state.focus(w, cx);
-            if changed && !state.replace_exact_edit(edit.range, edit.text, w, cx) {
+            if !changed {
+                state.set_selections(edit.selections, cx);
+            } else if !state.replace_exact_selection_edit(edit.range, edit.text, edit.selections, w, cx) {
                 return Err("Редактор отклонил вставку".into());
             }
-            state.set_selections(edit.selections, cx);
             Ok(changed)
         })?;
         if changed {
@@ -376,6 +472,28 @@ impl Desk {
         }
         cx.notify();
         Ok(())
+    }
+
+    pub(super) fn paste_note_lines(
+        &mut self,
+        id: EntityId,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        let tab = self.tabs.iter().find(|t| t.e.entity_id() == id).ok_or("Заметка закрыта")?;
+        let state = tab.e.read(cx);
+        if tab.opening
+            || tab.conflict.is_some()
+            || tab.picture_paste.pending()
+            || !state.is_editable()
+            || state.is_composing()
+            || self.v.changed(&tab.n.path, &tab.n.rev)
+        {
+            return Err("Заметка изменилась или недоступна для вставки".into());
+        }
+        let edit = vault::paste_lines(&state.value(), &state.selections(), text)?;
+        self.apply_note_paste(tab.e.clone(), edit, w, cx)
     }
 
     pub(super) fn paste_note_text(
@@ -411,9 +529,22 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
+        if matches!(command, Cmd::Cells(live_table::Cells::ChooseSize)) {
+            return self.choose_table_size(id, w, cx);
+        }
         if matches!(command, Cmd::PastePicture) {
             let item = live_table::clipboard(cx);
             return self.paste_picture(id, item, w, cx);
+        }
+        if let Cmd::LocalLinkHistory(undo) = command {
+            return self.local_link_history(id, *undo, w, cx);
+        }
+        if matches!(command, Cmd::PasteLines) {
+            let text = live_table::read_cells(cx).ok_or("В буфере обмена нет текста")?;
+            return self.paste_note_lines(id, &text, w, cx);
+        }
+        if matches!(command, Cmd::PasteHtml) {
+            return self.paste_html(id, None, w, cx);
         }
         if let Cmd::PasteText(as_link) = command {
             let text = live_table::clipboard(cx)
@@ -449,6 +580,45 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> vault::Result<()> {
+        self.edit_markdown_at(id, command, None, w, cx)
+    }
+
+    pub(crate) fn format_outline_heading(
+        &mut self,
+        id: EntityId,
+        row: usize,
+        style: vault::LineStyle,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        self.edit_markdown_at(
+            id,
+            MarkdownEdit::Command(&Cmd::Lines(style)),
+            Some(row),
+            w,
+            cx,
+        )
+    }
+
+    pub(crate) fn outline_section(
+        &mut self,
+        id: EntityId,
+        row: usize,
+        action: vault::SectionAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
+        self.edit_markdown_at(id, MarkdownEdit::Command(&Cmd::Section(action)), Some(row), w, cx)
+    }
+
+    fn edit_markdown_at(
+        &mut self,
+        id: EntityId,
+        command: MarkdownEdit<'_>,
+        heading: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> vault::Result<()> {
         let tab = self
             .tabs
             .iter()
@@ -461,6 +631,17 @@ impl Desk {
         let state = editor.read(cx);
         if state.is_composing() {
             return Err("Завершите ввод перед форматированием".into());
+        }
+        if let MarkdownEdit::Command(cmd @ (Cmd::CopyCodeBlock | Cmd::SelectCodeBlock | Cmd::CopySection
+            | Cmd::Occurrence(_) | Cmd::CursorVertical(_) | Cmd::CycleCursor(_))) = command {
+            if tab.opening || cx.has_active_drag() || tab.picture_paste.pending()
+                || state.context_menu_capabilities().is_masked()
+            {
+                return Err("Дождитесь завершения операции в редакторе".into());
+            }
+            self.status = editor_menu::readonly_action(&editor, cmd, self.appearance.language, w, cx)?;
+            cx.notify();
+            return Ok(());
         }
         if let MarkdownEdit::Command(Cmd::Surround(open)) = command {
             if tab.opening
@@ -495,6 +676,8 @@ impl Desk {
         let src = state.value();
         let ranges = state.selections();
         let mut pending_link = None;
+        let mut section_moves = None;
+        let mut cut_lines = None;
         let edit = match command {
             MarkdownEdit::Command(
                 cmd @ (Cmd::EditLink
@@ -557,10 +740,10 @@ impl Desk {
             }
             MarkdownEdit::Paste(_)
             | MarkdownEdit::Command(Cmd::Cells(_))
-            | MarkdownEdit::Grip(_, Cmd::Cells(_)) => {
+            | MarkdownEdit::Grip(_, _, Cmd::Cells(_)) => {
                 use live_table::Cells::*;
                 let sel = match command {
-                    MarkdownEdit::Grip(at, _) => at..at,
+                    MarkdownEdit::Grip(span, _, _) => span.clone(),
                     _ => {
                         let [(r, _)] = ranges.as_slice() else {
                             return Err("Выберите один диапазон".into());
@@ -583,7 +766,7 @@ impl Desk {
                         vault::replace_cells(&src, sel.clone(), None)?
                     }
                     MarkdownEdit::Command(Cmd::Cells(scope))
-                    | MarkdownEdit::Grip(_, Cmd::Cells(scope)) => {
+                    | MarkdownEdit::Grip(_, _, Cmd::Cells(scope)) => {
                         let selecting = matches!(scope, SelectRow | SelectColumn | SelectTable);
                         let scope = match scope {
                             CopyRange => vault::TableCopy::Range,
@@ -594,9 +777,10 @@ impl Desk {
                         };
                         if selecting {
                             let span = vault::table_selection(&src, sel, scope)?;
+                            let reversed = matches!(command, MarkdownEdit::Grip(_, true, _));
                             editor.update(cx, |state, cx| {
                                 state.focus(w, cx);
-                                state.set_selected_range(span, cx);
+                                state.set_selected_range_with_direction(span, reversed, cx);
                             });
                             w.refresh();
                             return Ok(());
@@ -611,8 +795,8 @@ impl Desk {
                     _ => unreachable!(),
                 }
             }
-            MarkdownEdit::Grip(at, Cmd::Table(action)) => {
-                vault::edit_table(&src, &[(at..at, false)], *action)?
+            MarkdownEdit::Grip(span, _, Cmd::Table(action)) => {
+                vault::edit_table(&src, &[(span.clone(), false)], *action)?
             }
             MarkdownEdit::Toggle(at) => {
                 if !src
@@ -642,6 +826,23 @@ impl Desk {
                     vault::toggle_code_blocks(&src, &ranges)?
                 }
             }
+            MarkdownEdit::Command(Cmd::LineClipboard(cut)) => {
+                if tab.opening || state.context_menu_capabilities().is_masked() || cx.has_active_drag() {
+                    return Err("Копирование строк сейчас недоступно".into());
+                }
+                if *cut && (!state.is_editable() || tab.picture_paste.pending()) {
+                    return Err("Нельзя вырезать строки в этой заметке".into());
+                }
+                let text = vault::copy_lines(&src, &ranges)?;
+                if !*cut {
+                    write_lines(text, cx);
+                    self.status = "Строки скопированы".into();
+                    cx.notify();
+                    return Ok(());
+                }
+                cut_lines = Some(text);
+                vault::reorder_lines(&src, &ranges, vault::LineAction::DeleteLines)?
+            }
             MarkdownEdit::Command(Cmd::ReorderLines(action)) => {
                 if tab.opening {
                     return Err("Дождитесь открытия заметки".into());
@@ -655,7 +856,16 @@ impl Desk {
                 if tab.opening || (action.changes_text() && !state.is_editable()) {
                     return Err("Редактор недоступен для этой команды".into());
                 }
-                vault::edit_section(&src, &ranges, *action)?
+                let (edit, moves) = if let Some(row) = heading {
+                    // Target the chosen title without changing the selections before
+                    // validation. Undo must restore the original editor cursors.
+                    let at = state.text().line_to_byte_idx(row, ropey::LineType::LF);
+                    vault::edit_section_with_order(&src, &[(at..at, false)], *action)?
+                } else {
+                    vault::edit_section_with_order(&src, &ranges, *action)?
+                };
+                section_moves = Some(moves);
+                edit
             }
             MarkdownEdit::Command(Cmd::ListEdit(key)) => {
                 if !state.is_editable() || tab.opening {
@@ -703,6 +913,30 @@ impl Desk {
                 }
                 vault::edit_callouts(&src, &ranges, action)?
             }
+            MarkdownEdit::Command(Cmd::InsertBaseBlock) => {
+                if tab.opening || !state.is_editable() {
+                    return Err("Редактор недоступен для этой команды".into());
+                }
+                vault::insert_base_block(&src, &ranges)?
+            }
+            MarkdownEdit::Command(Cmd::InsertQuery) => {
+                if tab.opening || !state.is_editable() {
+                    return Err("Редактор недоступен для этой команды".into());
+                }
+                vault::insert_query(&src, &ranges)?
+            }
+            MarkdownEdit::Command(Cmd::InsertMermaid) => {
+                if tab.opening || !state.is_editable() {
+                    return Err("Редактор недоступен для этой команды".into());
+                }
+                vault::insert_mermaid(&src, &ranges)?
+            }
+            MarkdownEdit::Command(Cmd::InsertMath(display)) => {
+                if tab.opening || !state.is_editable() {
+                    return Err("Редактор недоступен для этой команды".into());
+                }
+                vault::insert_math(&src, &ranges, *display)?
+            }
             MarkdownEdit::Command(Cmd::InsertFootnote(inline)) => {
                 if !state.is_editable() {
                     return Err("Заметка доступна только для чтения".into());
@@ -726,11 +960,28 @@ impl Desk {
                 }
                 vault::edit_table(&src, &target, *action)?
             }
-            MarkdownEdit::Command(Cmd::Lines(style)) => vault::format_lines(&src, &ranges, *style)?,
+            MarkdownEdit::Command(Cmd::Lines(style)) => {
+                if tab.opening || !state.is_editable() {
+                    return Err(self.appearance.language.text(
+                        "Редактор недоступен для этой команды",
+                        "The editor is unavailable for this command",
+                    ).into());
+                }
+                if let Some(row) = heading {
+                    // Submit the target as a temporary selection. Keep the
+                    // editor cursors intact until the atomic replacement.
+                    let at = state.text().line_to_byte_idx(row, ropey::LineType::LF);
+                    vault::format_lines(&src, &[(at..at, false)], *style)?
+                } else {
+                    vault::format_lines(&src, &ranges, *style)?
+                }
+            }
             _ => return Err("Нет команды оформления".into()),
         };
         if let MarkdownEdit::Command(
             cmd @ (Cmd::ReorderLines(_)
+            | Cmd::Lines(_)
+            | Cmd::LineClipboard(_)
             | Cmd::Section(_)
             | Cmd::EditCaption
             | Cmd::ToggleEmbed
@@ -751,16 +1002,43 @@ impl Desk {
                     return Err("Содержимое редактора изменилось".into());
                 }
                 field.focus(w, cx);
-                if changed && !field.replace_exact_edit(edit.range, edit.text, w, cx) {
-                    return Err("Редактор отклонил правку".into());
+                if matches!(
+                    cmd,
+                    Cmd::Section(_) | Cmd::LineClipboard(_) | Cmd::ReorderLines(_) | Cmd::Lines(_)
+                ) {
+                    if field.selections() != ranges {
+                        return Err("Выделение изменилось".into());
+                    }
+                    if changed {
+                        if !field.replace_exact_selection_edit(
+                            edit.range, edit.text, edit.selections, w, cx,
+                        ) {
+                            return Err("Редактор отклонил правку".into());
+                        }
+                    } else {
+                        field.set_selections(edit.selections, cx);
+                    }
+                    groups::reveal_selections(
+                        field,
+                        field.selections().iter().map(|(range, _)| range),
+                        cx,
+                    );
+                } else {
+                    if changed && !field.replace_exact_edit(edit.range, edit.text, w, cx) {
+                        return Err("Редактор отклонил правку".into());
+                    }
+                    field.set_selections(edit.selections, cx);
                 }
-                if matches!(cmd, Cmd::Section(_)) {
-                    groups::reveal_selection(field, &edit.selections[0].0, cx);
-                }
-                field.set_selections(edit.selections, cx);
                 Ok(())
             })?;
+            if changed && let Some(text) = cut_lines {
+                write_lines(text, cx);
+            }
             self.status = if changed {
+                if let Some(moves) = section_moves {
+                    let change = outline::Transition::new(&src, &editor.read(cx).value(), moves);
+                    self.record_section_change(id, change, w.window_handle());
+                }
                 self.preview_draft(&editor, cx);
                 self.checkpoint(cx);
                 match cmd {
@@ -773,13 +1051,29 @@ impl Desk {
                     Cmd::ResizeImage(_) => "Размер изображения изменён · Ctrl+Z для отмены",
                     Cmd::EditCaption => "Введите подпись · Ctrl+Z для отмены",
                     Cmd::ToggleEmbed => "Отображение ссылки изменено · Ctrl+Z для отмены",
-                    Cmd::Section(_) => "Уровни заголовков раздела изменены · Ctrl+Z для отмены",
-                    _ => "Строки изменены · Ctrl+Z для отмены",
+                    Cmd::Section(vault::SectionAction::MoveUp | vault::SectionAction::MoveDown) => {
+                        "Порядок разделов изменён · Ctrl+Z для отмены"
+                    }
+                    Cmd::Section(_) => "Уровни заголовков изменены · Ctrl+Z для отмены",
+                    Cmd::ReorderLines(vault::LineAction::InsertRule) => self.appearance.language.text("Горизонтальная черта вставлена", "Horizontal rule inserted"),
+                    Cmd::Lines(vault::LineStyle::ClearHeading) => self.appearance.language.text("Оформление заголовков снято", "Heading formatting removed"),
+                    Cmd::LineClipboard(true) => "Строки вырезаны · Ctrl+Z для отмены",
+                    _ => self.appearance.language.text("Строки изменены · Ctrl+Z для отмены", "Lines changed · Undo to revert"),
                 }
+            } else if matches!(cmd, Cmd::Section(vault::SectionAction::SelectBody)) {
+                self.appearance.language.text("Содержимое раздела выделено", "Section contents selected")
             } else if matches!(cmd, Cmd::Section(vault::SectionAction::Select)) {
-                "Раздел выделен вместе с подразделами"
+                if editor.read(cx).selections().len() > 1 {
+                    "Разделы выделены вместе с подразделами"
+                } else {
+                    "Раздел выделен вместе с подразделами"
+                }
             } else if matches!(cmd, Cmd::Section(_)) {
-                "Переход к заголовку"
+                if editor.read(cx).selections().len() > 1 {
+                    "Переход к заголовкам"
+                } else {
+                    "Переход к заголовку"
+                }
             } else if matches!(cmd, Cmd::ResizeImage(vault::ImageSize::Select)) {
                 "Введите ширину или размер, например 480x320"
             } else if matches!(cmd, Cmd::ResizeImage(_)) {
@@ -789,7 +1083,7 @@ impl Desk {
             } else if select {
                 "Строки выделены"
             } else {
-                "Строки не изменились"
+                self.appearance.language.text("Строки не изменились", "Lines unchanged")
             }
             .into();
             cx.notify();

@@ -1,0 +1,937 @@
+use super::*;
+mod actions;
+pub(crate) use self::transfer::transfer_menu;
+mod transfer;
+
+pub(crate) fn files_dragging(w: &Window, cx: &App) -> bool {
+    tabs::active::<actions::Drag>(w, cx)
+}
+use gpui_component::WindowExt as _;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, rc::Rc};
+
+#[derive(Default)]
+pub(super) struct Explorer {
+    pub(super) visible: bool,
+    folds: BTreeSet<String>,
+    source: std::sync::Weak<Vault>,
+    order: vault::TreeOrder,
+    rows: Option<Rc<Vec<String>>>,
+    request: Option<Arc<()>>,
+    generation: u64,
+    motion: drag_scroll::Motion,
+    scroll: UniformListScrollHandle,
+    selection: tree_selection::Selection,
+    selection_version: u64,
+    message: Option<&'static str>,
+    cursor: Option<String>,
+    follow: Option<String>,
+    reveal: Option<String>,
+}
+
+fn current(d: &Desk, h: AnyWindowHandle) -> Option<String> {
+    d.window_blanks
+        .get(&h.window_id())
+        .and_then(|b| b.iter().position(|v| *v))
+        .map_or_else(
+            || d.window_tab(h).map(|t| t.n.path.clone()),
+            |i| d.linked_tab(h, i).map(|l| l.path(d).to_owned()),
+        )
+}
+
+impl Explorer {
+    pub(super) fn snapshot_folds(&self) -> Vec<String> {
+        use vault::WindowSearch;
+        let mut bytes = 0;
+        self.folds
+            .iter()
+            .filter(|p| WindowSearch::valid_fold(p))
+            .take(WindowSearch::MAX_FOLDS)
+            .take_while(|p| {
+                bytes += p.len();
+                bytes <= WindowSearch::MAX_FOLD_BYTES
+            })
+            .cloned()
+            .collect()
+    }
+    pub(super) fn new(saved: Option<&vault::WindowSearch>) -> Self {
+        Self {
+            visible: saved.is_some_and(|s| s.files_visible),
+            folds: saved
+                .into_iter()
+                .flat_map(|s| s.file_folds.iter().cloned())
+                .collect(),
+            ..Default::default()
+        }
+    }
+    fn invalidate(&mut self) {
+        self.rows = None;
+        self.request = None;
+        self.generation += 1;
+    }
+    fn fresh(&self, d: &Desk) -> bool {
+        d.workspace.files_enabled
+            && self.source.ptr_eq(&Arc::downgrade(&d.v))
+            && self.order == d.workspace.tree_order.unwrap_or_default()
+    }
+    fn reveal_path(&mut self, d: &Desk, path: String) {
+        let count = self.folds.len();
+        if d.v.expand_tree_path(&path, &mut self.folds).is_ok() {
+            if count != self.folds.len() {
+                self.invalidate();
+            }
+            self.reveal = Some(path);
+        }
+    }
+}
+
+impl Popout {
+    pub(super) fn show_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.search.input.read(cx).is_composing() {
+            return;
+        }
+        if self.search.visible {
+            self.hide_search(w, cx);
+        }
+        self.marks = false;
+        self.files.visible = true;
+        self.file_focus.focus(w, cx);
+        self.last_left = Some("files");
+        cx.notify();
+    }
+    pub(super) fn hide_files(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.file_focus.is_focused(w) {
+            self.close_palette(w, cx);
+        }
+        self.files.visible = false;
+        self.last_left = Some("files");
+        cx.notify();
+    }
+
+    pub(super) fn sync_files(
+        &mut self,
+        parent: &Entity<Desk>,
+        h: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let d = parent.read(cx);
+        let f = &mut self.files;
+        f.visible &= d.workspace.files_enabled;
+        if !f.visible {
+            f.request = None;
+            return;
+        }
+        if !f.fresh(d) {
+            f.invalidate();
+            f.source = Arc::downgrade(&d.v);
+            f.order = d.workspace.tree_order.unwrap_or_default();
+            f.folds.retain(|p| d.v.all_folder_paths().contains(p));
+            f.cursor
+                .take_if(|path| !tree_selection::selectable(&d.v, path, &f.folds));
+            f.follow = None;
+        }
+        if f.rows.is_none() && f.request.is_none() {
+            f.selection.refresh(&d.v, &f.folds, false);
+        }
+        let active = current(d, h).filter(|_| d.workspace.follow_active_file);
+        if active != f.follow && f.selection.files.is_empty() && !cx.has_active_drag() {
+            f.follow = active.clone();
+            if let Some(path) = active {
+                f.reveal_path(d, path);
+            }
+        }
+        if f.rows.is_none() && f.request.is_none() {
+            if let Some(cache) = d
+                .tree_cache
+                .as_ref()
+                .filter(|c| c.matches(&d.v, &f.folds) && c.order == f.order)
+            {
+                f.rows = Some(cache.paths.clone());
+            } else {
+                let vault = d.v.clone();
+                let folds = f.folds.clone();
+                let order = f.order;
+                let signal = Arc::downgrade(f.request.insert(Arc::new(())));
+                let cancel = signal.clone();
+                let task = cx.background_executor().spawn(async move {
+                    vault
+                        .tree_with_dates(&folds, order, || cancel.strong_count() == 0)
+                        .0
+                });
+                cx.spawn(async move |this, cx| {
+                    let rows = task.await;
+                    let _ = this.update(cx, |p, cx| {
+                        if signal.strong_count() > 0 {
+                            p.files.request = None;
+                            p.files.rows = Some(Rc::new(rows));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        if let Some(rows) = &f.rows
+            && let Some(path) = f.reveal.take()
+            && let Some(i) = rows.iter().position(|p| *p == path)
+        {
+            f.cursor = Some(path);
+            f.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+    }
+
+    pub(super) fn files_key(
+        &mut self,
+        e: &KeyDownEvent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let k = &e.keystroke;
+        let m = k.modifiers;
+        if !self.files.visible || !self.file_focus.is_focused(w) {
+            return false;
+        }
+        let key = k.key.as_str();
+        if key == "enter" && m.secondary(cx) && (m.alt || !m.shift) {
+            let Some(desk) = self.desk.upgrade() else { return false };
+            let d = desk.read(cx);
+            let Some(path) = self.files.cursor.clone().or_else(|| current(d, w.window_handle()))
+                .filter(|p| d.v.contains_note(p) && self.files.rows.as_ref().is_some_and(|rows| rows.contains(p)))
+            else { return false };
+            w.prevent_default();
+            cx.stop_propagation();
+            if !e.is_held {
+                if m.alt {
+                    let op = if m.shift { "openDown" } else { "openRight" };
+                    self.explorer_click(op, &json!({"path":path}), w, cx);
+                } else {
+                    let _ = self.file_action("open", Some(&path), true, w, cx);
+                }
+            }
+            return true;
+        }
+        if m.alt { return false; }
+        if m.control || m.platform {
+            if !matches!(key, "a" | "c" | "space") {
+                return false;
+            }
+            w.prevent_default();
+            cx.stop_propagation();
+            if e.is_held {
+                return true;
+            }
+            let cursor = self.files.cursor.clone();
+            match key {
+                "a" => {
+                    let _ = self.file_action("selectAll", None, false, w, cx);
+                }
+                "space" => {
+                    let _ = self.file_action("toggle", cursor.as_deref(), false, w, cx);
+                }
+                _ => {
+                    let mut a = if self.files.selection.files.is_empty() {
+                        json!({"path":cursor})
+                    } else {
+                        json!({"selection":true})
+                    };
+                    a["format"] = json!(if m.shift { "link" } else { "path" });
+                    self.explorer_click("copy", &a, w, cx);
+                }
+            }
+            return true;
+        }
+        if !matches!(
+            key,
+            "escape"
+                | "home"
+                | "end"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "enter"
+                | "space"
+                | "f2"
+                | "insert"
+        ) {
+            return false;
+        }
+        cx.stop_propagation();
+        w.prevent_default();
+        if key == "escape" {
+            self.close_palette(w, cx);
+            return true;
+        }
+        let Some(rows) = self.files.rows.as_ref().filter(|r| !r.is_empty()) else {
+            return true;
+        };
+        let at = self
+            .files
+            .cursor
+            .as_ref()
+            .and_then(|path| rows.iter().position(|r| r == path));
+        let i = at.unwrap_or(0);
+        let path = &rows[i];
+        let folder = path.ends_with('/');
+        let folded = self.files.folds.contains(path);
+        let next = match key {
+            "f2" => {
+                let selected = &self.files.selection.files;
+                let path = if selected.is_empty() || selected.contains(path) {
+                    path.clone()
+                } else {
+                    selected.first().unwrap().clone()
+                };
+                if !e.is_held {
+                    self.explorer_click("rename", &json!({"path":path}), w, cx);
+                }
+                return true;
+            }
+            "insert" => {
+                let parent = path.rfind('/').map_or("/", |i| &path[..=i]);
+                let a = json!({"path":parent,"kind":if m.shift{"folder"}else{"note"}});
+                if !e.is_held {
+                    self.explorer_click("create", &a, w, cx);
+                }
+                return true;
+            }
+            "space" if !folder => {
+                let path = path.clone();
+                if !e.is_held {
+                    let _ = self.file_action("toggle", Some(&path), false, w, cx);
+                }
+                return true;
+            }
+            "home" => 0,
+            "end" => rows.len() - 1,
+            "up" => i.saturating_sub(1),
+            "down" => at.map_or(0, |i| (i + 1).min(rows.len() - 1)),
+            "left" | "right" if folder && m.shift => {
+                let op = if key == "left" {
+                    "collapseBranch"
+                } else {
+                    "expandBranch"
+                };
+                let path = path.clone();
+                if !e.is_held {
+                    let _ = self.file_action(op, Some(&path), false, w, cx);
+                }
+                return true;
+            }
+            "left" if !folder || folded => {
+                let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/') else {
+                    return true;
+                };
+                let parent = format!("{parent}/");
+                rows[..i].iter().rposition(|r| *r == parent).unwrap_or(i)
+            }
+            "right" if !folder => return true,
+            "right" if !folded => {
+                if rows.get(i + 1).is_some_and(|r| r.starts_with(path)) {
+                    i + 1
+                } else {
+                    i
+                }
+            }
+            _ => {
+                let op = if !folder {
+                    "open"
+                } else if folded {
+                    "expand"
+                } else {
+                    "collapse"
+                };
+                let path = path.clone();
+                if !e.is_held {
+                    let _ = self.file_action(op, Some(&path), false, w, cx);
+                }
+                return true;
+            }
+        };
+        let row = rows[next].clone();
+        if m.shift {
+            self.files.selection.set_anchor_if_missing(path.clone());
+        }
+        let _ = self.file_action(
+            if m.shift { "range" } else { "focus" },
+            Some(&row),
+            false,
+            w,
+            cx,
+        );
+        true
+    }
+
+    fn check_file_input(&self, w: &mut Window, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let dialog = w.has_active_dialog(cx);
+        let h = w.window_handle();
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        let d = parent.read(cx);
+        if d.jump_busy(cx)
+            || d.mcp_dialog_open()
+            || cx.has_active_drag()
+            || self.search.input.read(cx).is_composing()
+            || self.palette.is_some()
+            || self.blank.input.read(cx).is_composing()
+            || dialog
+            || d.window_slides.contains_key(&h.window_id())
+            || self.blank.quick.is_some()
+            || self.link_choice.is_some()
+            || self.picture.is_some()
+            || self.field_sheet.is_some()
+        {
+            return Err("Finish window input first");
+        }
+        Ok(())
+    }
+
+    fn file_action(
+        &mut self,
+        op: &str,
+        path: Option<&str>,
+        duplicate: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let h = w.window_handle();
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        self.check_file_input(w, cx)?;
+        let d = parent.read(cx);
+        let f = &mut self.files;
+        if !f.visible || !f.fresh(d) || !d.has_window(h) {
+            return Err("Refresh the window explorer");
+        }
+        let rows = f.rows.as_ref().ok_or("Explorer pending")?;
+        f.message = None;
+        match (op, path) {
+            ("collapseAll" | "expandAll", None) => {
+                f.cursor = None;
+                f.selection = Default::default();
+                f.folds.clear();
+                if op == "collapseAll" {
+                    f.folds.clone_from(d.v.all_folder_paths());
+                }
+                f.invalidate();
+            }
+            ("revealActive", None) | ("reveal", Some(_)) => {
+                let target = path
+                    .map(str::to_owned)
+                    .or_else(|| current(d, h))
+                    .ok_or("No active file")?;
+                if !tree_selection::selectable(&d.v, &target, &Default::default()) {
+                    return Err("Path is not indexed");
+                }
+                f.selection = Default::default();
+                f.selection_version += 1;
+                f.reveal_path(d, target);
+            }
+            ("clear", None) => {
+                f.selection = Default::default();
+                f.selection_version += 1;
+            }
+            ("selectAll", None) => {
+                f.selection.all_files(rows, &d.v, &f.folds);
+                f.selection_version += 1;
+                self.file_focus.focus(w, cx);
+            }
+            ("focus" | "select" | "toggle" | "range" | "addRange", Some(p)) => {
+                let i = rows
+                    .iter()
+                    .position(|v| v == p)
+                    .ok_or("Choose a visible file or folder")?;
+                let range = matches!(op, "range" | "addRange");
+                if range && f.selection.anchor.is_none() {
+                    return Err("Set a range anchor first");
+                }
+                if matches!(op, "focus" | "select") {
+                    f.selection = Default::default();
+                    f.selection.set_anchor_if_missing(p.to_owned());
+                }
+                if op != "focus" {
+                    f.selection.select_rows(
+                        rows,
+                        &d.v,
+                        &f.folds,
+                        p,
+                        Modifiers {
+                            control: op != "range",
+                            shift: range,
+                            ..Default::default()
+                        },
+                    );
+                }
+                f.selection_version += 1;
+                f.cursor = Some(p.to_owned());
+                f.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                self.file_focus.focus(w, cx);
+            }
+            ("collapseBranch" | "expandBranch", Some(p))
+                if p.ends_with('/') && rows.iter().any(|r| r == p) =>
+            {
+                for dir in
+                    d.v.all_folder_paths()
+                        .range(p.to_owned()..)
+                        .take_while(|dir| dir.starts_with(p))
+                {
+                    if op == "collapseBranch" {
+                        f.folds.insert(dir.clone());
+                    } else {
+                        f.folds.remove(dir);
+                    }
+                }
+                f.cursor = Some(p.to_owned());
+                self.file_focus.focus(w, cx);
+                f.invalidate();
+            }
+            ("collapse" | "expand", Some(p)) if p.ends_with('/') && rows.iter().any(|r| r == p) => {
+                if (op == "collapse") == f.folds.contains(p) {
+                    return Err("Folder already in requested state");
+                }
+                f.cursor = Some(p.to_owned());
+                f.selection
+                    .select_rows(rows, &d.v, &f.folds, p, Modifiers::default());
+                self.file_focus.focus(w, cx);
+                if !f.folds.remove(p) {
+                    f.folds.insert(p.to_owned());
+                }
+                f.invalidate();
+            }
+            ("open", Some(p)) if !p.ends_with('/') && rows.iter().any(|r| r == p) => {
+                f.selection
+                    .select_rows(rows, &d.v, &f.folds, p, Modifiers::default());
+                f.selection_version += 1;
+                f.cursor = Some(p.to_owned());
+                let path = p.to_owned();
+                let owner = self.owner;
+                let source = f.source.clone();
+                let view = cx.weak_entity();
+                let snapshot = Rc::downgrade(rows);
+                cx.defer(move |cx| {
+                    let _ = owner.update(cx, |_, main, cx| {
+                        let valid = view
+                            .read_with(cx, |p, _| {
+                                p.files.visible
+                                    && p.files
+                                        .rows
+                                        .as_ref()
+                                        .is_some_and(|r| snapshot.ptr_eq(&Rc::downgrade(r)))
+                            })
+                            .unwrap_or(false);
+                        if !valid {
+                            return;
+                        }
+                        parent.update(cx, |d, cx| {
+                            if !source.ptr_eq(&Arc::downgrade(&d.v))
+                                || !d.workspace.files_enabled
+                                || !d.has_window(h)
+                                || d.jump_busy(cx)
+                                || d.mcp_dialog_open()
+                            {
+                                return;
+                            }
+                            let result = if d.v.contains_note(&path) {
+                                search::open_result(
+                                    d, h, path, None, None, duplicate, true, main, cx,
+                                )
+                            } else {
+                                d.open_quick_file(&path, true, main, cx)
+                            };
+                            let _ = view.update(cx, |p, cx| {
+                                p.format_error = result.err();
+                                cx.notify();
+                            });
+                            cx.notify();
+                        });
+                    });
+                });
+            }
+            _ => return Err("Unsupported window explorer operation or stale path"),
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn window_tree(
+        &mut self,
+        name: &str,
+        a: &Value,
+        views: &mut tab_search::Views,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> chekakobs_mcp::Reply {
+        let parent = self.desk.upgrade().ok_or("Workspace closed")?;
+        let h = w.window_handle();
+        self.sync_files(&parent, h, cx);
+        let d = parent.read(cx);
+        if !d.workspace.files_enabled || !d.has_window(h) {
+            return Err("Window explorer unavailable");
+        }
+        let f = &self.files;
+        let active = current(d, h);
+        let order = d.workspace.tree_order.unwrap_or_default();
+        let visible = f.visible;
+        let pending = visible && f.rows.is_none();
+        let token = mcp_session::digest_hex(
+            &json!([
+                a["view"],
+                format!("{:?}", cx.entity_id()),
+                f.generation,
+                f.selection_version,
+                d.workspace.links.markdown,
+                d.enabled(&Cmd::Quick),
+                f.cursor,
+                self.file_focus.is_focused(w),
+                active,
+                order,
+                visible,
+                pending,
+                d.workspace.follow_active_file
+            ])
+            .to_string(),
+        );
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        if (name != "desktop_tree"
+            || offset != 0
+            || a.get("token").is_some()
+            || a.get("itemOffset").is_some())
+            && a["token"] != token
+        {
+            return Err("Refresh desktop_tree from offset zero");
+        }
+        let scroll = f.scroll.0.borrow().base_handle.clone();
+        if name == "desktop_tree" {
+            let mut data = json!({"visible":visible,"pending":pending,"token":token,"order":order,"active":active,"followActive":d.workspace.follow_active_file});
+            data["cursor"] = json!(f.cursor);
+            data["selectedCount"] = json!(f.selection.files.len());
+            data["anchor"] = json!(f.selection.anchor);
+            data["markdownLinks"] = json!(d.workspace.links.markdown);
+            data["focused"] = json!(visible && self.file_focus.is_focused(w));
+            if let Some(rows) = f.rows.as_ref().filter(|_| visible) {
+                let total = rows.len();
+                if offset > total {
+                    return Err("Offset exceeds row count");
+                }
+                let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+                let records =
+                    rows.iter()
+                        .enumerate()
+                        .skip(offset)
+                        .take(limit)
+                        .map(|(index, path)| {
+                            let mut row = d.tree_record(index, path, f.folds.contains(path));
+                            row["selected"] = json!(f.selection.files.contains(path));
+                            row
+                        });
+                let (items, next) = mcp_session::record_page(a, offset, total, records)?;
+                data["total"] = json!(total);
+                data["items"] = json!(items);
+                data["nextOffset"] = json!(next);
+                data["scrollY"] = json!(-f32::from(scroll.offset().y));
+                data["maxScrollY"] = json!(f32::from(scroll.max_offset().y));
+            }
+            return Ok(data);
+        }
+        let op = a["operation"].as_str().ok_or("Missing operation")?;
+        if op == "send" {
+            return self.send_window_tree(a, views, w, cx);
+        }
+        if a.get("targetView").is_some() {
+            return Err("targetView requires send");
+        }
+        if matches!(
+            op,
+            "rename" | "create" | "copy" | "bookmark" | "window" | "searchFolder" | "quickFolder" | "openRight" | "openDown"
+        ) {
+            let fields: &[&str] = match op {
+                "window" | "searchFolder" | "quickFolder" | "openRight" | "openDown" => &["path"],
+                "rename" => &["path", "destination"],
+                "create" => &["path", "kind"],
+                "copy" => &["path", "selection", "format"],
+                _ => &["path", "selection"],
+            };
+            if !a.as_object().is_some_and(|obj| {
+                obj.keys().all(|k| {
+                    matches!(k.as_str(), "token" | "operation" | "view")
+                        || fields.contains(&k.as_str())
+                })
+            }) {
+                return Err("Unexpected window explorer parameter");
+            }
+            return self.explorer_request(op, a, w, cx);
+        }
+        if matches!(op, "show" | "sort" | "followActive" | "scroll") {
+            self.check_file_input(w, cx)?;
+        }
+        for field in [
+            "path",
+            "format",
+            "order",
+            "selection",
+            "kind",
+            "enabled",
+            "pixels",
+            "destination",
+        ] {
+            let required = match op {
+                "reveal" | "select" | "toggle" | "range" | "addRange" | "focus"
+                | "collapseBranch" | "expandBranch" | "collapse" | "expand" | "open"
+                | "openDuplicate" => field == "path",
+                "sort" => field == "order",
+                "followActive" => field == "enabled",
+                "scroll" => field == "pixels",
+                _ => false,
+            };
+            if required != a.get(field).is_some() {
+                return Err("Missing or unrelated window explorer parameter");
+            }
+        }
+        match op {
+            "show" if !visible => self.show_files(w, cx),
+            "sort" if visible => {
+                let order = serde_json::from_value::<vault::TreeOrder>(a["order"].clone())
+                    .map_err(|_| "Specify order")?;
+                if !parent.update(cx, |d, cx| d.set_tree_order(order, cx)) {
+                    return Err("Could not save explorer order");
+                }
+                cx.notify();
+            }
+            "followActive" if visible => {
+                let enabled = a["enabled"].as_bool().ok_or("Specify enabled")?;
+                if !parent.update(cx, |d, cx| d.set_follow_file(enabled, cx)) {
+                    return Err("Could not save explorer preference");
+                }
+                cx.notify();
+            }
+            "scroll" if visible && !pending => {
+                let y = a["pixels"].as_u64().ok_or("Specify pixels")?;
+                scroll.set_offset(point(px(0.), -px(y as f32).min(scroll.max_offset().y)));
+                cx.notify();
+            }
+            "openDuplicate" => self.file_action("open", a["path"].as_str(), true, w, cx)?,
+            _ => self.file_action(op, a["path"].as_str(), false, w, cx)?,
+        }
+        Ok(json!({"state":"dispatched"}))
+    }
+
+    pub(super) fn files_view(&self, d: &Desk, h: AnyWindowHandle, cx: &Context<Self>) -> Div {
+        let lang = d.appearance.language;
+        let hover = d.chrome_hover();
+        let active = d.panel_active();
+        let accent = d.accent();
+        let current = current(d, h);
+        let mut bar = div()
+            .flex()
+            .flex_none()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .children(
+                [
+                    ("note", lang.text("Новая заметка", "New note"), Icon::New),
+                    ("folder", lang.text("Новая папка", "New folder"), Icon::FolderPlus),
+                ]
+                .into_iter()
+                .map(|(kind, label, icon)| {
+                    div()
+                        .id(kind)
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .rounded_sm()
+                        .px_2()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(d.glyph(icon, 16.))
+                        .hover(move |b| b.bg(hover))
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(label).build(w, cx)
+                        })
+                        .on_click(cx.listener(move |p, _, w, cx| {
+                            p.explorer_click("create", &json!({"path":"/","kind":kind}), w, cx);
+                        }))
+                }),
+            )
+            .child(d.tree_sort_menu(self.desk.clone()));
+        for (i, (op, label, icon)) in [
+            ("revealActive", lang.text("Показать активный файл", "Reveal active file"), Icon::LocateFile),
+            ("collapseAll", lang.text("Свернуть все папки", "Collapse all folders"), Icon::FoldFolders),
+            ("expandAll", lang.text("Развернуть все папки", "Expand all folders"), Icon::UnfoldFolders),
+            ("hide", lang.text("Скрыть панель", "Hide sidebar"), Icon::Close),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bar = bar.child(
+                div()
+                    .id(("window-tree-action", i))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .rounded_sm()
+                    .px_2()
+                    .cursor_pointer()
+                    .hover(move |b| b.bg(hover))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .child(d.glyph(icon, 16.))
+                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
+                    .on_click(cx.listener(move |p, _, w, cx| {
+                        if op == "hide" {
+                            p.hide_files(w, cx)
+                        } else {
+                            let _ = p.file_action(op, None, false, w, cx);
+                        }
+                    })),
+            );
+        }
+        let scroll = self.files.scroll.0.borrow().base_handle.clone();
+        let motion = self.files.motion.clone();
+        let panel = div()
+            .capture_any_mouse_up(tabs::explorer_outside)
+            .on_mouse_up_out(MouseButton::Left, tabs::explorer_outside)
+            .on_drag_move::<actions::Drag>(move |event, w, _| {
+                if event.bounds.contains(&event.event.position) {
+                    motion.start(&scroll, drag_scroll::Axis::Tree, w);
+                }
+            })
+            .track_focus(&self.file_focus)
+            .tab_index(0)
+            .flex()
+            .flex_col()
+            .bg(d.panel())
+            .min_h_0()
+            .px_2()
+            .child(bar)
+            .child(
+                div()
+                    .id("window-tree-root")
+                    .flex_none()
+                    .px_1()
+                    .py_1()
+                    .text_xs()
+                    .child(if self.files.selection.files.is_empty() {
+                        lang.text("Корень хранилища", "Vault root").to_owned()
+                    } else {
+                        format!("{} {}", lang.text("Корень · Выбрано", "Root · Selected"), self.files.selection.files.len())
+                    })
+                    .drag_over::<actions::Drag>(move |b, _, _, _| b.bg(accent.opacity(0.25)))
+                    .on_drop(cx.listener(|_, drag: &actions::Drag, w, cx| {
+                        drag.drop_at("/".into(), w, cx)
+                    })),
+            );
+        let panel = panel.when_some(self.files.message, |panel, msg| {
+            panel.child(div().text_xs().p_1().child(msg))
+        });
+        let Some(rows) = self.files.rows.clone() else {
+            return panel.child(lang.text("Загрузка…", "Loading…"));
+        };
+        if rows.is_empty() {
+            return panel.child(lang.text("Нет файлов", "No files"));
+        }
+        panel.child(
+            uniform_list(
+                "window-file-list",
+                rows.len(),
+                cx.processor(move |p, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .filter_map(|index| {
+                            let path = rows.get(index)?.clone();
+                            let folder = path.ends_with('/');
+                            let collapsed = p.files.folds.contains(&path);
+                            let base = path.trim_end_matches('/');
+                            let depth = base.matches('/').count().min(12);
+                            let name = base.rsplit('/').next().unwrap_or(base);
+                            let label = if folder {
+                                format!("{}  {}", if collapsed { "▸" } else { "▾" }, name)
+                            } else {
+                                name.strip_suffix(".md").unwrap_or(name).to_owned()
+                            };
+                            let tip = path.clone();
+                            let snapshot = Rc::downgrade(&rows);
+                            let drag = actions::Drag::new(p, &path, &rows, cx);
+                            let desk = p.desk.clone();
+                            let owner = p.owner;
+                            let menu = drag.clone();
+                            let dest = path.clone();
+                            Some(
+                                div()
+                                    .id(("window-file", index))
+                                    .role(Role::Button)
+                                    .aria_label(path.clone())
+                                    .w_full()
+                                    .h(px(30.))
+                                    .flex()
+                                    .items_center()
+                                    .pl(px((depth * 10 + if folder { 4 } else { 18 }) as f32))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .when(
+                                        p.files.selection.files.contains(&path)
+                                            || (p.files.selection.files.is_empty()
+                                                && current.as_ref() == Some(&path)),
+                                        |b| b.bg(active),
+                                    )
+                                    .when(p.files.cursor.as_ref() == Some(&path), |b| {
+                                        b.border_l_2().border_color(accent)
+                                    })
+                                    .hover(move |b| b.bg(hover))
+                                    .child(div().min_w_0().flex_1().truncate().child(label))
+                                    .tooltip(move |w, cx| {
+                                        gpui_component::tooltip::Tooltip::new(tip.clone())
+                                            .build(w, cx)
+                                    })
+                                    .on_drag(drag, move |drag, _, w, cx| {
+                                        tabs::begin_drag(drag, desk.clone(), owner, w, cx)
+                                    })
+                                    .when(folder, |b| {
+                                        b.drag_over::<actions::Drag>(move |b, _, _, _| {
+                                            b.bg(accent.opacity(0.25))
+                                        })
+                                        .on_drop(
+                                            cx.listener(move |_, drag: &actions::Drag, w, cx| {
+                                                drag.drop_at(dest.clone(), w, cx)
+                                            }),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |p, e: &ClickEvent, w, cx| {
+                                        if !p
+                                            .files
+                                            .rows
+                                            .as_ref()
+                                            .is_some_and(|r| snapshot.ptr_eq(&Rc::downgrade(r)))
+                                        {
+                                            return;
+                                        }
+                                        let op = if !folder {
+                                            "open"
+                                        } else if collapsed {
+                                            "expand"
+                                        } else {
+                                            "collapse"
+                                        };
+                                        let m = e.modifiers();
+                                        let toggle = m.control || m.platform || m.alt;
+                                        let op = if m.shift && p.files.selection.anchor.is_some() {
+                                            if toggle { "addRange" } else { "range" }
+                                        } else if toggle {
+                                            "toggle"
+                                        } else if m.shift {
+                                            "select"
+                                        } else {
+                                            op
+                                        };
+                                        let _ = p.file_action(op, Some(&path), false, w, cx);
+                                    }))
+                                    .context_menu(move |m, w, cx| menu.menu(m, w, cx)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.files.scroll)
+            .flex_1()
+            .min_h_0(),
+        )
+    }
+}

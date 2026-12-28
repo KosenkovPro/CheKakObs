@@ -2,6 +2,9 @@
 use super::*;
 use std::io::Read;
 
+mod link;
+pub use link::{PdfLink, PdfRegion, PdfTextSelection};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdfTarget {
     pub path: String,

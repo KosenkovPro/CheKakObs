@@ -12,6 +12,7 @@ pub(crate) struct RecoverySession {
     stamp: std::sync::Weak<()>,
     epoch: u64,
     writes: u64,
+    reviewed_expiry: usize,
     last_write: Option<(std::sync::Weak<()>, String, Receipt)>,
 }
 
@@ -25,6 +26,7 @@ impl RecoverySession {
         let next = Arc::downgrade(stamp);
         if !self.stamp.ptr_eq(&next) {
             self.epoch += 1;
+            self.reviewed_expiry = 0;
             self.stamp = next;
         }
         let token = digest_hex(&json!([self.epoch, state]).to_string());
@@ -37,6 +39,37 @@ impl RecoverySession {
             return Err(STALE);
         }
         Ok(token)
+    }
+
+    pub(crate) fn expiry_reviewed(&self, plan: &vault::HistoryPlan) -> bool {
+        !plan.entries().is_empty() && self.reviewed_expiry == plan.entries().len()
+    }
+
+    pub(crate) fn expiry_page(
+        &mut self,
+        plan: &vault::HistoryPlan,
+        eligible: bool,
+        token: &str,
+        a: &Value,
+    ) -> Reply {
+        let path = plan.path();
+        let entries = plan.entries();
+        let total = entries.len();
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+        if offset > self.reviewed_expiry || offset > total || a.get("itemOffset").is_some() {
+            return Err("Read expiry pages in order using nextOffset");
+        }
+        let rows = entries.iter().enumerate().skip(offset).take(limit).map(|(index, entry)|
+                        json!({"index":index,"modified":entry.local_time(),"bytes":entry.bytes}));
+        let (rows, next) = record_page(a, offset, total, rows)?;
+        self.reviewed_expiry = self.reviewed_expiry.max(offset + rows.len());
+        return Ok(
+            json!({"panel":"history","phase":"expiry","token":token,"path":path,
+                        "retention":plan.retention(),"total":total,"bytes":plan.bytes(),"items":rows,
+                        "nextOffset":next,"reviewed":self.reviewed_expiry,"permanent":true,
+                        "canApply":eligible && self.reviewed_expiry == total}),
+        );
     }
 
     pub(crate) fn handle(
@@ -59,7 +92,10 @@ impl RecoverySession {
             }
         }
         let writing = name == "desktop_recovery_control"
-            && matches!(a["operation"].as_str(), Some("restore" | "copy"))
+            && matches!(
+                a["operation"].as_str(),
+                Some("restore" | "copy" | "applyExpiry" | "recoverExpiry")
+            )
             || name == "desktop_conflict_control"
                 && matches!(a["operation"].as_str(), Some("keepBoth" | "merge"));
         // The panel may close when the newly-created file opens. Hold only the
@@ -71,7 +107,11 @@ impl RecoverySession {
         } else if matches!(name, "desktop_conflicts" | "desktop_conflict_control") {
             d.mcp_conflicts(self, name, a, w, cx)
         } else {
-            self.dispatch(d, name, a, w, cx)
+            if a.get("view").is_some() {
+                d.window_history_mcp(self, name, a, w, cx)
+            } else {
+                self.dispatch(d, name, a, w, cx)
+            }
         };
         d.recovery_receipt = None;
         let mut reply = reply?;
@@ -95,6 +135,27 @@ impl RecoverySession {
         }
         Ok(reply)
     }
+    pub(crate) fn archive_restore(
+        &mut self,
+        d: &mut Desk,
+        preview: Arc<vault::RecoveryPreview>,
+        token: &str,
+        cx: &mut Context<Desk>,
+    ) -> Reply {
+        d.check_recovery_write().map_err(|_| "Recovery busy")?;
+        let receipt = Receipt::default();
+        d.recovery_receipt = Some(receipt.clone());
+        let job = d.start_recovery(
+            move |v| v.recover_preview_copy(&preview).map(|name| (name, None)),
+            cx,
+        );
+        d.recovery_receipt = None;
+        job.map_err(|_| "Cannot start recovery")?.detach();
+        self.writes += 1;
+        let id = digest_hex(&format!("archive/{token}/{}", self.writes));
+        self.last_write = Some((Arc::downgrade(&d.vault_session), id.clone(), receipt));
+        Ok(json!({"lastWrite":{"id":id,"state":"writing"}}))
+    }
     fn dispatch(
         &mut self,
         d: &mut Desk,
@@ -117,14 +178,19 @@ impl RecoverySession {
             let op = a["operation"].as_str().ok_or(INVALID)?;
             let extra = match op {
                 "filter" => Some("query"),
-                "inspect" | "focus" => Some("index"),
+                "inspect" | "focus" | "compare" | "setBase" | "jumpDate" => Some("index"),
                 "page" => Some("page"),
-                "copy" | "restore" | "confirmDelete" => Some("path"),
+                "copy" | "restore" | "confirmDelete" | "applyExpiry" | "recoverExpiry" => {
+                    Some("path")
+                }
                 _ => None,
             };
             if !a.as_object().is_some_and(|obj| {
                 obj.keys().all(|k| {
-                    matches!(k.as_str(), "token" | "operation") || Some(k.as_str()) == extra
+                    matches!(k.as_str(), "token" | "operation")
+                        || Some(k.as_str()) == extra
+                        || op == "compare" && k == "otherIndex"
+                        || op == "applyExpiry" && k == "confirmCount"
                 })
             }) {
                 return Err("Unexpected recovery argument");
@@ -176,8 +242,12 @@ impl RecoverySession {
             if d.drafts.is_some() {
                 return self.list::<Snapshot>(d, op, a, w, cx);
             }
-            if d.history.is_some() {
-                return self.history(d, op, a, w, cx);
+            if d.history_visible() {
+                let mut reply = self.history(d, op, a, w, cx)?;
+                if op.is_empty() {
+                    reply["companion"] = json!(d.sidebar.secondary_history);
+                }
+                return Ok(reply);
             }
         }
         if !op.is_empty()
@@ -209,22 +279,135 @@ impl RecoverySession {
         if !d
             .visible_note()
             .is_some_and(|t| t.e.entity_id() == *id && t.n.path == *path)
-            || d.sidebar.cleanup.is_some()
         {
-            return Err("Wait for History or finish retention review");
+            return Err("Wait for History");
         }
-        let pending = d.sidebar.history_request.is_some();
+        let pending = d.sidebar.history_request.is_some() || d.move_progress.is_some();
+        let interrupted = d.sidebar.interrupted.as_ref() == Some(path);
+        let local = d.selected_link(false).is_none();
+        let preview = local
+            && !pending
+            && !interrupted
+            && !items.is_empty()
+            && d.workspace.retention != vault::Retention::Unlimited;
         let token = self.snapshot(
             &d.sidebar.history_stamp,
             json!([
                 "history",
+                d.sidebar.secondary_history,
                 path,
                 pending,
                 items.len(),
-                d.sidebar.history_error
+                d.sidebar.history_base,
+                d.sidebar.history_dates.open,
+                d.sidebar.history_error,
+                d.workspace.retention,
+                local,
+                interrupted,
+                d.sidebar.cleanup.is_some()
             ]),
             a,
         )?;
+        if !pending
+            && !d.sidebar.history_dates.open
+            && (matches!(op, "inspect" | "compare" | "setBase" | "clearBase") || op == "focus")
+        {
+            if d.sidebar.cleanup.as_ref().is_some_and(|p| p.path() != path) {
+                return Err(STALE);
+            }
+            let items = d.history_entries().ok_or(STALE)?;
+            match op {
+                "compare" => {
+                    let left = a["index"].as_u64().ok_or("Specify index")? as usize;
+                    let right = a["otherIndex"].as_u64().ok_or("Specify otherIndex")? as usize;
+                    if !d.compare_history(left, right, w, cx) {
+                        return Err("Choose two distinct available versions of the current note");
+                    }
+                }
+                "setBase" => {
+                    let index = a["index"].as_u64().ok_or("Specify index")? as usize;
+                    if index >= items.len() {
+                        return Err(INVALID);
+                    }
+                    d.sidebar.history_base = Some(index);
+                }
+                "clearBase" => d.sidebar.history_base = None,
+                "inspect" | "focus" => {
+                    let index = a["index"].as_u64().ok_or("Specify index")? as usize;
+                    let entry = items.get(index).ok_or("Version unavailable")?.clone();
+                    if entry.path != *path {
+                        return Err(STALE);
+                    }
+                    if d.sidebar.cleanup.is_some() {
+                        d.sidebar
+                            .expiry_scroll
+                            .scroll_to_item(index, ScrollStrategy::Nearest);
+                    } else {
+                        d.sidebar
+                            .history_scroll
+                            .scroll_to_item(index, ScrollStrategy::Nearest);
+                    }
+                    if op == "inspect" {
+                        d.action(Cmd::Inspect(entry), w, cx);
+                        if d.review.is_none() {
+                            return Err("Could not open snapshot");
+                        }
+                    }
+                }
+                _ => return Err(INVALID),
+            }
+            cx.notify();
+            return Ok(json!({"dispatched":true}));
+        }
+        if let Some(plan) = &d.sidebar.cleanup {
+            if plan.path() != path || pending {
+                return Err(STALE);
+            }
+            let entries = plan.entries();
+            let total = entries.len();
+            let eligible =
+                local && !interrupted && total > 0 && plan.retention() == d.workspace.retention;
+            match op {
+                "" => {
+                    let mut out = self.expiry_page(plan, eligible, &token, a)?;
+                    out["baseIndex"] = json!(d.sidebar.history_base);
+                    return Ok(out);
+                }
+                "back" => d.action(Cmd::CancelExpiry, w, cx),
+                "applyExpiry"
+                    if eligible
+                        && a["path"] == *path
+                        && a["confirmCount"] == total
+                        && self.reviewed_expiry == total =>
+                {
+                    d.action(Cmd::ApplyExpiry(plan.clone()), w, cx);
+                    if d.recovery_receipt.is_some() {
+                        return Err("Cleanup did not start");
+                    }
+                }
+                _ => return Err(INVALID),
+            }
+            cx.notify();
+            return Ok(json!({"dispatched":true}));
+        }
+        let dates = &d.sidebar.history_dates;
+        if dates.open && op.is_empty() {
+            let offset = a["offset"].as_u64().unwrap_or(0) as usize;
+            let limit = a["limit"].as_u64().unwrap_or(25) as usize;
+            if offset > dates.rows.len() {
+                return Err(INVALID);
+            }
+            let rows = dates.rows.iter().enumerate().skip(offset).take(limit).map(|(index,day)|
+                json!({"index":index,"date":day.date,"count":day.count,"firstIndex":day.first}));
+            let (rows, next) = record_page(a, offset, dates.rows.len(), rows)?;
+            return Ok(
+                json!({"panel":"history","phase":"dates","path":path,"token":token,
+                "total":dates.rows.len(),"items":rows,"baseIndex":d.sidebar.history_base,"nextOffset":next}),
+            );
+        }
+        if dates.open && !matches!(op, "jumpDate" | "back" | "close") {
+            return Err(INVALID);
+        }
         if op.is_empty() {
             let offset = a["offset"].as_u64().unwrap_or(0) as usize;
             let limit = a["limit"].as_u64().unwrap_or(25) as usize;
@@ -235,28 +418,42 @@ impl RecoverySession {
             let (rows, next) = record_page(a, offset, items.len(), rows)?;
             return Ok(
                 json!({"panel":"history","phase":if pending{"loading"}else{"list"},"path":path,"token":token,
-                "total":items.len(),"items":rows,"nextOffset":next,"error":d.sidebar.history_error,"interrupted":d.sidebar.interrupted.as_ref()==Some(path)}),
+                "dateCount":dates.rows.len(),"total":items.len(),"items":rows,"baseIndex":d.sidebar.history_base,"nextOffset":next,"error":d.sidebar.history_error,"interrupted":interrupted,
+                "retention":d.workspace.retention,"canOpenArchive":!pending,"canPreviewExpiry":preview,"canRecoverExpiry":local && interrupted && !pending}),
             );
         }
         match op {
-            "close" => d.action(Cmd::History, w, cx),
-            "refresh" => d.action(Cmd::ReloadHistory, w, cx),
-            "inspect" | "focus" if !pending => {
-                let index = a["index"].as_u64().ok_or("Specify index")? as usize;
-                let entry = items.get(index).ok_or("Version unavailable")?.clone();
-                if entry.path != *path {
-                    return Err(STALE);
-                }
-                d.sidebar
-                    .history_scroll
-                    .scroll_to_item(index, ScrollStrategy::Nearest);
-                if op == "inspect" {
-                    d.action(Cmd::Inspect(entry), w, cx);
-                    if d.review.is_none() {
-                        return Err("Could not open snapshot");
-                    }
+            "archive" if !pending => d.history_archive(path.clone(), w, cx)?,
+            "close" => d.dismiss_history(),
+            "previewExpiry" if preview => {
+                d.action(Cmd::PreviewExpiry, w, cx);
+                if d.sidebar.history_request.is_none() {
+                    return Err(INVALID);
                 }
             }
+            "recoverExpiry" if local && interrupted && !pending && a["path"] == *path => {
+                d.action(Cmd::RecoverExpiry(path.clone()), w, cx);
+                if d.recovery_receipt.is_some() {
+                    return Err("Recovery did not start");
+                }
+            }
+            "dates" if !dates.open && !pending => {
+                if !d.history_day(None) {
+                    return Err(INVALID);
+                }
+            }
+            "back" if dates.open => {
+                if !d.history_day(None) {
+                    return Err(INVALID);
+                }
+            }
+            "jumpDate" if dates.open => {
+                let index = a["index"].as_u64().ok_or("Specify date index")? as usize;
+                if !d.history_day(Some(index)) {
+                    return Err(INVALID);
+                }
+            }
+            "refresh" => d.action(Cmd::ReloadHistory, w, cx),
             _ => return Err(INVALID),
         }
         cx.notify();

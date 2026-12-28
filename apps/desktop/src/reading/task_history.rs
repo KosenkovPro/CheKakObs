@@ -225,7 +225,27 @@ impl Desk {
         caller: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> Option<vault::Task> {
-        let (path, revision, sources) = root;
+        self.apply_source_task(task, Some(root), w, caller, cx)
+    }
+
+    pub(crate) fn apply_canvas_note_task(
+        &mut self,
+        task: vault::Task,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<vault::Task> {
+        self.apply_source_task(task, None, w, None, cx)
+    }
+
+    fn apply_source_task(
+        &mut self,
+        task: vault::Task,
+        root: Option<(&str, &str, &vault::ReadingSources)>,
+        w: &mut Window,
+        caller: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> Option<vault::Task> {
+        let path = root.map_or(task.path.as_str(), |(path, _, _)| path);
         if self.review.is_some() || self.move_progress.is_some() {
             return None;
         }
@@ -248,21 +268,35 @@ impl Desk {
                 "Проверьте исходные заметки и завершите ввод перед изменением задачи".into();
             return None;
         }
-        let root_matches = self
+        if let Some((path, revision, sources)) = root {
+            let root_matches = self
+                .tabs
+                .iter()
+                .find(|t| t.n.path == path)
+                .is_some_and(|t| {
+                    self.v
+                        .buffer_revision(&t.n, &t.e.read(cx).value())
+                        .is_ok_and(|rev| rev == revision)
+                });
+            if !root_matches
+                || (task.path != path
+                    && (!sources.contains(&task.path)
+                        || !sources.matches_inputs(&self.v, &self.reading_buffers(path, cx))))
+            {
+                self.status = "Исходная страница изменилась. Обновите просмотр".into();
+                return None;
+            }
+        } else if self
             .tabs
             .iter()
-            .find(|t| t.n.path == path)
-            .is_some_and(|t| {
-                self.v
-                    .buffer_revision(&t.n, &t.e.read(cx).value())
-                    .is_ok_and(|rev| rev == revision)
-            });
-        if !root_matches
-            || (task.path != path
-                && (!sources.contains(&task.path)
-                    || !sources.matches_inputs(&self.v, &self.reading_buffers(path, cx))))
+            .chain(self.linked_sources.values())
+            .any(|t| {
+                t.n.path == task.path
+                    && (t.n.rev != task.file_revision()
+                        || t.e.read(cx).value().as_ref() != t.n.text.as_str())
+            })
         {
-            self.status = "Исходная страница изменилась. Обновите просмотр".into();
+            self.status = "Сначала сохраните изменения в заметке".into();
             return None;
         }
 

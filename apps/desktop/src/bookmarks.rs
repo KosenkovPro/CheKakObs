@@ -150,10 +150,16 @@ impl Desk {
                 if !self.sync(w, cx) {
                     return;
                 }
-                self.leave_base();
-                self.leave_board();
-                self.graph_tab = None;
-                self.restore_graph(g.state().clone(), w, cx);
+                let existing = self.graph_tabs()
+                    .find(|graph| vault::GraphBookmark::try_from(graph.state(true, cx)).ok().as_ref() == Some(g))
+                    .map(|graph| (graph.query.entity_id(), self.graph_owner(graph)));
+                if let Some((id, owner)) = existing {
+                    if !self.graph_active(id) {
+                        self.place_graph(id, &owner, w, cx);
+                    }
+                } else {
+                    self.open_graph_tab(g.state().clone(), w, cx);
+                }
             }
             Bookmark::Heading { path, .. } | Bookmark::Block { path, .. } => {
                 let local = self.at_note(path);
@@ -200,12 +206,13 @@ impl Desk {
     }
 
     pub(super) fn fold_marks_button(&self, source: &Rows) -> Option<(Stateful<Div>, bool)> {
+        let lang = self.appearance.language;
         let first = source.order.iter().find(|r| r.item.group())?;
         let fold = !first.folded || source.order.iter().any(|r| r.item.group() && !r.folded);
         let (icon, label) = if fold {
-            (Icon::FoldFolders, "Свернуть все группы закладок")
+            (Icon::FoldFolders, lang.text("Свернуть все группы закладок", "Collapse all bookmark groups"))
         } else {
-            (Icon::UnfoldFolders, "Развернуть все группы закладок")
+            (Icon::UnfoldFolders, lang.text("Развернуть все группы закладок", "Expand all bookmark groups"))
         };
         let hover = self.chrome_hover();
         Some((
@@ -224,6 +231,7 @@ impl Desk {
     }
 
     pub(super) fn marks_panel(&self, width: Pixels, cx: &Context<Self>) -> Stateful<Div> {
+        let lang = self.appearance.language;
         let snapshot = self.visible_marks();
         let list = div()
             .id("bookmarks")
@@ -240,7 +248,7 @@ impl Desk {
                     .items_center()
                     .child(div().flex_1().min_w_0().child(self.btn(
                         80040,
-                        "← Файлы и поиск".into(),
+                        lang.text("← Файлы и поиск", "← Files and search").into(),
                         Cmd::Bookmarks,
                         cx,
                     )))
@@ -260,14 +268,14 @@ impl Desk {
                     .px_2()
                     .py_1()
                     .text_color(self.accent())
-                    .child("Закладки"),
+                    .child(lang.text("Закладки", "Bookmarks")),
             );
         let list = list.children(self.transfer_bar(cx.weak_entity()));
         let body =
             if snapshot.rows.is_empty() {
                 list.child(
                     div().flex_1().p_2().text_sm().child(
-                        "Пока нет закладок. Откройте меню файла, папки, заголовка или поиска.",
+                        lang.text("Пока нет закладок. Откройте меню файла, папки, заголовка или поиска.", "No bookmarks yet. Open the menu of a file, folder, heading or search to add one."),
                     ),
                 )
             } else {
@@ -300,7 +308,7 @@ impl Desk {
                 .text_xs()
                 .when(!self.workspace.mark_order.is_empty(), |d| {
                     d.opacity(0.65)
-                        .child("Перетащите сюда для возврата в корень")
+                        .child(lang.text("Перетащите сюда для возврата в корень", "Drop here to move to the root"))
                 })
                 .drag_over::<mark_edit::Drag>(move |d, _, _, _| d.border_t_2().border_color(accent))
                 .on_drop(cx.listener(|s, drag: &mark_edit::Drag, _, cx| {
@@ -366,7 +374,7 @@ impl Desk {
         let accent = self.accent();
         let hover = self.selected();
         let preview = match &open {
-            Cmd::Open(path) if self.workspace.page_preview && self.v.can_preview(path) => {
+            Cmd::Open(path) if self.workspace.page_preview && self.previewable_file(path) => {
                 Some(vault::PreviewTarget::File(path.clone(), None))
             }
             _ => None,

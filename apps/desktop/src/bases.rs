@@ -1,7 +1,12 @@
 use super::*;
 mod cell;
+mod cards;
+mod folds;
+mod find;
 pub(crate) use cell::CellPlan;
 mod cell_links;
+mod selection;
+pub(crate) use selection::{DefinitionPlan, PastePlan, PropertySteps};
 mod create;
 mod embedded;
 mod empty;
@@ -9,9 +14,33 @@ mod mcp;
 mod refresh;
 pub(super) use create::InsertTarget;
 mod rename;
-pub(crate) use embedded::{Host, WindowAction};
+pub(crate) use embedded::{AnchorEdit, Host, WindowAction};
 pub(crate) use embedded::{InlineBases, WindowBlocks};
 use vault::bases::{Cover, Document, Marker, Presentation};
+
+// Keep the saved label intact. Only ambiguous captions get a visible
+// one-based position, shared by the picker and tab strip.
+fn repeated_views(doc: &Document) -> std::collections::BTreeSet<&str> {
+    let mut seen = std::collections::BTreeSet::new();
+    doc.views.iter().map(String::as_str).filter(|name| !seen.insert(*name)).collect()
+}
+
+fn view_style(kind: Option<&str>, lang: vault::UiLanguage) -> (Icon, &'static str) {
+    match kind {
+        Some("table") => (Icon::Table, lang.text("Таблица", "Table")),
+        Some("cards") => (Icon::Cards, lang.text("Карточки", "Cards")),
+        Some("list") => (Icon::PropertyList, lang.text("Список", "List")),
+        _ => (Icon::Layout, lang.text("Другой тип", "Other view type")),
+    }
+}
+
+pub(crate) fn summary_text(value:&str,lang:vault::UiLanguage)->String {
+    if lang == vault::UiLanguage::Ru {
+        rename::summaries::label(value)
+    } else {
+        value.strip_suffix(" · ").map_or_else(||value.to_owned(),|name|format!("{name} · —"))
+    }
+}
 
 use vault::bases::PAGE_SIZE as PAGE;
 pub(super) struct View {
@@ -27,9 +56,18 @@ pub(super) struct View {
     sort: Option<(usize, bool)>,
     offset: usize,
     found: Option<String>,
+    folds: folds::Folds,
+    interrupted_range: bool,
+    history_focus: Option<FocusHandle>,
+    paste: Option<std::rc::Rc<PastePlan>>,
+    summary: Option<selection::summary::Panel>,
+    selection: Option<selection::Selection>,
     link_page: Option<(usize, usize, usize)>,
     pub scroll: ScrollHandle,
     pub choices: ScrollHandle,
+    raw_scroll: ScrollHandle,
+    choice_geometry: std::rc::Rc<std::cell::Cell<Option<(usize, Pixels, Pixels, Pixels)>>>,
+    cards: cards::Shared,
     pub images: Arc<Vec<String>>,
     generation: Arc<()>,
     tree: std::sync::Weak<Vault>,
@@ -66,26 +104,35 @@ impl View {
     fn capture(&self, state: &mut vault::BaseState) {
         if state.view != self.index {
             state.view = self.index;
+            state.view_name = None;
             state.position = None
         }
         if let Some(Ok(doc)) = &self.data
             && doc.table.is_ok()
         {
+            state.view_name = doc.saved_view_name().map(str::to_owned);
             let p = self.scroll.offset();
-            state.position = doc.position(
+            state.position = doc.position_with_folds(
                 self.sort,
                 self.offset,
                 [p.x, p.y].map(|v| (-f32::from(v)).round() as u16),
+                self.folds.capture(doc),
             );
         }
     }
     fn refresh_images(&mut self) {
+        self.cards = Default::default();
+        self.resize = None;
+        self.paste = None;
+        self.summary = None;
+        self.selection = None;
         self.link_page = None;
         let mut paths = Vec::new();
         if let Some(Ok(doc)) = &self.data
             && let Ok(table) = &doc.table
         {
-            for item in table.rows.iter().skip(self.offset).take(PAGE) {
+            for (i, item) in table.rows.iter().enumerate().skip(self.offset).take(PAGE) {
+                if self.folds.hidden(table, i) { continue; }
                 if let Some(Cover::Image(p)) = &item.cover
                     && !paths.contains(p)
                 {
@@ -185,7 +232,7 @@ impl Desk {
             }
         }
     }
-    fn open_base_selection(
+    pub(super) fn open_base_selection(
         &mut self,
         path: String,
         selected: Option<usize>,
@@ -209,15 +256,17 @@ impl Desk {
         self.leave_graph();
         let state = if let Some(b) = self.bases.iter_mut().find(|b| b.path == path) {
             b.active = true;
-            if let Some(index) = selected
-                && index != b.view
-            {
-                b.view = index;
-                b.position = None;
+            if let Some(index) = selected {
+                b.view_name = None;
+                if index != b.view {
+                    b.view = index;
+                    b.position = None;
+                }
             }
             b.clone()
         } else {
             let state = vault::BaseState {
+                view_name: None,
                 path: path.clone(),
                 view: selected.unwrap_or(0),
                 active: true,
@@ -247,6 +296,7 @@ impl Desk {
         let path = state.path.clone();
         let index = state.view;
         let saved = state.position.clone();
+        let remembered = state.view_name.clone();
         let generation = Arc::new(());
         let token = Arc::downgrade(&generation);
         let view = View {
@@ -261,10 +311,19 @@ impl Desk {
             edit: None,
             sort: None,
             choices: ScrollHandle::default(),
+            raw_scroll: ScrollHandle::default(),
+            choice_geometry: Default::default(),
             scroll: ScrollHandle::default(),
             offset: 0,
             found: None,
+            folds: Default::default(),
+            interrupted_range: false,
+            history_focus: None,
+            paste: None,
+            summary: None,
+            selection: None,
             link_page: None,
+            cards: Default::default(),
             images: Arc::default(),
             generation,
             tree: Arc::downgrade(&vault),
@@ -273,20 +332,27 @@ impl Desk {
         };
         let task = cx.background_executor().spawn(async move {
             let mut selected = index;
-            let mut data = vault
-                .base_selected(&path, index, name.as_deref(), || token.strong_count() == 0)
-                .map(|(i, doc)| {
-                    selected = i;
-                    doc
-                });
+            let cancelled = || token.strong_count() == 0;
+            let mut data = if name.is_none() && remembered.is_some() {
+                vault.refresh_base(&path, index, remembered.as_deref(), cancelled)
+            } else {
+                vault.base_selected(&path, index, name.as_deref(), cancelled)
+            }
+            .map(|(i, doc)| {
+                selected = i;
+                doc
+            });
+            let fallback = name.is_none() && remembered.is_some()
+                && data.as_ref().is_ok_and(|doc| doc.saved_view_name() != remembered.as_deref());
             let restored = data
                 .as_mut()
                 .ok()
                 .and_then(|doc| doc.restore_position(saved));
-            (token, data, restored, selected)
+            let interrupted = vault.pending_base_range().unwrap_or(true);
+            (token, data, restored, selected, interrupted, fallback)
         });
         cx.spawn(async move |this, cx| {
-            let (token, data, restored, selected) = task.await;
+            let (token, data, restored, selected, interrupted, fallback) = task.await;
             let _ = this.update(cx, |s, cx| {
                 let other = s
                     .split
@@ -302,8 +368,12 @@ impl Desk {
                     .chain(other)
                     .find(|v| token.ptr_eq(&Arc::downgrade(&v.generation)))
                 {
+                    v.interrupted_range = interrupted;
                     v.index = selected;
                     if let Some(pos) = restored {
+                        if let Ok(doc) = &data {
+                            v.folds = folds::Folds::restore(doc, pos.folds.as_ref());
+                        }
                         v.sort = pos.sort;
                         v.offset = usize::from(pos.page) * PAGE;
                         let [x, y] = pos.scroll.map(|n| px(-f32::from(n)));
@@ -311,6 +381,12 @@ impl Desk {
                     }
                     v.data = Some(data);
                     v.refresh_images();
+                    if fallback {
+                        s.status = s.appearance.language.text(
+                            "Сохранённое имя представления не найдено или повторяется. Проверьте выбранную вкладку базы",
+                            "Saved view name is missing or ambiguous. Check the selected base tab",
+                        ).into();
+                    }
                     cx.notify()
                 }
             });
@@ -319,11 +395,25 @@ impl Desk {
         view
     }
     pub(super) fn base_view(&self, view: &View, cx: &Context<Self>) -> Div {
-        self.width_events(self.base_panel(view, None, cx), view, cx)
+        self.width_events(self.base_panel(view, None, cx), view, None, cx)
     }
+    fn base_icon(&self, button: Stateful<Div>, icon: Icon, label: &'static str) -> Stateful<Div> {
+        let hover = self.chrome_hover();
+        button.role(Role::Button).aria_label(label)
+            .size(px(28.)).flex_none().flex().items_center().justify_center()
+            .rounded_md().cursor_pointer().hover(move |d| d.bg(hover))
+            .child(self.glyph(icon, 17.))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx))
+    }
+
     fn base_panel(&self, view: &View, at: Option<(Host, usize)>, cx: &Context<Self>) -> Div {
         let token = || Arc::downgrade(&view.generation);
-        let mut area = div().flex().flex_col().size_full().p_3().gap_2();
+        let lang = self.appearance.language;
+        if let Some(search) = self.inline_search_panel(view,at,cx) {return search}
+        if let Some(panel)=&view.summary {return self.summary_panel(view,panel,cx)}
+        if let Some(plan)=&view.paste {return self.paste_panel(view,plan,cx)}
+        if let Some(panel) = self.cursor_edit_panel(view, at, cx) { return panel; }
+        let mut area = div().flex().flex_col().size_full().min_w_0().p_2().gap_1();
         let path = view.path.clone();
         let tint = self.selected();
         let panel = self.panel();
@@ -332,18 +422,25 @@ impl Desk {
         } else {
             rgb(0x414048)
         };
+        let current_kind = view.data.as_ref().and_then(|d| d.as_ref().ok())
+            .and_then(|doc| doc.view_kind(view.index));
+        let current_icon = view_style(current_kind, lang).0;
         let mut bar =
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(div().flex_1().min_w_0().truncate().child(
-                    if let Some(load) = &view.cell_load {
-                        format!("Чтение свойства · Esc для отмены · {}", load.path)
+                .flex_none().gap_1().min_w_0().flex_wrap()
+                .child(self.glyph(current_icon, 17.))
+                .child(div().id("base-title").flex_1().min_w_0().truncate()
+                    .tooltip({
+                        let path = path.clone();
+                        move |w, cx| gpui_component::tooltip::Tooltip::new(path.clone()).build(w, cx)
+                    })
+                    .child(if let Some(load) = &view.cell_load {
+                        format!("{} · {}", lang.text("Чтение свойства · Esc для отмены", "Loading property · Esc to cancel"), load.path)
                     } else {
-                        format!("▤   {}", view.path)
-                    },
-                ));
+                        view.path.clone()
+                    }));
         if let Some(loc) = at {
             let id = token();
             let index = view.index;
@@ -355,12 +452,7 @@ impl Desk {
             if selected.is_some() && self.v.is_base(&path) {
                 let p = path.clone();
                 bar = bar.child(
-                    div()
-                        .id("inline-open")
-                        .cursor_pointer()
-                        .px_2()
-                        .hover(move |d| d.bg(tint))
-                        .child("Открыть")
+                    self.base_icon(div().id("inline-open"), Icon::Outgoing, lang.text("Открыть базу", "Open base"))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             cx.stop_propagation();
                             match loc.0 {
@@ -379,70 +471,238 @@ impl Desk {
                         })),
                 );
             }
+            if self.can_try_first(loc) {
+                let key = token();
+                bar = bar.child(div().id("inline-first").cursor_pointer().text_sm().text_color(self.accent())
+                    .child(lang.text("Открыть первое представление","Try first view"))
+                    .on_click(cx.listener(move |s,_,_,cx| {
+                        cx.stop_propagation();
+                        if s.can_try_first(loc) { s.inline_reload(loc,&key,Some(0),cx); }
+                    })));
+            }
+            if self.pin_candidate(loc).is_some() {
+                let key = token();
+                bar = bar.child(self.base_icon(div().id("inline-pin-view"),Icon::PinView,
+                    lang.text("Заменить якорь в заметке на текущее представление","Set note link to current view"))
+                    .on_click(cx.listener(move |s,_,w,cx| {
+                        cx.stop_propagation();
+                        if let Err(message) = s.edit_embed_anchor(loc,false,&key,w,cx) {
+                            s.status = message;
+                            cx.notify();
+                        }
+                    })));
+            }
+            if self.can_clear_anchor(loc) {
+                let key = token();
+                bar = bar.child(self.base_icon(div().id("inline-clear-anchor"),Icon::ClearQuery,
+                    lang.text("Удалить якорь из заметки и открывать первое представление","Remove note anchor and use the first view"))
+                    .on_click(cx.listener(move |s,_,w,cx| {
+                        cx.stop_propagation();
+                        if let Err(message) = s.edit_embed_anchor(loc,true,&key,w,cx) {
+                            s.status = message;
+                            cx.notify();
+                        }
+                    })));
+            }
             bar = bar.child(
-                div()
-                    .id("inline-refresh")
-                    .cursor_pointer()
-                    .px_2()
-                    .hover(move |d| d.bg(tint))
-                    .child("Обновить")
+                self.base_icon(div().id("inline-refresh"), Icon::Refresh, lang.text("Обновить", "Refresh"))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         cx.stop_propagation();
                         s.inline_reload(loc, &id, selected, cx)
                     })),
             );
         } else {
-            bar = bar.child(self.btn(145000, "Обновить".into(), Cmd::Open(path.clone()), cx));
+            let button = self.base_icon(div().id("base-refresh"), Icon::Refresh, lang.text("Обновить", "Refresh"));
+            #[cfg(all(test, windows))]
+            let button = smoke::toolbar_point(button, 145000);
+            let id = token();
+            bar = bar.child(button.on_click(cx.listener(move |s, _, _, cx| {
+                cx.stop_propagation();
+                if s.refresh_base_view(&id, cx).is_err() {
+                    s.status = lang.text("Завершите правку или дождитесь обновления базы", "Finish editing or wait for the base refresh").into();
+                    cx.notify();
+                }
+            })));
+        }
+        if view.interrupted_range {
+            area = area.child(self.range_recovery_banner(at,view,cx));
         }
         let Some(data) = &view.data else {
-            return area.child(bar).child("Чтение базы…");
+            return area.child(bar).child(lang.text("Чтение базы…", "Loading base…"));
         };
         let doc = match data {
             Err(e) => return area.child(bar).child(e.clone()),
             Ok(d) => d,
         };
+        if !view.source && self.workspace.properties && !view.interrupted_range {
+            bar = self.history_buttons(bar,view,at,doc,cx);
+        }
+        if let Some(loc) = at && !doc.views.is_empty() && !view.interrupted_range && view.mcp_idle() && !view.checking {
+            let generation=token();
+            bar=bar.child(self.base_icon(div().id("inline-base-views"),Icon::TabList,
+                lang.text("Выбрать представление","Choose view"))
+                .on_click(cx.listener(move |s,_,w,cx|{
+                    cx.stop_propagation();
+                    let _ = s.open_inline_search(loc,&generation,"",true,w,cx);
+                })));
+        }
+        if at.is_none() && self.workspace.recovery_enabled && doc.file_revision().is_some() {
+            bar = bar.child(self.base_tool(view, rename::Step::History, cx));
+        }
         if doc.table.is_ok() {
             if at.is_none() {
-                bar = bar.child(self.rename_button(view, rename::Step::Start, cx))
+                bar = bar.child(self.base_tool(view, rename::Step::Start, cx))
+            } else if !view.source && !view.interrupted_range && view.mcp_idle() && !view.checking {
+                let generation=token();
+                bar=bar.child(self.base_icon(div().id("inline-base-find"),Icon::Search,lang.text("Найти в базе","Search in base"))
+                    .on_click(cx.listener(move |s,_,w,cx|{
+                        cx.stop_propagation();
+                        if let Some(at)=at {let _ = s.open_inline_search(at,&generation,"",false,w,cx);}
+                    })));
+                let generation=token();
+                bar=bar.child(self.base_icon(div().id("inline-base-settings"),Icon::Settings,lang.text("Настройки представления","View settings"))
+                    .on_click(cx.listener(move |s,_,w,cx|{
+                        cx.stop_propagation();
+                        s.embedded_settings(at,&generation,None,w,cx);
+                    })));
             }
             let id = token();
             bar = bar.child(
-                div()
-                    .id("base-source")
-                    .rounded_md()
-                    .px_3()
-                    .py_2()
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(tint))
-                    .child(if view.source {
-                        "Представление"
-                    } else {
-                        "Исходник"
-                    })
+                self.base_icon(div().id("base-source"), if view.source { current_icon } else { Icon::CodeBlock },
+                    if view.source { lang.text("Показать представление", "Show view") }
+                    else { lang.text("Показать исходник", "Show source") })
+                    .when(view.source, |d| d.bg(tint))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if at.is_some() {
                             cx.stop_propagation()
                         }
                         if let Some(v) = s.panel_mut(at, &id) {
                             v.cell_load = None;
+                            v.selection = None;
                             v.source = !v.source;
                             cx.notify()
                         }
                     })),
             );
         }
+        if !view.source && doc.table.as_ref().is_ok_and(|t| t.presentation == Presentation::Table && !t.rows.is_empty()) {
+            bar = bar.child(self.range_bar(view, at, cx));
+        }
+        if !view.source && doc.table.as_ref().is_ok_and(|t| t.group_label.is_some() && !t.rows.is_empty()) {
+            let collapse = !view.folds.any();
+            let id = token();
+            let version = view.folds.version;
+            let (icon, label) = if collapse {
+                (Icon::FoldFolders, lang.text("Свернуть все группы", "Collapse all groups"))
+            } else {
+                (Icon::UnfoldFolders, lang.text("Развернуть все группы", "Expand all groups"))
+            };
+            bar = bar.child(self.base_icon(div().id("base-fold-all"), icon, label)
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    cx.stop_propagation();
+                    s.fold_base(at, &id, version, None, collapse, cx);
+                })));
+        }
+        if doc.link_name().is_some() && self.v.is_base(&path) {
+            let id = token();
+            let index = view.index;
+            bar = bar.child(self.base_icon(div().id("copy-base-view-link"), Icon::CopyViewLink,
+                lang.text("Копировать ссылку на представление", "Copy link to view"))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    cx.stop_propagation();
+                    let vault = s.v.clone();
+                    let markdown = s.workspace.links.markdown;
+                    let Some(v) = s.panel_mut(at, &id) else { return };
+                    if !id.ptr_eq(&Arc::downgrade(&v.generation)) || v.index != index || !v.mcp_idle() || v.checking {
+                        return;
+                    }
+                    let Some(Ok(doc)) = v.data.as_ref() else { return };
+                    s.status = match vault.clipboard_base_view(&v.path, doc, markdown) {
+                        Ok(text) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            lang.text("Ссылка на представление скопирована", "View link copied").into()
+                        }
+                        Err(e) => e,
+                    };
+                    cx.notify();
+                })));
+        }
+        {
+            let id = token();
+            let block = view.source || doc.table.is_err();
+            let (button, icon, label) = if block {
+                ("copy-base-block", Icon::CopyBlock, lang.text("Копировать базу как блок Markdown", "Copy base as Markdown block"))
+            } else {
+                ("copy-base-tsv", Icon::Table, lang.text("Копировать все строки, включая свёрнутые (TSV)", "Copy all rows including collapsed groups (TSV)"))
+            };
+            bar = bar.child(self.base_icon(div().id(button), icon, label)
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    cx.stop_propagation();
+                    let vault = s.v.clone();
+                    let Some(v) = s.panel_mut(at, &id) else { return };
+                    if !id.ptr_eq(&Arc::downgrade(&v.generation)) || !v.mcp_idle() || v.checking {
+                        return;
+                    }
+                    let Some(Ok(doc)) = v.data.as_ref() else { return };
+                    if doc.file_revision().is_some_and(|r| vault.base_changed(&v.path, r)) {
+                        s.status = lang.text("Обновите базу перед копированием", "Refresh the base before copying").into();
+                    } else {
+                        let result = if block {
+                            vault::base_markdown(&doc.source)
+                        } else {
+                            doc.table.as_ref().map_err(Clone::clone)
+                                .and_then(|table| table.clipboard_tsv().map_err(String::from))
+                        };
+                        s.status = match result {
+                            Ok(text) => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                if block {
+                                    lang.text("Блок базы скопирован", "Base block copied").into()
+                                } else {
+                                    lang.text("Строки базы скопированы в TSV", "Base rows copied as TSV").into()
+                                }
+                            }
+                            Err(e) => e,
+                        };
+                    }
+                    cx.notify();
+                })));
+        }
         area = area.child(bar);
         if let Some(message) = &view.external {
             area = area.child(div().text_color(self.accent()).child(message.clone()))
         }
+        let scroll = view.choices.clone();
+        let geometry = view.choice_geometry.clone();
+        let selected = view.index;
         let mut choices = div()
+            .on_children_prepainted(move |_, w, cx| {
+                let Some(tab) = scroll.bounds_for_item(selected) else { return };
+                let row = scroll.bounds();
+                let metrics = (selected, row.size.width, tab.left() - row.left(), tab.size.width);
+                // Reveal a newly selected or resized tab without fighting manual scrolling.
+                if !cx.has_active_drag() && geometry.replace(Some(metrics)) != Some(metrics) {
+                    let x = tab.left() + scroll.offset().x;
+                    if x < row.left() || x + tab.size.width > row.right() {
+                        scroll.scroll_to_item(selected);
+                        w.request_animation_frame();
+                    }
+                }
+            })
             .id("base-views")
             .track_scroll(&view.choices)
             .flex()
             .flex_none()
             .overflow_x_scroll()
             .gap_1();
+        let repeated = repeated_views(doc);
         for (i, name) in doc.views.iter().enumerate() {
+            let (icon, kind) = view_style(doc.view_kind(i), lang);
+            let number = repeated.contains(name.as_str()).then(||format!("#{}",i+1));
+            let title = match &number {
+                Some(n) => format!("{name} · {kind} · {n}"),
+                None => format!("{name} · {kind}"),
+            };
             let p = path.clone();
             let id = token();
             choices = choices.child(
@@ -461,14 +721,18 @@ impl Desk {
                         let d = smoke::toolbar_point(d, 189200 + i);
                         d
                     })
-                    .px_3()
-                    .py_2()
-                    .flex_none()
-                    .rounded_md()
-                    .cursor_pointer()
+                    .role(Role::Button).aria_label(title.clone())
+                    .px_2().h(px(28.)).max_w(px(220.)).flex().items_center()
+                    .flex_none().rounded_md().cursor_pointer()
                     .when(i == view.index, |d| d.bg(tint))
+                    .when(i != view.index, |d| d.text_color(self.muted_text()))
                     .hover(move |d| d.bg(tint))
-                    .child(name.clone())
+                    .tooltip({
+                        move |w, cx| gpui_component::tooltip::Tooltip::new(title.clone()).build(w, cx)
+                    })
+                    .gap_1().child(self.glyph(icon, 14.))
+                    .child(div().min_w_0().truncate().child(name.clone()))
+                    .when_some(number, |d,n|d.child(div().flex_shrink_0().text_xs().child(n)))
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if let Some(loc) = at {
                             cx.stop_propagation();
@@ -482,47 +746,47 @@ impl Desk {
         if at.is_none() && !doc.views.is_empty() {
             let mut strip = div()
                 .flex()
-                .flex_wrap()
+                .flex_wrap().flex_none()
                 .items_center()
                 .gap_1()
-                .child(self.rename_button(view, rename::Step::Search, cx));
+                .child(self.base_tool(view, rename::Step::Search, cx));
             if doc.table.is_ok() {
                 strip = strip
-                    .child(self.rename_button(view, rename::Step::Add, cx))
-                    .child(self.rename_button(view, rename::Step::Duplicate, cx))
+                    .child(self.base_tool(view, rename::Step::Add, cx))
+                    .child(self.base_tool(view, rename::Step::Duplicate, cx))
                     .when(doc.views.len() > 1, |d| {
-                        d.child(self.rename_button(
+                        d.child(self.base_tool(
                             view,
                             rename::Step::Move(view.index, view.index),
                             cx,
                         ))
-                        .child(self.rename_button(
+                        .child(self.base_tool(
                             view,
                             rename::Step::Remove,
                             cx,
                         ))
                     })
-                    .child(self.rename_button(view, rename::Step::Filters, cx))
-                    .child(self.rename_button(view, rename::Step::Sort, cx))
-                    .child(self.rename_button(view, rename::Step::Grouping, cx))
+                    .child(self.base_tool(view, rename::Step::Filters, cx))
+                    .child(self.base_tool(view, rename::Step::Sort, cx))
+                    .child(self.base_tool(view, rename::Step::Grouping, cx))
                     .when(
                         doc.table
                             .as_ref()
                             .is_ok_and(|t| t.presentation == Presentation::Table),
                         |d| {
-                            d.child(self.rename_button(view, rename::Step::Width(0, None), cx))
-                                .child(self.rename_button(view, rename::Step::Summaries, cx))
+                            d.child(self.base_tool(view, rename::Step::Width(0, None), cx))
+                                .child(self.base_tool(view, rename::Step::Summaries, cx))
                         },
                     )
                     .when(
                         doc.table
                             .as_ref()
                             .is_ok_and(|t| t.presentation != Presentation::Table),
-                        |d| d.child(self.rename_button(view, rename::Step::Appearance, cx)),
+                        |d| d.child(self.base_tool(view, rename::Step::Appearance, cx)),
                     )
-                    .child(self.rename_button(view, rename::Step::Columns, cx))
-                    .child(self.rename_button(view, rename::Step::Formula, cx))
-                    .child(self.rename_button(view, rename::Step::Rows, cx));
+                    .child(self.base_tool(view, rename::Step::Columns, cx))
+                    .child(self.base_tool(view, rename::Step::Formula, cx))
+                    .child(self.base_tool(view, rename::Step::Rows, cx));
             }
             area = area.child(strip).child(choices);
         } else {
@@ -535,6 +799,7 @@ impl Desk {
             return area.child(
                 div()
                     .id("base-raw")
+                    .track_scroll(&view.raw_scroll)
                     .flex_1()
                     .min_h_0()
                     .overflow_scroll()
@@ -547,12 +812,16 @@ impl Desk {
         }
         let table = doc.table.as_ref().unwrap();
         let total = table.rows.len();
-        let mut grid = div()
+        let (grid,card_width) = view.card_grid(div(),table,cx);
+        let mut grid = grid
             .id(("base-grid", view.offset))
             .track_scroll(&view.scroll)
             .flex_1()
             .min_h_0()
             .overflow_scroll();
+        if let Some(selection) = &view.selection {
+            grid = self.range_keys(grid, view, at, selection, cx);
+        }
         let mut widths = table.widths.clone();
         if let Some(drag) = &view.resize
             && let Some(width) = widths.get_mut(drag.column)
@@ -577,15 +846,15 @@ impl Desk {
                 .bg(panel)
                 .text_sm()
                 .children(cells.iter().enumerate().map(|(i, value)| {
-                    let label = rename::summaries::label(value);
+                    let label = summary_text(value,lang);
                     let tip = if label.is_empty() {
-                        format!("Добавить сводку · {}", table.headers[i])
+                        format!("{} · {}",lang.text("Добавить сводку","Add summary"),table.headers[i])
                     } else {
                         format!("{} · {label}", table.headers[i])
                     };
                     cell(i, &label)
                         .id(("base-summary", start * table.headers.len() + i))
-                        .when(at.is_none(), |d| {
+                        .map(|d| {
                             let generation = token();
                             d.cursor_pointer()
                                 .hover(move |d| d.bg(tint))
@@ -594,20 +863,11 @@ impl Desk {
                                 })
                                 .on_click(cx.listener(move |s, _, w, cx| {
                                     cx.stop_propagation();
-                                    s.open_column_summary(&generation, i, w, cx);
+                                    s.choose_column_summary(at, &generation, i, w, cx);
                                 }))
                         })
                 }))
         };
-        let cards = matches!(table.presentation, Presentation::Cards { .. });
-        if cards {
-            grid = grid
-                .flex()
-                .flex_wrap()
-                .content_start()
-                .items_start()
-                .gap_3()
-        }
         if table.presentation == Presentation::Table {
             grid = grid.child(row().bg(panel).font_weight(FontWeight::SEMIBOLD).children(
                 table.headers.iter().enumerate().map(|(i, h)| {
@@ -623,11 +883,11 @@ impl Desk {
                     };
                     let header = cell(i, &title)
                         .id(("base-column", i))
-                        .when(at.is_none(), |d| {
+                        .map(|d| {
                             let generation = token();
-                            d.tooltip(|w, cx| {
+                            d.tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(
-                                    "Щелчок — сортировка · Правая кнопка — сводка",
+                                    if at.is_some() {lang.text("Щелчок — сортировка · Правая кнопка — настройки столбцов","Click to sort · Right-click for column settings")} else {lang.text("Щелчок — сортировка · Правая кнопка — сводка","Click to sort · Right-click to summarize")},
                                 )
                                 .build(w, cx)
                             })
@@ -635,7 +895,7 @@ impl Desk {
                                 MouseButton::Right,
                                 cx.listener(move |s, _, w, cx| {
                                     cx.stop_propagation();
-                                    s.open_column_summary(&generation, i, w, cx);
+                                    s.choose_column_summary(at, &generation, i, w, cx);
                                 }),
                             )
                         })
@@ -664,36 +924,57 @@ impl Desk {
                         .relative()
                         .flex_none()
                         .child(header)
-                        .when(at.is_none(), |d| d.child(self.width_handle(view, i, cx)))
+                        .child(self.width_handle(view, at, i, cx))
                 }),
             ));
         }
+        let mut hidden = false;
         for (i, item) in table.rows.iter().enumerate().skip(view.offset).take(PAGE) {
             if let Some(group) = item.group.as_deref()
                 && (i == view.offset || !table.rows[i - 1].same_group(item))
             {
                 let label = table.group_label.as_deref().unwrap_or_default();
                 let value = if group.is_empty() {
-                    "Без значения"
+                    lang.text("Без значения", "No value")
                 } else {
                     group
                 };
+                let range = table.group_range(i).expect("grouped row");
+                hidden = view.folds.hidden(table, i);
+                let collapse = !hidden;
+                let id = token();
+                let version = view.folds.version;
+                let title = format!("{label}  ·  {value}");
+                let tip = format!("{} · {title} ({})", if hidden {
+                    lang.text("Развернуть группу", "Expand group")
+                } else {
+                    lang.text("Свернуть группу", "Collapse group")
+                }, range.len());
+                let hover = self.chrome_hover();
                 grid = grid.child(
-                    div()
-                        .bg(tint)
-                        .px_3()
-                        .py_2()
+                    div().id(("base-group", i))
+                        .role(Role::Button).aria_label(tip.clone())
+                        .flex().items_center().gap_2().cursor_pointer()
+                        .bg(tint).hover(move |d| d.bg(hover))
+                        .px_2().py_1()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .w_full()
-                        .flex_none()
-                        .child(format!("{label}  ·  {value}")),
+                        .w_full().flex_none()
+                        .child(self.glyph(if hidden { Icon::ChevronRight } else { Icon::ChevronDown }, 15.))
+                        .child(div().min_w_0().truncate().child(title))
+                        .child(div().flex_none().text_sm().text_color(self.muted_text()).child(range.len().to_string()))
+                        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.fold_base(at, &id, version, Some(i), collapse, cx);
+                        })),
                 );
-                if let Some((start, values)) = table.summaries.range(..=i).next_back()
+                if !hidden && let Some((start, values)) = table.summaries.range(..=i).next_back()
                     && table.rows[*start].same_group(item)
                 {
                     grid = grid.child(summary(*start, values));
                 }
             }
+            if hidden { continue; }
             let path = item.path.clone();
             let open =
                 self.v.contains_note(&path) || self.v.is_board(&path) || self.v.is_base(&path);
@@ -702,11 +983,14 @@ impl Desk {
                 && self.v.contains_note(&path)
                 && (0..table.headers.len()).any(|col| table.note_key(col).is_some())
             {
-                format!("{path} · ПКМ по свойству для изменения")
+                format!("{path} · {}",lang.text("ПКМ по свойству для изменения","Right-click a property to edit"))
             } else {
                 path.clone()
             };
             let linked = |column: usize, field: Div| {
+                if let Some(selection) = &view.selection {
+                    return self.range_cell(field, view, at, selection, i, column, cx);
+                }
                 let field = if at.is_none()
                     && self.workspace.properties
                     && table.note_key(column).is_some()
@@ -802,7 +1086,7 @@ impl Desk {
                     contain,
                 } => {
                     let mut card = div()
-                        .w(px(*width))
+                        .w(px(card_width.unwrap_or(*width)))
                         .max_w_full()
                         .flex_none()
                         .bg(panel)
@@ -811,7 +1095,11 @@ impl Desk {
                         .rounded_lg()
                         .overflow_hidden();
                     if let Some(cover) = &item.cover {
-                        card = card.child(self.base_cover_frame(cover, *aspect, *contain));
+                        let mut frame = self.base_cover_frame(cover, *aspect, *contain);
+                        if let Cover::Image(image) = cover {
+                            frame = frame.relative().child(self.cover_button(view,at,i,&item.path,image,cx));
+                        }
+                        card = card.child(frame);
                     }
                     let mut fields = div().p_3().flex().flex_col().gap_2();
                     for (n, (name, value)) in table.headers.iter().zip(&item.cells).enumerate() {
@@ -835,6 +1123,7 @@ impl Desk {
                     card.child(fields)
                 }
             };
+            let entry = self.range_row(entry, view, i);
             let entry = if at.is_none()
                 && self.workspace.properties
                 && self.workspace.bases
@@ -864,7 +1153,7 @@ impl Desk {
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx)
                     })
-                    .when(open, |d| {
+                    .when(open && view.selection.is_none(), |d| {
                         d.cursor_pointer().on_click(cx.listener(move |s, _, w, cx| {
                             if let Some((pane, _)) = at {
                                 cx.stop_propagation();
@@ -896,30 +1185,35 @@ impl Desk {
         }
         let mut footer = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_3()
-            .child(format!("Строк · {total}"));
+            .gap_x_3()
+            .gap_y_1()
+            .child(format!("{} · {total}", lang.text("Строк", "Rows")))
+            .when(view.folds.any(), |d| d.child(
+                div().text_sm().text_color(self.muted_text())
+                    .child(format!("{} · {}", lang.text("Скрыто", "Hidden"), view.folds.hidden_rows))
+            ));
+        if total > PAGE {
+            footer = footer.child(div().text_sm().text_color(self.muted_text())
+                .child(format!("{} {}/{}",lang.text("Страница","Page"), view.offset/PAGE+1, total.div_ceil(PAGE))));
+        }
         if table.incomplete_yaml > 0 {
-            footer = footer.child(format!("Не прочитан YAML · {}", table.incomplete_yaml))
+            footer = footer.child(format!("{} · {}", lang.text("Не прочитан YAML", "Unread YAML"), table.incomplete_yaml))
         }
         if table.incomplete_backlinks > 0 {
             footer = footer.child(format!(
-                "Обратные ссылки неполны · не прочитано источников {}",
+                "{} · {}",
+                lang.text("Обратные ссылки неполны · не прочитано источников", "Incomplete backlinks · unread sources"),
                 table.incomplete_backlinks
             ))
         }
         if table.skipped > 0 {
-            footer = footer.child(format!("Пропущено файлов · {}", table.skipped))
+            footer = footer.child(format!("{} · {}", lang.text("Пропущено файлов", "Skipped files"), table.skipped))
         }
-        for (i, label) in ["← Назад", "Далее →"].into_iter().enumerate() {
+        for (i, label) in [lang.text("← Назад", "← Previous"), lang.text("Далее →", "Next →")].into_iter().enumerate() {
             if (i == 0 && view.offset > 0) || (i == 1 && view.offset + PAGE < total) {
-                let offset = if i == 0 {
-                    view.offset.saturating_sub(PAGE)
-                } else {
-                    view.offset + PAGE
-                };
-                let id = token();
-                footer = footer.child(
+                let button =
                     div()
                         .id(("base-page", i))
                         .when(i == 1, |d| {
@@ -931,17 +1225,10 @@ impl Desk {
                         .py_1()
                         .cursor_pointer()
                         .hover(move |d| d.bg(tint))
-                        .child(label)
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if at.is_some() {
-                                cx.stop_propagation()
-                            }
-                            if let Some(v) = s.panel_mut(at, &id) {
-                                v.move_page(offset);
-                                cx.notify()
-                            }
-                        })),
-                )
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .child(label);
+                footer = footer.child(self.range_page_button(view,at,i==1,button,cx));
             }
         }
         area = area.child(grid);
@@ -974,7 +1261,7 @@ impl Desk {
             .justify_center();
         match cover {
             Cover::Color(c) => frame.bg(rgb(*c)),
-            Cover::Unavailable => frame.text_sm().child("Нет локальной обложки"),
+            Cover::Unavailable => frame.text_sm().child(self.appearance.language.text("Нет локальной обложки","No local cover")),
             Cover::Image(path) => {
                 if let Some((data, _)) = self.pictures.board_image(path) {
                     frame.child(img(data).size_full().object_fit(if contain {
@@ -986,7 +1273,7 @@ impl Desk {
                     frame.p_2().text_sm().child(
                         self.pictures
                             .board_error(path)
-                            .unwrap_or("Загрузка…")
+                            .unwrap_or(self.appearance.language.text("Загрузка…","Loading…"))
                             .to_owned(),
                     )
                 }

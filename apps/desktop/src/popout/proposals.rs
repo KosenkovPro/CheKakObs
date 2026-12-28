@@ -13,7 +13,7 @@ struct Page {
 impl Page {
     fn current<'a>(&self, d: &'a Desk, cx: &App) -> Option<&'a Tab> {
         let r = d.window_mentions.get(&self.window.window_id())?;
-        if r.kind != RightTab::Outgoing || !d.has_window(self.window) {
+        if !r.shows(RightTab::Outgoing) || !d.has_window(self.window) {
             return None;
         }
         let tab = d.rail_source(self.window, &self.source, cx)?;

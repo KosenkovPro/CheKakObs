@@ -190,6 +190,8 @@ impl Desk {
             picker::QuickTarget::Current => return self.action(Cmd::Open(path.to_owned()), w, cx),
             picker::QuickTarget::Tab => self.new_note_tab(path.to_owned(), w, cx),
             picker::QuickTarget::Right => self.note_to_right(path, w, cx),
+            picker::QuickTarget::Down => self.note_in_split(path, true, w, cx),
+            picker::QuickTarget::Window => self.quick_note_window(path, w, cx),
         };
         if let Err(message) = result {
             self.status = message;
@@ -224,6 +226,7 @@ impl Desk {
     pub(super) fn reorder_window_blank(
         &mut self,
         drag: &EmptyDrag,
+        spine: Option<usize>,
         w: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -252,7 +255,7 @@ impl Desk {
         {
             return;
         }
-        let Some(pos) = tabs::boundary(&row.scroll, w.mouse_position(), notes + tabs.len()) else {
+        let Some(pos) = row.drop_boundary(w.mouse_position(), notes + tabs.len()).or(spine) else {
             return;
         };
         self.position_window_blank(h, drag.index, pos, cx);
@@ -459,7 +462,7 @@ impl Desk {
         let pos = self
             .window_rows
             .get(&target.window_id())
-            .and_then(|row| tabs::boundary(&row.scroll, local, count))
+            .and_then(|row| row.drop_boundary(local, count))
             .unwrap_or(count);
         self.insert_window_slot(target, pos, link, quick);
     }
@@ -594,6 +597,9 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.move_graph_document((from_other, other), grid::Pick::Blank(index), boundary, w, cx).is_some() {
+            return;
+        }
         let notes = self.strip_tabs(other).len();
         let row = &mut self.main_links[from_other as usize];
         let quick = row.quick_tabs.remove(&index);
@@ -673,28 +679,26 @@ impl Desk {
         spine: Option<usize>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let lang = self.appearance.language;
         let hover = self.chrome_hover();
         let tabs = self.blank_order(other).0;
         let side = self.split.as_ref().map(|p| p.state.second_active);
         let selected = tabs.iter().position(|&b| b);
         for i in range {
-            let active = tabs[i];
+            let active = tabs[i] && if other { self.row_graph(&self.main_links[1]).is_none() && self.peer_web().is_none() } else { self.graph.is_none() && self.web.active.is_none() };
             let link = self.main_links[other as usize].links.get(&i);
             let label = link.map_or_else(
-                || stack::EMPTY_TITLE.to_owned(),
+                || lang.text(stack::EMPTY_TITLE, "New tab").to_owned(),
                 |l| {
                     format!(
-                        "{}↗ {}",
-                        if l.pinned.get() { "◆ " } else { "" },
-                        l.path(self)
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or_default()
-                            .trim_end_matches(".md")
+                        "↗ {}",
+                        self.labels.captions.title(l.path(self))
                     )
                 },
             );
-            let tooltip = link.map_or(stack::EMPTY_TITLE, |l| l.path(self)).to_owned();
+            let tooltip = link.map_or(lang.text(stack::EMPTY_TITLE, "New tab"), |l| l.path(self)).to_owned();
+            let owner = cx.weak_entity();
+            let slot = SlotIdentity::at(&self.main_links[other as usize], i);
             nav = nav.child(
                 div()
                     .id((
@@ -704,6 +708,10 @@ impl Desk {
                             "empty-tab"
                         },
                         i,
+                    ))
+                    .role(Role::Button).aria_label(tooltip.clone())
+                    .on_mouse_down(MouseButton::Middle, self.middle_close(
+                        &self.main_links[other as usize], grid::Pick::Blank(i), cx,
                     ))
                     .when(i == 0, |d| {
                         #[cfg(all(test, windows))]
@@ -729,7 +737,7 @@ impl Desk {
                             selected,
                             epoch: self.window_epoch.clone(),
                             input: None,
-                            identity: SlotIdentity::at(&self.main_links[other as usize], i),
+                            identity: slot.clone(),
                             label: label.clone().into(),
                         },
                         |drag, _, w, cx| {
@@ -740,60 +748,34 @@ impl Desk {
                     .items_center()
                     .flex_none()
                     .cursor_pointer()
+                    .when(link.is_some_and(|l| l.pinned.get()), |d| d.child(self.glyph(Icon::PinView, 14.)))
                     .when_some(spine, |d, position| {
-                        d.flex_col()
+                        self.main_spine_hint(d, other).flex_col()
                             .w(px(32.))
                             .h_full()
                             .pt_3()
-                            .bg(if active {
-                                self.panel_active()
-                            } else {
-                                self.panel()
-                            })
-                            .border_r_1()
-                            .border_color(hover)
+                            .map(|d| self.labels.palette.spine(d, active))
                             .overflow_hidden()
-                            .child(self.labels.title(&label, position))
+                            .child(self.group_close_button(
+                                div().id(("close-empty-spine", i)), &self.main_links[other as usize],
+                                grid::Pick::Blank(i), active, cx,
+                            ))
+                            .when(link.is_some(), |d| d.child("↗"))
+                            .child(self.labels.title(&tooltip, position, active))
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(tooltip.clone()).build(w, cx)
                             })
                     })
                     .when(spine.is_none(), |d| {
-                        d.mt_1()
-                            .h(px(36.))
-                            .max_w_full()
-                            .px_2()
-                            .gap_2()
-                            .rounded_t_md()
-                            .child(div().min_w_0().truncate().child(label))
+                        self.horizontal_tab(d, active)
+                            .child(div().flex_1().min_w_0().truncate().child(label))
                     })
-                    .when(active && spine.is_none(), |d| d.bg(self.tab_surface()))
-                    .when(!active, |d| d.hover(move |d| d.bg(hover)))
-                    .when(active && spine.is_none(), |d| {
-                        d.child(
-                            div()
-                                .id(("empty-close", i))
-                                .flex_none()
-                                .size(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_sm()
-                                .hover(move |d| d.bg(hover))
-                                .child(self.glyph(Icon::Close, 14.))
-                                .tooltip(|w, cx| {
-                                    gpui_component::tooltip::Tooltip::new("Закрыть вкладку")
-                                        .build(w, cx)
-                                })
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    cx.stop_propagation();
-                                    if other {
-                                        s.action(Cmd::CloseOtherTab, w, cx);
-                                    } else if s.empty_index() == Some(i) {
-                                        s.action(Cmd::Close, w, cx);
-                                    }
-                                })),
-                        )
+                    .when(!active && spine.is_some(), |d| d.hover(move |d| d.bg(hover)))
+                    .when(spine.is_none(), |d| {
+                        d.child(self.group_close_button(
+                            div().id(("empty-close", i)), &self.main_links[other as usize],
+                            grid::Pick::Blank(i), active, cx,
+                        ))
                     })
                     .on_click(cx.listener(move |s, _, w, cx| {
                         if other {
@@ -801,13 +783,31 @@ impl Desk {
                         } else {
                             s.action(Cmd::SelectEmpty(i), w, cx)
                         }
-                    })),
+                    }))
+                    .context_menu(move |menu,w,cx| Self::blank_tab_menu(menu,&owner,i,&slot,w,cx)),
             );
         }
         nav
     }
 
+    fn start_slot(&self, target: PaneTarget) -> Option<(usize, SlotIdentity)> {
+        let (index, row) = match target {
+            PaneTarget::Active => (self.empty_index()?, &self.main_links[0]),
+            PaneTarget::Secondary | PaneTarget::Branch(_) => {
+                let p = target.pane(self)?;
+                let row = if target == PaneTarget::Secondary {
+                    &self.main_links[1]
+                } else {
+                    &p.branch_links
+                };
+                (p.state.empty_tabs.iter().position(|&selected| selected)?, row)
+            }
+        };
+        Some((index, SlotIdentity::at(row, index)))
+    }
+
     pub(super) fn empty_view(&self, target: PaneTarget, cx: &Context<Self>) -> Div {
+        let lang = self.appearance.language;
         let accent = self.accent();
         let hover = self.selected();
         if let Some(link) = self.pane_link(target) {
@@ -826,7 +826,7 @@ impl Desk {
                     .font_weight(FontWeight::SEMIBOLD)
                     .mb_3()
                     .child(if loaded {
-                        "Новая вкладка"
+                        lang.text("Новая вкладка", "New tab")
                     } else {
                         "CheKakObs"
                     }),
@@ -862,7 +862,7 @@ impl Desk {
                     .rounded_md()
                     .hover(move |d| d.bg(hover))
                     .child(self.glyph(icon, 17.))
-                    .child(div().flex_1().min_w_0().truncate().child(command.title))
+                    .child(div().flex_1().min_w_0().truncate().child(command.title_in(lang)))
                     .child(div().text_xs().text_color(accent).child(keys))
                     .on_click(
                         cx.listener(move |s, _, w, cx| s.empty_action(target, cmd.clone(), w, cx)),
@@ -885,7 +885,7 @@ impl Desk {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child("Недавние заметки")
+                        .child(lang.text("Недавние заметки", "Recent notes"))
                         .child(
                             div()
                                 .id("start-clear-recent")
@@ -895,13 +895,14 @@ impl Desk {
                                 .px_2()
                                 .py_1()
                                 .hover(move |d| d.bg(hover))
-                                .child("Очистить все недавние")
+                                .child(lang.text("Очистить все недавние", "Clear recent notes"))
                                 .on_click(cx.listener(|s, _, _, cx| s.forget_documents(None, cx))),
                         ),
                 );
             }
             let path = path.clone();
             let remove = path.clone();
+            let menu_path = path.clone();
             let item = div()
                 .id(("empty-recent", i))
                 .flex()
@@ -930,8 +931,8 @@ impl Desk {
                         .rounded_sm()
                         .cursor_pointer()
                         .hover(|d| d.bg(rgba(0x98989a44)))
-                        .tooltip(|w, cx| {
-                            gpui_component::tooltip::Tooltip::new("Убрать из недавних").build(w, cx)
+                        .tooltip(move |w, cx| {
+                            gpui_component::tooltip::Tooltip::new(lang.text("Убрать из недавних", "Remove from recent notes")).build(w, cx)
                         })
                         .child(self.glyph(Icon::Close, 13.))
                         .on_click(cx.listener(move |s, _, _, cx| {
@@ -950,7 +951,7 @@ impl Desk {
                     let m = e.modifiers();
                     s.open_start_recent(
                         &path,
-                        picker::QuickTarget::from_keys(m.control || m.platform, m.alt),
+                        picker::QuickTarget::from_modifiers(m),
                         w,
                         cx,
                     )
@@ -961,6 +962,41 @@ impl Desk {
             } else {
                 item
             };
+            let desk = cx.weak_entity();
+            let session = Arc::downgrade(&self.vault_session);
+            let slot = self.start_slot(target);
+            let item = item.context_menu(move |mut menu, _, _| {
+                use picker::QuickTarget::*;
+                for (title, destination) in [
+                    (lang.text("Открыть", "Open"), Current),
+                    (lang.text("Открыть в новой вкладке", "Open in new tab"), Tab),
+                    (lang.text("Открыть справа", "Open to the right"), Right),
+                    (lang.text("Открыть снизу", "Open below"), Down),
+                    (lang.text("Открыть в новом окне", "Open in new window"), Window),
+                ] {
+                    let owner = desk.clone();
+                    let session = session.clone();
+                    let slot = slot.clone();
+                    let path = menu_path.clone();
+                    menu = menu.item(PopupMenuItem::new(title).on_click(move |_, w, cx| {
+                        let _ = owner.update(cx, |s, cx| {
+                            if !session.ptr_eq(&Arc::downgrade(&s.vault_session))
+                                || s.start_slot(target) != slot
+                                || (slot.is_none() && (target != PaneTarget::Active || !s.tabs.is_empty() || s.special_view() || s.graph.is_some()))
+                                || s.jump_busy(cx) || s.mcp_dialog_open()
+                                || !s.recent_documents.contains(&path) || !s.v.contains_note(&path)
+                            {
+                                return;
+                            }
+                            if target != PaneTarget::Active && (!target.focus(s,w,cx) || s.empty_index().is_none()) {
+                                return;
+                            }
+                            s.open_start_recent(&path, destination, w, cx);
+                        });
+                    }));
+                }
+                menu
+            });
             list = list.child(item);
         }
         div().flex_1().min_w_0().min_h_0().child(

@@ -31,13 +31,20 @@ pub(super) fn observe(editor: &Entity<EditorState>, cx: &mut Context<Desk>) {
         {
             t.counts = None;
             t.window_selection = None;
+            t.save_cache = Default::default();
+            if matches!(s.status.strip_prefix(&t.n.path), Some(" · сохранено" | " · saved"))
+                && e.read(cx).committed_text() != t.n.text.as_str()
+            {
+                s.status.clear();
+                cx.notify();
+            }
             if Arc::weak_count(&s.quick_alias_epoch) != 0 {
                 s.quick_alias_epoch = Arc::default();
                 cx.notify();
             }
             s.autosave
                 .edited(e.read(cx).text().len(), std::time::Instant::now());
-            s.wiki.dirty = Some(e.entity_id());
+            s.wiki.edited(t.popout, e.entity_id(), e.read(cx).text());
             s.preview_draft(&e, cx);
             if s.workspace.words
                 || s.split.is_some()
@@ -49,18 +56,20 @@ pub(super) fn observe(editor: &Entity<EditorState>, cx: &mut Context<Desk>) {
         }
     })
     .detach();
-    let mut previous_cursor = editor.read(cx).cursor();
+    let observe_cursor = |e: &EditorState| (e.cursor(), e.selection_summary(), e.is_composing());
+    let mut previous_cursor = observe_cursor(editor.read(cx));
     let mut previous_selection = None;
     cx.observe(editor, move |s, e, cx| {
-        let cursor = e.read(cx).cursor();
+        let cursor = observe_cursor(e.read(cx));
         if cursor != previous_cursor {
             previous_cursor = cursor;
-            if s.appearance.status && !s.preview() && s.tabs.get(s.active).is_some_and(|t| t.e == e)
+            if s.appearance.status && (s.tabs.iter().any(|t| t.e == e && t.popout.is_some())
+                || (!s.preview() && s.tabs.get(s.active).is_some_and(|t| t.e == e)))
             {
                 cx.notify();
             }
         }
-        if s.wiki.popup.is_some() {
+        if s.wiki.popup.is_some() || s.wiki.windows.values().any(|slot|slot.popup.is_some()) {
             cx.notify()
         }
         // A hidden editor can retain its selection in reading mode. Compare
@@ -141,16 +150,16 @@ impl Tab {
         );
     }
 
-    pub(super) fn status_counts(&self) -> impl IntoElement {
-        count_label(self.counts.as_ref())
+    pub(super) fn status_counts(&self, lang: vault::UiLanguage) -> impl IntoElement {
+        count_label(self.counts.as_ref(), lang)
     }
 
-    pub(super) fn window_counts(&self) -> impl IntoElement {
-        count_label(self.window_selection.as_ref().or(self.counts.as_ref()))
+    pub(super) fn window_counts(&self, lang: vault::UiLanguage) -> impl IntoElement {
+        count_label(self.window_selection.as_ref().or(self.counts.as_ref()), lang)
     }
 }
 
-fn count_label(counter: Option<&Counter>) -> impl IntoElement + use<> {
+fn count_label(counter: Option<&Counter>, lang: vault::UiLanguage) -> impl IntoElement + use<> {
     let mut status = div().id("word-count").flex().flex_none().px_2();
     if let Some(counter) = counter
         && let Some(c) = counter.result
@@ -158,14 +167,14 @@ fn count_label(counter: Option<&Counter>) -> impl IntoElement + use<> {
         let label = if counter.selection.is_empty() {
             ""
         } else {
-            "Выделено · "
+            lang.text("Выделено · ", "Selection · ")
         };
-        let mut tip = format!("Графемы {} · Символы UTF-16 {}", c.graphemes, c.utf16);
+        let mut tip = format!("{} {} · {} {}", lang.text("Графемы", "Graphemes"), c.graphemes, lang.text("Символы UTF-16", "UTF-16 units"), c.utf16);
         if counter.selection.len() > 1 {
-            tip.push_str(&format!(" · Фрагментов {}", counter.selection.len()));
+            tip.push_str(&format!(" · {} {}", lang.text("Фрагментов", "Selections"), counter.selection.len()));
         }
         status = status
-            .child(format!("{label}Слов {}    Символов {}", c.words, c.utf16))
+            .child(format!("{label}{} {}    {} {}", lang.text("Слов", "Words"), c.words, lang.text("Символов", "Characters"), c.utf16))
             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx));
     }
     status
@@ -273,8 +282,8 @@ impl LinkedStatus {
             .snapshot(editor.read(cx), revision, false)
     }
 
-    pub(super) fn label(&self) -> impl IntoElement + use<> {
-        count_label(self.counter.as_ref())
+    pub(super) fn label(&self, lang: vault::UiLanguage) -> impl IntoElement + use<> {
+        count_label(self.counter.as_ref(), lang)
     }
 
     // Mirrors have their own selections, even if they share the same writer.
@@ -293,13 +302,14 @@ impl LinkedStatus {
         let id = editor.entity_id();
         if self.watcher.as_ref().is_none_or(|(old, _)| *old != id) {
             self.counter = None;
-            let mut cursor = editor.read(cx).cursor();
+            let key = |e: &EditorState| (e.cursor(), e.selection_summary(), e.is_composing());
+            let mut cursor = key(editor.read(cx));
             let mut selection = ranges(editor.read(cx));
             let watch = cx.observe(editor, move |_, e, cx| {
                 let now = e.read(cx);
                 let next = ranges(now);
-                if cursor != now.cursor() || selection != next {
-                    cursor = now.cursor();
+                if cursor != key(now) || selection != next {
+                    cursor = key(now);
                     selection = next;
                     cx.notify();
                 }
@@ -354,6 +364,6 @@ impl Desk {
         );
     }
     pub(super) fn linked_counts(&self) -> impl IntoElement + use<> {
-        self.sidebar.linked_status.label()
+        self.sidebar.linked_status.label(self.appearance.language)
     }
 }

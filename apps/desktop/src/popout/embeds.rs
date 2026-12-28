@@ -15,7 +15,7 @@ pub(super) struct History {
 }
 
 impl Popout {
-    pub(super) fn enlarge_picture(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn enlarge_picture(&mut self, path: String, w: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.id else { return };
         let Ok(true) = self.desk.read_with(cx, |d, cx| {
             d.window_tab(w.window_handle())
@@ -28,7 +28,20 @@ impl Popout {
         self.install_picture(id, path, w, cx);
     }
 
-    fn install_picture(
+    pub(crate) fn open_block_picture(&mut self, id: EntityId, path: String, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.owns_picture(id) || self.picture.is_some() { return; }
+        if self.blank.active.is_none() {
+            self.enlarge_picture(path, w, cx);
+        } else if self.desk.read_with(cx, |d, _| {
+            d.v.local_media(&path) == Some(vault::LocalMedia::Picture)
+                && d.visible_link_editor(id, Some(w.window_handle())).is_some()
+        }).unwrap_or(false) {
+            self.clear_preview(w, cx);
+            self.install_picture(id, path, w, cx);
+        }
+    }
+
+    pub(super) fn install_picture(
         &mut self,
         id: EntityId,
         path: String,
@@ -47,6 +60,7 @@ impl Popout {
     }
     pub(super) fn close_picture(&mut self, cx: &mut Context<Self>) {
         self.picture = None;
+        if self.blank.active.is_some() { self.link_focus = None; }
         self.resume_editor = true;
         cx.notify();
     }
@@ -62,11 +76,20 @@ impl Popout {
         )
     }
 
+    // Desk also checks the active slot and the editor on each side of the transfer.
+    fn owns_picture(&self, id: EntityId) -> bool {
+        if self.blank.active.is_some() {
+            self.link_focus == Some(id)
+        } else {
+            self.id == Some(id)
+        }
+    }
+
     pub(super) fn detach_note_picture(&self, w: &Window, cx: &mut Context<Self>) -> bool {
         let Some(picture) = self.picture.as_ref() else {
             return false;
         };
-        if self.id != Some(picture.id) || self.blank.active.is_some() {
+        if !self.owns_picture(picture.id) {
             return false;
         }
         let origin = media_window::NoteOrigin {
@@ -92,8 +115,7 @@ impl Popout {
         view: &std::rc::Rc<media_window::Viewport>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.id != Some(id)
-            || self.blank.active.is_some()
+        if !self.owns_picture(id)
             || !self.picture.as_ref().is_some_and(|p| {
                 p.id == id && p.path == path && std::rc::Rc::ptr_eq(&p.viewport, view)
             })
@@ -113,8 +135,7 @@ impl Popout {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.id != Some(id)
-            || self.blank.active.is_some()
+        if !self.owns_picture(id)
             || self.blank.quick.is_some()
             || self.picture.is_some()
             || self.field_sheet.is_some()
@@ -228,11 +249,13 @@ impl Popout {
                 self.play_window_media(anchor, &path, time, w, cx);
             }
             live::WindowHit::Picture(path) => self.enlarge_picture(path, w, cx),
+            live::WindowHit::PictureLink(cmd) => self.route_embedded_link(cmd,None,w,cx),
             live::WindowHit::Mark(at) => {
                 if let Ok(result) = self.desk.update(cx, |d, cx| d.toggle_live(id, at, w, cx)) {
                     self.format_error = result.err();
                 }
             }
+            live::WindowHit::Card(_, live_cards::Action::Picture(path)) => self.enlarge_picture(path, w, cx),
             live::WindowHit::Card(page, live_cards::Action::Link(from, target, mods)) => {
                 self.route_embedded_link(
                     Cmd::clicked_link(from, target, mods, false),
@@ -344,6 +367,33 @@ impl Popout {
                 });
             }
         }
+    }
+
+    pub(crate) fn play_mirror_embed(
+        &mut self,
+        target: crate::mcp_session::embeds::Target,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attachment) = target.live else { return };
+        let h = w.window_handle();
+        let id = target.editor.entity_id();
+        if self.link_focus != Some(id) || self.blank.active.is_none()
+            || self.picture.is_some() || self.palette.is_some() || self.link_choice.is_some()
+            || self.field_sheet.is_some() || self.blank.quick.is_some()
+            || self.blank.input.read(cx).is_composing() || self.search.input.read(cx).is_composing()
+            || cx.has_active_drag() || !self.desk.read_with(cx, |d, cx| {
+                !d.jump_busy(cx) && !d.mcp_dialog_open() && attachment.mirror_id() == Some(id)
+                    && attachment.valid_window(d, h, cx)
+            }).unwrap_or(false)
+        {
+            return;
+        }
+        attachment.reveal(&target.editor, cx);
+        self.media_request = std::rc::Rc::new(());
+        let anchor = web::WindowAnchor::live(std::rc::Rc::downgrade(&self.media_request),
+            h, self.owner, id, target.row, attachment);
+        self.play_window_media(anchor, &target.path, target.time, w, cx);
     }
 
     pub(super) fn play_window_media(
@@ -552,6 +602,8 @@ impl Popout {
                 };
                 let result = d.media_catalog(
                     t,
+                    t.surface(),
+                    None,
                     reader,
                     self.readers.get(&id).map(|r| &r.pdf_pages),
                     name,
@@ -581,6 +633,7 @@ impl Popout {
                 } else {
                     let reader = self.readers.get_mut(&id).ok_or("Reader closed")?;
                     Desk::reveal_reading_row(&mut reader.rows, pdf.row);
+                    reader.scroll.remember_folds(&reader.rows);
                     reader.scroll.scroll_to_top_of_item(pdf.row);
                     if let Some(action) = pdf.action {
                         self.run_reader_pdf(id, pdf.row, pdf.target, action, w, cx)
@@ -600,6 +653,7 @@ impl Popout {
                 } else {
                     let reader = self.readers.get_mut(&id).ok_or("Reader closed")?;
                     Desk::reveal_reading_row(&mut reader.rows, row);
+                    reader.scroll.remember_folds(&reader.rows);
                     reader.scroll.scroll_to_top_of_item(row);
                 }
                 self.enlarge_picture(path, w, cx);
@@ -618,6 +672,7 @@ impl Popout {
         } else {
             let reader = self.readers.get_mut(&id).ok_or("Reader closed")?;
             Desk::reveal_reading_row(&mut reader.rows, target.row);
+            reader.scroll.remember_folds(&reader.rows);
             reader.scroll.scroll_to_top_of_item(target.row);
             web::WindowAnchor::new(
                 request,

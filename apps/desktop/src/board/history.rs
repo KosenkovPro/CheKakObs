@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::input::{Input, InputEvent, InputState};
 use std::collections::VecDeque;
 use std::rc::Rc;
 use vault::board::CanvasStep;
@@ -48,6 +49,9 @@ pub(super) struct Steps {
 impl Steps {
     fn stack(&self, redo: bool) -> &VecDeque<CanvasStep> {
         if redo { &self.redo } else { &self.undo }
+    }
+    pub(super) fn len(&self, redo: bool) -> usize {
+        self.stack(redo).len()
     }
     pub(super) fn available(&self, redo: bool) -> bool {
         !self.stack(redo).is_empty()
@@ -101,7 +105,11 @@ const PAGE: usize = 8192;
 pub(super) struct History {
     request: Rc<()>,
     direction: Option<bool>,
-    rows: Vec<CanvasSnapshot>,
+    rows: Vec<(CanvasSnapshot, String)>,
+    visible: Vec<usize>,
+    filter: Option<Entity<InputState>>,
+    _watch: Option<Subscription>,
+    lifetime: Arc<()>,
     start: usize,
     loading: bool,
     error: Option<String>,
@@ -225,10 +233,38 @@ impl Desk {
             if view.pending.is_some() || view.error.is_some() || view.history.is_some() {
                 return;
             }
+            let input = cx
+                .new(|cx| InputState::new(w, cx).placeholder("Поиск по дате, времени или ревизии"));
+            let watch = cx.subscribe(&input, |s, q, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(h) = s.board.as_mut().and_then(|v| v.history.as_mut())
+                    && h.filter.as_ref() == Some(&q)
+                    && !h.loading
+                    && h.plan.is_none()
+                {
+                    let query = q.read(cx).value().trim().to_ascii_lowercase();
+                    h.visible = h
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (row, label))| {
+                            (row.id().contains(&query)
+                                || label.to_ascii_lowercase().contains(&query))
+                            .then_some(i)
+                        })
+                        .collect();
+                    h.start = 0;
+                    h.request = Rc::new(());
+                    cx.notify();
+                }
+            });
             let h = History {
                 loading: true,
+                filter: Some(input),
+                _watch: Some(watch),
                 ..Default::default()
             };
+            let cancel = Arc::downgrade(&h.lifetime);
             let request = h.request.clone();
             view.history = Some(h);
             view.drag = None;
@@ -238,13 +274,30 @@ impl Desk {
             self.view_focus.focus(w, cx);
             let vault = self.v.clone();
             let key = view.data.history(&view.path);
-            let work = cx
-                .background_executor()
-                .spawn(async move { vault.canvas_history(&key) });
+            let work = cx.background_executor().spawn(async move {
+                let rows = vault.canvas_history_until(&key, || cancel.strong_count() == 0)?;
+                let mut entries = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if cancel.strong_count() == 0 {
+                        return Err("Загрузка отменена".to_owned());
+                    }
+                    let label = row.label();
+                    entries.push((row, label));
+                }
+                Ok(entries)
+            });
             cx.spawn(async move |this, cx| {
                 let result = work.await;
                 let _ = this.update(cx, |s, cx| {
-                    s.history_loaded(&request, result, |h, rows| h.rows = rows, cx)
+                    s.history_loaded(
+                        &request,
+                        result,
+                        |h, rows| {
+                            h.visible = (0..rows.len()).collect();
+                            h.rows = rows;
+                        },
+                        cx,
+                    )
                 });
             })
             .detach();
@@ -257,9 +310,18 @@ impl Desk {
         }
         match action {
             Action::Choose(index) if h.plan.is_none() => {
-                let Some(snapshot) = h.rows.get(index).cloned() else {
+                if h.filter.as_ref().is_some_and(|q| q.read(cx).is_composing()) {
+                    return;
+                }
+                let Some(snapshot) = h
+                    .visible
+                    .get(index)
+                    .and_then(|i| h.rows.get(*i))
+                    .map(|(s, _)| s.clone())
+                else {
                     return;
                 };
+                self.view_focus.focus(w, cx);
                 let vault = self.v.clone();
                 h.request = Rc::new(());
                 let request = h.request.clone();
@@ -293,7 +355,7 @@ impl Desk {
                     if !next {
                         h.page = h.page.saturating_sub(1)
                     }
-                } else if next && h.start + ROWS < h.rows.len() {
+                } else if next && h.start + ROWS < h.visible.len() {
                     h.start += ROWS
                 } else if !next {
                     h.start = h.start.saturating_sub(ROWS)
@@ -357,6 +419,32 @@ impl Desk {
                 self.canvas_history_action(Action::Step(redo), w, cx)
             }
             return true;
+        }
+        if let Some(h) = &view.history
+            && !h.loading
+            && h.plan.is_none()
+            && !h.rows.is_empty()
+            && let Some(input) = &h.filter
+        {
+            let k = &e.keystroke;
+            let focused = input.read(cx).focus_handle(cx).is_focused(w);
+            if focused && input.read(cx).is_composing() {
+                return true;
+            }
+            if (k.modifiers.control || k.modifiers.platform) && !k.modifiers.alt && k.key == "f" {
+                cx.stop_propagation();
+                w.prevent_default();
+                input.update(cx, |field, cx| field.focus(w, cx));
+                return true;
+            }
+            if focused && k.key != "escape" {
+                if k.key == "enter" && !e.is_held && h.visible.len() == 1 {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    self.canvas_history_action(Action::Choose(0), w, cx);
+                }
+                return true;
+            }
         }
         cx.stop_propagation();
         w.prevent_default();
@@ -529,17 +617,28 @@ impl Desk {
                 content = content.child("Других сохранённых версий пока нет")
             }
         } else {
+            if let Some(input) = &h.filter {
+                area = area.child(Input::new(input));
+            }
             area = area.child(format!(
-                "Выберите версию для сравнения · всего {}",
+                "Выберите версию для сравнения · {} из {}",
+                h.visible.len(),
                 h.rows.len()
             ));
-            for (i, s) in h.rows.iter().enumerate().skip(h.start).take(ROWS) {
-                content = content.child(button(145040 + i % ROWS, &s.label(), Action::Choose(i)));
+            if h.visible.is_empty() {
+                content = content.child("По этому запросу версий нет");
+            }
+            for (i, index) in h.visible.iter().enumerate().skip(h.start).take(ROWS) {
+                content = content.child(button(
+                    145040 + i % ROWS,
+                    &h.rows[*index].1,
+                    Action::Choose(i),
+                ));
             }
             if h.start > 0 {
                 footer = footer.child(button(145035, "← Новее", Action::Previous))
             }
-            if h.start + ROWS < h.rows.len() {
+            if h.start + ROWS < h.visible.len() {
                 footer = footer.child(button(145036, "Старее →", Action::Next))
             }
         }
@@ -555,5 +654,109 @@ impl Desk {
                 .justify_center()
                 .child(area.child(content).child(footer)),
         )
+    }
+}
+
+pub(crate) struct CanvasHistoryScope {
+    pub key: vault::board::CanvasHistory,
+    write: std::sync::Weak<()>,
+    step: Option<(bool, CanvasStep)>,
+}
+impl CanvasHistoryScope {
+    pub fn expired(&self) -> bool {
+        self.write.strong_count() == 0
+    }
+
+    pub fn step(&self) -> Option<&CanvasStep> {
+        self.step.as_ref().map(|(_, step)| step)
+    }
+}
+impl Desk {
+    pub(crate) fn canvas_history_scope(
+        &self,
+        path: &str,
+        revision: &str,
+        direction: Option<bool>,
+        listing: bool,
+    ) -> Result<CanvasHistoryScope, &'static str> {
+        let view = self
+            .board
+            .as_ref()
+            .filter(|v| {
+                self.workspace.canvas
+                    && v.path == path
+                    && v.data.file_revision() == revision
+                    && v.mcp_idle()
+                    && (listing || !v.read_only)
+            })
+            .ok_or("Canvas unavailable, busy or stale")?;
+        let step = if let Some(redo) = direction {
+            let entry = view
+                .steps
+                .stack(redo)
+                .back()
+                .filter(|s| s.matches(path, &view.data))
+                .ok_or("No matching Canvas step")?;
+            Some((redo, entry.clone()))
+        } else {
+            if !self.workspace.recovery_enabled {
+                return Err("Canvas history disabled");
+            }
+            None
+        };
+        Ok(CanvasHistoryScope {
+            key: view.data.history(path),
+            write: Arc::downgrade(&view.write_scope),
+            step,
+        })
+    }
+
+    pub(crate) fn commit_canvas_history(
+        &mut self,
+        path: &str,
+        scope: CanvasHistoryScope,
+        plan: &CanvasRestore,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let view = self
+            .board
+            .as_mut()
+            .filter(|v| {
+                self.workspace.canvas
+                    && v.path == path
+                    && v.mcp_idle()
+                    && !v.read_only
+                    && scope.write.ptr_eq(&Arc::downgrade(&v.write_scope))
+            })
+            .ok_or("Canvas changed or busy. Prepare again.")?;
+        let direction = if let Some((redo, step)) = scope.step {
+            if !view
+                .steps
+                .stack(redo)
+                .back()
+                .is_some_and(|s| s.same_step(&step) && s.matches(path, &view.data))
+            {
+                return Err("Canvas undo history changed. Prepare again.");
+            }
+            Some(redo)
+        } else {
+            if !self.workspace.recovery_enabled {
+                return Err("Canvas history disabled");
+            }
+            None
+        };
+        let inverse = self
+            .v
+            .restore_canvas_with_undo(plan, true)
+            .map_err(|_| "Restore unconfirmed. Re-read the Canvas before retrying.")?;
+        view.steps.record(direction, inverse);
+        self.reload_cards(path, direction.is_none(), cx);
+        self.status = match direction {
+            None => "Холст восстановлен через MCP",
+            Some(false) => "Действие на холсте отменено через MCP",
+            Some(true) => "Действие на холсте повторено через MCP",
+        }
+        .into();
+        Ok(())
     }
 }

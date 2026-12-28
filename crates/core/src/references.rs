@@ -92,16 +92,22 @@ pub fn outline(text: &str) -> Vec<Heading> {
     headings
 }
 
-pub(crate) fn outline_projected<'a>(
-    text: &'a str,
-    comments: &[std::ops::Range<usize>],
-    known: Option<&[crate::defined_links::Link<'a>]>,
-) -> Vec<Heading> {
+struct HeadingBlock<'a> {
+    row: usize,
+    end: usize,
+    level: usize,
+    depth: usize,
+    title: &'a str,
+    underline: Option<usize>,
+}
+
+// One hierarchy for outline, section actions, reading and editor folding.
+// Folding does not resolve links or allocate rendered titles.
+fn heading_blocks(text: &str) -> Vec<HeadingBlock<'_>> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
-    let links = std::cell::OnceCell::new();
     let body = properties::body(text);
     let offset = text[..text.len() - body.len()].lines().count();
-    let mut headings: Vec<Heading> = vec![];
+    let mut headings: Vec<HeadingBlock<'_>> = vec![];
     let mut stack: Vec<usize> = vec![];
     let mut nesting = 0usize;
     let mut pos = 0;
@@ -148,6 +154,67 @@ pub(crate) fn outline_projected<'a>(
             headings[i].end = row;
             stack.pop();
         }
+        headings.push(HeadingBlock {
+            row, end: 0, level, depth: stack.len(), title, underline,
+        });
+        stack.push(headings.len() - 1);
+    }
+    let end = offset + body.lines().count();
+    for i in stack {
+        headings[i].end = end
+    }
+    headings
+}
+
+/// Zero-based physical lines. A fold keeps the entire title through
+/// header_row visible, with end exclusive. Empty sections still reserve
+/// their title lines so the syntax highlighter cannot hide the next title.
+#[derive(Clone, Copy, Debug)]
+pub struct SectionFold {
+    pub row: usize,
+    pub header_row: usize,
+    pub body_row: usize,
+    pub level: usize,
+    pub end: usize,
+}
+
+pub fn section_folds(text: &str) -> Vec<SectionFold> {
+    if !text.contains(['#', '=', '-']) {
+        return Vec::new();
+    }
+    let body = properties::body(text);
+    if text.starts_with("---") && body.len() == text.len()
+        && (text.starts_with("---\n") || text.starts_with("---\r\n"))
+    {
+        return Vec::new();
+    }
+    let (projected, _) = crate::delimiters::project(text);
+    let headings = heading_blocks(&projected);
+    if headings.is_empty() {
+        return Vec::new();
+    }
+    let blank: Vec<_> = text.lines().map(|line| line.trim().is_empty()).collect();
+    headings.into_iter().map(|h| {
+        let body_row = h.underline.unwrap_or(h.row) + 1;
+        let mut end = h.end;
+        while end > body_row && blank.get(end - 1) == Some(&true) {
+            end -= 1;
+        }
+        SectionFold {
+            row: h.row, level: h.level, end, body_row,
+            header_row: h.underline.map_or(h.row, |line| line - 1),
+        }
+    }).collect()
+}
+
+pub(crate) fn outline_projected<'a>(
+    text: &'a str,
+    comments: &[std::ops::Range<usize>],
+    known: Option<&[crate::defined_links::Link<'a>]>,
+) -> Vec<Heading> {
+    let links = std::cell::OnceCell::new();
+    heading_blocks(text).into_iter().map(|h| {
+        let HeadingBlock { row, end, level, depth, title, underline } = h;
         let start = if title.is_empty() {
             0
         } else {
@@ -166,11 +233,11 @@ pub(crate) fn outline_projected<'a>(
         } else {
             &[]
         };
-        headings.push(Heading {
+        Heading {
             row,
-            end: 0,
+            end,
             level,
-            depth: stack.len(),
+            depth,
             title: markup::plain_title(title, start, comments, refs),
             source_title: if underline.is_some() {
                 title.lines().map(str::trim).collect::<Vec<_>>().join(" ")
@@ -178,14 +245,8 @@ pub(crate) fn outline_projected<'a>(
                 title.to_owned()
             },
             underline,
-        });
-        stack.push(headings.len() - 1);
-    }
-    let end = offset + body.lines().count();
-    for i in stack {
-        headings[i].end = end
-    }
-    headings
+        }
+    }).collect()
 }
 
 pub(super) fn atx_title(title: &str) -> &str {
@@ -218,6 +279,38 @@ pub(super) fn indexed_blocks<'a>(
     text: &'a str,
     only: Option<&str>,
     counts: &mut std::collections::HashMap<&'a str, usize>,
+) -> Vec<BlockTarget<'a>> {
+    scan_blocks(text, only, counts, |_, _| {})
+}
+
+/// All visible block IDs in source order, including unaddressable ones.
+/// Never synthesize an anchor when browsing the document.
+pub struct BlockMarker<'a> {
+    pub id: &'a str,
+    pub row: usize,
+    pub start: Option<usize>,
+    pub duplicate: bool,
+}
+
+pub fn block_markers(text: &str) -> Vec<BlockMarker<'_>> {
+    let mut markers = Vec::new();
+    let mut counts = std::collections::HashMap::new();
+    let targets = scan_blocks(text, None, &mut counts, |id, row| {
+        markers.push(BlockMarker { id, row, start: None, duplicate: false });
+    });
+    let mut targets = targets.into_iter().peekable();
+    for marker in &mut markers {
+        marker.duplicate = counts[marker.id] > 1;
+        marker.start = targets.next_if(|t| t.marker == marker.row).map(|t| t.rows.start);
+    }
+    markers
+}
+
+fn scan_blocks<'a>(
+    text: &'a str,
+    only: Option<&str>,
+    counts: &mut std::collections::HashMap<&'a str, usize>,
+    mut marker: impl FnMut(&'a str, usize),
 ) -> Vec<BlockTarget<'a>> {
     let body = properties::body(text);
     if !body.contains('^') || only.is_some_and(|id| !body.contains(id)) {
@@ -266,6 +359,7 @@ pub(super) fn indexed_blocks<'a>(
         if only.is_some_and(|wanted| wanted != id) {
             continue;
         }
+        marker(id, row);
         *counts.entry(id).or_insert(0usize) += 1;
         let end = if separate {
             let Some(prior) = prior else { continue };
@@ -334,28 +428,74 @@ pub(super) fn indexed_blocks<'a>(
 
 // Ranges use the original file's zero-based row numbers, including front matter.
 pub(super) fn fragment_range(text: &str, link: &str) -> Option<std::ops::Range<usize>> {
-    let fragment = address(link).split_once('#')?.1;
-    let needle = percent_encoding::percent_decode_str(fragment)
-        .decode_utf8()
-        .ok()?;
-    if needle.starts_with('^') {
-        return block_targets(text, Some(&needle))
-            .into_iter()
-            .next()
-            .map(|t| t.rows);
+    match resolve_fragment(text, link) {
+        FragmentResolution::Found { rows, .. } => Some(rows),
+        _ => None,
     }
-    heading_range(&outline(text), fragment)
+}
+
+/// Source rows are zero-based, including YAML. A standalone marker can be
+/// outside the half-open range of the block that it identifies.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FragmentResolution {
+    Found { rows: std::ops::Range<usize>, marker: Option<usize> },
+    DuplicateBlock(Vec<usize>),
+    OrphanBlock(usize),
+    Missing,
+    Invalid,
+}
+
+impl FragmentResolution {
+    pub fn into_range(self, lang: UiLanguage) -> Result<std::ops::Range<usize>> {
+        use FragmentResolution::*;
+        let reason = match self {
+            Found { rows, .. } => return Ok(rows),
+            DuplicateBlock(rows) => {
+                let mut numbers = rows.iter().take(5).map(|row| (row + 1).to_string()).collect::<Vec<_>>().join(", ");
+                if rows.len() > 5 { numbers.push_str(", …"); }
+                format!("{} {numbers}", lang.text("Идентификатор блока повторяется в строках", "Duplicate block ID on lines"))
+            }
+            OrphanBlock(row) => format!("{} {}", lang.text("Нет блока для идентификатора в строке", "No block for ID on line"), row + 1),
+            Invalid => lang.text("Некорректный фрагмент", "Invalid fragment").to_owned(),
+            Missing => lang.text("Фрагмент не найден", "Fragment not found").to_owned(),
+        };
+        Err(reason)
+    }
+}
+
+pub fn resolve_fragment(text: &str, link: &str) -> FragmentResolution {
+    use FragmentResolution::*;
+    let Some((_, fragment)) = address(link).split_once('#') else { return Invalid };
+    let Ok(needle) = percent_encoding::percent_decode_str(fragment).decode_utf8() else {
+        return Invalid;
+    };
+    if needle.starts_with('^') {
+        if block_id(&needle) != Some(needle.as_ref()) {
+            return Invalid;
+        }
+        let mut positions = Vec::new();
+        let targets = scan_blocks(text, Some(&needle), &mut Default::default(), |_, row| positions.push(row));
+        return match positions.as_slice() {
+            [] => Missing,
+            [row] => targets.into_iter().next().map_or(OrphanBlock(*row), |t| Found {
+                rows: t.rows, marker: Some(t.marker),
+            }),
+            _ => DuplicateBlock(positions),
+        };
+    }
+    if needle.trim().is_empty() {
+        return Invalid;
+    }
+    heading_range(&outline(text), fragment).map_or(Missing, |rows| Found { rows, marker: None })
 }
 
 // Split the encoded address first: %23 is part of a title, whereas a raw
-// '#' separates headings. A literal '%' in the title is encoded as %25.
-pub(super) fn heading_range(
-    headings: &[Heading],
-    fragment: &str,
-) -> Option<std::ops::Range<usize>> {
+/// Decode the title components of a local heading path. Split before
+/// decoding to distinguish a literal %23 from a level separator.
+pub fn heading_fragment_parts(fragment: &str) -> Option<Vec<String>> {
     // Markdown has six heading levels. Bound the split even for a long
     // literal title with many consecutive hashes.
-    let parts = fragment
+    fragment
         .split('#')
         .take(7)
         .map(|part| {
@@ -364,7 +504,15 @@ pub(super) fn heading_range(
                 .ok()
                 .map(|part| part.trim().to_lowercase())
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect()
+}
+
+// '#' separates headings. A literal '%' in the title is encoded as %25.
+pub(super) fn heading_range(
+    headings: &[Heading],
+    fragment: &str,
+) -> Option<std::ops::Range<usize>> {
+    let parts = heading_fragment_parts(fragment)?;
     match_trail(headings, &parts).or_else(|| {
         // Hand-written links such as [[#C#]] can contain a literal hash.
         // Prefer an actual nested path whenever it exists.
@@ -519,6 +667,7 @@ impl Outgoing {
             span: span.clone(),
             row: *row,
             revision: self.revision,
+            canvas_raw_span: None,
             canvas: None,
             before: before.into_iter().collect(),
             matched,

@@ -15,12 +15,96 @@ pub enum LineAction {
     DeleteLines,
     InsertAbove,
     InsertBelow,
+    InsertRule,
+    JoinLines,
+    SortLinesAsc,
+    SortLinesDesc,
+    UniqueLines,
 }
+
+mod transform;
 
 struct Group {
     rows: Range<usize>,
     list: Option<usize>,
     roots: Vec<usize>,
+}
+
+/// Capture whole physical lines once, in source order. The selected bytes
+/// differ from the deletion range for a final line without a trailing EOL.
+pub fn copy_lines(src: &str, selections: &[(Range<usize>, bool)]) -> Result<String> {
+    let mut spans = reorder_lines(src, selections, LineAction::SelectLines)?.selections;
+    spans.sort_unstable_by_key(|(range, _)| range.start);
+    let mut text = String::new();
+    for (range, _) in spans {
+        if range.is_empty() {
+            // An empty final row has no bytes of its own.
+            if src[..range.start].ends_with("\r\n") {
+                text.push('\r');
+            }
+            text.push('\n');
+        } else {
+            text.push_str(&src[range]);
+        }
+    }
+    Ok(text)
+}
+
+/// Insert before each distinct cursor row. Preserve all original columns,
+/// including multiple cursors on the same row. The editor uses LF internally.
+pub fn paste_lines(
+    src: &str,
+    selections: &[(Range<usize>, bool)],
+    value: &str,
+) -> Result<FormatEdit> {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    if value.is_empty() || value.contains('\0') || value.len() > LIMIT {
+        return Err("Для вставки строк нужен текст до 16 МиБ без NUL".into());
+    }
+    let mut text = value.replace("\r\n", "\n").replace('\r', "\n");
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let mut targets = reorder_lines(src, selections, LineAction::SelectLines)?.selections;
+    targets.sort_unstable_by_key(|(r, _)| r.start);
+    if selections.iter().any(|(r, _)| !r.is_empty()) {
+        return Err("Для вставки строк выше снимите выделение".into());
+    }
+    let distribute = text.lines().count() == targets.len();
+    if !distribute && text.len().saturating_mul(targets.len()) > LIMIT {
+        return Err("Суммарный размер вставки превышает 16 МиБ".into());
+    }
+    let mut lines = text.split_inclusive('\n');
+    let start = targets[0].0.start;
+    let mut cursor = start;
+    let mut output = String::new();
+    let mut shifts = Vec::with_capacity(targets.len());
+    for (row, _) in targets {
+        output.push_str(&src[cursor..row.start]);
+        cursor = row.start;
+        let part = if distribute {
+            lines.next().ok_or("Недостаточно строк")?
+        } else {
+            &text
+        };
+        output.push_str(part);
+        shifts.push((cursor, start + output.len() - cursor));
+    }
+    let mut mapped = selections.to_vec();
+    for (range, _) in &mut mapped {
+        let i = shifts.partition_point(|(at, _)| *at <= range.start);
+        let at = range.start + shifts[i - 1].1;
+        *range = at..at;
+    }
+    let edit = FormatEdit {
+        range: start..cursor,
+        text: output,
+        selections: mapped,
+    };
+    if !edit.body_only(src) {
+        return Err("Вставка затрагивает свойства заметки".into());
+    }
+    Ok(edit)
 }
 
 pub fn reorder_lines(
@@ -37,7 +121,8 @@ pub fn reorder_lines(
         .collect();
     if matches!(
         action,
-        SelectLines | DeleteLines | InsertAbove | InsertBelow
+        SelectLines | DeleteLines | InsertAbove | InsertBelow | InsertRule
+            | JoinLines | SortLinesAsc | SortLinesDesc | UniqueLines
     ) {
         return physical_lines(src, selections, &starts, action);
     }
@@ -462,7 +547,16 @@ fn physical_lines(
     for (index, (range, reversed)) in selections.iter().enumerate() {
         src.get(range.clone()).ok_or("Недопустимое выделение")?;
         let first = row_at(range.start);
-        let last = row_at(range.end - usize::from(!range.is_empty()));
+        let mut last = row_at(range.end - usize::from(!range.is_empty()));
+        if matches!(action, JoinLines | SortLinesAsc | SortLinesDesc | UniqueLines) {
+            let count = starts.len() - usize::from(src.ends_with('\n'));
+            if first == last && action == JoinLines {
+                last += 1;
+            }
+            if last >= count {
+                return Err("Выберите строки до конца текста".into());
+            }
+        }
         groups.push((first, last, index, *reversed));
     }
     groups.sort_unstable();
@@ -487,7 +581,11 @@ fn physical_lines(
     {
         return Err("Проверьте границы свойств заметки".into());
     }
+    if matches!(action, JoinLines | SortLinesAsc | SortLinesDesc | UniqueLines) {
+        return transform::apply(src, starts, &blocks, selections, action);
+    }
     let mut mapped = Vec::new();
+    let mut rules = Vec::new();
     let mut start = None;
     let mut cursor = 0;
     let mut text = String::new();
@@ -521,7 +619,16 @@ fn physical_lines(
             } else {
                 "\n"
             };
-            (at, at, eol)
+            // Asterisks cannot open front matter or turn preceding prose into
+            // a setext heading. Reuse an empty row without deleting any text.
+            let insert = match (action, at == starts[row], eol) {
+                (InsertRule, true, "\r\n") => "***\r\n",
+                (InsertRule, true, _) => "***\n",
+                (InsertRule, false, "\r\n") => "\r\n***\r\n",
+                (InsertRule, false, _) => "\n***\n",
+                _ => eol,
+            };
+            (at, at, insert)
         };
         if start.is_some() {
             text.push_str(&src[cursor..lo]);
@@ -529,14 +636,21 @@ fn physical_lines(
         let begin = *start.get_or_insert(lo);
         let caret = begin
             + text.len()
-            + if action == InsertBelow {
+            + if matches!(action, InsertBelow | InsertRule) {
                 insert.len()
             } else {
                 0
             };
+        if action == InsertRule {
+            let at = begin + text.len() + insert.len() - insert.trim_start_matches(['\r', '\n']).len();
+            rules.push((lo - base, at - base));
+        }
         mapped.push((index, (caret..caret, false)));
         text.push_str(insert);
         cursor = hi;
+    }
+    if let Some(begin) = start && !rules.is_empty() {
+        validate_rules(&src[base..], begin - base..cursor - base, &text, &rules)?;
     }
     if action == DeleteLines
         && start == Some(0)
@@ -554,4 +668,38 @@ fn physical_lines(
         text,
         selections: mapped.into_iter().map(|(_, selection)| selection).collect(),
     })
+}
+
+/// Check the whole batch before the editor applies a single undoable change.
+/// Entries are sorted pairs of original insertion point and final marker.
+fn validate_rules(
+    body: &str,
+    replace: Range<usize>,
+    replacement: &str,
+    rules: &[(usize, usize)],
+) -> Result<()> {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_MATH | Options::ENABLE_FOOTNOTES;
+    for (event, span) in Parser::new_ext(body, options).into_offset_iter() {
+        if matches!(event, Event::Start(Tag::Table(_) | Tag::CodeBlock(_)) | Event::DisplayMath(_)) {
+            let end = span.start + body[span.clone()].trim_end_matches(['\r', '\n']).len();
+            let index = rules.partition_point(|&(old, _)| old < span.start);
+            if rules.get(index).is_some_and(|&(old, _)| old < end) {
+                return Err("Вставьте черту за пределами таблицы, блока кода или формулы".into());
+            }
+        }
+    }
+    let mut next = String::with_capacity(body.len() - replace.len() + replacement.len());
+    next.push_str(&body[..replace.start]);
+    next.push_str(replacement);
+    next.push_str(&body[replace.end..]);
+    let mut actual = Parser::new_ext(&next, options).into_offset_iter()
+        .filter_map(|(event, span)| matches!(event, Event::Rule).then_some(span.start))
+        .peekable();
+    for &(_, marker) in rules {
+        while actual.next_if(|&offset| offset < marker).is_some() {}
+        if actual.next() != Some(marker) {
+            return Err("В этой позиции Markdown не распознаёт горизонтальную черту".into());
+        }
+    }
+    Ok(())
 }
