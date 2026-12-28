@@ -49,6 +49,7 @@ pub(super) enum Icon {
     FolderPlus,
     SortFiles,
     LocateFile,
+    FollowFile,
     FoldFolders,
     UnfoldFolders,
     ChevronRight,
@@ -87,6 +88,10 @@ impl Desk {
         } else {
             0xbcbac5
         });
+        Self::colored_glyph(icon, size, color)
+    }
+
+    pub(super) fn colored_glyph(icon: Icon, size: f32, color: Rgba) -> impl IntoElement {
         canvas(
             |_, _, _| (),
             move |bounds, _, w, _| {
@@ -174,6 +179,11 @@ impl Desk {
                         &[(11, 5), (21, 5)],
                         &[(11, 10), (18, 10)],
                         &[(11, 15), (15, 15)],
+                    ],
+                    FollowFile => &[
+                        &[(6, 2), (18, 2)],
+                        &[(3, 7), (21, 7), (21, 17), (3, 17), (3, 7)],
+                        &[(6, 22), (18, 22)],
                     ],
                     LocateFile => &[
                         &[(12, 1), (12, 6)],

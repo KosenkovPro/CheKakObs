@@ -32,6 +32,12 @@ impl TreeSession {
                     && cache.matches(&d.v, &d.collapsed)
                     && Rc::ptr_eq(&cache.paths, &d.paths)
             });
+        let can_open_selection = ready
+            && d.can_open_tree_selection(&d.selection.files, w.window_handle(), w.window_handle());
+        let layout = crate::tree_style::Style::new(d);
+        let page_rows = tree_selection::page_step(&d.tree_scroll, layout.row_height);
+        let focused = visible && d.tree_focus.is_focused(w);
+        let style = layout.describe();
         let rows = Rc::downgrade(&d.paths);
         if !self.rows.ptr_eq(&rows) {
             self.rows = rows;
@@ -55,7 +61,11 @@ impl TreeSession {
                 d.workspace.follow_active_file,
                 d.workspace.links.markdown,
                 d.enabled(&Cmd::Quick),
-                d.selection.revealed_folder
+                d.selection.revealed_folder,
+                can_open_selection,
+                focused,
+                style,
+                page_rows
             ])
             .to_string(),
         );
@@ -105,6 +115,7 @@ impl TreeSession {
                 json!({"visible":true,"pending":false,"token":token,"order":order,"active":active,
                 "cursor":d.tree_cursor,"anchor":d.selection.anchor,"revealedFolder":d.selection.revealed_folder,
                 "followActive":d.workspace.follow_active_file,"markdownLinks":d.workspace.links.markdown,
+                "canOpenSelection":can_open_selection,"pageStep":page_rows,"focused":focused,"style":style,
                 "selectedCount":d.selection.files.len(),"total":total,"items":items,"nextOffset":next,
                 "scrollY":-f32::from(scroll.offset().y),"maxScrollY":f32::from(scroll.max_offset().y)}),
             );
@@ -136,11 +147,12 @@ impl TreeSession {
             return Err("Show the explorer and wait for its rows");
         }
         match op {
-            "send" => {
+            "send" | "openSelection" => {
                 let main = w.window_handle();
                 let (target, path, paths) =
                     d.explorer_delivery(a, views, main, main, &d.paths, &d.selection.files)?;
-                if !d.send_explorer_notes(&paths, &path, target, w, cx) {
+                let local_rows = (op == "openSelection").then(|| d.paths.clone());
+                if !d.send_explorer_notes(&paths, &path, target, local_rows.as_deref().map(Vec::as_slice), w, cx) {
                     return Err(
                         "Cannot transfer notes. Check destination, conflicts and pending edits",
                     );
@@ -174,21 +186,15 @@ impl TreeSession {
                     _ => return Err("Specify a visible path or selection=true"),
                 };
                 if op == "copy" {
-                    let format = match a["format"].as_str() {
-                        Some("path") => None,
-                        Some("link") => Some(d.workspace.links.markdown),
-                        Some("wiki") => Some(false),
-                        Some("markdown") => Some(true),
-                        _ => return Err("Specify clipboard format"),
-                    };
+                    let format = crate::tree_menu::TreeCopy::parse(a["format"].as_str(), d.workspace.links.markdown)?;
                     let single;
-                    let entries = if !selection && format.is_none() {
+                    let entries = if !selection && format == crate::tree_menu::TreeCopy::Path {
                         single = [files[0].trim_end_matches('/')];
                         &single[..]
                     } else {
                         files.as_slice()
                     };
-                    return Ok(if d.copy_tree_format(entries, format, cx) {
+                    return Ok(if d.copy_tree_entries(entries, format, cx) {
                         json!({"state":"copied","count":files.len()})
                     } else {
                         json!({"state":"error","error":d.status})
@@ -344,7 +350,7 @@ impl TreeSession {
                             .map_err(|_| "Cannot open a new tab. Finish pending edits or wait for the source.")?;
                         d.selection = Default::default();
                     }
-                    "focus" | "select" | "toggle" | "range" | "addRange" => {
+                    "focus" | "moveCursor" | "select" | "toggle" | "range" | "addRange" => {
                         if matches!(op, "range" | "addRange") && d.selection.anchor.is_none() {
                             return Err("Set a range anchor with focus or select first");
                         }
@@ -352,7 +358,9 @@ impl TreeSession {
                             d.selection = Default::default();
                             d.selection.set_anchor_if_missing(path.to_owned());
                         }
-                        if op != "focus" {
+                        if op == "moveCursor" {
+                            d.selection.set_anchor_if_missing(d.tree_cursor.clone().unwrap_or_else(|| path.to_owned()));
+                        } else if op != "focus" {
                             d.click_tree_file(
                                 path,
                                 Modifiers {
@@ -399,9 +407,13 @@ impl Desk {
         } else {
             "attachment"
         };
+        let entry = crate::tree_style::Entry::new(path, kind == "note");
         json!({
             "index":index, "path":path, "kind":kind,
-            "depth":path.trim_end_matches('/').matches('/').count(),
+            "label":entry.label,"extensionBadge":entry.extension,
+            "canCopyAbsolute":self.v.tree_absolute_path(path).is_some(),
+            "canCopyUri":kind == "note" && self.v.name().is_some(),
+            "depth":entry.depth,
             "collapsed":folder.then_some(collapsed),
             "quickFolder":folder && self.quick_tree_query(path).is_some()
         })

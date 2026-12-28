@@ -192,9 +192,10 @@ impl Desk {
             None => self.visible_note(),
         }
         .map(|t| format!("{:?}", t.e.entity_id()));
+        let heading = crate::tree_style::Style::new(self).describe_heading();
         let token = digest_hex(
             &json!([
-                "backlinks",
+                "backlinks",heading,
                 session.epoch(&p.stamp),
                 phase,
                 p.target,
@@ -245,7 +246,7 @@ impl Desk {
             let mut out = json!({
                 "token":token,"path":p.target,"revision":p.target_rev,"phase":phase,"section":section,
                 "pinned":pinned,"filterVisible":p.show_filter,"query":(p.query.len()<=8192).then_some(&p.query),
-                "order":p.order,"sortMenu":p.menu,"context":p.expanded,"collapsed":p.collapsed,"folded":p.folded[s],
+                "order":p.order,"sortMenu":p.menu,"context":p.expanded,"collapsed":p.collapsed,"folded":p.folded[s],"headingStyle":heading,
                 "files":groups.len(),"matches":groups.iter().map(|g|g.count).sum::<usize>(),
                 "page":start/PAGE,"pages":groups.len().div_ceil(PAGE),"skipped":report.map(|r|r.skipped),
                 "error":p.result.as_ref().and_then(|r|r.as_ref().err()),"detailError":p.detail_error,

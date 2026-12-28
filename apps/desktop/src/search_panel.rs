@@ -195,12 +195,12 @@ impl Desk {
             }
             Copy(format) => {
                 if self.q.read(cx).value().as_ref() == self.term
-                    && let Some(text) = self.results.as_ref().and_then(|r| r.copy_formatted(format))
+                    && let Some(text) = self.results.as_ref().and_then(|r| r.copy_in(&self.v, format))
                 {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     self.status = self.appearance.language.text("Результаты скопированы", "Results copied").into()
                 } else {
-                    self.status = self.appearance.language.text("Обновите поиск для копирования", "Refresh search before copying").into()
+                    self.status = format.copy_error(self.appearance.language).into()
                 }
                 return;
             }

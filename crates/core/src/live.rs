@@ -235,6 +235,8 @@ pub struct LiveListItem {
     pub marker: Range<usize>,
     pub end: usize,
     pub depth: usize,
+    /// CommonMark sequence value, independent of repeated source digits.
+    pub ordinal: Option<u64>,
 }
 
 pub fn editor_with_lists(source: &str, preview: bool) -> (LiveSpans, Vec<LiveFold>, Vec<crate::EditorCode>, Vec<LiveListItem>) {
@@ -276,7 +278,7 @@ fn parse_model(
         }
     };
     let mut syntax = markup::TextSyntax::default();
-    let mut depth = 0usize;
+    let mut counters = Vec::new();
     let mut bullets = Vec::new();
     for (event, range) in
         Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_MATH)
@@ -291,15 +293,21 @@ fn parse_model(
         }
         let s = &body[range.clone()];
         let (kind, n) = match event {
-            Event::Start(Tag::List(_)) if preview || items.is_some() => {
-                depth += 1;
+            Event::Start(Tag::List(first)) if preview || items.is_some() => {
+                counters.push(first);
                 continue;
             }
             Event::End(pulldown_cmark::TagEnd::List(_)) if preview || items.is_some() => {
-                depth = depth.saturating_sub(1);
+                counters.pop();
                 continue;
             }
             Event::Start(Tag::Item) if preview || items.is_some() => {
+                let depth = counters.len();
+                let ordinal = counters.last_mut().and_then(|next| {
+                    let value = (*next)?;
+                    *next = Some(value.saturating_add(1));
+                    Some(value)
+                });
                 let item = s.trim_start_matches([' ', '\t']);
                 let at = range.end - item.len();
                 let width = if item.starts_with(['-', '+', '*'])
@@ -327,7 +335,7 @@ fn parse_model(
                         .trim_end_matches([' ', '\t', '\r', '\n']).len();
                     // A leaf row still owns its marker. It must not inherit a
                     // syntax fold spanning all its siblings.
-                    items.push(LiveListItem { marker: start..start + width, end, depth });
+                    items.push(LiveListItem { marker: start..start + width, end, depth, ordinal });
                 }
                 continue;
             }

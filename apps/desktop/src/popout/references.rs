@@ -47,6 +47,9 @@ pub(super) struct Index {
     links: Vec<vault::Outgoing>,
     link_cursor: link_cursor::Cursor,
     link_start: usize,
+    pub(super) links_folded: bool,
+    pub(super) parked_links: Option<vault::OutgoingPosition>,
+    filtered_count: std::cell::RefCell<Option<(String, usize)>>,
     text: String,
     enter: Option<sidebar::Enter>,
     pending: Option<Task<()>>,
@@ -178,6 +181,9 @@ impl Index {
             links: vec![],
             link_cursor: Default::default(),
             link_start: 0,
+            links_folded: false,
+            parked_links: None,
+            filtered_count: Default::default(),
             text: String::new(),
             enter: None,
             pending: None,
@@ -238,7 +244,47 @@ impl Index {
         self.link_cursor.select(step.selected);
     }
 
+    pub(super) fn snapshot_links(&self, desk: &Desk, cx: &App) -> Option<vault::OutgoingPosition> {
+        if self.source.is_none() || self.pending.is_some() {
+            return self.parked_links.clone();
+        }
+        let s = self.source.as_ref()?;
+        let t = desk.link_source(s.id)?;
+        if s.kind != RightTab::Outgoing || s.path != t.n.path || self.text != t.n.text {
+            return None;
+        }
+        link_cursor::snapshot(&s.path, &t.n.rev, &self.filter(cx), self.link_start,
+            self.limit, self.expanded, &self.link_cursor, &self.scroll)
+    }
+
+    fn fold_links(&mut self, folded: bool) {
+        if self.links_folded != folded && self.pending.is_none()
+            && let Some(s) = &mut self.source
+            && s.kind == RightTab::Outgoing
+        {
+            // Invalidate clicks and deferred Enter from the previous rendering.
+            s.token = Arc::new(());
+            self.enter = None;
+            self.links_folded = folded;
+            self.link_cursor.fold(folded, &self.scroll);
+        }
+    }
+
+    fn outgoing_count(&self, query: &str) -> usize {
+        if query.is_empty() {
+            return self.links.len();
+        }
+        let mut cached = self.filtered_count.borrow_mut();
+        if let Some((filter, count)) = cached.as_ref() && filter == query {
+            return *count;
+        }
+        let count = self.outgoing(query).count();
+        *cached = Some((query.to_owned(), count));
+        count
+    }
+
     fn reset_list(&mut self) {
+        self.filtered_count.get_mut().take();
         self.enter = None;
         self.link_cursor.select(None);
         self.link_start = 0;
@@ -318,7 +364,12 @@ impl Desk {
         let rail = &self.window_mentions[&key];
         let Some(t) = rail.source(self).filter(|_| rail.shows(kind)&&!(kind==RightTab::Properties&&rail.catalog.active)) else {
             if rail.index[kind].source.is_some() {
-                self.window_mentions.get_mut(&key).unwrap().index[kind].clear();
+                let parked = if kind == RightTab::Outgoing {
+                    rail.index[kind].snapshot_links(self, cx)
+                } else { None };
+                let index = &mut self.window_mentions.get_mut(&key).unwrap().index[kind];
+                index.parked_links = parked;
+                index.clear();
             }
             return;
         };
@@ -402,6 +453,13 @@ impl Desk {
                 })
                 .await;
             let _ = this.update(cx, |d, cx| {
+                let saved_revision = if let Parsed::Links(text, _) = &parsed {
+                    d.window_mentions.get(&key)
+                        .and_then(|r| r.index[kind].source.as_ref())
+                        .filter(|s| token.ptr_eq(&Arc::downgrade(&s.token)))
+                        .and_then(|s| d.link_source(s.id).filter(|t| t.n.path == s.path && t.n.text == *text))
+                        .map(|t| t.n.rev.clone())
+                } else { None };
                 let Some(r) = d.window_mentions.get_mut(&key) else {
                     return;
                 };
@@ -442,8 +500,22 @@ impl Desk {
                         }
                     }
                     Parsed::Links(text, links) => {
+                        index.filtered_count.get_mut().take();
                         index.links = links;
                         index.text = text;
+                        if let Some(saved) = index.parked_links.take()
+                            && let Some(revision) = saved_revision
+                        {
+                            let query = index.filter(cx);
+                            let step = link_cursor::restore(&saved, &s.path, &revision, &query,
+                                &index.links, index.outgoing(&query).map(|(i, _)| i), false);
+                            if let Some(step) = step {
+                                index.limit = saved.limit;
+                                index.link_start = step.start;
+                                index.expanded = step.expanded;
+                                index.link_cursor.resume(&saved, index.links_folded, &index.scroll);
+                            }
+                        }
                     }
                 }
                 if let Some(done) = index.pending.take() {
@@ -616,6 +688,20 @@ impl Desk {
         let hover = self.chrome_hover();
         let accent = self.accent();
         let mut count = 0;
+        if kind == RightTab::Outgoing {
+            let stamp = s.token.clone();
+            let folded = index.links_folded;
+            body = body.child(self.outgoing_heading(index.outgoing_count(&query), folded)
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    cx.stop_propagation();
+                    if !d.jump_busy(cx) && !cx.has_active_drag() {
+                        d.index_action(h, &stamp, cx, |x| x.fold_links(!folded));
+                    }
+                })));
+            if folded {
+                return body.child(list.child(self.window_suggestions(h, host, r, t, &s.token, cx)));
+            }
+        }
         if matches!(
             kind,
             RightTab::Outgoing | RightTab::Footnotes | RightTab::Properties
@@ -877,15 +963,6 @@ impl Desk {
                 );
             }
         } else {
-            list = list
-                .child(self.window_suggestions(h, host, r, t, &s.token, cx))
-                .child(
-                    div()
-                        .mt_2()
-                        .py_1()
-                        .text_color(accent)
-                        .child(lang.text("ИСХОДЯЩИЕ ССЫЛКИ", "OUTGOING LINKS")),
-                );
             for (i, link) in index
                 .outgoing(&query)
                 .skip(index.link_start)
@@ -983,7 +1060,8 @@ impl Desk {
                                         .rounded_sm()
                                         .cursor_pointer()
                                         .hover(move |d| d.bg(hover))
-                                        .child(label)
+                                        .whitespace_normal()
+                                        .child(self.link_excerpt(&hit))
                                         .on_click(cx.listener(move |d, e: &ClickEvent, _, cx| {
                                             let Some(r) = d.window_mentions.get(&h.window_id())
                                             else {
@@ -1070,6 +1148,9 @@ impl Desk {
                     })),
             );
         }
+        if kind == RightTab::Outgoing {
+            list = list.child(self.window_suggestions(h, host, r, t, &s.token, cx));
+        }
         body.child(list)
     }
 }
@@ -1120,6 +1201,19 @@ impl Popout {
                 let index = &r.index[kind];
                 let input = index.input.clone();
                 let empty = input.read(cx).value().is_empty();
+                if kind == RightTab::Outgoing
+                    && let Some(fold) = link_cursor::fold_key(e, empty, index.links_folded)
+                {
+                    w.prevent_default();
+                    cx.stop_propagation();
+                    if !e.is_held && !d.jump_busy(cx) && !cx.has_active_drag()
+                        && let Some(s) = &index.source
+                    {
+                        let stamp = s.token.clone();
+                        d.index_action(h, &stamp, cx, |x| x.fold_links(fold));
+                    }
+                    return;
+                }
                 if let Some(direction) = link_cursor::direction(e, empty) {
                     w.prevent_default();
                     cx.stop_propagation();
@@ -1288,6 +1382,9 @@ impl Desk {
             return;
         }
         let index = &r.index[kind];
+        if kind == RightTab::Outgoing && index.links_folded {
+            return;
+        }
         let Some(s) = &index.source else {
             return;
         };
@@ -1756,7 +1853,8 @@ impl Desk {
                     .outgoing(&index.filter(cx))
                     .map(|(i, _)| i)
                     .collect::<Vec<_>>();
-                Data::Links(&index.text, &index.links, &indices)
+                Data::Links(&index.text, &index.links, &indices, index.links_folded,
+                    crate::tree_style::Style::new(self).describe_heading())
             }
             _ => return Err("Open footnotes, properties or outgoing in the requested window"),
         };
@@ -1796,6 +1894,7 @@ impl Desk {
                     }),
                 }
             }
+            Effect::Fold(folded) => self.index_action(h, &token, cx, |x| x.fold_links(folded)),
             Effect::Navigate(step) => self.index_action(h, &token, cx, |x| x.apply_step(step)),
             Effect::Pin(on) => self.window_reference_pin(h, on.then_some(source.id), cx),
             Effect::More => self.index_action(h, &token, cx, |x| x.limit += PAGE),

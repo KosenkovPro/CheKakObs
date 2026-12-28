@@ -15,6 +15,8 @@ impl Desk {
             }
         };
         Some(vault::WindowPanel {
+            outgoing_folded: r.index[RightTab::Outgoing].links_folded,
+            outgoing_position: r.index[RightTab::Outgoing].snapshot_links(self, cx),
             catalog_active: r.catalog.active,
             catalog_by_count: r.catalog.by_count,
             catalog_filter: safe(r.catalog.input.as_ref().map_or_else(
@@ -92,7 +94,9 @@ impl Desk {
                 .filter
                 .update(cx, |q, cx| q.set_value(state.backlinks, w, cx));
         }
-        let index = references::Indices::new(w, cx, state.filters, state.outline, self.appearance.language);
+        let mut index = references::Indices::new(w, cx, state.filters, state.outline, self.appearance.language);
+        index[RightTab::Outgoing].links_folded = state.outgoing_folded;
+        index[RightTab::Outgoing].parked_links = state.outgoing_position;
         self.window_mentions.insert(
             window.window_id(),
             Rail {

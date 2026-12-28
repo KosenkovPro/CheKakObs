@@ -945,12 +945,20 @@ impl Desk {
             {
                 continue;
             }
-            let arrow = if p.folded[section] { "▸" } else { "▾" };
-            view = view.child(div().text_color(self.accent()).child(button(
-                95020 + section,
-                format!("{arrow} {name} · {count} · {} {}", lang.text("файлов", "files"), groups.len()),
-                Section(section),
-            )));
+            let folded = p.folded[section];
+            let stamp = p.stamp.clone();
+            let label = format!("{name} · {count} · {} {}", lang.text("файлов", "files"), groups.len());
+            view = view.child(crate::tree_style::Style::new(self)
+                .heading(div().id(95020 + section), label, folded)
+                .on_click(cx.listener(move |s, _, w, cx| {
+                    cx.stop_propagation();
+                    if s.workspace.backlinks && s.move_progress.is_none()
+                        && s.mentions_mut(owner).is_some_and(|panel|
+                            Arc::ptr_eq(&panel.stamp, &stamp) && panel.folded[section] == folded)
+                    {
+                        s.mention_op(owner, Section(section), w, cx);
+                    }
+                })));
             if p.folded[section] {
                 continue;
             }

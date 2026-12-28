@@ -46,6 +46,12 @@ impl Desk {
         token: &Arc<()>,
         cx: &Context<Self>,
     ) -> Div {
+        if t.e.read(cx).value().as_ref() != t.n.text {
+            return div().text_xs().child(self.appearance.language.text(
+                "Сохраните заметку для поиска упоминаний без ссылок",
+                "Save the note to find unlinked mentions",
+            ));
+        }
         let page = Page {
             window: h,
             source: token.clone(),
@@ -56,17 +62,28 @@ impl Desk {
         let mut view =
             self.render_suggestions(r.suggestions.as_ref(), writable, |id, label, cmd| {
                 let page = page.clone();
-                div()
-                    .id(id)
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .min_w_0()
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(hover))
-                    .rounded_sm()
-                    .px_2()
-                    .py_1()
-                    .child(label)
+                let button = div().id(id);
+                let button = if matches!(&cmd, Cmd::Suggest(Op::Search)) && r.suggestions.is_none() {
+                    crate::tree_style::Style::new(self).heading(button, label, true)
+                } else if let Cmd::LinkSource(_, hit) = &cmd {
+                    button.role(Role::Button).aria_label(label).min_w_0().cursor_pointer()
+                        .hover(move |d|d.bg(hover)).rounded_sm().px_2().py_1()
+                        .whitespace_normal().child(self.link_excerpt(hit))
+                } else if let Cmd::Suggest(Op::Fold(next)) = &cmd {
+                    crate::tree_style::Style::new(self).heading(button, label, !*next)
+                } else {
+                    button
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .min_w_0()
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(hover))
+                        .rounded_sm()
+                        .px_2()
+                        .py_1()
+                        .child(label)
+                };
+                button
                     .on_click(cx.listener(move |d, e: &ClickEvent, w, cx| {
                         cx.stop_propagation();
                         let duplicate = e.modifiers().control || e.modifiers().platform;
@@ -79,11 +96,13 @@ impl Desk {
                     }))
                     .into_any_element()
             });
-        if !writable && r.suggestions.is_some() {
-            view =
-                view.child(div().text_color(self.accent()).child(
+        if !writable && r.suggestions.as_ref().is_some_and(|p| !p.folded()) {
+            view = view.child(div().text_color(self.accent()).child(
+                self.appearance.language.text(
                     "Чтобы добавить ссылку, откройте исходную вкладку и сохраните изменения",
-                ));
+                    "To add a link, open the source tab and save your changes",
+                ),
+            ));
         }
         view
     }
@@ -110,6 +129,13 @@ impl Desk {
             Cmd::Suggest(Op::Search) => {
                 let panel = self.start_suggestions(t, Some(key), cx)?;
                 self.window_mentions.get_mut(&key).unwrap().suggestions = Some(panel);
+            }
+            Cmd::Suggest(Op::Fold(folded)) => {
+                self.window_mentions
+                    .get_mut(&key)
+                    .and_then(|r| r.suggestions.as_mut())
+                    .ok_or("Обновите список упоминаний")?
+                    .fold(folded);
             }
             Cmd::Suggest(Op::Page(offset)) => {
                 if let Some(panel) = self

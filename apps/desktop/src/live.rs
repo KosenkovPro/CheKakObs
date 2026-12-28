@@ -47,6 +47,9 @@ struct Snapshot {
     source: Rope,
     media: live_media::Sources,
     spans: Spans,
+    items: Vec<vault::LiveListItem>,
+    list_rows: Arc<[usize]>,
+    indents: Arc<[(Range<usize>, usize)]>,
     parts: projection::Parts,
     active: Vec<Range<usize>>,
     press: Option<InlinePress>,
@@ -172,6 +175,64 @@ impl Snapshot {
             labels.sort_by_key(|s| s.range.start);
             *styles = labels;
         }
+    }
+
+    fn install_elements(
+        &self, media: &live_media::Media, mut elements: projection::Parts,
+        window: &Range<usize>, active: Option<&[Range<usize>]>, light: bool, font: u8,
+        state: &mut EditorState, cx: &mut Context<EditorState>,
+    ) {
+        let style = colors::tasks(light);
+        let mut markers = media.markers.borrow_mut();
+        let previous = std::mem::take(&mut *markers);
+        let mut labels = Vec::new();
+        if let Some(active) = active
+            && (style.numbering.is_some() || reading::lists::bullet(style, font as f32).is_some())
+        {
+            let from = self.spans.partition_point(|(r, _)| r.start < window.start);
+            let inline = media.inline.borrow();
+            let blocks = media.blocks.borrow();
+            for (r, kind) in self.spans[from..].iter().take_while(|(r, _)| r.start < window.end) {
+                if !matches!(kind, LiveStyle::Bullet(_) | LiveStyle::OrderedMarker)
+                    || active.iter().any(|a| a.start < r.end && r.start < a.end)
+                    || inline.get(inline.partition_point(|i| i.range.end <= r.start))
+                        .is_some_and(|i| i.range.start < r.end)
+                    || blocks.get(blocks.partition_point(|b| b.header.end <= r.start))
+                        .is_some_and(|b| b.header.start < r.end) {
+                    continue;
+                }
+                let index = elements.partition_point(|(p, _)| p.end <= r.start);
+                let overlap = elements.get(index).filter(|(p, _)| p.start < r.end);
+                let (text, dot) = match kind {
+                    LiveStyle::Bullet(ch) if overlap.is_some_and(|(p,g)| p == r && *g == Some(*ch)) => {
+                        let Some(dot) = reading::lists::bullet(style, font as f32) else { continue };
+                        (SharedString::from(" "), Some(dot))
+                    }
+                    LiveStyle::OrderedMarker if overlap.is_none() => {
+                        let Some(numbering) = style.numbering else { continue };
+                        let Some(n) = self.items.binary_search_by_key(&r.start, |i| i.marker.start)
+                            .ok().and_then(|i| self.items[i].ordinal) else { continue };
+                        let label = numbering.label(n);
+                        (label.into(), None)
+                    }
+                    _ => continue,
+                };
+                let row = self.source.byte_to_line_idx(r.start, LineType::LF);
+                let marker = projection::ListLabel {
+                    // A color-only update may reuse the previously shaped row.
+                    projected: previous.binary_search_by_key(&r.start, |m| m.range.start)
+                        .ok().is_some_and(|i| previous[i].range == *r && previous[i].text == text
+                            && previous[i].projected.get()).into(),
+                    range: r.clone(), row, text, dot, light,
+                    folded: state.display_map().is_folded_at(row),
+                };
+                labels.push((r.clone(), marker.text.clone(), marker.width()));
+                markers.push(marker);
+            }
+            elements.retain(|(r, _)| markers.binary_search_by_key(&r.start, |m| m.range.start).is_err());
+        }
+        drop(markers);
+        state.set_projected_labels(elements, labels, cx);
     }
 
     fn elements(&self, media: &live_media::Media) -> projection::Parts {
@@ -1157,7 +1218,8 @@ impl Desk {
                     {
                         let elements = s.elements(&t.live.1);
                         s.update_rules(&t.live.1, &elements, self.appearance.light);
-                        e.set_projected_elements(elements, cx);
+                        s.install_elements(&t.live.1, elements, &s.window, s.projected.then_some(&s.active),
+                            self.appearance.light, self.appearance.font, e, cx);
                     }
                     e.refresh_spacers(cx);
                     e.set_preview_blocks(ranges, cx);
@@ -1422,9 +1484,10 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                                 w,
                             );
                         } else {
-                            projection::project(
+                            projection::project_lists(
                                 &p.parts,
                                 &media.inline.borrow(),
+                                &media.markers.borrow(),
                                 p.properties_label.as_deref(),
                                 start,
                                 line,
@@ -1568,7 +1631,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                     cx.background_executor().timer(delay).await;
                 }
                 let input = source.clone();
-                let (spans, parts, media, folds, sections, suppressed, tables, samples, properties_label, setext, code, digest, panels) = cx
+                let (spans, parts, media, folds, sections, suppressed, tables, samples, properties_label, setext, code, digest, panels, items, indents, list_rows) = cx
                     .background_executor()
                     .spawn(async move {
                         let src = input.to_string();
@@ -1615,7 +1678,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                                 None
                             };
                         let mut folds = folds::split_markers(&src, ranges, &mut parts);
-                        let mut leaves = folds::append_lists(&mut folds, &input, &src, items);
+                        let (mut leaves, list_rows) = folds::append_lists(&mut folds, &input, &src, &items);
                         let sections = folds::append_sections(&mut folds, &input, &src, live);
                         folds::append_plain(&mut folds, &input, &src, folding.tab_size, &mut leaves);
                         let suppressed = folds::apply_preferences(&mut folds, folding, leaves);
@@ -1626,13 +1689,17 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
                             (row > 0).then_some((*title_start..marker.end, row))
                         }).collect();
                         let panels = callouts::index(&spans);
-                        (spans, parts, media, folds, sections, suppressed, tables, samples, properties_label, setext, Arc::new(code), vault::outline_digest(&src), panels)
+                        let indents = projection::list_indents(&src, &items);
+                        (spans, parts, media, folds, sections, suppressed, tables, samples, properties_label, setext, Arc::new(code), vault::outline_digest(&src), panels, items, indents, list_rows)
                     })
                     .await;
                 let _ = weak.update(cx, |s, cx| {
                     if ropes_are_instances(s.text(), &source) {
                         let mut parsed = Snapshot {
                             panels,
+                            items,
+                            indents,
+                            list_rows,
                             digest,
                             waiting_folds: Default::default(),
                             code: code.clone(),
@@ -1698,6 +1765,13 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             last = None;
             return;
         }
+        let style = colors::tasks(desk.appearance.light);
+        let em = desk.appearance.font as f32;
+        e.update(cx, |editor, cx| {
+            editor.set_list_indents(current.indents.clone(), style.editor_step(live, em).map(px), cx);
+            editor.set_list_spacing(current.list_rows.clone(), px(reading::lists::spacing(style, em)), cx);
+        });
+        let state = e.read(cx);
         if current.waiting_folds.needs_sync(state) {
             e.update(cx, |editor, cx| current.waiting_folds.apply(editor, cx));
         }
@@ -1798,7 +1872,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
         let scroll_pdf = pdf_viewport != visible;
         pdf_viewport = visible;
         let window = live_window(text, state.visible_row_range(), &current.window);
-        let key = (active, desk.appearance.light, endpoints, window, colors::version(), crate::fonts::mono(), current.hovered_list);
+        let key = (active, desk.appearance.light, endpoints, window, colors::version(), crate::fonts::mono(), current.hovered_list, desk.appearance.font);
         let arrows = current.sync_arrows(state, &mut choices.borrow_mut());
         if mode == vault::PropertyDisplay::Visible
             && !inline_media.property_collapsed.get()
@@ -1840,7 +1914,7 @@ pub(super) fn attach(editor: &Entity<EditorState>, enabled: bool, cx: &mut Conte
             current.update_rules(&inline_media, &elements, key.1);
             inline_media.panels.set(&current.panels, &current.source, key.1);
             e.update(cx, |state, cx| {
-                state.set_projected_elements(elements, cx);
+                current.install_elements(&inline_media, elements, &key.3, Some(&key.0), key.1, key.7, state, cx);
                 if update_titles {
                     state.set_preview_blocks(current.preview_ranges(&inline_media), cx);
                 }
@@ -1890,6 +1964,23 @@ fn inline_marker_hit(style: &LiveStyle, start: usize, active: &[Range<usize>], p
 }
 
 impl Surface<'_> {
+    pub(crate) fn each_list_item(
+        &self, cx: &App, mut emit: impl FnMut(usize, &vault::LiveListItem, Option<usize>),
+    ) -> Result<(), &'static str> {
+        let data = self.live.0.borrow();
+        let s = data.as_ref()
+            .filter(|s| ropes_are_instances(&s.source, self.e.read(cx).text()))
+            .ok_or("Wait for editor lists to refresh")?;
+        let mut prefixes = s.indents.iter().peekable();
+        for item in &s.items {
+            while prefixes.next_if(|(r, _)| r.end < item.marker.start).is_some() {}
+            let levels = prefixes.peek().filter(|(r, _)| r.end == item.marker.start)
+                .map(|(_, levels)| *levels);
+            emit(s.source.byte_to_line_idx(item.marker.start, LineType::LF), item, levels);
+        }
+        Ok(())
+    }
+
     pub(crate) fn each_inline_span(
         &self, cx: &App,
         mut emit: impl FnMut(usize, Range<usize>, &LiveStyle),

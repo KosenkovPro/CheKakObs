@@ -683,7 +683,7 @@ impl Desk {
         self.sidebar = Default::default();
         self.sidebar.catalog = catalog;
         self.footnote_list.take();
-        self.sidebar.saved = data.main_panel;
+        self.restore_main_panel(data.main_panel);
         self.linked_backlinks.clear();
         self.window_mentions.clear();
         if self.workspace.backlinks {

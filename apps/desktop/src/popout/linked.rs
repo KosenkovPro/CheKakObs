@@ -164,7 +164,7 @@ impl Linked {
             }
         });
         Some(MirrorInput {
-            styles: t.live.linked_source(&source,d.appearance.light),
+            styles: t.live.linked_source(&source,d.appearance.light,d.appearance.font),
             source,
             restore,
             display: settings::EditorDisplay::from(&d.workspace),

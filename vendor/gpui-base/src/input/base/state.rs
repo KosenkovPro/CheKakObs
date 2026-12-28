@@ -470,6 +470,10 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) validated_token_edit: bool,
     // CheKakObs: optional projection with unchanged source byte indices.
     pub(super) project_row: Option<std::rc::Rc<dyn Fn(&Rope, usize, &mut gpui::ShapedLine, &mut Window)>>,
+    // CheKakObs: source ranges of list whitespace and visual nesting levels.
+    pub(crate) list_indents: Option<(u64, gpui::Pixels, std::sync::Arc<[(Range<usize>, usize)]>)>,
+    pub(crate) list_spacing: Option<(u64, gpui::Pixels, std::sync::Arc<[usize]>)>,
+    pub(crate) list_gaps: super::layout::ListGaps,
     pub(super) document_revision: u64,
     /// The document and decorations revisions, and whether masked, that soft wrap's font
     /// spans were last worked out from. See `sync_font_spans`.
@@ -1105,6 +1109,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             replaying_history: false,
             validated_token_edit: false,
             project_row: None,
+            list_indents: None,
+            list_spacing: None,
+            list_gaps: Default::default(),
             document_revision: 0,
             font_spans_key: None,
             paint_fonts: std::rc::Rc::from([]),
@@ -1896,6 +1903,52 @@ impl<M: InputModeKind> InputBaseState<M> {
             return cell;
         }
         range
+    }
+
+    /// CheKakObs: line numbers are sorted, unique and relative to the current text.
+    pub fn set_list_spacing(
+        &mut self,
+        rows: std::sync::Arc<[usize]>,
+        gap: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let next = (!rows.is_empty() && gap > gpui::px(0.)).then_some((self.document_revision, gap, rows));
+        match (&self.list_spacing, &next) {
+            (None, None) => return,
+            (Some((a, x, left)), Some((b, y, right)))
+                if a == b && x == y && std::sync::Arc::ptr_eq(left, right) => return,
+            _ => {}
+        }
+        self.list_spacing = next;
+        self.list_gaps = Default::default();
+        cx.notify();
+    }
+
+    pub(super) fn sync_list_spacing(&mut self) {
+        let Some((revision, gap, lines)) = &self.list_spacing else { return };
+        if *revision != self.document_revision {
+            self.list_spacing = None;
+            self.list_gaps = Default::default();
+            return;
+        }
+        let version = self.display_map.version();
+        if self.list_gaps.version == Some(version) { return; }
+        self.list_gaps.rows = lines.iter().filter_map(|&line| {
+            let range = self.display_map.buffer_line_to_display_row_range(line)?;
+            (!range.is_empty()).then_some((line, range.start))
+        }).collect();
+        self.list_gaps.step = f64::from(f32::from(*gap));
+        self.list_gaps.version = Some(version);
+    }
+
+    pub(crate) fn list_indent_in(&self, offset: usize, end: usize) -> Option<(&Range<usize>, usize, gpui::Pixels)> {
+        let (revision, step, entries) = self.list_indents.as_ref()?;
+        if *revision != self.document_revision {
+            return None;
+        }
+        let i = entries.partition_point(|(range, _)| range.end <= offset);
+        let (range, levels) = entries.get(i)?;
+        (range.start < end).then_some((range, *levels, *step))
     }
 
     /// CheKakObs: transform the layout of normal multiline rows after shaping.
@@ -3838,7 +3891,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             .display_map
             .offset_to_display_row(offset, self.line_end_affinity_at(offset));
         let line_height_f64 = f64::from(f32::from(line_height));
-        let row_offset_y_f64 = line_height_f64 * (display_row as f64);
+        let row_offset_y_f64 = self.list_gaps.y(display_row, line_height_f64);
 
         // For Right alignment use 0 margin: the cursor indicator is clamped inside bounds
         // in layout_cursors, so shifting the text here would cause a first-click visual jump.
@@ -4609,10 +4662,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             return self.pending_text_anchor();
         }
         let height = f64::from(f32::from(self.line_height()?));
-        let top = -self.scroll_y_f64() / height;
-        let row = top.floor() as usize;
+        let y = -self.scroll_y_f64();
+        let row = self.list_gaps.row_at(y, height);
+        // Anchor a fractional margin to the item that follows it.
+        let top = ((y - self.list_gaps.y(row, height)) / height).max(0.);
         let map = &self.display_map;
-        if !top.is_finite() || top <= 0.0 || row >= map.display_row_count()
+        if !top.is_finite() || y <= 0.0 || row >= map.display_row_count()
             || map.is_spacer_row(row)
         {
             return None;

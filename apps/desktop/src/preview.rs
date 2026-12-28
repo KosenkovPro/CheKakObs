@@ -597,10 +597,13 @@ impl Desk {
             let layout = line.layout;
             let block = line.callout.as_ref().or(parent);
             let quoted = layout.quotes.saturating_sub(usize::from(block.is_some()));
-            let indent = (layout.list_depth.saturating_sub(1) * 14 + quoted.saturating_sub(1) * 10).min(70);
+            let light = self.appearance.light;
+            let indent = reading::lists::indent(layout.list_depth, 14, light)
+                + quoted.saturating_sub(1).min(7) as f32 * 10.;
+            row = row.mt(reading::lists::gap(layout, 14, light));
             let plain = reading::lists::plain_indent(layout, 14);
-            row = row.ml(px((indent as f32 + plain).min(88.)));
-            if layout.plain_guides != 0 && plain <= 88. && self.workspace.show_indent_guides() {
+            row = row.ml(px((indent + plain).min(88.)));
+            if (layout.plain_guides != 0 || layout.list_depth > 1) && indent + plain <= 88. && self.workspace.show_indent_guides() {
                 row = row.relative().child(reading::lists::guides(layout, 14, self.appearance.light));
             }
             if quoted > 0 && block.is_none() {
@@ -619,8 +622,7 @@ impl Desk {
             }
             if layout.list_depth > 0 && layout.prefix_bytes > 0 {
                 row = row.flex().items_start().child(
-                    div().flex_none().min_w(px(18.)).pr_1().text_right()
-                        .text_color(reading::colors::list_marker(self.appearance.light, layout.folded)).child(reading::lists::marker_label(layout))
+                    reading::lists::marker(layout, light, 14)
                 );
             }
             if line.heading {

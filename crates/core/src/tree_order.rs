@@ -15,6 +15,48 @@ pub enum TreeOrder {
     CreatedOldest,
 }
 
+/// Compare decimal runs without parsing integers or allocating lowercase keys.
+/// Defer leading-zero and case ties until the rest of the name is compared.
+fn name_order(x: &str, y: &str) -> Ordering {
+    let mut left = x.chars().flat_map(char::to_lowercase).peekable();
+    let mut right = y.chars().flat_map(char::to_lowercase).peekable();
+    let mut padding = Ordering::Equal;
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
+                let mut zeros = [0usize; 2];
+                for (i, chars) in [&mut left, &mut right].into_iter().enumerate() {
+                    while chars.next_if_eq(&'0').is_some() {
+                        zeros[i] += 1;
+                    }
+                }
+                padding = padding.then(zeros[0].cmp(&zeros[1]));
+                let mut digits = Ordering::Equal;
+                loop {
+                    match (
+                        left.next_if(char::is_ascii_digit),
+                        right.next_if(char::is_ascii_digit),
+                    ) {
+                        (Some(a), Some(b)) => digits = digits.then(a.cmp(&b)),
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                        (None, None) => break,
+                    }
+                }
+                if !digits.is_eq() {
+                    return digits;
+                }
+            }
+            (None, None) => return padding.then_with(|| x.cmp(y)),
+            (a, b) if a != b => return a.cmp(&b),
+            _ => {
+                left.next();
+                right.next();
+            }
+        }
+    }
+}
+
 /// A date watch belongs to one immutable tree snapshot. The owner checks
 /// vault identity before using it. Hidden branches need no metadata lookups.
 pub struct TreeDates {
@@ -39,6 +81,42 @@ impl Vault {
         }
         let prefix = regex::escape(folder).replace('/', r"\/");
         Some(format!(r"path:/\A(?-i:{prefix})/ "))
+    }
+
+    /// Render indexed paths from this snapshot. No filesystem access is
+    /// needed to copy text, and a clipboard path never authorizes a file open.
+    pub fn tree_absolute_path(&self, path: &str) -> Option<String> {
+        if !(self.folders.contains(path)
+            || self.paths.contains(path)
+            || self.assets.contains(path)
+            || self.canvases.contains(path)
+            || self.bases.contains(path))
+        {
+            return None;
+        }
+        let mut full = self.root.clone();
+        for part in path.trim_end_matches('/').split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return None;
+            }
+            full.push(part);
+        }
+        if !full.starts_with(&self.root) || !full.is_absolute() {
+            return None;
+        }
+        let text = full.to_str()?;
+        if text.contains(['\n', '\r']) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+                return Some(format!(r"\\{unc}"));
+            }
+            return Some(text.strip_prefix(r"\\?\").unwrap_or(text).to_owned());
+        }
+        #[cfg(not(windows))]
+        Some(text.to_owned())
     }
 
     pub fn all_folder_paths(&self) -> &BTreeSet<String> {
@@ -125,11 +203,7 @@ impl Vault {
                         return by_time;
                     }
                 }
-                let name = x
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .cmp(y.chars().flat_map(char::to_lowercase))
-                    .then_with(|| x.cmp(y));
+                let name = name_order(x, y);
                 return if order == Reverse {
                     name.reverse()
                 } else {

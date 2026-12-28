@@ -48,9 +48,12 @@ impl Desk {
         let start = panel.map_or(0, |p| p.offset);
         let path = &tab.n.path;
         let revision = &tab.n.rev;
+        let heading = crate::tree_style::Style::new(self).describe_heading();
+        let folded = panel.is_some_and(|p| p.folded);
         let token = digest_hex(
             &json!([
                 "suggestions",
+                heading,folded,
                 source_id,
                 stamp,
                 phase,
@@ -78,13 +81,13 @@ impl Desk {
                 .ok()
         };
         if reading {
-            let mut out = json!({"phase":phase,"path":path,"revision":revision,"writable":writable,"token":token});
+            let mut out = json!({"phase":phase,"folded":folded,"headingStyle":heading,"path":path,"revision":revision,"writable":writable,"token":token});
             if let Some(Err(message)) = result {
                 out["error"] = json!(message)
             }
             if let Some(Ok(hits)) = result {
                 let count = hits.items.len();
-                let total = count.saturating_sub(start).min(PAGE);
+                let total = if folded { 0 } else { count.saturating_sub(start).min(PAGE) };
                 if offset > total {
                     return Err(STALE);
                 }
@@ -92,8 +95,13 @@ impl Desk {
                 let rows = (offset..total.min(offset + limit)).map(|pos| {
                     let (target, hit) = &hits.items[start + pos];
                     let replacement = preview(hit);
+                    let span = hit.source_span();
+                    let choices = hits.alternatives(start+pos).expect("row from this suggestion list");
                     json!({
                         "index":pos,"target":target,"line":hit.row+1,
+                        "startByte":span.start,"endByte":span.end,
+                        "alternative":start+pos-choices.start,"alternatives":choices.len(),
+                        "firstPage":choices.start/PAGE,"lastPage":(choices.end-1)/PAGE,
                         "before":hit.before,"matched":hit.text,"after":hit.after,
                         "canLink":writable&&replacement.is_some(),"replacement":replacement
                     })
@@ -105,6 +113,7 @@ impl Desk {
                 out["pages"] = json!(count.div_ceil(PAGE));
                 out["total"] = json!(total);
                 out["matches"] = json!(count);
+                out["occurrences"] = json!(hits.occurrences());
                 out["skipped"] = json!(hits.skipped);
                 out["truncated"] = json!(hits.truncated);
             } else if offset != 0 || a.get("itemOffset").is_some() {
@@ -119,6 +128,7 @@ impl Desk {
         check_parameters(
             a,
             match op {
+                "foldSection" => &["view", "enabled"],
                 "page" => &["view", "page"],
                 "go" | "duplicate" | "open" => &["view", "index", "target"],
                 "link" => &["view", "index", "target", "replacement"],
@@ -128,7 +138,8 @@ impl Desk {
         let command = match op {
             "search" if phase != "loading" => Cmd::Suggest(Op::Search),
             "close" if panel.is_some() => Cmd::Suggest(Op::Close),
-            "page" => {
+            "foldSection" if panel.is_some() => Cmd::Suggest(Op::Fold(a["enabled"].as_bool().ok_or(INVALID)?)),
+            "page" if !folded => {
                 let Some(Ok(hits)) = result else {
                     return Err(INVALID);
                 };

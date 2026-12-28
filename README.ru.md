@@ -4,7 +4,7 @@
 
 Основное приложение для Windows x64 на Rust и GPUI. Собственный код под [лицензией MIT](LICENSE). Проект в разработке. **Работайте только на тестовых копиях.** Автосохранение включено.
 
-[Скачать альфа-версию для Windows x64](https://github.com/KosenkovPro/CheKakObs/releases/tag/v0.1.0-alpha.7) · [Ограничения](docs/KNOWN-ISSUES.md) · [Готовность P0–P4](docs/PARITY-alpha.2.md) · [MCP](docs/MCP.md)
+[Скачать альфа-версию для Windows x64](https://github.com/KosenkovPro/CheKakObs/releases/tag/v0.1.0-alpha.8) · [Ограничения](docs/KNOWN-ISSUES.md) · [Готовность P0–P4](docs/PARITY-alpha.2.md) · [MCP](docs/MCP.md)
 
 Распакуйте ZIP в новую папку и запустите **CheKakObs.exe**. Оставьте рядом chekakobs-mcp.exe, если планируете подключать локальный MCP-сервер.
 

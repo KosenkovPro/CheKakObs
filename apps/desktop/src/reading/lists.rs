@@ -25,14 +25,29 @@ pub(crate) fn plain_indent(layout: vault::ReadingLayout, font: u8) -> f32 {
     layout.indent_columns.unwrap_or(0).min(48) as f32 * f32::from(font) * 0.45
 }
 
-pub(crate) fn indent(depth: usize) -> f32 {
-    depth.saturating_sub(1).min(16) as f32 * STEP
+pub(crate) fn step(style: vault::theme_colors::TaskStyle, em: f32, default: f32) -> f32 {
+    style.indent.map_or(default, |v| v.pixels(em, 16., 0.).clamp(0., 64.))
+}
+
+pub(crate) fn spacing(style: vault::theme_colors::TaskStyle, em: f32) -> f32 {
+    style.spacing.map_or(0., |v| v.pixels(em, 16., 0.).clamp(0., 48.))
+}
+
+pub(crate) fn gap(layout: vault::ReadingLayout, font: u8, light: bool) -> Pixels {
+    px(if layout.marker.is_some() {
+        spacing(colors::tasks(light), font as f32)
+    } else { 0. })
+}
+
+pub(crate) fn indent(depth: usize, font: u8, light: bool) -> f32 {
+    depth.saturating_sub(1).min(16) as f32 * step(colors::tasks(light), font as f32, STEP)
 }
 
 // A single decoration spans the entire row, including wrapped content. It does
 // not take part in flex layout, text selection or the row's pointer handling.
 pub(crate) fn guides(layout: vault::ReadingLayout, font: u8, light: bool) -> impl IntoElement {
-    let count = layout.list_depth.saturating_sub(1).min(16);
+    let stride = step(colors::tasks(light), font as f32, STEP);
+    let count = if stride > 0. { layout.list_depth.saturating_sub(1).min(16) } else { 0 };
     let color = colors::color(light, "--indentation-guide-color",
         rgba(if light { 0x00000022 } else { 0xffffff24 }));
     canvas(
@@ -46,21 +61,29 @@ pub(crate) fn guides(layout: vault::ReadingLayout, font: u8, light: bool) -> imp
                 w.paint_quad(fill(Bounds::new(point(left, bounds.top()), size(px(1.), bounds.size.height)), color));
             }
             for level in 0..count {
-                let left = bounds.left() + px(32. + STEP * level as f32);
+                let left = bounds.left() + px(32. + stride * level as f32);
                 w.paint_quad(fill(Bounds::new(point(left, bounds.top()), size(px(1.), bounds.size.height)), color));
             }
         },
     )
     .absolute()
-    .left(px(-indent(layout.list_depth) - plain_indent(layout, font)))
+    .left(px(-indent(layout.list_depth, font, light) - plain_indent(layout, font)))
     .right_0()
     .top_0()
     .bottom_0()
 }
 
-pub(crate) fn marker(style: vault::ReadingLayout, light: bool) -> Div {
+mod bullet;
+pub(crate) use bullet::{Bullet, bullet};
+
+pub(crate) fn marker(style: vault::ReadingLayout, light: bool, font: u8) -> Div {
     let normal = colors::list_marker(light, style.folded);
     let hover = colors::color(light, "--list-marker-color-hover", normal);
+    if matches!(style.marker, Some(ListMarker::Bullet))
+        && let Some(dot) = bullet(colors::tasks(light), font as f32)
+    {
+        return dot.render(font as f32, normal, hover);
+    }
     div()
         .min_w(px(STEP))
         .flex_none()
@@ -68,12 +91,12 @@ pub(crate) fn marker(style: vault::ReadingLayout, light: bool) -> Div {
         .text_right()
         .text_color(normal)
         .hover(move |el| el.text_color(hover))
-        .child(marker_label(style))
+        .child(marker_label(style, light))
 }
 
-pub(crate) fn marker_label(style: vault::ReadingLayout) -> String {
+pub(crate) fn marker_label(style: vault::ReadingLayout, light: bool) -> String {
     match style.marker {
-        Some(ListMarker::Number(n)) => format!("{n}."),
+        Some(ListMarker::Number(n)) => colors::tasks(light).numbering.map_or_else(|| format!("{n}."), |v| v.label(n)),
         Some(ListMarker::Bullet) => vault::list_bullet(style.list_depth).to_string(),
         None => String::new(),
     }
@@ -313,7 +336,7 @@ impl Desk {
             gutter = gutter.child(toggle)
         }
         if line.task.is_none() && !line.heading && style.list_depth > 0 {
-            gutter = gutter.child(marker(style, self.appearance.light));
+            gutter = gutter.child(marker(style, self.appearance.light, self.appearance.font));
         }
         gutter
     }

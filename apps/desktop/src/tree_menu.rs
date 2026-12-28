@@ -77,12 +77,23 @@ pub(super) fn folder_items(
             });
         }));
     }
-    let path = folder.trim_end_matches('/').to_owned();
-    menu.item(
-        PopupMenuItem::new(lang.text("Копировать путь в хранилище", "Copy vault-relative path")).on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-        }),
-    )
+    for (title, format) in [
+        (lang.text("Копировать путь в хранилище", "Copy vault-relative path"), TreeCopy::Path),
+        (lang.text("Копировать полный путь", "Copy absolute path"), TreeCopy::Absolute),
+    ] {
+        let path = folder.to_owned();
+        let desk = desk.clone();
+        let source = source.clone();
+        menu = menu.item(PopupMenuItem::new(title).on_click(move |_, _, cx| {
+            let _ = desk.update(cx, |s, cx| {
+                if source.ptr_eq(&Arc::downgrade(&s.v)) && tree_selection::selectable(&s.v, &path, &s.collapsed) {
+                    let entry = if format == TreeCopy::Path { path.trim_end_matches('/') } else { &path };
+                    s.copy_tree_entries(&[entry], format, cx);
+                }
+            });
+        }));
+    }
+    menu
 }
 
 impl Desk {
@@ -170,6 +181,29 @@ impl Desk {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeCopy {
+    Path,
+    Absolute,
+    Link(bool),
+    Uri(bool),
+}
+
+impl TreeCopy {
+    pub(crate) fn parse(format: Option<&str>, markdown: bool) -> Result<Self, &'static str> {
+        match format {
+            Some("path") => Ok(Self::Path),
+            Some("absolute") => Ok(Self::Absolute),
+            Some("link") => Ok(Self::Link(markdown)),
+            Some("wiki") => Ok(Self::Link(false)),
+            Some("markdown") => Ok(Self::Link(true)),
+            Some("uri") => Ok(Self::Uri(false)),
+            Some("obsidianUri") => Ok(Self::Uri(true)),
+            _ => Err("Specify clipboard format"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FileAction {
     Open,
@@ -177,7 +211,7 @@ enum FileAction {
     SplitNote(bool),
     Window,
     Paths,
-    Links(bool),
+    CopyAs(TreeCopy),
     Duplicate,
     Delete,
     Merge,
@@ -243,7 +277,7 @@ pub(super) fn file_items(
                         cx.notify();
                     }
                     Window => s.open_tree_window(path.clone(), w, cx),
-                    Links(markdown) => {
+                    CopyAs(format) => {
                         let paths = s.paths.clone();
                         let files = if group {
                             let files: Vec<_> = paths
@@ -258,7 +292,7 @@ pub(super) fn file_items(
                         } else {
                             vec![path.as_str()]
                         };
-                        s.copy_tree_format(&files, Some(markdown), cx);
+                        s.copy_tree_entries(&files, format, cx);
                     }
                     Paths if group => s.action(Cmd::CopyTreePaths, w, cx),
                     Paths => s.copy_tree_files(&[&path], false, cx),
@@ -305,11 +339,19 @@ pub(super) fn file_items(
                 lang.text("Копировать как вики-ссылку", "Copy as Wikilink")
             }
         };
-        menu.item(item(label(preferred), Links(preferred)))
-            .item(item(label(!preferred), Links(!preferred)))
+        menu.item(item(label(preferred), CopyAs(TreeCopy::Link(preferred))))
+            .item(item(label(!preferred), CopyAs(TreeCopy::Link(!preferred))))
+    };
+    let locations = |mut menu: PopupMenu| {
+        menu = menu.item(item(lang.text("Копировать полный путь", "Copy absolute path"), CopyAs(TreeCopy::Absolute)));
+        if note && (!group || s.selection.files.iter().all(|p| s.v.contains_note(p))) {
+            menu = menu.item(item(lang.text("Скопировать URI CheKakObs", "Copy CheKakObs URI"), CopyAs(TreeCopy::Uri(false))))
+                .item(item(lang.text("Скопировать URI Obsidian", "Copy Obsidian URI"), CopyAs(TreeCopy::Uri(true))));
+        }
+        menu
     };
     if group {
-        menu = menu.item(item(lang.text("Копировать выбранные пути", "Copy selected paths"), Paths));
+        menu = locations(menu.item(item(lang.text("Копировать выбранные пути", "Copy selected paths"), Paths)));
         if s.enabled(&Cmd::CopyTreeLinks) {
             menu = links(menu)
         }
@@ -336,7 +378,7 @@ pub(super) fn file_items(
     if s.v.visible_file(path, &s.collapsed) {
         menu = links(menu)
     }
-    menu = menu.item(item(lang.text("Копировать путь в хранилище", "Copy vault-relative path"), Paths));
+    menu = locations(menu.item(item(lang.text("Копировать путь в хранилище", "Copy vault-relative path"), Paths)));
     if s.workspace.bookmarks_enabled {
         menu = menu.item(item(
             if s.workspace.bookmarks.contains(path) {
@@ -375,15 +417,36 @@ impl Desk {
         markdown: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if files.is_empty() {
-            return false;
-        }
-        let result = if let Some(markdown) = markdown {
-            self.v.clipboard_file_links(files, markdown)
-        } else if files.iter().any(|p| p.contains(['\n', '\r'])) {
-            Err("Имя файла содержит перевод строки".into())
-        } else {
-            Ok(files.join("\n"))
+        self.copy_tree_entries(files, markdown.map_or(TreeCopy::Path, TreeCopy::Link), cx)
+    }
+
+    pub(crate) fn copy_tree_entries(
+        &mut self,
+        files: &[&str],
+        format: TreeCopy,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if files.is_empty() { return false; }
+        let l = self.appearance.language;
+        let result = match format {
+            TreeCopy::Link(markdown) => self.v.clipboard_file_links(files, markdown),
+            TreeCopy::Path if files.iter().any(|p| p.contains(['\n','\r'])) =>
+                Err(l.text("Имя содержит перевод строки", "Name contains a line break").into()),
+            TreeCopy::Path => Ok(files.join("\n")),
+            TreeCopy::Absolute | TreeCopy::Uri(_) => {
+                let target = match format {
+                    TreeCopy::Absolute => vault::SearchCopy::Absolute,
+                    TreeCopy::Uri(true) => vault::SearchCopy::ObsidianUris,
+                    _ => vault::SearchCopy::Uris,
+                };
+                self.v.clipboard_locations(files.iter().copied(), target).ok_or_else(|| {
+                    if format == TreeCopy::Absolute {
+                        l.text("Не удалось получить полный путь", "Absolute path unavailable")
+                    } else {
+                        l.text("Выберите только заметки для URI", "Select only notes to copy URIs")
+                    }.to_owned()
+                })
+            }
         };
         let copied = result.is_ok();
         match result {
@@ -391,10 +454,10 @@ impl Desk {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.status = format!(
                     "{} · {}",
-                    if markdown.is_some() {
-                        "Скопировано ссылок"
-                    } else {
-                        "Скопировано путей"
+                    match format {
+                        TreeCopy::Link(_) => l.text("Скопировано ссылок", "Links copied"),
+                        TreeCopy::Uri(_) => l.text("Скопировано URI", "URIs copied"),
+                        _ => l.text("Скопировано путей", "Paths copied"),
                     },
                     files.len()
                 );

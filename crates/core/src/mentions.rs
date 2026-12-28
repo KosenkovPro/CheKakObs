@@ -102,6 +102,10 @@ impl Mention {
         self.edit.as_ref().map(|edit| edit.rev.as_str())
     }
 
+    pub fn source_span(&self) -> Range<usize> {
+        self.span.clone()
+    }
+
     pub fn can_link(&self) -> bool {
         self.edit.is_some()
     }
@@ -139,66 +143,94 @@ fn names(n: &Note) -> Result<Regex> {
     .build()
     .map_err(err)
 }
-fn plain_ranges(text: &str, re: &Regex, mut blocked: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
+fn plain_ranges(text: &str, re: &Regex, blocked: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    if !re.is_match(properties::body(text)) {
+        return Vec::new();
+    }
+    PlainText::new(text, blocked).matches(re, usize::MAX)
+}
+
+// Parse a source once, even when many filenames and aliases match it.
+struct PlainText<'a> {
+    text: &'a str,
+    spans: Vec<Range<usize>>,
+    blocked: Vec<Range<usize>>,
+}
+impl<'a> PlainText<'a> {
+    fn new(text: &'a str, mut blocked: Vec<Range<usize>>) -> Self {
+        static SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
             r"(?is)<!--.*?(?:-->|\z)|%%.*?(?:%%|\z)|(?:https?://|mailto:|www\.)[^\s<>]+|#[\w/-]+",
         )
         .unwrap()
-    });
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\w$").unwrap());
-    let body = properties::body(text);
-    if body.len() == text.len() && text.starts_with("---\n") {
-        return Vec::new();
-    }
-    if !re.is_match(body) {
-        return Vec::new();
-    }
-    let offset = text.len() - body.len();
-    blocked.extend(
-        SPECIAL
-            .find_iter(body)
-            .map(|m| offset + m.start()..offset + m.end()),
-    );
-    let mut spans = Vec::new();
-    for (event, r) in Parser::new(body).into_offset_iter() {
-        let r = offset + r.start..offset + r.end;
-        match event {
-            Event::Start(
-                Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::HtmlBlock,
-            ) => blocked.push(r),
-            Event::Text(s) if text[r.clone()] == *s => spans.push(r),
-            _ => {}
+        });
+        let body = properties::body(text);
+        if body.len() == text.len() && text.starts_with("---\n") {
+            return Self {
+                text,
+                spans: Vec::new(),
+                blocked,
+            };
+        }
+        let offset = text.len() - body.len();
+        blocked.extend(
+            SPECIAL
+                .find_iter(body)
+                .map(|m| offset + m.start()..offset + m.end()),
+        );
+        let mut spans = Vec::new();
+        for (event, r) in Parser::new(body).into_offset_iter() {
+            let r = offset + r.start..offset + r.end;
+            match event {
+                Event::Start(
+                    Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::HtmlBlock,
+                ) => blocked.push(r),
+                Event::Text(s) if text[r.clone()] == *s => spans.push(r),
+                _ => {}
+            }
+        }
+        blocked.sort_by_key(|r| r.start);
+        Self {
+            text,
+            spans,
+            blocked,
         }
     }
-    blocked.sort_by_key(|r| r.start);
-    let mut blocked = blocked.into_iter().peekable();
-    let mut end = 0;
-    let mut out = Vec::new();
-    let word = |c: char| WORD.is_match(c.encode_utf8(&mut [0; 4]));
-    for span in spans {
-        for m in re.find_iter(&text[span.clone()]) {
-            let r = span.start + m.start()..span.start + m.end();
-            while let Some(b) = blocked.next_if(|b| b.start < r.end) {
-                end = end.max(b.end)
+
+    fn matches(&self, re: &Regex, limit: usize) -> Vec<Range<usize>> {
+        static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\w$").unwrap());
+        let text = self.text;
+        let mut blocked = self.blocked.iter().peekable();
+        let mut end = 0;
+        let mut out = Vec::new();
+        let word = |c: char| WORD.is_match(c.encode_utf8(&mut [0; 4]));
+        for span in &self.spans {
+            for m in re.find_iter(&text[span.clone()]) {
+                let r = span.start + m.start()..span.start + m.end();
+                while let Some(b) = blocked.next_if(|b| b.start < r.end) {
+                    end = end.max(b.end)
+                }
+                if r.start < end {
+                    continue;
+                }
+                let left = text[..r.start].chars().next_back();
+                let right = text[r.end..].chars().next();
+                if left.is_some_and(|c| {
+                    matches!(c, '[' | '!' | '\\')
+                        || word(c) && m.as_str().chars().next().is_some_and(word)
+                }) || right.is_some_and(|c| {
+                    c == ']' || word(c) && m.as_str().chars().next_back().is_some_and(word)
+                }) {
+                    continue;
+                }
+                out.push(r);
+                if out.len() == limit {
+                    return out;
+                }
             }
-            if r.start < end {
-                continue;
-            }
-            let left = text[..r.start].chars().next_back();
-            let right = text[r.end..].chars().next();
-            if left.is_some_and(|c| {
-                matches!(c, '[' | '!' | '\\')
-                    || word(c) && m.as_str().chars().next().is_some_and(word)
-            }) || right.is_some_and(|c| {
-                c == ']' || word(c) && m.as_str().chars().next_back().is_some_and(word)
-            }) {
-                continue;
-            }
-            out.push(r)
         }
+        out
     }
-    out
 }
 fn source(
     n: &Note,
@@ -217,6 +249,24 @@ fn source(
         revision: Some(revision),
         hits: Vec::new(),
     };
+    let page = ranges
+        .into_iter()
+        .skip(offset)
+        .take(PAGE_SIZE.min(*budget))
+        .map(|r| (r, target.path.as_str(), target.rev.as_str()));
+    source.hits = excerpts(n, revision, page, plain, expanded);
+    *budget -= source.hits.len();
+    source
+}
+
+// Ranges are ordered by source position. Several targets can share a span.
+fn excerpts<'a>(
+    n: &Note,
+    revision: blake3::Hash,
+    ranges: impl Iterator<Item = (Range<usize>, &'a str, &'a str)>,
+    plain: bool,
+    expanded: bool,
+) -> Vec<Mention> {
     let mut row = 0;
     let mut pos = 0;
     let body_start = n.text.len() - properties::body(&n.text).len();
@@ -233,8 +283,8 @@ fn source(
             }
         }
     }
-    for range in ranges.into_iter().skip(offset).take(PAGE_SIZE.min(*budget)) {
-        *budget -= 1;
+    let mut hits = Vec::new();
+    for (range, path, target_rev) in ranges {
         row += n.text[pos..range.start]
             .bytes()
             .filter(|&b| b == b'\n')
@@ -252,8 +302,8 @@ fn source(
             && !tables.iter().any(|span| span.contains(&pos))
             && text.len() <= 512
             && !text.contains(['|', '[', ']', '\n'])
-            && !target.path.contains(['|', '[', ']', '#', '\n']);
-        source.hits.push(Mention {
+            && !path.contains(['|', '[', ']', '#', '\n']);
+        hits.push(Mention {
             canvas: None,
             span: range.clone(),
             revision,
@@ -264,13 +314,13 @@ fn source(
             edit: safe.then(|| Edit {
                 source: n.path.clone(),
                 rev: n.rev.clone(),
-                target: target.path.clone(),
-                target_rev: target.rev.clone(),
+                target: path.to_owned(),
+                target_rev: target_rev.to_owned(),
                 range,
             }),
         });
     }
-    source
+    hits
 }
 impl Source {
     fn canvas_hits(

@@ -211,7 +211,10 @@ impl Popout {
             return true;
         }
         if m.alt { return false; }
-        if m.control || m.platform {
+        if (m.control || m.platform) && !m.secondary(cx) {
+            return false;
+        }
+        if m.secondary(cx) && !tree_selection::vertical_key(key) {
             if !matches!(key, "a" | "c" | "space") {
                 return false;
             }
@@ -220,7 +223,10 @@ impl Popout {
             if e.is_held {
                 return true;
             }
-            let cursor = self.files.cursor.clone();
+            let cursor = self.files.cursor.clone()
+                .or_else(|| self.desk.upgrade().and_then(|d| current(d.read(cx), w.window_handle())))
+                .filter(|path| self.files.rows.as_ref().is_some_and(|rows| rows.contains(path)))
+                .or_else(|| self.files.rows.as_ref()?.first().cloned());
             match key {
                 "a" => {
                     let _ = self.file_action("selectAll", None, false, w, cx);
@@ -243,6 +249,8 @@ impl Popout {
         if !matches!(
             key,
             "escape"
+                | "pageup"
+                | "pagedown"
                 | "home"
                 | "end"
                 | "up"
@@ -259,17 +267,38 @@ impl Popout {
         cx.stop_propagation();
         w.prevent_default();
         if key == "escape" {
-            self.close_palette(w, cx);
+            if !e.is_held {
+                if self.files.selection.files.is_empty() {
+                    self.close_palette(w, cx);
+                } else {
+                    let _ = self.file_action("clear", None, false, w, cx);
+                }
+            }
             return true;
         }
         let Some(rows) = self.files.rows.as_ref().filter(|r| !r.is_empty()) else {
             return true;
         };
-        let at = self
-            .files
-            .cursor
-            .as_ref()
-            .and_then(|path| rows.iter().position(|r| r == path));
+        if key == "enter" && !m.shift
+            && let Some(path) = self.files.selection.group_target(rows, self.files.cursor.as_deref())
+        {
+            if !e.is_held {
+                let args = json!({"operation":"openSelection","path":path});
+                let result = self.send_window_tree(&args, &mut tab_search::Views::default(), w, cx);
+                self.files.message = None;
+                if result.is_err() && let Some(desk) = self.desk.upgrade() {
+                    self.files.message = Some(desk.read(cx).appearance.language.text(
+                        "Не удалось открыть группу. Выберите заметки, не занятые в другом окне",
+                        "Could not open the group. Select notes not in another window",
+                    ));
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        let at = self.files.cursor.clone()
+            .or_else(|| self.desk.upgrade().and_then(|d| current(d.read(cx), w.window_handle())))
+            .and_then(|path| rows.iter().position(|r| *r == path));
         let i = at.unwrap_or(0);
         let path = &rows[i];
         let folder = path.ends_with('/');
@@ -302,10 +331,12 @@ impl Popout {
                 }
                 return true;
             }
-            "home" => 0,
-            "end" => rows.len() - 1,
-            "up" => i.saturating_sub(1),
-            "down" => at.map_or(0, |i| (i + 1).min(rows.len() - 1)),
+            key if tree_selection::vertical_key(key) => {
+                let Some(desk) = self.desk.upgrade() else { return true };
+                let layout = crate::tree_style::Style::new(desk.read(cx));
+                let step = tree_selection::page_step(&self.files.scroll, layout.row_height);
+                tree_selection::vertical_target(key, at, rows.len(), step)
+            }
             "left" | "right" if folder && m.shift => {
                 let op = if key == "left" {
                     "collapseBranch"
@@ -349,11 +380,17 @@ impl Popout {
             }
         };
         let row = rows[next].clone();
-        if m.shift {
+        if m.shift || m.secondary(cx) {
             self.files.selection.set_anchor_if_missing(path.clone());
         }
+        let op = match (m.secondary(cx), m.shift) {
+            (true, true) => "addRange",
+            (true, false) => "moveCursor",
+            (false, true) => "range",
+            _ => "focus",
+        };
         let _ = self.file_action(
-            if m.shift { "range" } else { "focus" },
+            op,
             Some(&row),
             false,
             w,
@@ -434,7 +471,7 @@ impl Popout {
                 f.selection_version += 1;
                 self.file_focus.focus(w, cx);
             }
-            ("focus" | "select" | "toggle" | "range" | "addRange", Some(p)) => {
+            ("focus" | "moveCursor" | "select" | "toggle" | "range" | "addRange", Some(p)) => {
                 let i = rows
                     .iter()
                     .position(|v| v == p)
@@ -447,7 +484,9 @@ impl Popout {
                     f.selection = Default::default();
                     f.selection.set_anchor_if_missing(p.to_owned());
                 }
-                if op != "focus" {
+                if op == "moveCursor" {
+                    f.selection.set_anchor_if_missing(f.cursor.clone().unwrap_or_else(|| p.to_owned()));
+                } else if op != "focus" {
                     f.selection.select_rows(
                         rows,
                         &d.v,
@@ -571,6 +610,11 @@ impl Popout {
         let order = d.workspace.tree_order.unwrap_or_default();
         let visible = f.visible;
         let pending = visible && f.rows.is_none();
+        let can_open_selection = visible && !pending
+            && d.can_open_tree_selection(&f.selection.files, h, self.owner);
+        let layout = crate::tree_style::Style::new(d);
+        let page_rows = tree_selection::page_step(&f.scroll, layout.row_height);
+        let style = layout.describe();
         let token = mcp_session::digest_hex(
             &json!([
                 a["view"],
@@ -585,6 +629,9 @@ impl Popout {
                 order,
                 visible,
                 pending,
+                can_open_selection,
+                style,
+                page_rows,
                 d.workspace.follow_active_file
             ])
             .to_string(),
@@ -602,6 +649,9 @@ impl Popout {
         if name == "desktop_tree" {
             let mut data = json!({"visible":visible,"pending":pending,"token":token,"order":order,"active":active,"followActive":d.workspace.follow_active_file});
             data["cursor"] = json!(f.cursor);
+            data["pageStep"] = json!(page_rows);
+            data["style"] = style;
+            data["canOpenSelection"] = json!(can_open_selection);
             data["selectedCount"] = json!(f.selection.files.len());
             data["anchor"] = json!(f.selection.anchor);
             data["markdownLinks"] = json!(d.workspace.links.markdown);
@@ -632,7 +682,7 @@ impl Popout {
             return Ok(data);
         }
         let op = a["operation"].as_str().ok_or("Missing operation")?;
-        if op == "send" {
+        if matches!(op, "send" | "openSelection") {
             return self.send_window_tree(a, views, w, cx);
         }
         if a.get("targetView").is_some() {
@@ -673,7 +723,7 @@ impl Popout {
             "destination",
         ] {
             let required = match op {
-                "reveal" | "select" | "toggle" | "range" | "addRange" | "focus"
+                "reveal" | "select" | "toggle" | "range" | "addRange" | "focus" | "moveCursor"
                 | "collapseBranch" | "expandBranch" | "collapse" | "expand" | "open"
                 | "openDuplicate" => field == "path",
                 "sort" => field == "order",
@@ -716,7 +766,8 @@ impl Popout {
     pub(super) fn files_view(&self, d: &Desk, h: AnyWindowHandle, cx: &Context<Self>) -> Div {
         let lang = d.appearance.language;
         let hover = d.chrome_hover();
-        let active = d.panel_active();
+        let style = crate::tree_style::Style::new(d);
+        let vault = d.v.clone();
         let accent = d.accent();
         let current = current(d, h);
         let mut bar = div()
@@ -752,7 +803,8 @@ impl Popout {
                         }))
                 }),
             )
-            .child(d.tree_sort_menu(self.desk.clone()));
+            .child(d.tree_sort_menu(self.desk.clone()))
+            .child(d.follow_file_button(self.desk.clone()));
         for (i, (op, label, icon)) in [
             ("revealActive", lang.text("Показать активный файл", "Reveal active file"), Icon::LocateFile),
             ("collapseAll", lang.text("Свернуть все папки", "Collapse all folders"), Icon::FoldFolders),
@@ -839,14 +891,6 @@ impl Popout {
                             let path = rows.get(index)?.clone();
                             let folder = path.ends_with('/');
                             let collapsed = p.files.folds.contains(&path);
-                            let base = path.trim_end_matches('/');
-                            let depth = base.matches('/').count().min(12);
-                            let name = base.rsplit('/').next().unwrap_or(base);
-                            let label = if folder {
-                                format!("{}  {}", if collapsed { "▸" } else { "▾" }, name)
-                            } else {
-                                name.strip_suffix(".md").unwrap_or(name).to_owned()
-                            };
                             let tip = path.clone();
                             let snapshot = Rc::downgrade(&rows);
                             let drag = actions::Drag::new(p, &path, &rows, cx);
@@ -855,28 +899,11 @@ impl Popout {
                             let menu = drag.clone();
                             let dest = path.clone();
                             Some(
-                                div()
-                                    .id(("window-file", index))
-                                    .role(Role::Button)
-                                    .aria_label(path.clone())
-                                    .w_full()
-                                    .h(px(30.))
-                                    .flex()
-                                    .items_center()
-                                    .pl(px((depth * 10 + if folder { 4 } else { 18 }) as f32))
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .when(
-                                        p.files.selection.files.contains(&path)
-                                            || (p.files.selection.files.is_empty()
-                                                && current.as_ref() == Some(&path)),
-                                        |b| b.bg(active),
-                                    )
-                                    .when(p.files.cursor.as_ref() == Some(&path), |b| {
-                                        b.border_l_2().border_color(accent)
-                                    })
-                                    .hover(move |b| b.bg(hover))
-                                    .child(div().min_w_0().flex_1().truncate().child(label))
+                                style.row(
+                                    div().id(("window-file", index)), &path, vault.contains_note(&path),
+                                    collapsed, p.files.selection.files.is_empty() && current.as_ref() == Some(&path),
+                                    p.files.selection.files.contains(&path), p.files.cursor.as_ref() == Some(&path),
+                                ).cursor_pointer()
                                     .tooltip(move |w, cx| {
                                         gpui_component::tooltip::Tooltip::new(tip.clone())
                                             .build(w, cx)

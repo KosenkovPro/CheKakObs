@@ -566,6 +566,10 @@ pub struct WindowBacklinks {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowPanel {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outgoing_folded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outgoing_position: Option<OutgoingPosition>,
     #[serde(default, skip_serializing_if="std::ops::Not::not")]
     pub catalog_active:bool,
     #[serde(default, skip_serializing_if="std::ops::Not::not")]
@@ -599,12 +603,36 @@ pub struct WindowPanel {
     pub show_filter: bool,
     pub outline: Option<WindowOutline>,
 }
+/// Only navigation metadata is persisted. Never store excerpts or a link
+/// target to be followed as part of restoring a workspace.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutgoingPosition {
+    pub binding: String,
+    pub start: usize,
+    pub limit: usize,
+    pub expanded: Option<(usize, usize)>,
+    pub selected: Option<(usize, Option<usize>)>,
+    pub scroll_y: u32,
+}
+impl OutgoingPosition {
+    pub fn valid(&self) -> bool {
+        let index = |n: usize| n < u32::MAX as usize;
+        self.binding.len() == 64 && self.binding.bytes().all(|c| c.is_ascii_hexdigit())
+            && (1..=OutlineState::MAX_ROWS).contains(&self.limit)
+            && index(self.start) && self.start.checked_add(self.limit).is_some()
+            && self.scroll_y <= OutlineState::MAX_SCROLL
+            && self.expanded.is_none_or(|(i, j)| index(i) && index(j))
+            && self.selected.is_none_or(|(i, j)| index(i) && j.is_none_or(index))
+    }
+}
 impl WindowPanel {
     pub fn filter_valid(query: &str) -> bool {
         query.len() <= 4096 && !query.chars().any(char::is_control)
     }
     fn valid(&self, sources: &BTreeMap<&str, &str>) -> bool {
-        self.navigation_percent.is_none_or(|p| (20..=80).contains(&p))
+        self.outgoing_position.as_ref().is_none_or(OutgoingPosition::valid)
+            && self.navigation_percent.is_none_or(|p| (20..=80).contains(&p))
             && self.docked.iter().all(|key| matches!(key.as_str(),
                 "properties" | "outline" | "backlinks" | "outgoing" | "mentions" | "tags" | "footnotes" | "history"))
             && self.width.is_none_or(|n| (160..=600).contains(&n))
@@ -712,6 +740,10 @@ impl WindowSearch {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MainPanel {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outgoing_folded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_position: Option<OutgoingPosition>,
     #[serde(default, skip_serializing_if="std::ops::Not::not")]
     pub catalog_active:bool,
     #[serde(default, skip_serializing_if="std::ops::Not::not")]
@@ -749,6 +781,7 @@ impl MainPanel {
         ]
         .iter()
         .all(|q| WindowPanel::filter_valid(q))
+            && self.outgoing_position.as_ref().is_none_or(OutgoingPosition::valid)
             && self.tags.as_ref().is_none_or(WindowTags::valid)
     }
     fn empty(&self) -> bool {

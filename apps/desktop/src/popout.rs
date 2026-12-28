@@ -269,7 +269,7 @@ pub(super) fn reading_folds(
             }
             return Ok(reply);
         }
-        let result = reading::fold_control::request(id, &r.sources, &mut r.rows, panel, d.workspace.folding(), name, a)?;
+        let result = reading::fold_control::request(id, &r.sources, &mut r.rows, panel, d.workspace.folding(), d.appearance.light, name, a)?;
         if name == "desktop_reading_fold_control" {
             r.scroll.remember_folds(&r.rows);
             if let Some(find) = p.reader_find.as_ref().filter(|f| f.owner == id) {
@@ -831,7 +831,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_window(h) && self.deliver_tree_notes(paths, source, h, w, cx) {
+        if self.has_window(h) && self.deliver_tree_notes(paths, source, h, None, w, cx) {
             self.selection = Default::default();
         }
     }
@@ -843,6 +843,7 @@ impl Desk {
         paths: &std::collections::BTreeSet<String>,
         source: &str,
         h: AnyWindowHandle,
+        local_rows: Option<&[String]>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -854,6 +855,15 @@ impl Desk {
         {
             return false;
         }
+        let ordered: Vec<_> = if let Some(rows) = local_rows {
+            let entries: Vec<_> = rows.iter().filter(|p| paths.contains(*p)).collect();
+            if entries.len() != paths.len() || !self.can_open_tree_selection(paths, h, w.window_handle()) {
+                return false;
+            }
+            entries
+        } else {
+            paths.iter().collect()
+        };
         if paths.iter().any(|p| !self.v.contains_note(p)) {
             self.status = "В окно редактора можно перенести только заметки Markdown".into();
             return false;
@@ -871,7 +881,7 @@ impl Desk {
             indices.insert(t.n.path.clone(), i);
         }
         let mut pending = Vec::new();
-        for path in paths {
+        for &path in &ordered {
             if !indices.contains_key(path) {
                 match self.v.read(path) {
                     Ok(n) => {
@@ -899,7 +909,7 @@ impl Desk {
                 for path in &p.state.current {
                     missing.remove(path);
                 }
-                p.state.current.extend(missing);
+                p.state.current.extend(ordered.iter().filter_map(|path| missing.take(*path)));
             }
             for path in paths {
                 let i = indices[path];
@@ -914,7 +924,7 @@ impl Desk {
             self.navigate(source.to_owned(), w, cx);
             w.activate_window();
         } else {
-            self.assign_editors(paths.iter().map(|p| indices[p]), indices[source], h, w, cx);
+            self.assign_editors(ordered.into_iter().map(|p| indices[p]), indices[source], h, w, cx);
             self.visit_document(source);
         }
         cx.notify();

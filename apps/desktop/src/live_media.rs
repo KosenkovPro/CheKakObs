@@ -294,6 +294,7 @@ pub(super) struct Media {
     pub callout_icons: RefCell<Vec<live::callouts::IconSlot>>,
     pub rules: RefCell<Vec<Rule>>,
     pub tasks: RefCell<Vec<TaskBox>>,
+    pub markers: RefCell<Vec<projection::ListLabel>>,
     tiles: RefCell<Vec<Tile>>,
     geometry: Cell<Option<(Pixels, Pixels)>>,
     // The spacer follows the last visual fragment, even when a row wraps.
@@ -378,10 +379,12 @@ impl Media {
     }
     pub(super) fn has_task_boxes(&self) -> bool {
         !self.tasks.borrow().is_empty() || self.cards.has_task_boxes()
+            || self.markers.borrow().iter().any(|m| m.dot.is_some())
     }
 
     pub fn reset_source(&self) {
         self.tasks.borrow_mut().clear();
+        self.markers.borrow_mut().clear();
         self.rules.borrow_mut().clear();
         self.panels.clear();
         self.callout_icons.borrow_mut().clear();
@@ -582,6 +585,25 @@ impl SpacerProvider for Media {
                 hit.add(line, area.intersect(&w.content_mask().bounds));
                 let hover = hit.watch(self.cards.hover_surface.get(), w).is_some();
                 reading::task_box::paint(area, task.light, task.done, hover, f32::from(width), w);
+            }
+        }
+        let markers = self.markers.borrow();
+        let first = markers.partition_point(|m| m.row < line);
+        for m in markers[first..].iter().take_while(|m| m.row == line) {
+            if let Some(dot) = &m.dot && m.projected.get()
+                && let Some(start) = locate(m.range.start)
+            {
+                let pos = point(start.left(), start.top() + (start.size.height - dot.side) * 0.5);
+                let bounds = Bounds::new(pos, size(dot.side, dot.side));
+                let area = dot.ink_bounds(bounds);
+                let mut hit = crate::live::hover_regions::Rows::default();
+                hit.add(line, area.intersect(&w.content_mask().bounds));
+                let hover = hit.watch(self.cards.hover_surface.get(), w).is_some();
+                let normal = reading::colors::list_marker(m.light, m.folded);
+                let color = if hover {
+                    reading::colors::color(m.light, "--list-marker-color-hover", normal)
+                } else { normal };
+                dot.paint(bounds, color, w);
             }
         }
         let icons = self.callout_icons.borrow();

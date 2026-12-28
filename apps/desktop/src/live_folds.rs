@@ -67,8 +67,9 @@ pub(super) fn append_lists(
     folds: &mut Vec<Fold>,
     input: &Rope,
     src: &str,
-    items: Vec<vault::LiveListItem>,
-) -> Vec<usize> {
+    items: &[vault::LiveListItem],
+) -> (Vec<usize>, Arc<[usize]>) {
+    let mut list_rows = Vec::with_capacity(items.len());
     let mut leaves = Vec::new();
     let mut names = BTreeMap::new();
     let mut previous_row = None;
@@ -79,6 +80,7 @@ pub(super) fn append_lists(
         let end = input.byte_to_line_idx(item.end, LineType::LF) + 1;
         if previous_row == Some(row) { continue; }
         previous_row = Some(row);
+        list_rows.push(row);
         if end <= row + 1 {
             leaves.push(row);
             continue;
@@ -100,7 +102,7 @@ pub(super) fn append_lists(
     // Existing callouts and YAML win ties. For list-only ties keep the outer item.
     folds.sort_by_key(|f| f.range.start_line);
     folds.dedup_by_key(|f| f.range.start_line);
-    leaves
+    (leaves, list_rows.into())
 }
 
 pub(super) fn append_sections(
@@ -575,7 +577,7 @@ impl Snapshot {
         }
     }
 
-    fn arrow_at(&self, editor: &EditorState, point: Point<Pixels>) -> Option<usize> {
+    fn arrow_at(&self, editor: &EditorState, point: Point<Pixels>, media: &live_media::Media) -> Option<usize> {
         if self.folds.is_empty()
             || editor.is_composing()
             || !ropes_are_instances(editor.text(), &self.source)
@@ -607,10 +609,16 @@ impl Snapshot {
             }
             f.marker + width
         } else if f.key.0 == "---" { 3 } else { f.marker + 1 };
-        editor
-            .range_to_bounds(&(f.marker..end))?
-            .contains(&point)
-            .then_some(i)
+        let slot = editor.range_to_bounds(&(f.marker..end))?;
+        if slot.contains(&point) { return Some(i); }
+        // A transformed bullet can extend past its slot. Only accept hits
+        // on the same logical row, never steal a click from another line.
+        let markers = media.markers.borrow();
+        let marker = &markers[markers.binary_search_by_key(&f.marker, |m| m.range.start).ok()?];
+        let dot = marker.dot.as_ref()?;
+        let origin = gpui::point(slot.left(), slot.top() + (slot.size.height - dot.side) * 0.5);
+        let bounds = Bounds::new(origin, size(dot.side, dot.side));
+        (marker.projected.get() && dot.ink_bounds(bounds).contains(&point)).then_some(i)
     }
 }
 
@@ -765,7 +773,7 @@ impl Surface<'_> {
         {
             return false;
         }
-        let Some(i) = s.arrow_at(self.e.read(cx), ev.position) else {
+        let Some(i) = s.arrow_at(self.e.read(cx), ev.position, &self.live.1) else {
             return false;
         };
         if ev.modifiers.shift && s.folds[i].key.0 == "---" { return false; }
@@ -789,7 +797,7 @@ impl Surface<'_> {
             || ev.modifiers != (Modifiers { shift: nested, ..Default::default() })
             || (p.x - ev.position.x).abs() > px(3.)
             || (p.y - ev.position.y).abs() > px(3.)
-            || s.arrow_at(self.e.read(cx), ev.position) != Some(i)
+            || s.arrow_at(self.e.read(cx), ev.position, &self.live.1) != Some(i)
         {
             return true;
         }

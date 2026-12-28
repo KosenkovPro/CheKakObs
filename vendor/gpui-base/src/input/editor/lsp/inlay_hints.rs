@@ -62,6 +62,7 @@ pub(crate) struct InlayHints {
     // CheKakObs: non-editing replacements used only for soft wrap.
     image_widths: Vec<(Range<usize>, Pixels)>,
     projected: Vec<(Range<usize>, Option<char>)>,
+    labels: Vec<(Range<usize>, SharedString, Option<Pixels>)>,
     /// Sorted by offset. At one offset, the hints the caret is drawn after come first, so the
     /// caret sits between them and the rest; otherwise they keep the provider's order.
     pub(crate) inlays: Vec<Inlay>,
@@ -225,12 +226,44 @@ impl InputBaseState<EditorMode> {
         elements: Vec<(Range<usize>, Option<char>)>,
         cx: &mut Context<Self>,
     ) {
+        self.set_projected_labels(elements, Vec::new(), cx);
+    }
+
+    /// CheKakObs: multi-glyph labels and vector slots are measured with
+    /// the row font or an explicit advance. Ranges must be disjoint.
+    pub fn set_projected_labels(
+        &mut self,
+        elements: Vec<(Range<usize>, Option<char>)>,
+        labels: Vec<(Range<usize>, SharedString, Option<Pixels>)>,
+        cx: &mut Context<Self>,
+    ) {
         let hints = &mut self.extras.lsp.inlay_hints;
-        if hints.projected == elements {
+        if hints.projected == elements && hints.labels == labels {
             return;
         }
         hints.projected = elements;
+        hints.labels = labels;
         hints.version += 1;
+        cx.notify();
+    }
+
+    /// CheKakObs: install sorted, disjoint runs of leading list whitespace.
+    /// Each run is a single wrapping unit but retains its original caret stops.
+    pub fn set_list_indents(
+        &mut self,
+        entries: std::sync::Arc<[(Range<usize>, usize)]>,
+        step: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = step.filter(|_| !entries.is_empty()).map(|step| (self.document_revision, step, entries));
+        match (&self.list_indents, &next) {
+            (None, None) => return,
+            (Some((a, x, left)), Some((b, y, right)))
+                if a == b && x == y && std::sync::Arc::ptr_eq(left, right) => return,
+            _ => {}
+        }
+        self.list_indents = next;
+        self.extras.lsp.inlay_hints.version += 1;
         cx.notify();
     }
 
@@ -251,6 +284,10 @@ impl InputBaseState<EditorMode> {
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let hints = &mut self.extras.lsp.inlay_hints;
+        if self.list_indents.as_ref().is_some_and(|(revision, _, _)| *revision != self.document_revision) {
+            self.list_indents = None;
+            hints.version += 1;
+        }
         let key = (hints.version, self.soft_wrap, style.font(), font_size);
         if hints.synced.as_ref() == Some(&key) {
             return;
@@ -266,7 +303,7 @@ impl InputBaseState<EditorMode> {
 
         // Without soft wrap, the widths change no row.
         let metrics: Rc<[(Range<usize>, Pixels)]> = if self.soft_wrap
-            && hints.inlays.is_empty() && (!hints.projected.is_empty() || !hints.image_widths.is_empty())
+            && hints.inlays.is_empty() && (self.list_indents.is_some() || !hints.projected.is_empty() || !hints.labels.is_empty() || !hints.image_widths.is_empty())
         {
             let mut widths = HashMap::new();
             let mut metrics: Vec<_> = hints.projected.iter().map(|(range, symbol)| {
@@ -279,6 +316,24 @@ impl InputBaseState<EditorMode> {
                 });
                 (range.clone(), width)
             }).chain(hints.image_widths.iter().cloned()).collect();
+            metrics.extend(hints.labels.iter().map(|(range, text, fixed)| {
+                let width = fixed.unwrap_or_else(|| window.text_system().shape_line(
+                    text.clone(), font_size, &[style.to_run(text.len())], None,
+                ).width);
+                (range.clone(), width)
+            }));
+            if let Some((_, step, entries)) = &self.list_indents {
+                // Markdown placeholders (e.g. a loaded image) own overlapping bytes.
+                metrics.sort_by_key(|(r, _)| r.start);
+                let mut indents = Vec::with_capacity(entries.len());
+                for (range, levels) in entries.iter() {
+                    let i = metrics.partition_point(|(r, _)| r.end <= range.start);
+                    if metrics.get(i).is_none_or(|(r, _)| r.start >= range.end) {
+                        indents.push((range.clone(), *step * *levels as f32));
+                    }
+                }
+                metrics.extend(indents);
+            }
             metrics.sort_by_key(|(r, _)| r.start);
             Rc::from(metrics)
         } else if self.soft_wrap {

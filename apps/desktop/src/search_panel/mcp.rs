@@ -451,7 +451,7 @@ impl Surface<'_> {
                     .find(|f|value == f.id()).ok_or(INVALID)?,
                 _ => return Err(INVALID),
             };
-            return Ok(Step::Copy(r.copy_formatted(format).ok_or(INVALID)?));
+            return Ok(Step::Copy(r.copy_in(&d.v, format).ok_or_else(|| format.copy_error(vault::UiLanguage::En))?));
         }
         let i = r
             .groups

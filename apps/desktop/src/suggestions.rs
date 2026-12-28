@@ -9,6 +9,7 @@ const PAGE: usize = 10;
 pub(super) enum Op {
     Search,
     Close,
+    Fold(bool),
     Page(usize),
     Link(usize, Arc<()>),
 }
@@ -21,6 +22,7 @@ pub(super) struct Panel {
     token: Arc<()>,
     stamp: Arc<()>,
     offset: usize,
+    folded: bool,
     result: Option<vault::Result<Suggestions>>,
 }
 
@@ -40,11 +42,21 @@ impl Panel {
     pub(crate) fn stamp(&self) -> Arc<()> {
         self.stamp.clone()
     }
+    pub(crate) fn folded(&self) -> bool {
+        self.folded
+    }
+    pub(crate) fn fold(&mut self, folded: bool) {
+        if self.folded != folded {
+            self.folded = folded;
+            self.stamp = Arc::new(());
+        }
+    }
     pub(crate) fn page(&mut self, offset: usize) {
-        if self
-            .result
-            .as_ref()
-            .is_some_and(|r| r.as_ref().is_ok_and(|hits| offset < hits.items.len()))
+        if !self.folded
+            && self
+                .result
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|hits| offset < hits.items.len()))
         {
             self.offset = offset;
             self.stamp = Arc::new(());
@@ -55,7 +67,10 @@ impl Panel {
         i: usize,
         stamp: &Arc<()>,
     ) -> Option<(String, vault::mentions::Mention)> {
-        if !Arc::ptr_eq(&self.stamp, stamp) || !(self.offset..self.offset + PAGE).contains(&i) {
+        if self.folded
+            || !Arc::ptr_eq(&self.stamp, stamp)
+            || !(self.offset..self.offset + PAGE).contains(&i)
+        {
             return None;
         }
         self.result.as_ref()?.as_ref().ok()?.items.get(i).cloned()
@@ -91,6 +106,7 @@ impl Desk {
             token,
             stamp: Arc::new(()),
             offset: 0,
+            folded: false,
             result: None,
         };
         let job = cx.background_executor().spawn(async move {
@@ -131,6 +147,12 @@ impl Desk {
     ) -> vault::Result<()> {
         match op {
             Op::Close => self.sidebar.suggestions = None,
+            Op::Fold(folded) => self
+                .sidebar
+                .suggestions
+                .as_mut()
+                .ok_or("Обновите список упоминаний")?
+                .fold(folded),
             Op::Page(offset) => self
                 .sidebar
                 .suggestions
@@ -161,6 +183,20 @@ impl Desk {
         Ok(())
     }
 
+    pub(crate) fn link_excerpt(&self, hit: &vault::SearchHit) -> StyledText {
+        let prefix = format!("{} · {}", hit.row + 1, hit.before.trim_start());
+        let matched = hit.matched.replace('\n', " ");
+        let span = prefix.len()..prefix.len() + matched.len();
+        StyledText::new(format!("{prefix}{matched}{}", hit.after.trim_end())).with_highlights([(
+            span,
+            HighlightStyle {
+                background_color: Some(self.selected().into()),
+                color: Some(self.accent().into()),
+                ..Default::default()
+            },
+        )])
+    }
+
     pub(super) fn suggestions_view(&self, cx: &Context<Self>) -> Div {
         self.render_suggestions(
             self.sidebar.suggestions.as_ref(),
@@ -175,21 +211,31 @@ impl Desk {
         writable: bool,
         action: impl Fn(usize, String, Cmd) -> AnyElement,
     ) -> Div {
+        let l = self.appearance.language;
         let button = |id, label: &str, op| action(162000 + id, label.into(), Cmd::Suggest(op));
         let mut view = div().flex().flex_col().text_xs().gap_1();
+        let title = l.text("Упоминания без ссылок", "Unlinked mentions");
         let Some(p) = panel else {
-            return view.child(button(0, "Найти упоминания без ссылок", Op::Search));
+            return view.child(button(0, title, Op::Search));
         };
+        let label = match &p.result {
+            Some(Ok(hits)) => format!("{title} · {}", hits.occurrences()),
+            _ => title.to_owned(),
+        };
+        view = view.child(button(4, &label, Op::Fold(!p.folded)));
+        if p.folded {
+            return view;
+        }
         let Some(result) = &p.result else {
             return view
-                .child("Поиск упоминаний…")
-                .child(button(1, "Отменить", Op::Close));
+                .child(l.text("Поиск упоминаний…", "Finding mentions…"))
+                .child(button(1, l.text("Отменить", "Cancel"), Op::Close));
         };
         view = view.child(
             div()
                 .flex()
-                .child(button(0, "Обновить", Op::Search))
-                .child(button(1, "Скрыть", Op::Close)),
+                .child(button(0, l.text("Обновить", "Refresh"), Op::Search))
+                .child(button(1, l.text("Закрыть", "Close"), Op::Close)),
         );
         let hits = match result {
             Ok(hits) => hits,
@@ -202,77 +248,123 @@ impl Desk {
                 .py_1()
                 .text_color(self.muted_text())
                 .child(if total == 0 {
-                    "Упоминаний без ссылок не найдено".to_owned()
+                    l.text("Упоминаний без ссылок не найдено", "No unlinked mentions")
+                        .to_owned()
                 } else {
                     format!(
-                        "Без ссылки · {}–{} из {}",
+                        "{} · {}–{} {} {}",
+                        l.text("Варианты", "Choices"),
                         p.offset + 1,
                         (p.offset + PAGE).min(total),
+                        l.text("из", "of"),
                         total
                     )
                 }),
         );
         if hits.skipped > 0 {
-            view = view.child(format!("Пропущено целей · {}", hits.skipped));
+            view = view.child(format!(
+                "{} · {}",
+                l.text("Пропущено целей", "Skipped targets"),
+                hits.skipped
+            ));
         }
         if hits.truncated {
-            view = view.child("Показана часть совпадений");
+            view = view.child(l.text("Показана часть совпадений", "Showing partial results"));
         }
         if p.offset > 0 {
             view = view.child(button(
                 2,
-                "← Ранее",
+                l.text("← Ранее", "← Previous"),
                 Op::Page(p.offset.saturating_sub(PAGE)),
             ));
         }
         for (i, (path, hit)) in hits.items.iter().enumerate().skip(p.offset).take(PAGE) {
             let id = 10 + 3 * (i - p.offset);
-            let line = format!(
-                "{} · {}{}{}",
-                hit.row + 1,
-                hit.before.trim_start(),
-                hit.text,
-                hit.after.trim_end()
-            );
+            let Some(group) = hits.alternatives(i) else {
+                continue;
+            };
+            let first = i == p.offset || i == group.start;
+            let last = i + 1 == group.end || i + 1 == p.offset + PAGE;
+            if first {
+                let line = format!(
+                    "{} · {}{}{}",
+                    hit.row + 1,
+                    hit.before.trim_start(),
+                    hit.text,
+                    hit.after.trim_end()
+                );
+                view = view.child(action(
+                    162000 + id,
+                    line,
+                    Cmd::LinkSource(p.path.clone(), Arc::new(hit.navigation())),
+                ));
+                if group.len() > 1 {
+                    view = view.child(div().px_2().text_color(self.accent()).child(format!(
+                        "{} · {}",
+                        l.text("Выберите заметку", "Choose a note"),
+                        group.len()
+                    )));
+                }
+            }
             let target = path.clone();
             let item = div()
                 .flex()
                 .flex_col()
                 .min_w_0()
                 .gap_1()
-                .pb_2()
-                .border_b_1()
-                .border_color(self.chrome_line())
+                .when(last, |d| {
+                    d.pb_2().border_b_1().border_color(self.chrome_line())
+                })
                 .child(
                     div()
-                        .id(("suggest-target", i))
-                        .px_2()
+                        .flex()
+                        .items_center()
                         .min_w_0()
-                        .truncate()
-                        .text_color(self.muted_text())
-                        .tooltip(move |w, cx| {
-                            gpui_component::tooltip::Tooltip::new(target.clone()).build(w, cx)
+                        .gap_1()
+                        .px_2()
+                        .when(group.len() > 1, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .text_color(self.muted_text())
+                                    .child(format!("{}/{}", i - group.start + 1, group.len())),
+                            )
                         })
-                        .child(path.clone()),
-                )
-                .child(action(
-                    162000 + id,
-                    line,
-                    Cmd::LinkSource(p.path.clone(), Arc::new(hit.navigation())),
-                ));
+                        .child(
+                            div()
+                                .id(("suggest-target", i))
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_color(self.muted_text())
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(target.clone())
+                                        .build(w, cx)
+                                })
+                                .child(path.clone()),
+                        ),
+                );
             let mut actions = div().flex().child(action(
                 162001 + id,
-                "Открыть".into(),
+                l.text("Открыть", "Open").into(),
                 Cmd::Open(path.clone()),
             ));
             if writable && hit.can_link() {
-                let button = button(id + 2, "Связать", Op::Link(i, p.stamp.clone()));
+                let button = button(
+                    id + 2,
+                    l.text("Связать", "Link"),
+                    Op::Link(i, p.stamp.clone()),
+                );
                 actions = actions.child(self.mention_link_button(162000 + id, hit, button));
             }
             view = view.child(item.child(actions));
         }
         if p.offset + PAGE < hits.items.len() {
-            view = view.child(button(3, "Далее →", Op::Page(p.offset + PAGE)));
+            view = view.child(button(
+                3,
+                l.text("Далее →", "Next →"),
+                Op::Page(p.offset + PAGE),
+            ));
         }
         view
     }

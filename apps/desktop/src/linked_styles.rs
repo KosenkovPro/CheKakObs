@@ -6,6 +6,7 @@ pub(crate) struct LinkedSource {
     writer: WeakEntity<EditorState>,
     model: std::rc::Weak<RefCell<Option<Snapshot>>>,
     light: bool,
+    em: u8,
 }
 
 impl Index {
@@ -15,10 +16,11 @@ impl Index {
         ropes_are_instances(editor.text(), &snapshot.source).then_some(snapshot.projected)
     }
 
-    pub(crate) fn linked_source(&self, writer: &Entity<EditorState>, light: bool) -> LinkedSource {
+    pub(crate) fn linked_source(&self, writer: &Entity<EditorState>, light: bool, em: u8) -> LinkedSource {
         LinkedSource {
             writer: writer.downgrade(),
             model: Rc::downgrade(&self.0),
+            em,
             light,
         }
     }
@@ -76,6 +78,7 @@ struct Rendered {
     light: bool,
     version: u64,
     font: &'static str,
+    em: u8,
     ready: bool,
     active: Option<Vec<Range<usize>>>,
     table_selection: Option<Range<usize>>,
@@ -133,7 +136,7 @@ impl LinkedStyles {
                         if let Ok(i) = blocks.binary_search_by_key(&start, |b| b.header.start) {
                             projection::project(&[(blocks[i].header.clone(), Some(' '))], &[], None, start, line, w);
                         } else {
-                            projection::project(&rendered.parts, &cache.media.inline.borrow(),
+                            projection::project_lists(&rendered.parts, &cache.media.inline.borrow(), &cache.media.markers.borrow(),
                                 rendered.label.as_deref(), start, line, w);
                         }
                         let mut redraw = start < text.len() && !rendered.window.contains(&start);
@@ -512,10 +515,15 @@ impl Cache {
             self.media.panels.clear();
             self.media.callout_icons.borrow_mut().clear();
             self.media.tasks.borrow_mut().clear();
+            self.media.markers.borrow_mut().clear();
             self.yaml.set(None);
             self.hidden = false;
             self.media.property_rows.set(0);
             self.aligned = RefCell::default();
+            editor.update(cx, |field, cx| {
+                field.set_list_indents(Arc::from([]), None, cx);
+                field.set_list_spacing(Arc::from([]), px(0.), cx);
+            });
             if old.active.is_some() {
                 editor.update(cx, |field, cx| {
                     field.set_hidden_prefix(None, cx);
@@ -742,6 +750,7 @@ impl Cache {
                 && r.light == light
                 && r.version == version
                 && r.font == font
+                && r.em == self.source.em
                 && r.ready == s.code_ready
                 && r.active == active
                 && r.table_selection == table_selection
@@ -830,13 +839,13 @@ impl Cache {
             light,
             version,
             font,
+            em: self.source.em,
             ready: s.code_ready,
             active,
             table_selection,
             folded: folded.to_vec(),
             parts,
         });
-        drop(model);
         if let Some(id) = notify_visuals {
             cx.notify(id);
         }
@@ -852,7 +861,13 @@ impl Cache {
             if resized {
                 field.refresh_spacers(cx);
             }
-            field.set_projected_elements(measured, cx);
+            let rendered = self.last.as_ref().unwrap();
+            let style = colors::tasks(light);
+            let em = self.source.em as f32;
+            field.set_list_indents(s.indents.clone(), style.editor_step(s.projected, em).map(px), cx);
+            field.set_list_spacing(s.list_rows.clone(), px(reading::lists::spacing(style, em)), cx);
+            s.install_elements(&self.media, measured, &rendered.window, rendered.active.as_deref(),
+                light, self.source.em, field, cx);
             field.set_preview_blocks(titles, cx);
             field.set_projected_widths(widths, cx);
         });

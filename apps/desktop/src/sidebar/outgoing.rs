@@ -4,7 +4,7 @@ use ropey::extra::esoterica::ropes_are_instances;
 
 impl Desk {
     pub(crate) fn link_details(&mut self, i: usize, offset: Option<usize>, cx: &App) {
-        if !self.valid_outgoing(cx)
+        if self.sidebar.links.folded || !self.valid_outgoing(cx)
             || !self
                 .sidebar
                 .links
@@ -16,6 +16,10 @@ impl Desk {
         {
             return;
         }
+        self.install_link_details(i, offset);
+    }
+
+    fn install_link_details(&mut self, i: usize, offset: Option<usize>) {
         self.sidebar.links.stamp = Arc::new(());
         self.sidebar.details = None;
         self.sidebar.links.cursor.select(None);
@@ -55,24 +59,16 @@ impl Desk {
         if !self.valid_outgoing(cx) {
             return (header, right.child(lang.text("Обновление…", "Updating…")), links.scroll.clone());
         }
-        header = header.child(
-            div()
-                .text_xs()
-                .py_1()
-                .child(format!("{} · {}", lang.text("ИСХОДЯЩИЕ ССЫЛКИ", "OUTGOING LINKS"), links.filtered.len())),
-        );
-        if links.query.is_empty() {
-            if links.saved {
-                right = right.child(self.suggestions_view(cx));
-            } else {
-                right = right.child(
-                    div()
-                        .text_xs()
-                        .child(lang.text("Сохраните заметку для поиска упоминаний без ссылок", "Save the note to find unlinked mentions")),
-                );
-            }
-        }
-        if let Some((text, rows)) = &self.sidebar.cache
+        let stamp = links.stamp.clone();
+        let folded = links.folded;
+        header = header.child(self.outgoing_heading(links.filtered.len(), folded)
+            .on_click(cx.listener(move |d, _, _, cx| {
+                cx.stop_propagation();
+                if Arc::ptr_eq(&stamp, &d.sidebar.links.stamp) && d.outgoing_ready(cx) {
+                    d.fold_outgoing(!folded, cx);
+                }
+            })));
+        if !folded && let Some((text, rows)) = &self.sidebar.cache
             && let Some(source) = self.link_tab()
         {
             if links.filtered.is_empty() {
@@ -195,6 +191,17 @@ impl Desk {
             }
         }
 
+        if links.query.is_empty() {
+            if links.saved {
+                right = right.child(self.suggestions_view(cx));
+            } else {
+                right = right.child(
+                    div()
+                        .text_xs()
+                        .child(lang.text("Сохраните заметку для поиска упоминаний без ссылок", "Save the note to find unlinked mentions")),
+                );
+            }
+        }
         (header, right, links.scroll.clone())
     }
 }
@@ -209,6 +216,7 @@ pub(super) struct Panel {
     saved: bool,
     query: String,
     filtered: Vec<usize>,
+    pub(super) folded: bool,
     cursor: link_cursor::Cursor,
     scroll: ScrollHandle,
 }
@@ -312,6 +320,21 @@ impl Desk {
                     && !e.read(cx).is_composing()
             })
     }
+    pub(super) fn snapshot_outgoing(&self) -> Option<vault::OutgoingPosition> {
+        let panel = &self.sidebar.links;
+        if panel.source.is_none() || panel.pending.is_some() {
+            return self.sidebar.saved.outgoing_position.clone();
+        }
+        let source = panel.source.as_ref()?;
+        let tab = self.link_source(source.owner)?;
+        let (text, _) = self.sidebar.cache.as_ref()?;
+        if tab.n.path != source.path || tab.n.text != *text {
+            return None;
+        }
+        link_cursor::snapshot(&source.path, &tab.n.rev, &panel.query, self.sidebar.page, PAGE,
+            self.sidebar.details.as_ref().map(|(i,j,_)| (*i,*j)), &panel.cursor, &panel.scroll)
+    }
+
     fn install_outgoing(
         &mut self,
         text: String,
@@ -332,12 +355,27 @@ impl Desk {
         }
         self.sidebar.links.saved = t.n.text == text;
         self.sidebar.cache = Some((text, rows));
-        self.sidebar
-            .filter_outgoing(self.sidebar.links.query.clone());
+        self.sidebar.filter_outgoing(self.sidebar.links.query.clone());
+        let Some(saved) = self.sidebar.saved.outgoing_position.take() else { return };
+        let panel = &self.sidebar.links;
+        if panel.saved
+            && let Some(source) = &panel.source
+            && let Some((_, rows)) = &self.sidebar.cache
+            && let Some(step) = link_cursor::restore(&saved, &source.path, &source.revision,
+                &panel.query, rows, panel.filtered.iter().copied(), true)
+        {
+            self.sidebar.page = step.start;
+            if let Some((i, offset)) = step.expanded {
+                self.install_link_details(i, Some(offset));
+            }
+            let panel = &mut self.sidebar.links;
+            panel.cursor.resume(&saved, panel.folded, &panel.scroll);
+        }
     }
     pub(super) fn sync_outgoing(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some((t, editor)) = self.outgoing_source() else {
             if self.sidebar.links.source.is_some() {
+                self.sidebar.saved.outgoing_position = self.snapshot_outgoing();
                 self.sidebar.links.source = None;
                 self.sidebar.links.pending = None;
                 self.sidebar.links.enter = None;
@@ -472,8 +510,19 @@ impl Desk {
             });
         }));
     }
+    fn fold_outgoing(&mut self, folded: bool, cx: &mut Context<Self>) {
+        let links = &mut self.sidebar.links;
+        if links.folded != folded {
+            links.folded = folded;
+            links.enter = None;
+            links.stamp = Arc::new(());
+            links.cursor.fold(folded, &links.scroll);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn outgoing_page(&mut self, page: usize, cx: &App) {
-        if self.valid_outgoing(cx) && page % PAGE == 0 && page < self.sidebar.links.filtered.len() {
+        if !self.sidebar.links.folded && self.valid_outgoing(cx) && page % PAGE == 0 && page < self.sidebar.links.filtered.len() {
             self.sidebar.reset_outgoing();
             self.sidebar.page = page;
         }
@@ -489,7 +538,7 @@ impl Desk {
             stamp: self.sidebar.links.stamp.clone(),
             suggestions: self.sidebar.suggestions.as_ref().map(|p| p.stamp()),
         };
-        self.button(id, label, cmd, false, Some(guard), cx)
+        self.button(id, label, cmd, None, Some(guard), cx)
     }
     fn outgoing_ready(&self, cx: &App) -> bool {
         self.valid_outgoing(cx)
@@ -550,7 +599,7 @@ impl Desk {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.outgoing_ready(cx) {
+        if !self.outgoing_ready(cx) || self.sidebar.links.folded {
             return;
         }
 
@@ -620,7 +669,16 @@ impl Desk {
         if input.read(cx).is_composing() {
             return true;
         }
-        if let Some(direction) = link_cursor::direction(e, input.read(cx).value().is_empty()) {
+        let empty = input.read(cx).value().is_empty();
+        if let Some(fold) = link_cursor::fold_key(e, empty, self.sidebar.links.folded) {
+            w.prevent_default();
+            cx.stop_propagation();
+            if !e.is_held && self.outgoing_ready(cx) && !cx.has_active_drag() {
+                self.fold_outgoing(fold, cx);
+            }
+            return true;
+        }
+        if let Some(direction) = link_cursor::direction(e, empty) {
             w.prevent_default();
             cx.stop_propagation();
             let links = &self.sidebar.links;
@@ -723,7 +781,8 @@ impl Desk {
             paged: true,
             expanded: self.sidebar.details.as_ref().map(|(i, j, _)| (*i, *j)),
             cursor: Some(&links.cursor),
-            data: Data::Links(text, rows, &links.filtered),
+            data: Data::Links(text, rows, &links.filtered, links.folded,
+                crate::tree_style::Style::new(self).describe_heading()),
         };
         match session.dispatch(panel, self.appearance.language, name, a, w, cx)? {
             Effect::Done(reply) => {
@@ -733,6 +792,7 @@ impl Desk {
                 }
                 return Ok(reply);
             }
+            Effect::Fold(folded) => self.fold_outgoing(folded, cx),
             Effect::Navigate(step) => self.apply_link_step(step, cx),
             Effect::Pin(_) => self.toggle_panel_pin(RightTab::Outgoing),
             Effect::Page(start) => self.outgoing_page(start, cx),

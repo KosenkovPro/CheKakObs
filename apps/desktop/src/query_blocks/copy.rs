@@ -33,8 +33,9 @@ impl Desk {
                     .copy
                     .as_ref()
                     .and_then(|m| m.results.as_ref())
-                    .and_then(|r| r.copy_formatted(format))
-                    .ok_or("Wait for the complete list or refresh the query")?;
+                    .ok_or("Wait for the complete list or refresh the query")?
+                    .copy_in(&vault, format)
+                    .ok_or_else(|| format.copy_error(vault::UiLanguage::En))?;
                 cx.write_to_clipboard(ClipboardItem::new_string(output));
             }
             blocks.copy = None;

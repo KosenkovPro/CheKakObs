@@ -18,7 +18,7 @@ pub(crate) struct Session {
 pub(crate) enum Data<'a> {
     Notes(&'a Entries),
     Properties(&'a [vault::properties::Field], &'a [usize], bool),
-    Links(&'a str, &'a [vault::Outgoing], &'a [usize]),
+    Links(&'a str, &'a [vault::Outgoing], &'a [usize], bool, Value),
 }
 pub(crate) struct Panel<'a> {
     pub path: &'a str,
@@ -40,6 +40,7 @@ pub(crate) enum Effect {
     Navigate(link_cursor::Step),
     Page(usize),
     Pin(bool),
+    Fold(bool),
     Details(usize, Option<usize>),
     Note(NoteAction),
     Property(props::Event),
@@ -86,20 +87,24 @@ impl Session {
                 hits.as_ref().map_or(entries.data.len(), |h| h.len()),
             ),
             Data::Properties(_, indices, _) => ("properties", indices.len()),
-            Data::Links(_, _, indices) => ("outgoing", indices.len()),
+            Data::Links(_, _, indices, ..) => ("outgoing", indices.len()),
         };
         if a.get("panel").is_some_and(|requested| requested != kind) {
             return Err("Requested reference panel is not visible");
         }
-        let total = count.saturating_sub(p.start).min(p.limit);
+        let (folded, heading) = match &p.data {
+            Data::Links(_, _, _, folded, style) => (*folded, Some(style)),
+            _ => (false, None),
+        };
+        let total = if folded { 0 } else { count.saturating_sub(p.start).min(p.limit) };
         let index = |i: usize| match &p.data {
             Data::Notes(_) => hits.as_ref().map_or(p.start + i, |h| h[p.start + i]),
-            Data::Properties(_, indices, _) | Data::Links(_, _, indices) => indices[p.start + i],
+            Data::Properties(_, indices, _) | Data::Links(_, _, indices, ..) => indices[p.start + i],
         };
         let selected = p.cursor.and_then(|c| c.selected);
         let token = digest_hex(
             &json!([
-                epoch,
+                epoch, folded, heading,
                 matches!(p.data, Data::Properties(_, _, true)),
                 kind,
                 p.path,
@@ -160,7 +165,7 @@ impl Session {
                         }
                         json!({"index":pos,"property":f.key,"line":f.row+1,"selected":selected==Some((i,None)),"list":f.list,"writable":writable,"count":count,"occurrencePage":first/USES,"values":values})
                     }
-                    Data::Links(text, links, _) => {
+                    Data::Links(text, links, ..) => {
                         let link = &links[i];
                         let uses = start.map(|first| {
                             (first..(first + USES).min(link.count)).filter_map(|j| {
@@ -182,11 +187,14 @@ impl Session {
             let (items, next) = record_page(a, offset, total, rows)?;
             return Ok(Effect::Done(json!({
                 "kind": kind, "token": token, "path": p.path, "pinned": p.pinned,
+                "folded":heading.map(|_|folded), "headingStyle":heading,
                 "canAddProperty":matches!(p.data,Data::Properties(_,_,true)),
                 "query": (raw.len() <= 8192).then_some(raw.as_ref()),
                 "total": total, "matches": count, "page": p.paged.then_some(p.start / p.limit),
-                "pages": p.paged.then_some(count.div_ceil(p.limit)), "more": !p.paged && count > p.start+total,
-                "displayStart":p.start,"selection":selected.and_then(|(id,occurrence)|
+                "pages": p.paged.then_some(count.div_ceil(p.limit)), "more": !folded && !p.paged && count > p.start+total,
+                "displayStart":p.start,"displayLimit":p.limit,
+                "linkScrollY":heading.and_then(|_|p.cursor.map(|c|c.saved_scroll(p.scroll))),
+                "selection":selected.and_then(|(id,occurrence)|
                     (0..total).find(|&pos|index(pos)==id).map(|pos|json!({"index":pos,"occurrence":occurrence}))),
                 "items": items, "nextOffset": next, "scrollY": -f32::from(p.scroll.offset().y),
                 "maxScrollY": f32::from(p.scroll.max_offset().y)
@@ -201,7 +209,7 @@ impl Session {
             match op {
                 "filter" => &["view", "panel", "query"],
                 "navigate" => &["view", "panel", "direction"],
-                "pin" => &["view", "panel", "enabled"],
+                "pin" | "foldSection" => &["view", "panel", "enabled"],
                 "scroll" => &["view", "panel", "pixels"],
                 "page" => &["view", "panel", "page"],
                 "details" => &["view", "panel", "index", "page"],
@@ -252,6 +260,15 @@ impl Session {
                     Effect::Pin(enabled)
                 });
             }
+            "foldSection" if heading.is_some() => {
+                let enabled = a["enabled"].as_bool().ok_or(INVALID)?;
+                return Ok(if enabled == folded {
+                    Effect::Done(dispatched())
+                } else {
+                    Effect::Fold(enabled)
+                });
+            }
+            _ if folded => return Err("Expand the outgoing section before using its rows"),
             "navigate" | "clearSelection" => {
                 let direction = if op == "clearSelection" {
                     "clear"
@@ -266,7 +283,7 @@ impl Session {
                     Data::Properties(fields, _, _) => props::step(
                         fields, &query, cursor, p.start, p.limit, p.expanded, p.scroll, direction,
                     ),
-                    Data::Links(_, rows, indices) => cursor.step(
+                    Data::Links(_, rows, indices, ..) => cursor.step(
                         rows, indices, p.start, p.limit, p.expanded, p.scroll, direction,
                     ),
                 }
@@ -392,7 +409,7 @@ impl Session {
                     _ => Err(INVALID),
                 }
             }
-            Data::Links(text, rows, _) => {
+            Data::Links(text, rows, ..) => {
                 let row = &rows[i];
                 match op {
                     "select" => {

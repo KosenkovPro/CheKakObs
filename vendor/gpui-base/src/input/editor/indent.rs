@@ -139,7 +139,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         }
         let indent_width = self.measure_indent_width(text_style, width, window);
 
+        let list = |row: usize| {
+            state.list_indents.as_ref()?;
+            state.list_indent_in(state.text.line_start_offset(row), state.text.line_end_offset(row))
+        };
         let indent_of = |row: usize| -> Option<usize> {
+            if let Some((_, levels, step)) = list(row) {
+                return Some(if step > px(0.) { levels * width } else { 0 });
+            }
             let line = state.text.slice_line(row);
             if line.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r')) {
                 None
@@ -173,8 +180,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let (spacer_above, spacer_below) = last_layout.spacers(ix);
             offset_y += spacer_above;
             let height = line_layout.wrapped_lines.len().max(1) * line_height;
+            let (left, stride) = list(last_layout.visible_buffer_lines[ix]).map_or(
+                (px(0.), indent_width),
+                |(range, _, step)| {
+                    let at = range.start - last_layout.visible_line_byte_offsets[ix];
+                    let left = line_layout.wrapped_lines.first().map_or(px(0.), |line| line.x_for_index(at.min(line.len)));
+                    (left, step)
+                },
+            );
             for level in 0..row.count {
-                let x = last_layout.text_origin_x + indent_width * level as f32;
+                let x = last_layout.text_origin_x + left + stride * level as f32;
                 let builder = if row.active == Some(level) {
                     has_active = true;
                     &mut active

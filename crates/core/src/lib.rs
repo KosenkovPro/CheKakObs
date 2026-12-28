@@ -52,7 +52,7 @@ mod templates;
 pub use layout::{
     PageState,
     DetachedReading, ReadingFolds, EditorFolds, BaseState, BlankWindow, BoardState, EmptySlots, FileView, GraphState, GraphWindowState, GroupGrid, Layout, LinkedSizes,
-    Layouts, MainPanel, MainSearch, MediaWindowState, OutlineFilter, OutlineState, PdfState,
+    Layouts, MainPanel, MainSearch, MediaWindowState, OutgoingPosition, OutlineFilter, OutlineState, PdfState,
     Placement, QuickTab, ReadingSearch, RightTab, Split, View, Visit, WindowBacklinks, WindowOutline, WindowPanel,
     WindowSearch, WindowTags,
 };

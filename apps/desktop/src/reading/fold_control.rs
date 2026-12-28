@@ -76,6 +76,7 @@ impl Desk {
         }
         let open_find = name == "desktop_reading_selection_control" && a["operation"] == "find";
         let open_selection = name == "desktop_reading_selection_control" && a["operation"] == "openSelection";
+        let light = self.appearance.light;
         let split = hit.and_then(|h| h.visible_split_note(self));
         if (open_find || open_selection)
             && self
@@ -153,7 +154,7 @@ impl Desk {
             }
             let folding = self.workspace.folding();
             let pane = target.pane_mut(self).ok_or("Reading pane changed")?;
-            let result = request(id, &pane.embeds.sources, &mut pane.page, panel, folding, name, a)?;
+            let result = request(id, &pane.embeds.sources, &mut pane.page, panel, folding, light, name, a)?;
             if name == "desktop_reading_fold_control" {
                 pane.scroll.remember_folds(&pane.page);
                 if let Some(find) = self.pane_find(target) {
@@ -230,7 +231,7 @@ impl Desk {
             }
             return Ok(reply);
         }
-        let result = request(id, &self.embeds.sources, &mut self.page, panel, self.workspace.folding(), name, a)?;
+        let result = request(id, &self.embeds.sources, &mut self.page, panel, self.workspace.folding(), light, name, a)?;
         if name == "desktop_reading_fold_control" {
             tab.reading_scroll.remember_folds(&self.page);
             if let Some(find) = self.reader_find.as_ref().filter(|f| f.owner == id) {
@@ -250,6 +251,7 @@ pub(crate) fn request(
     rows: &mut [vault::ReadingLine],
     panel: Option<metadata::Panel<'_>>,
     folding: vault::Folding,
+    light: bool,
     name: &str,
     a: &Value,
 ) -> Reply {
@@ -268,6 +270,7 @@ pub(crate) fn request(
     let properties = panel.as_ref().map(|p| p.describe());
     hash.update([folding.headings as u8, folding.indents as u8, folding.tab_size]);
     hash.update(json!(properties).to_string());
+    hash.update(json!(colors::tasks(light)).to_string());
     let mut total = 0;
     let mut page = Vec::new();
     let depths = lists::levels(rows);
@@ -308,7 +311,7 @@ pub(crate) fn request(
                 "listDepth":row.layout.list_depth,
                 "indentColumns":row.layout.indent_columns,
                 "listMarker":row.layout.marker.filter(|_| row.task.is_none() && !row.heading && row.code.is_none())
-                    .map(|_| lists::marker_label(row.layout)),
+                    .map(|_| lists::marker_label(row.layout, light)),
                 "taskDone":row.task.as_ref().map(|t|t.done),
                 "blockEndIndex":if kind == "block" { row.layout.fold_end } else { None },
                 "origin":row.origin.as_ref().map(|o|o.path.chars().take(180).collect::<String>()),

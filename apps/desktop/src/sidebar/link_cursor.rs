@@ -8,11 +8,95 @@ pub(crate) type Choice = (usize, Option<usize>);
 pub(crate) struct Cursor {
     pub selected: Option<Choice>,
     reveal: Cell<bool>,
+    folded_scroll: Option<u32>,
 }
 pub(crate) struct Step {
     pub start: usize,
     pub expanded: Option<(usize, usize)>,
     pub selected: Option<Choice>,
+}
+
+fn binding(path: &str, revision: &str, query: &str) -> String {
+    crate::mcp_session::digest_hex(&format!("outgoing/v1\0{path}\0{revision}\0{query}"))
+}
+
+pub(crate) fn snapshot(
+    path: &str,
+    revision: &str,
+    query: &str,
+    start: usize,
+    limit: usize,
+    expanded: Option<(usize, usize)>,
+    cursor: &Cursor,
+    scroll: &ScrollHandle,
+) -> Option<vault::OutgoingPosition> {
+    let selected = cursor.selected;
+    let scroll_y = cursor.saved_scroll(scroll);
+    if start == 0
+        && limit == super::PAGE
+        && expanded.is_none()
+        && selected.is_none()
+        && scroll_y == 0
+    {
+        return None;
+    }
+    let position = vault::OutgoingPosition {
+        binding: binding(path, revision, query),
+        start,
+        limit,
+        expanded,
+        selected,
+        scroll_y,
+    };
+    position.valid().then_some(position)
+}
+
+// The layout is untrusted. Check filtered membership and occurrence bounds
+// after parsing the current source, before allowing Enter to use the cursor.
+pub(crate) fn restore(
+    saved: &vault::OutgoingPosition,
+    path: &str,
+    revision: &str,
+    query: &str,
+    rows: &[vault::Outgoing],
+    indices: impl Iterator<Item = usize>,
+    paged: bool,
+) -> Option<Step> {
+    if !saved.valid()
+        || saved.binding != binding(path, revision, query)
+        || saved.limit % super::PAGE != 0
+        || (paged && saved.limit != super::PAGE)
+        || saved.start % super::PAGE != 0
+    {
+        return None;
+    }
+    let page = indices
+        .skip(saved.start)
+        .take(saved.limit)
+        .collect::<Vec<_>>();
+    if page.is_empty() {
+        return None;
+    }
+    if let Some((i, first)) = saved.expanded
+        && (!page.contains(&i) || first >= rows.get(i)?.count || first % EXCERPTS != 0)
+    {
+        return None;
+    }
+    if let Some((i, occurrence)) = saved.selected {
+        if !page.contains(&i) {
+            return None;
+        }
+        if let Some(j) = occurrence
+            && (j >= rows.get(i)?.count || saved.expanded != Some((i, j / EXCERPTS * EXCERPTS)))
+        {
+            return None;
+        }
+    }
+    Some(Step {
+        start: saved.start,
+        expanded: saved.expanded,
+        selected: saved.selected,
+    })
 }
 
 pub(crate) fn direction(e: &KeyDownEvent, empty: bool) -> Option<&'static str> {
@@ -23,8 +107,73 @@ pub(crate) fn direction(e: &KeyDownEvent, empty: bool) -> Option<&'static str> {
     }
 }
 
+// Do not dispatch a queued jump into hidden rows. A first Enter or
+// navigation toward the list just reveals it. Leave text editing to the input.
+pub(crate) fn fold_key(e: &KeyDownEvent, empty: bool, folded: bool) -> Option<bool> {
+    let k = &e.keystroke;
+    let m = k.modifiers;
+    if k.key == "enter" && m.alt && !m.control && !m.platform && !m.shift {
+        return Some(!folded);
+    }
+    if !folded {
+        return None;
+    }
+    if k.key == "enter" {
+        return Some(false);
+    }
+    direction(e, empty).map(|key| matches!(key, "up" | "left" | "pageUp"))
+}
+
+impl Desk {
+    pub(crate) fn outgoing_heading(&self, count: usize, folded: bool) -> Stateful<Div> {
+        let title = self
+            .appearance
+            .language
+            .text("Исходящие ссылки", "Outgoing links");
+        crate::tree_style::Style::new(self).heading(
+            div().id("outgoing-section"),
+            format!("{title} · {count}"),
+            folded,
+        )
+    }
+}
+
 impl Cursor {
+    pub(crate) fn saved_scroll(&self, scroll: &ScrollHandle) -> u32 {
+        self.folded_scroll.unwrap_or_else(|| {
+            (f32::from(-scroll.offset().y).round() as u32).min(vault::OutlineState::MAX_SCROLL)
+        })
+    }
+
+    // The suggestions section shares the scroll handle. While links are
+    // folded its scrolling must not overwrite the position of the link list.
+    pub(crate) fn fold(&mut self, folded: bool, scroll: &ScrollHandle) {
+        if folded {
+            self.folded_scroll = Some(self.saved_scroll(scroll));
+            scroll.set_offset(point(px(0.), px(0.)));
+        } else {
+            let y = self.folded_scroll.take().unwrap_or_default();
+            scroll.set_offset(point(px(0.), -px(y as f32)));
+            self.reveal.set(self.selected.is_some());
+        }
+    }
+
+    pub(crate) fn resume(
+        &mut self,
+        saved: &vault::OutgoingPosition,
+        folded: bool,
+        scroll: &ScrollHandle,
+    ) {
+        self.select(saved.selected);
+        if folded {
+            self.folded_scroll = Some(saved.scroll_y);
+        } else {
+            scroll.set_offset(point(px(0.), -px(saved.scroll_y as f32)));
+        }
+    }
+
     pub fn select(&mut self, choice: Option<Choice>) {
+        self.folded_scroll = None;
         self.selected = choice;
         self.reveal.set(choice.is_some());
     }

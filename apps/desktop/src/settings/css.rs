@@ -23,6 +23,7 @@ impl Operation {
 pub(crate) struct Review {
     pub(super) session: Arc<()>,
     pub(super) before: Colors,
+    pub(super) accent: String,
     pub(super) after: Colors,
     review_token: String,
     operation: Operation,
@@ -36,15 +37,21 @@ pub(crate) struct Review {
 pub(crate) struct Baseline {
     session: Arc<()>,
     colors: Colors,
+    accent: String,
 }
 
 impl Baseline {
     pub(crate) fn capture(d:&Desk)->Self {
-        Self {session:d.vault_session.clone(), colors:d.appearance.theme_colors.clone()}
+        Self {
+            session:d.vault_session.clone(),
+            colors:d.appearance.theme_colors.clone(),
+            accent:d.appearance.accent.clone(),
+        }
     }
 
     pub(crate) fn current(&self,d:&Desk)->bool {
-        Arc::ptr_eq(&self.session,&d.vault_session) && self.colors==d.appearance.theme_colors
+        Arc::ptr_eq(&self.session,&d.vault_session)
+            && self.colors==d.appearance.theme_colors && self.accent==d.appearance.accent
     }
 }
 
@@ -79,16 +86,18 @@ impl Review {
         // The review is immutable. Compute its fingerprint once on the worker,
         // never on each GPUI frame while the preview is open.
         let review_token = digest_hex(&format!(
-            "theme-css/{}/{:p}/{}/{:?}/{:?}",
+            "theme-css/{}/{:p}/{}/{:?}/{:?}/{:?}",
             operation.name(),
             Arc::as_ptr(&baseline.session),
             source.map(digest_hex).unwrap_or_default(),
             baseline.colors,
+            baseline.accent,
             after
         ));
         Ok(Self {
             session: baseline.session.clone(),
             before: baseline.colors.clone(),
+            accent: baseline.accent.clone(),
             after,
             operation,
             imported,
@@ -107,6 +116,22 @@ impl Review {
     pub(crate) fn changed(&self) -> bool {
         !self.empty_import() && self.before != self.after
     }
+    pub(crate) fn tree_preview(&self) -> Value {
+        let resolve = |colors: &Colors| {
+            let mut a = vault::Appearance {
+                accent: self.accent.clone(),
+                theme_colors: colors.clone(),
+                light: true,
+                ..Default::default()
+            };
+            let light = crate::tree_style::Style::from_appearance(&a).describe();
+            a.light = false;
+            let dark = crate::tree_style::Style::from_appearance(&a).describe();
+            json!({"light":light, "dark":dark})
+        };
+        json!({"before":resolve(&self.before), "after":resolve(&self.after)})
+    }
+
     pub(crate) fn describe(&self) -> Value {
         let mut rows = Vec::new();
         for light in [true, false] {
@@ -334,16 +359,24 @@ impl Preferences {
             let guide = custom("--indentation-guide-color",
                 rgba(if light { 0x00000022 } else { 0xffffff24 }));
             let active = custom("--indentation-guide-color-active", accent);
-            let list = div().flex().flex_wrap().gap_2()
-                .child(div().text_color(marker).hover(move |el| el.text_color(hover))
-                    .child(vault::list_bullet(1).to_string()))
-                .child(l.text("Багаж", "Luggage"))
+            let list_style = plan.after.tasks(light);
+            let number = list_style.numbering.map_or_else(|| "1.".to_owned(), |v| v.label(1));
+            let stride = crate::reading::lists::step(list_style, a.font as f32, 23.);
+            let gap = crate::reading::lists::spacing(list_style, a.font as f32);
+            let dot = |depth| crate::reading::lists::bullet(list_style, a.font as f32)
+                .map_or_else(|| div().text_color(marker).hover(move |el| el.text_color(hover))
+                    .child(vault::list_bullet(depth).to_string()), |b| b.render(a.font as f32, marker, hover));
+            let list = div().flex().flex_col().gap(px(gap))
+                .child(div().flex().gap_2()
+                .child(dot(1))
+                .child(l.text("Багаж", "Luggage")))
+                .child(div().flex().gap_2().ml(px(stride))
                 .child(div().pl_2().border_l_1().border_color(guide).text_color(folded)
-                    .hover(move |el| el.text_color(hover)).child("▸ 1."))
-                .child(l.text("Одежда", "Clothes"))
-                .child(div().pl_2().border_l_1().border_color(active).text_color(marker)
-                    .hover(move |el| el.text_color(hover)).child(vault::list_bullet(2).to_string()))
-                .child(l.text("Карта", "Map"));
+                    .hover(move |el| el.text_color(hover)).child(format!("▸ {number}")))
+                .child(l.text("Одежда", "Clothes")))
+                .child(div().flex().gap_2().ml(px(stride * 2.))
+                .child(div().pl_2().border_l_1().border_color(active).child(dot(2)))
+                .child(l.text("Карта", "Map")));
             let doc = div()
                 .flex()
                 .flex_col()
@@ -427,10 +460,21 @@ impl Preferences {
                         .child(l.text("Прибытие", "Arrival"))));
             let has_table = keys().any(|key| key.starts_with("--table-")
                 && (plan.after.get(light, key).is_some() || a.theme_colors.get(light, key).is_some()));
+            let mut list = list;
+            for (live, label) in [(true, "Live Preview"), (false, l.text("Исходный текст", "Source mode"))] {
+                if let Some(step) = list_style.editor_step(live, a.font as f32) {
+                    list = list.child(div().flex().gap_1().ml(px(step)).pl_1()
+                        .border_l_1().border_color(guide).text_sm()
+                        .child(if live { vault::list_bullet(2).to_string() } else { "-".to_owned() })
+                        .child(format!("{label} · {step:.1} px")));
+                }
+            }
             let doc = doc.child(list).child(editor).when(has_table, |d| {
                 d.child(table_sample(&plan.after, light, l, fg))
             });
-            let has_tasks = !plan.after.tasks(light).is_empty() || !plan.before.tasks(light).is_empty() || keys().any(|key| (key.starts_with("--checkbox-") || key == "--checklist-done-color")
+            let checks = |s: theme_colors::TaskStyle| s.size.is_some() || s.radius.is_some()
+                || s.margin.is_some() || s.strike.is_some();
+            let has_tasks = checks(plan.after.tasks(light)) || checks(plan.before.tasks(light)) || keys().any(|key| (key.starts_with("--checkbox-") || key == "--checklist-done-color")
                 && (plan.after.get(light, key).is_some() || a.theme_colors.get(light, key).is_some()));
             let doc = doc.when(has_tasks, |mut doc| {
                 let pending = Arc::new(plan.after.clone());
@@ -465,7 +509,14 @@ impl Preferences {
                         .child(caption))
                     .child(l.text("Проверьте время отправления.", "Check the departure time.")));
             }
-            panel = panel.child(sample).child(strip).child(doc);
+            let has_navigation = keys().any(|key| key.starts_with("--nav-")
+                && (plan.before.get(light, key).is_some() || plan.after.get(light, key).is_some()))
+                || theme_colors::TASK_KEYS.into_iter().any(|key| key.starts_with("--nav-")
+                    && (plan.before.tasks(light).css(key).is_some() || plan.after.tasks(light).css(key).is_some()));
+            panel = panel.child(sample).when(has_navigation, |panel| {
+                panel.child(crate::tree_style::Style::from_appearance(&preview).sample(light, l)
+                    .bg(rgba(get("--background-secondary", 0xf6f6f6ff, 0x262626ff))).rounded_md())
+            }).child(strip).child(doc);
             let mode = if light { "light" } else { "dark" };
             for issue in plan.issues.iter().filter(|i| i.mode == mode) {
                 let reason = match issue.reason {
@@ -473,6 +524,9 @@ impl Preferences {
                     "unsupportedIcon" => l.text("Укажите имя иконки Lucide, например lucide-star", "Use a Lucide icon name such as lucide-star"),
                     "unsupportedOpacity" => l.text("Укажите число от 0 до 1 или процент", "Use a value from 0 to 1 or a percentage"),
                     "unsupportedLength" => l.text("Проверьте размер и единицу измерения", "Check length and unit"),
+                    "unsupportedBulletBorder" => l.text("Укажите none или сплошную рамку, например 1px solid currentColor", "Use none or a solid border such as 1px solid currentColor"),
+                    "unsupportedBulletTransform" => l.text("Проверьте двумерные преобразования маркера", "Check the bullet’s 2D transforms"),
+                    "unsupportedNumbering" => l.text("Выберите десятичную, буквенную, римскую нумерацию или none", "Use decimal, alphabetic, Roman numbering or none"),
                     "unsupportedDecoration" => l.text("Укажите line-through или none", "Use line-through or none"),
                     "alphaNotSupported" => {
                         l.text("Нужен непрозрачный цвет", "Opaque color required")

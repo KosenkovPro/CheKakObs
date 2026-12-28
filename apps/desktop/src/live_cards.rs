@@ -36,6 +36,7 @@ struct Block {
     table_rules: Vec<(Bounds<Pixels>, Rgba)>,
     code_bands: Vec<Bounds<Pixels>>,
     rules: Vec<Bounds<Pixels>>,
+    bullets: Vec<(Bounds<Pixels>, reading::lists::Bullet, Rgba)>,
     dividers: Vec<Bounds<Pixels>>,
     panels: Vec<(Bounds<Pixels>, Rgba, colors::CalloutBorder)>,
     images: Vec<Placed>,
@@ -409,6 +410,7 @@ impl Cards {
             let mut table_rules=vec![];
             let mut code_bands = vec![];
             let mut rules = vec![];
+            let mut bullets = vec![];
             let mut dividers = vec![];
             let mut lines = vec![];
             let mut regions = vec![];
@@ -488,7 +490,13 @@ impl Cards {
                     lh
                 };
                 let layout = row.layout;
-                let list_indent = layout.list_depth.saturating_sub(1).min(12) as f32 * 18.;
+                let list_style = colors::tasks(light);
+                let em = f32::from(lh) * 0.58;
+                if layout.marker.is_some() && !row.continuation {
+                    y += px(reading::lists::spacing(list_style, em));
+                }
+                let stride = reading::lists::step(list_style, em, 18.);
+                let list_indent = layout.list_depth.saturating_sub(1).min(12) as f32 * stride;
                 let plain_indent = lh * (layout.indent_columns.unwrap_or(0).min(48) as f32 * 0.29);
                 let mut x = (px(12. + row.depth as f32 * 10. + list_indent) + plain_indent).min(width * 0.4);
                 let top = y;
@@ -505,8 +513,8 @@ impl Cards {
                         }
                     }
                     for level in 0..layout.list_depth.saturating_sub(1).min(12) {
-                        let left = origin + px(18. * level as f32) + lh * 0.86;
-                        if left < x {
+                        let left = origin + px(stride * level as f32) + lh * 0.86;
+                        if stride > 0. && left < x {
                             rules.push(Bounds::new(point(left, top), size(px(1.), px(0.))));
                         }
                     }
@@ -618,9 +626,17 @@ impl Cards {
                     }
                     x += fold_width;
                     if layout.list_depth > 0 && !row.heading && row.task.is_none() {
-                        let marker = reading::lists::marker_label(layout);
+                        let marker = reading::lists::marker_label(layout, light);
                         let mut span = lh * 0.9;
-                        if !marker.is_empty()
+                        if matches!(layout.marker, Some(vault::ListMarker::Bullet))
+                            && let Some(dot) = reading::lists::bullet(list_style, em)
+                        {
+                            span = span.max(dot.side + dot.pad);
+                            let origin = point(x + span - dot.pad - dot.side, y + (lh - dot.side) * 0.5);
+                            let color = colors::list_marker(light, card.collapsed(row_index).unwrap_or(false));
+                            self.has_tasks.set(true);
+                            bullets.push((Bounds::new(origin, size(dot.side, dot.side)), dot, color));
+                        } else if !marker.is_empty()
                             && let Some(label) = shape(marker)
                         {
                             span = span.max(label.size(lh).width + px(5.));
@@ -958,6 +974,7 @@ impl Cards {
             blocks.entry(card.line).or_default().push(Block {
                 panels,
                 rules,
+                bullets,
                 dividers,
                 code_bands,
                 tasks,
@@ -1246,6 +1263,18 @@ impl Cards {
                 }
                 for (rect, color) in &block.table_rules {
                     w.paint_quad(fill(Bounds::new(at + rect.origin, rect.size), *color));
+                }
+                let mut dots = crate::live::hover_regions::Rows::default();
+                for (i,(rect, dot, _)) in block.bullets.iter().enumerate() {
+                    let area = dot.ink_bounds(Bounds::new(at + rect.origin, rect.size));
+                    dots.add(i, area.intersect(&w.content_mask().bounds));
+                }
+                let hovered = dots.watch(self.hover_surface.get(), w);
+                for (i,(rect, dot, color)) in block.bullets.iter().enumerate() {
+                    let ink = if hovered == Some(i) {
+                        colors::color(light, "--list-marker-color-hover", *color)
+                    } else { *color };
+                    dot.paint(Bounds::new(at + rect.origin, rect.size), ink, w);
                 }
                 for band in &block.code_bands {
                     w.paint_quad(fill(

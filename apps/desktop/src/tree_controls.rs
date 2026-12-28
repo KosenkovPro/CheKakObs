@@ -63,6 +63,37 @@ impl Desk {
             })
     }
 
+    pub(super) fn follow_file_button(&self, desk: WeakEntity<Desk>) -> impl IntoElement {
+        let lang = self.appearance.language;
+        let follow = self.workspace.follow_active_file;
+        let title = if follow {
+            lang.text("Отключить автопоказ активного файла", "Disable auto-reveal active file")
+        } else {
+            lang.text("Включить автопоказ активного файла", "Enable auto-reveal active file")
+        };
+        let source = Arc::downgrade(&self.v);
+        let hover = self.chrome_hover();
+        div()
+            .id("explorer-auto-reveal")
+            .role(Role::Button)
+            .aria_label(title)
+            .size(px(28.))
+            .flex_none().flex().items_center().justify_center()
+            .cursor_pointer().rounded_md()
+            .when(follow, |b| b.bg(self.selected()).text_color(self.accent()))
+            .hover(move |d| d.bg(hover))
+            .child(self.glyph(Icon::FollowFile, 17.))
+            .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(title).build(w, cx))
+            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+            .on_click(move |_, _, cx| {
+                let _ = desk.update(cx, |s, cx| {
+                    if source.ptr_eq(&Arc::downgrade(&s.v)) && s.workspace.follow_active_file == follow {
+                        s.set_follow_file(!follow, cx);
+                    }
+                });
+            })
+    }
+
     pub(super) fn tree_controls(&self, cx: &Context<Self>) -> impl IntoElement {
         let lang = self.appearance.language;
         let sort = self.tree_sort_menu(cx.weak_entity());
@@ -76,6 +107,7 @@ impl Desk {
             .child(self.tool(80060, Icon::New, Cmd::New, cx))
             .child(self.tool(80061, Icon::FolderPlus, Cmd::NewFolder, cx))
             .child(sort)
+            .child(self.follow_file_button(cx.weak_entity()))
             .child(
                 Button::new("tree-reveal")
                     .ghost()
@@ -249,13 +281,17 @@ impl Desk {
         }
         if m.secondary(cx) && k.key == "space" {
             if !e.is_held
-                && let Some(path) = self.tree_cursor.clone().filter(|p| self.paths.contains(p))
+                && let Some(path) = self.tree_cursor.clone()
+                    .or_else(|| self.active_tree_path().map(str::to_owned))
+                    .filter(|p| self.paths.contains(p))
+                    .or_else(|| self.paths.first().cloned())
             {
+                self.tree_cursor = Some(path.clone());
                 self.click_tree_file(&path, m, cx);
             }
             return true;
         }
-        if m.secondary(cx) {
+        if m.secondary(cx) && !tree_selection::vertical_key(&k.key) {
             let cmd = match k.key.as_str() {
                 "a" if !m.shift => Cmd::SelectTreeFiles,
                 "c" if m.shift => Cmd::CopyTreeLinks,
@@ -283,6 +319,29 @@ impl Desk {
             }
             return true;
         }
+        if k.key == "enter" && !m.shift
+            && let Some(path) = self.selection.group_target(&self.paths, self.tree_cursor.as_deref())
+        {
+            if !e.is_held {
+                let paths = self.selection.files.clone();
+                let rows = self.paths.clone();
+                let ready = self.tree_cache.as_ref().is_some_and(|cache| {
+                    cache.order == self.workspace.tree_order.unwrap_or_default()
+                        && cache.matches(&self.v, &self.collapsed)
+                        && std::rc::Rc::ptr_eq(&cache.paths, &rows)
+                });
+                if ready && self.send_explorer_notes(&paths, &path.to_owned(), w.window_handle(), Some(&rows), w, cx) {
+                    self.selection = Default::default();
+                } else {
+                    self.status = self.appearance.language.text(
+                        "Не удалось открыть группу. Выберите заметки, не занятые в другом окне",
+                        "Could not open the group. Select notes not in another window",
+                    ).into();
+                }
+                cx.notify();
+            }
+            return true;
+        }
         let current = self
             .tree_cursor
             .as_deref()
@@ -291,7 +350,6 @@ impl Desk {
         let i = current.unwrap_or(0);
         let path = self.paths[i].clone();
         let folder = path.ends_with('/');
-        let last = self.paths.len() - 1;
         let next = match k.key.as_str() {
             "insert" if !e.is_held => {
                 let cmd = if m.shift { Cmd::NewFolder } else { Cmd::New };
@@ -319,10 +377,9 @@ impl Desk {
                 }
                 return true;
             }
-            "home" => 0,
-            "end" => last,
-            "up" => i.saturating_sub(1),
-            "down" => current.map_or(0, |i| (i + 1).min(last)),
+            key if tree_selection::vertical_key(key) => tree_selection::vertical_target(
+                key, current, self.paths.len(), tree_selection::page_step(&self.tree_scroll, tree_style::Style::new(self).row_height),
+            ),
             "left" if !folder || self.collapsed.contains(&path) => {
                 let Some((parent, _)) = path.trim_end_matches('/').rsplit_once('/') else {
                     return true;
@@ -369,6 +426,12 @@ impl Desk {
                 }
                 return true;
             }
+            "escape" if e.is_held => return true,
+            "escape" if !self.selection.files.is_empty() => {
+                self.selection = Default::default();
+                cx.notify();
+                return true;
+            }
             "escape" => {
                 self.focus_document(w, cx);
                 return true;
@@ -379,6 +442,8 @@ impl Desk {
         if m.shift {
             self.selection.set_anchor_if_missing(path);
             self.click_tree_file(&row, m, cx);
+        } else if m.secondary(cx) {
+            self.selection.set_anchor_if_missing(path);
         } else {
             self.selection = Default::default();
             self.selection.set_anchor_if_missing(row.clone())

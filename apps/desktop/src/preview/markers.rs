@@ -22,6 +22,7 @@ pub(crate) enum NoteAction {
 
 enum Marker {
     Source(usize),
+    List(usize, Option<Range<usize>>, Value),
     Tag(String),
     ReaderNote(Arc<vault::ReadingOrigin>, vault::Inline),
     EditorNote(usize, usize, Range<usize>),
@@ -36,7 +37,7 @@ impl Desk {
         t: &Tab,
         surface: live::Surface<'_>,
         reader: Option<Reader<'_>>,
-        mirror: Option<EntityId>,
+        mirror: Option<&Entity<EditorState>>,
         name: &str,
         a: &Value,
         cx: &App,
@@ -78,13 +79,20 @@ impl Desk {
             (t.e.entity_id(), surface.e.entity_id(), &t.n.rev),
             reader.map(|(_, s)| Arc::as_ptr(s))
         ));
-        if let Some(id) = mirror {
+        if let Some(id) = mirror.map(Entity::entity_id) {
             hash.update(format!("linked/{id:?}/{}/", t.n.rev));
         }
         hash.update(t.n.path.as_bytes());
         hash.update([0]);
         let buffer = editor.value();
         hash.update(buffer.as_bytes());
+        let bullet = if kind == "list" && mode != "source" {
+            let style = reading::colors::tasks(self.appearance.light);
+            reading::lists::bullet(style, self.appearance.font as f32).map(|dot| dot.describe())
+        } else { None };
+        if kind == "list" {
+            hash.update(json!(bullet).to_string().as_bytes());
+        }
         let mut emit = |row: usize, path: &str, marker: Marker| {
             let index = total;
             total += 1;
@@ -92,6 +100,7 @@ impl Desk {
             hash.update(path.len().to_le_bytes());
             hash.update(path.as_bytes());
             let details = match &marker {
+                Marker::List(_, _, details) => details.clone(),
                 Marker::Source(_) => {
                     let line = &reader.expect("source marker requires reader").0[row];
                     if let Some(origin) = &line.origin {
@@ -172,7 +181,7 @@ impl Desk {
                         record["codeStart"] = json!(code.info.start);
                     }
                 }
-                if matches!(kind, "source" | "task" | "rule") {
+                if matches!(kind, "source" | "task" | "rule" | "list") {
                     let text: String = if let Some((lines, _)) = reader {
                         let line = &lines[row];
                         line.text[line.layout.prefix_bytes..]
@@ -196,6 +205,27 @@ impl Desk {
         if let Some((lines, _)) = reader {
             let mut hidden_code = false;
             for (row, line) in visible_note_rows(lines) {
+                if kind == "list" {
+                    if let Some(marker) = line.layout.marker
+                        && !line.embed_warning && line.code.is_none()
+                        && let Some(origin) = &line.origin
+                    {
+                        let ordinal = match marker {
+                            vault::ListMarker::Number(n) => Some(n),
+                            vault::ListMarker::Bullet => None,
+                        };
+                        let label = (line.task.is_none() && !line.heading)
+                            .then(|| reading::lists::marker_label(line.layout, self.appearance.light));
+                        emit(row, &origin.path, Marker::List(row, None, json!({
+                            "sourceRow":line.source_row,"listDepth":line.layout.list_depth,
+                            "listIndentPx":reading::lists::indent(line.layout.list_depth, self.appearance.font, self.appearance.light),
+                            "listSpacingPx":f32::from(reading::lists::gap(line.layout, self.appearance.font, self.appearance.light)),
+                            "ordinal":ordinal,"listMarker":label,"folded":line.layout.folded,
+                            "taskDone":line.task.as_ref().map(|t|t.done),
+                        })));
+                    }
+                    continue;
+                }
                 if kind == "rule" {
                     if line.layout.rule && line.code.is_none() && line.table.is_none()
                         && !line.embed_warning && let Some(origin) = &line.origin
@@ -253,6 +283,32 @@ impl Desk {
                     }
                 }
             }
+        } else if kind == "list" {
+            let style = reading::colors::tasks(self.appearance.light);
+            let display = mirror.unwrap_or(surface.e).read(cx);
+            if display.is_composing() || editor.is_composing() {
+                return Err("Finish composing before listing items");
+            }
+            let step = style.editor_step(self.workspace.live, self.appearance.font as f32);
+            let gap = reading::lists::spacing(style, self.appearance.font as f32);
+            surface.each_list_item(cx, |row, item, levels| {
+                let range = item.marker.clone();
+                let raw = &buffer[range.clone()];
+                let label = if self.workspace.live {
+                    match item.ordinal {
+                        Some(n) => style.numbering.map_or_else(|| raw.to_owned(), |v| v.label(n)),
+                        None => vault::list_bullet(item.depth).to_string(),
+                    }
+                } else { raw.to_owned() };
+                let details = json!({
+                    "start":range.start,"end":range.end,"itemEnd":item.end,"sourceMarker":raw,
+                    "listDepth":item.depth,"ordinal":item.ordinal,"listMarker":label,
+                    "listIndentPx":levels.zip(step).map(|(n,px)| n as f32 * px),"listSpacingPx":gap,
+                    "folded":display.display_map().is_folded_at(row),
+                    "hidden":display.display_map().is_buffer_line_hidden(row),
+                });
+                emit(row, &t.n.path, Marker::List(row, Some(range), details));
+            })?;
         } else if kind == "rule" && !self.workspace.live {
             for span in vault::horizontal_rules(&buffer) {
                 let row = editor.text().byte_to_line_idx(span.start, ropey::LineType::LF);
@@ -284,10 +340,11 @@ impl Desk {
         }
         if read {
             let (items, next) = record_page(a, offset, total, records.into_iter())?;
-            return Ok((
-                json!({"mode":mode,"linked":mirror.is_some(),"token":token,"kind":kind,"note":t.n.path,"total":total,"items":items,"nextOffset":next}),
-                None,
-            ));
+            let mut page = json!({"mode":mode,"linked":mirror.is_some(),"token":token,"kind":kind,"note":t.n.path,"total":total,"items":items,"nextOffset":next});
+            if kind == "list" {
+                page["bulletStyle"] = json!(bullet);
+            }
+            return Ok((page, None));
         }
         if self.mcp_dialog_open()
             || self.jump_busy(cx)
@@ -380,7 +437,8 @@ impl Desk {
                         .ok_or("Footnote target unavailable")?,
                 )
             }
-            Marker::EditorRule(span) => {
+            Marker::List(row, None, _) => NoteAction::ReaderJump(row),
+            Marker::List(_, Some(span), _) | Marker::EditorRule(span) => {
                 if self.v.changed(&t.n.path, &t.n.rev) {
                     return Err("Source changed on disk");
                 }

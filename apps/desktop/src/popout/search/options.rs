@@ -43,20 +43,21 @@ impl Popout {
                 }
             }
             Action::Copy(format) => {
-                let current = !s.pending
+                let ready = !s.pending
                     && !s.input.read(cx).is_composing()
-                    && s.input.read(cx).value().trim() == s.last_query
-                    && self
-                        .desk
-                        .read_with(cx, |d, _| {
-                            s.scope.as_ref().is_some_and(|scope| scope.current(d))
-                        })
-                        .unwrap_or(false);
-                if current && let Some(text) = s.results.as_ref().and_then(|r| r.copy_formatted(format)) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    s.message = Some("Результаты скопированы".into());
-                } else {
-                    s.message = Some("Дождитесь полной выдачи или обновите поиск".into());
+                    && s.input.read(cx).value().trim() == s.last_query;
+                if let Ok((lang, output)) = self.desk.read_with(cx, |d, _| {
+                    let output = s.results.as_ref()
+                        .filter(|_| ready && s.scope.as_ref().is_some_and(|scope| scope.current(d)))
+                        .and_then(|r| r.copy_in(&d.v, format));
+                    (d.appearance.language, output)
+                }) {
+                    s.message = Some(if let Some(text) = output {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        lang.text("Результаты скопированы", "Results copied").into()
+                    } else {
+                        format.copy_error(lang).into()
+                    });
                 }
             }
             Action::Order(_)

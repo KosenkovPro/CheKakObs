@@ -1,6 +1,35 @@
 use super::*;
 use std::collections::BTreeSet;
 
+// Shared by the two virtualized explorers. Keep one row in common between pages.
+pub(crate) fn page_step(scroll: &UniformListScrollHandle, row_height: f32) -> usize {
+    let height = scroll.0.borrow().base_handle.bounds().size.height;
+    ((f32::from(height) / row_height).floor() as usize).saturating_sub(1).max(1)
+}
+
+pub(crate) fn vertical_key(key: &str) -> bool {
+    matches!(key, "up" | "down" | "home" | "end" | "pageup" | "pagedown")
+}
+
+pub(crate) fn vertical_target(
+    key: &str,
+    position: Option<usize>,
+    len: usize,
+    step: usize,
+) -> usize {
+    let last = len.saturating_sub(1);
+    let at = position.unwrap_or(0);
+    match key {
+        "home" => 0,
+        "end" => last,
+        "up" => at.saturating_sub(1),
+        "down" => position.map_or(0, |i| i.saturating_add(1).min(last)),
+        "pageup" => at.saturating_sub(step),
+        "pagedown" => at.saturating_add(step).min(last),
+        _ => at,
+    }
+}
+
 /// Translate an explorer destination into the rename dialog's syntax.
 /// Callers validate visibility against their own window's snapshot.
 pub(crate) fn drop_destination<'a>(
@@ -58,6 +87,16 @@ pub(super) fn selectable(v: &Vault, path: &str, collapsed: &BTreeSet<String>) ->
     }
 }
 impl Selection {
+    pub(crate) fn group_target<'a>(&self, rows: &'a [String], cursor: Option<&str>) -> Option<&'a str> {
+        if self.files.len() < 2 {
+            return None;
+        }
+        if let Some(cursor) = cursor {
+            return rows.iter().find(|p| *p == cursor && self.files.contains(*p)).map(String::as_str);
+        }
+        rows.iter().find(|p| self.files.contains(*p)).map(String::as_str)
+    }
+
     pub(super) fn set_anchor_if_missing(&mut self, path: String) {
         self.anchor.get_or_insert(path);
     }

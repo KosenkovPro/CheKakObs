@@ -100,6 +100,7 @@ mod tab_search;
 mod tabs;
 mod tags;
 mod tree_controls;
+mod tree_style;
 mod tree_menu;
 mod tree_selection;
 mod updates;
@@ -2251,19 +2252,15 @@ impl Desk {
             self.focus_document(w, cx)
         }
     }
-    fn tree_row(&self, i: usize, p: &str, cx: &Context<Self>) -> AnyElement {
+    fn tree_row(&self, i: usize, p: &str, style: tree_style::Style, cx: &Context<Self>) -> AnyElement {
         if p.ends_with('/') {
-            let name = p.trim_end_matches('/').rsplit('/').next().unwrap();
             let desk = cx.weak_entity();
             let folder = p.to_owned();
             let mark = vault::Bookmark::Folder(p.to_owned());
             return div()
-                .h(px(30.))
+                .h(px(style.row_height))
                 .id(("folder-actions", i))
-                .when(self.selection.revealed_folder.as_deref() == Some(p), |d| {
-                    d.rounded_md().bg(self.panel_active())
-                })
-                .child(self.tree_btn(100 + i, name.to_owned(), Cmd::Collapse(p.to_owned()), cx))
+                .child(self.tree_btn(100 + i, Cmd::Collapse(p.to_owned()), style, cx))
                 .context_menu(move |menu, _, cx| {
                     if desk.upgrade().is_some_and(|d| {
                         let selected = &d.read(cx).selection.files;
@@ -2277,75 +2274,40 @@ impl Desk {
                 })
                 .into_any_element();
         }
-        if !self.v.contains_note(p) {
-            let name = p.rsplit('/').next().unwrap();
-            let (stem, _) = name.rsplit_once('.').unwrap_or((name, ""));
-            let desk = cx.weak_entity();
-            let file = p.to_owned();
-            return div()
-                .h(px(30.))
-                .id(("attachment-actions", i))
-                .rounded_md()
-                .when(
-                    self.selection.files.is_empty() && self.active_tree_path() == Some(p),
-                    |d| d.bg(self.panel_active()),
-                )
-                .child(self.tree_btn(100 + i, stem.to_owned(), Cmd::Open(p.to_owned()), cx))
-                .context_menu(move |menu, w, cx| {
-                    let menu=popout::transfer_menu(menu,&desk,&file,None,w,cx);
-                    tree_menu::file_items(menu, &desk, &file, cx)
-                })
-                .into_any_element();
-        }
-        let name = p.rsplit('/').next().unwrap();
         let target = p.to_owned();
         let desk = cx.weak_entity();
+        let kind = if self.v.contains_note(p) { "file-actions" } else { "attachment-actions" };
         div()
-            .h(px(30.))
-            .id(("file-actions", i))
-            .rounded_md()
-            .when(
-                self.selection.files.is_empty() && self.active_tree_path() == Some(p),
-                |d| d.bg(self.panel_active()),
-            )
-            .child(self.tree_btn(
-                100 + i,
-                name[..name.len() - 3].to_owned(),
-                Cmd::Open(p.to_owned()),
-                cx,
-            ))
+            .h(px(style.row_height))
+            .id((kind, i))
+            .child(self.tree_btn(100 + i, Cmd::Open(p.to_owned()), style, cx))
             .context_menu(move |menu, w, cx| {
                 let menu=popout::transfer_menu(menu,&desk,&target,None,w,cx);
                 tree_menu::file_items(menu, &desk, &target, cx)
             })
             .into_any_element()
     }
-    fn tree_btn(&self, id: usize, label: String, c: Cmd, cx: &Context<Self>) -> impl IntoElement {
-        self.button(id, label, c, true, None, cx)
+    fn tree_btn(&self, id: usize, c: Cmd, style: tree_style::Style, cx: &Context<Self>) -> impl IntoElement {
+        self.button(id, String::new(), c, Some(style), None, cx)
     }
     fn btn(&self, id: usize, label: String, c: Cmd, cx: &Context<Self>) -> impl IntoElement {
-        self.button(id, label, c, false, None, cx)
+        self.button(id, label, c, None, None, cx)
     }
     fn button(
         &self,
         id: usize,
         label: String,
         c: Cmd,
-        tree: bool,
+        tree_style: Option<tree_style::Style>,
         guard: Option<sidebar::Guard>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let hover = self.chrome_hover();
+        let tree = tree_style.is_some();
         let tree_path = match &c {
             Cmd::Open(path) | Cmd::Collapse(path) if tree => Some(path.as_str()),
             _ => None,
         };
-        let depth = tree_path.map_or(0, |p| p.trim_end_matches('/').matches('/').count().min(6));
-        let extension = tree_path
-            .filter(|p| !p.ends_with('/') && !self.v.contains_note(p))
-            .and_then(|p| p.rsplit('/').next()?.rsplit_once('.'))
-            .map(|(_, ext)| ext.to_ascii_uppercase())
-            .filter(|ext| !ext.is_empty());
         let menu_note = if self.tab_menu
             && matches!(c, Cmd::OpenExternal | Cmd::FindInNote(_) | Cmd::AddProperty)
         {
@@ -2386,6 +2348,7 @@ impl Desk {
                 item.path
             )),
             Cmd::Open(path) | Cmd::GroupTab(path) => Some(path.clone()),
+            Cmd::Collapse(path) if tree => Some(path.clone()),
             Cmd::LinkSource(..) => Some(label.clone()),
             Cmd::ToWindow(_) => Some(label.clone()),
             Cmd::CloseOtherTab => Some(self.appearance.language.text("Закрыть вкладку в соседней группе", "Close tab in adjacent group").into()),
@@ -2393,9 +2356,10 @@ impl Desk {
             _ => hotkeys::Command::lookup(&c).map(|cmd| cmd.label(&self.workspace, self.appearance.language)),
         };
         let tree_file = tree && matches!(c, Cmd::Open(_));
-        let chosen = (tree
-            && matches!(&c,Cmd::Open(p)|Cmd::Collapse(p) if self.tree_cursor.as_ref()==Some(p)))
-            || matches!(&c,Cmd::Open(p)|Cmd::Collapse(p) if tree && self.selection.files.contains(p));
+        let cursor = tree
+            && matches!(&c,Cmd::Open(p)|Cmd::Collapse(p) if self.tree_cursor.as_ref()==Some(p));
+        let chosen = tree
+            && matches!(&c,Cmd::Open(p)|Cmd::Collapse(p) if self.selection.files.contains(p));
         let drag = match &c {
             Cmd::Open(p) | Cmd::Collapse(p)
                 if tree
@@ -2420,12 +2384,7 @@ impl Desk {
             _ => None,
         };
         let accent = self.accent();
-        let button = div().id(id).when(chosen, |d| {
-            d.bg(self.selected())
-                .text_color(self.accent())
-                .border_l_2()
-                .border_color(self.accent())
-        });
+        let button = div().id(id);
         #[cfg(all(test, windows))]
         let button = button.when(
             tree_file
@@ -2503,30 +2462,12 @@ impl Desk {
                 |d| d.px_1(),
             )
             .py_2()
-            .when(tree && matches!(c, Cmd::Collapse(_) | Cmd::Open(_)), |d| {
-                d.relative()
-                    .flex()
-                    .items_center()
-                    .h(px(30.))
-                    .py_0()
-                    .pr_2()
-                    .pl(px(8. + 14. * depth as f32))
-                    .children((0..depth).map(|level| {
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(12. + 14. * level as f32))
-                            .w(px(1.))
-                            .bg(self.chrome_line())
-                    }))
-            })
             .rounded_md()
             .cursor_pointer()
             .flex_none()
             .whitespace_nowrap()
             .overflow_hidden()
-            .when(!chosen, |d| d.hover(move |s| s.bg(hover)))
+            .when(!tree, |d| d.hover(move |s| s.bg(hover)))
             .when_some(tip.filter(|_| target.is_none()), |d, text| {
                 d.tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
@@ -2535,34 +2476,21 @@ impl Desk {
             .when_some(target, |d, t| {
                 d.on_mouse_move(cx.listener(move |s, e, _, cx| s.hover_target(t.clone(), e, cx)))
             })
-            .when(tree, |d| match &c {
-                Cmd::Collapse(path) => {
-                    let icon = if self.collapsed.contains(path) {
-                        Icon::ChevronRight
-                    } else {
-                        Icon::ChevronDown
-                    };
-                    d.child(div().flex_none().w(px(16.)).child(self.glyph(icon, 13.)))
-                }
-                _ => d,
+            .when_some(tree_path.zip(tree_style), |d, (path, style)| {
+                let active = self.selection.files.is_empty() && (self.active_tree_path() == Some(path)
+                    || self.selection.revealed_folder.as_deref() == Some(path));
+                style.row(d, path, self.v.contains_note(path),
+                    self.collapsed.contains(path), active, chosen, cursor)
             })
-            .child(
-                div()
-                    .when(tree, |d| d.flex_1().min_w_0())
-                    .truncate()
-                    .child(label),
-            )
-            .when_some(extension, |d, ext| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .ml_1()
-                        .max_w(px(60.))
-                        .truncate()
-                        .text_size(px(10.))
-                        .text_color(self.muted_text())
-                        .child(ext),
-                )
+            .when(!tree, |d| match &c {
+                Cmd::LinkSource(_, hit) if guard.is_some() => d.role(Role::Button)
+                    .aria_label(label).whitespace_normal().px_2().py_1()
+                    .child(self.link_excerpt(hit)),
+                Cmd::Suggest(suggestions::Op::Search) if self.sidebar.suggestions.is_none() =>
+                    tree_style::Style::new(self).heading(d, label, true),
+                Cmd::Suggest(suggestions::Op::Fold(next)) =>
+                    tree_style::Style::new(self).heading(d, label, !*next),
+                _ => d.child(div().truncate().child(label)),
             })
             .when_some(drag, |d, drag| {
                 let desk = cx.weak_entity();
@@ -2953,8 +2881,9 @@ impl Render for Desk {
                     "vault-tree",
                     self.paths.len(),
                     cx.processor(|s, range: std::ops::Range<usize>, _, cx| {
+                        let style = tree_style::Style::new(s);
                         range
-                            .filter_map(|i| s.paths.get(i).map(|p| s.tree_row(i, p, cx)))
+                            .filter_map(|i| s.paths.get(i).map(|p| s.tree_row(i, p, style, cx)))
                             .collect::<Vec<_>>()
                     }),
                 )

@@ -33,10 +33,17 @@ impl Desk {
         }
     }
 
+    pub(crate) fn restore_main_panel(&mut self, state: vault::MainPanel) {
+        self.sidebar.links.folded = state.outgoing_folded;
+        self.sidebar.saved = state;
+    }
+
     pub(crate) fn snapshot_main_panel(&self, cx: &App) -> vault::MainPanel {
         // Hidden panels are created lazily. Preserve their restored queries
         // even if the user saves the workspace before opening them.
         let mut state = self.sidebar.saved.clone();
+        state.outgoing_folded = self.sidebar.links.folded;
+        state.outgoing_position = self.snapshot_outgoing();
         if let Some(input) = &self.sidebar.links.input {
             state.outgoing = filter(input, cx);
         }

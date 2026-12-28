@@ -198,6 +198,11 @@ fn mix(body: &str, depth: usize) -> Result<Color> {
     Ok([blend(0), blend(1), blend(2), (x + y) / (p + q).max(1.)])
 }
 
+pub(super) fn literal(text: &str) -> Option<u32> {
+    let c = parse(text, 0).ok()?;
+    Some(u32::from_be_bytes(c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)))
+}
+
 fn parse(text: &str, depth: usize) -> Result<Color> {
     if depth > 16 {
         return Err(LIMIT);

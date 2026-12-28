@@ -8,6 +8,29 @@ pub struct Suggestions {
     pub truncated: bool,
 }
 
+const LIMIT: usize = 2000;
+
+impl Suggestions {
+    /// All alternatives for the same source occurrence, including adjacent pages.
+    pub fn alternatives(&self, index: usize) -> Option<Range<usize>> {
+        let span = &self.items.get(index)?.1.span;
+        let key = |m: &Mention| (m.span.start, std::cmp::Reverse(m.span.len()));
+        let target = (span.start, std::cmp::Reverse(span.len()));
+        let first = self.items.partition_point(|(_, m)| key(m) < target);
+        let end = self.items.partition_point(|(_, m)| key(m) <= target);
+        Some(first..end)
+    }
+
+    pub fn occurrences(&self) -> usize {
+        usize::from(!self.items.is_empty())
+            + self
+                .items
+                .windows(2)
+                .filter(|pair| pair[0].1.span != pair[1].1.span)
+                .count()
+    }
+}
+
 impl Vault {
     /// Candidate aliases come from the bounded quick-switcher reader. Only
     /// authoritative names from the full, revision-bound note allow an edit.
@@ -36,7 +59,16 @@ impl Vault {
                 .collect::<String>()
         };
         let haystack = lower(properties::body(&note.text));
-        let mut budget = 2000;
+        let plain = PlainText::new(&note.text, blocked);
+        if plain.spans.is_empty() {
+            if self.changed(path, rev) {
+                return Err("Исходная заметка изменилась".into());
+            }
+            return Ok(result);
+        }
+        // Keep the first LIMIT choices in document order. A common alias
+        // encountered early in filename order must not crowd out earlier text.
+        let mut choices = BTreeMap::new();
         let mut paths = self
             .paths
             .iter()
@@ -92,31 +124,45 @@ impl Vault {
                     result.skipped += 1;
                     continue;
                 };
-                let ranges = plain_ranges(&note.text, &re, blocked.clone());
-                if ranges.is_empty() {
-                    continue;
+                let revision: std::sync::Arc<str> = target.rev.into();
+                for range in plain.matches(&re, LIMIT + 1) {
+                    let key = (range.start, std::cmp::Reverse(range.len()), p);
+                    if choices.len() == LIMIT {
+                        result.truncated = true;
+                        if choices
+                            .last_key_value()
+                            .is_some_and(|(last, _)| &key >= last)
+                        {
+                            break;
+                        }
+                        choices.pop_last();
+                    }
+                    choices.insert(key, revision.clone());
                 }
-                let group = source(&note, &target, ranges, true, false, 0, &mut budget);
-                result.truncated |= group.count > group.hits.len();
-                result
-                    .items
-                    .extend(group.hits.into_iter().map(|hit| (p.to_owned(), hit)));
-                if budget == 0 {
-                    result.truncated = true;
-                    break;
-                }
-            }
-            if budget == 0 {
-                break;
             }
         }
-        result.items.sort_by(|(p, a), (q, b)| {
-            a.span
-                .start
-                .cmp(&b.span.start)
-                .then_with(|| b.span.len().cmp(&a.span.len()))
-                .then_with(|| p.cmp(q))
-        });
+        if cancel() {
+            return Err("Поиск отменён".into());
+        }
+        if !choices.is_empty() {
+            let ranges = choices
+                .iter()
+                .map(|(&(start, std::cmp::Reverse(len), path), rev)| {
+                    (start..start + len, path, rev.as_ref())
+                });
+            let hits = excerpts(
+                &note,
+                blake3::hash(note.text.as_bytes()),
+                ranges,
+                true,
+                false,
+            );
+            result.items = choices
+                .into_keys()
+                .zip(hits)
+                .map(|((_, _, path), hit)| (path.to_owned(), hit))
+                .collect();
+        }
         if self.changed(path, rev) {
             return Err("Исходная заметка изменилась".into());
         }

@@ -555,7 +555,9 @@ impl Desk {
             return Ok(None);
         };
         let links = matches!(name, "desktop_note_links" | "desktop_preview_link" | "desktop_follow_link");
-        if !self.workspace.live && !links {
+        let source_marker = matches!(name, "desktop_note_markers" | "desktop_marker_control")
+            && matches!(args["kind"].as_str(), Some("list" | "rule"));
+        if !self.workspace.live && !links && !source_marker {
             return Err(stale);
         }
         let (_,editor) = self.linked_input(&link, cx).map_err(|_| stale)?;
@@ -616,12 +618,12 @@ impl Desk {
                 if args["kind"] == "source" {
                     return Err("Use reading view for source markers");
                 }
-                if link.inline_preview(cx) != Some(true)
-                    || !matches!(args["kind"].as_str(), Some("task" | "footnote" | "tag" | "rule"))
+                if link.inline_preview(cx) != Some(self.workspace.live)
+                    || !matches!(args["kind"].as_str(), Some("task" | "footnote" | "tag" | "rule" | "list"))
                 {
                     return Err(stale);
                 }
-                self.note_markers(tab, tab.surface(), None, Some(editor.entity_id()), name, args, cx)?
+                self.note_markers(tab, tab.surface(), None, Some(&editor), name, args, cx)?
             };
             let Some(action) = action else {return Ok(Some(reply))};
             use crate::popout::linked::MarkerAction;

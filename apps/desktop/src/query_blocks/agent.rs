@@ -260,9 +260,12 @@ impl Blocks {
             "copyUri" | "copyObsidianUri" if r.error.is_none() => {
                 Ok(QueryAction::Control(id, ResultControl::CopyUri(op == "copyObsidianUri")))
             }
-            "toggleCopy" | "copyPaths" | "copyLinks" | "copyMarkdown" | "copyNumberedWiki" | "copyNumberedMarkdown" if r.error.is_none() && (op == "toggleCopy" || r.files > 0) => {
+            "toggleCopy" | "copyPaths" | "copyAbsolutePaths" | "copyUris" | "copyObsidianUris" | "copyLinks" | "copyMarkdown" | "copyNumberedWiki" | "copyNumberedMarkdown" if r.error.is_none() && (op == "toggleCopy" || r.files > 0) => {
                 let format = match op {
                     "copyPaths" => Some(vault::SearchCopy::Paths),
+                    "copyAbsolutePaths" => Some(vault::SearchCopy::Absolute),
+                    "copyUris" => Some(vault::SearchCopy::Uris),
+                    "copyObsidianUris" => Some(vault::SearchCopy::ObsidianUris),
                     "copyLinks" => Some(vault::SearchCopy::Wiki),
                     "copyMarkdown" => Some(vault::SearchCopy::Markdown),
                     "copyNumberedWiki" => Some(vault::SearchCopy::NumberedWiki),

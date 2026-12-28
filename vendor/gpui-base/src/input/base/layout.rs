@@ -116,6 +116,7 @@ pub(super) struct LastLayout {
     /// How many spacer rows stand above and below each laid-out row, in
     /// `visible_buffer_lines` order; empty when the editor has no spacers.
     pub(super) spacer_rows: Vec<(usize, usize)>,
+    pub(super) list_gaps: ListGaps,
     pub(super) gutter_side: Side,
     pub(super) gutter_order: [GutterColumn; 4],
     /// The x of the text, relative to the input bounds.
@@ -135,6 +136,38 @@ pub(super) struct LastLayout {
     pub(super) content_width: Pixels,
 }
 
+/// CheKakObs: pixel gaps before the first visual row of visible list items.
+/// Both indices are monotone. Hidden children do not contribute any height.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct ListGaps {
+    pub version: Option<usize>,
+    pub step: f64,
+    pub rows: Rc<[(usize, usize)]>, // (buffer line, first display row)
+}
+
+impl ListGaps {
+    pub(super) fn before(&self, row: usize) -> f64 {
+        self.rows.partition_point(|&(_, r)| r < row) as f64 * self.step
+    }
+
+    pub(super) fn y(&self, row: usize, height: f64) -> f64 {
+        row as f64 * height + self.before(row.saturating_add(1))
+    }
+
+    pub(super) fn row_at(&self, y: f64, height: f64) -> usize {
+        if self.rows.is_empty() { return (y / height).floor() as usize; }
+        // Choose the next text row inside a gap. Its above-spacer covers
+        // the gap itself and the text starts at y(row).
+        let mut lo = 0;
+        let mut hi = (y / height).floor() as usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.y(mid, height) + height <= y { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+}
+
 impl LastLayout {
     pub(crate) fn line(&self, row: usize) -> Option<&LineLayout> {
         let pos = self.visible_buffer_lines.binary_search(&row).ok()?;
@@ -143,11 +176,14 @@ impl LastLayout {
 
     /// The heights of the spacer rows above and below the `ix`th laid-out row.
     pub(super) fn spacers(&self, ix: usize) -> (Pixels, Pixels) {
-        self.spacer_rows
-            .get(ix)
-            .map_or((px(0.), px(0.)), |&(above, below)| {
-                (self.line_height * above, self.line_height * below)
-            })
+        let (above, below) = self.spacer_rows.get(ix).copied().unwrap_or_default();
+        let gap = if !self.list_gaps.rows.is_empty()
+            && self.visible_buffer_lines.get(ix).is_some_and(|line|
+                self.list_gaps.rows.binary_search_by_key(line, |&(buffer, _)| buffer).is_ok())
+        {
+            px(self.list_gaps.step as f32)
+        } else { px(0.) };
+        (self.line_height * above + gap, self.line_height * below)
     }
 
     /// The top and height of each laid-out row, in `visible_buffer_lines` order.
@@ -205,6 +241,8 @@ impl LastLayout {
 
     pub(super) fn display_row_y(&self, display_row: usize) -> Pixels {
         let delta = display_row as f64 - self.anchor_display_row as f64;
-        self.visible_top + px((f64::from(f32::from(self.line_height)) * delta) as f32)
+        let extra = self.list_gaps.before(display_row.saturating_add(1))
+            - self.list_gaps.before(self.anchor_display_row);
+        self.visible_top + px((f64::from(f32::from(self.line_height)) * delta + extra) as f32)
     }
 }

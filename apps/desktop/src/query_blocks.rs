@@ -962,7 +962,7 @@ impl Desk {
             |n: usize, label: &'static str, control: ResultControl, active: bool| {
                 let version = Arc::downgrade(&slot.version);
                 div()
-                    .id(("query-control", i * (2 * SIZE + 13) + n))
+                    .id(("query-control", i * (2 * SIZE + 16) + n))
                     .role(Role::Button)
                     .aria_label(label)
                     .cursor_pointer()
@@ -978,7 +978,12 @@ impl Desk {
                             b.rows.get(&i) == Some(&Ok(id))
                                 && version.ptr_eq(&Arc::downgrade(&b.slots[id].version))
                         }) {
-                            let _ = s.control_results(host, id, control, w, cx);
+                            if s.control_results(host, id, control, w, cx).is_err()
+                                && let ResultControl::Copy(_, Some(format)) = control
+                            {
+                                s.status = format.copy_error(s.appearance.language).into();
+                                cx.notify();
+                            }
                         }
                     }))
             };
@@ -1066,7 +1071,7 @@ impl Desk {
                 options = options.child(format!("{} {}", lang.text("Файлов", "Files"), list.files));
                 for (n, format) in vault::SearchCopy::ALL.into_iter().enumerate() {
                     options = options.child(control_button(
-                        extra + [2,3,7,8,9][n],
+                        extra + [2,3,7,8,9,11,12,13][n],
                         format.label(lang),
                         ResultControl::Copy(i, Some(format)),
                         false,

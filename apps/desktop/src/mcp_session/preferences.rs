@@ -446,7 +446,15 @@ pub(super) fn css_colors(d:&Desk,args:&Value)->Reply {
         items.push(item);
     }
     for key in vault::theme_colors::TASK_KEYS {
-        let kind = if key == vault::theme_colors::DECORATION { "decoration" } else { "length" };
+        let kind = match key {
+            vault::theme_colors::DECORATION => "decoration",
+            vault::theme_colors::NUMBERED => "numbering",
+            "--nav-item-padding" | "--nav-item-parent-padding" => "padding",
+            "--nav-item-weight" | "--nav-item-weight-hover" | "--nav-item-weight-active" | "--nav-heading-weight" | "--nav-heading-weight-hover" => "fontWeight",
+            vault::theme_colors::BULLET_BORDER => "border",
+            vault::theme_colors::BULLET_TRANSFORM => "transform",
+            _ => "length",
+        };
         items.push(json!({"variable":key,"kind":kind,
             "light":colors.light_tasks.css(key),"dark":colors.dark_tasks.css(key)}));
     }
@@ -475,6 +483,7 @@ pub(super) fn prepare_css(baseline:&crate::settings::css::Baseline, name:&str,ar
     }
     if name=="desktop_preview_css_colors" {
         let mut report=plan.describe();
+        report["treeStyle"] = plan.tree_preview();
         if !report["token"].is_null() {report["token"]=json!(token)}
         report["sourceBytes"]=json!(source.map(str::len));
         report["sourceSha256"]=json!(source.map(digest_hex));

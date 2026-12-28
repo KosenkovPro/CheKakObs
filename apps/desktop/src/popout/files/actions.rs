@@ -172,17 +172,11 @@ impl Popout {
         let mut create = None;
         match op {
             "copy" => {
-                let format = match a["format"].as_str() {
-                    Some("path") => None,
-                    Some("link") => Some(d.workspace.links.markdown),
-                    Some("wiki") => Some(false),
-                    Some("markdown") => Some(true),
-                    _ => return Err("Specify clipboard format"),
-                };
+                let format = crate::tree_menu::TreeCopy::parse(a["format"].as_str(), d.workspace.links.markdown)?;
                 let entries: Vec<_> = paths
                     .iter()
                     .map(|p| {
-                        if !selection && format.is_none() {
+                        if !selection && format == crate::tree_menu::TreeCopy::Path {
                             p.trim_end_matches('/')
                         } else {
                             p.as_str()
@@ -190,7 +184,7 @@ impl Popout {
                     })
                     .collect();
                 return parent.update(cx, |d, cx| {
-                    if d.copy_tree_format(&entries, format, cx) {
+                    if d.copy_tree_entries(&entries, format, cx) {
                         Ok(json!({"state":"copied","count":entries.len()}))
                     } else {
                         Err("Could not copy selection in this format")
@@ -360,6 +354,7 @@ impl Drag {
         let d = parent.read(cx);
         let l = d.appearance.language;
         let note = d.v.contains_note(&self.path);
+        let all_notes = note && (self.count == 1 || view.read(cx).files.selection.files.iter().all(|p| d.v.contains_note(p)));
         let quick = self.path.ends_with('/') && d.quick_tree_query(&self.path).is_some();
         let markdown = d.workspace.links.markdown;
         menu = transfer_menu(menu, &desk, &self.path, Some(self), w, cx);
@@ -485,6 +480,17 @@ impl Drag {
             "copy",
             batch.clone(),
         ));
+        batch["format"] = json!("absolute");
+        menu = menu.item(item(l.text("Копировать полный путь", "Copy absolute path"), "copy", batch.clone()));
+        if all_notes {
+            for (format, title) in [
+                ("uri", l.text("Скопировать URI CheKakObs", "Copy CheKakObs URI")),
+                ("obsidianUri", l.text("Скопировать URI Obsidian", "Copy Obsidian URI")),
+            ] {
+                batch["format"] = json!(format);
+                menu = menu.item(item(title, "copy", batch.clone()));
+            }
+        }
         if !self.path.ends_with('/') {
             batch["format"] = json!("link");
             menu = menu.item(item(

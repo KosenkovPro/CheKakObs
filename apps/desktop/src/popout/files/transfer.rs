@@ -64,7 +64,7 @@ impl Desk {
             || (matches!(aim, TreeAim::Pointer(_))
                 && (self.has_window(target) || (to_main && self.board.is_none())))
         {
-            return self.send_explorer_notes(paths, path, target, main, cx);
+            return self.send_explorer_notes(paths, path, target, None, main, cx);
         }
         if !self.workspace.canvas {
             return false;
@@ -97,11 +97,33 @@ impl Desk {
             .unwrap_or(false)
     }
 
+    // Local opening must never pull a writer out of a different window.
+    pub(crate) fn can_open_tree_selection(
+        &self,
+        paths: &BTreeSet<String>,
+        target: AnyWindowHandle,
+        main: AnyWindowHandle,
+    ) -> bool {
+        !paths.is_empty()
+            && paths.iter().all(|p| self.v.contains_note(p))
+            && self
+                .tabs
+                .iter()
+                .chain(self.linked_sources.values())
+                .all(|t| {
+                    !paths.contains(&t.n.path)
+                        || (!t.opening
+                            && t.conflict.is_none()
+                            && t.popout.unwrap_or(main) == target)
+                })
+    }
+
     pub(crate) fn send_explorer_notes(
         &mut self,
         paths: &BTreeSet<String>,
         path: &str,
         target: AnyWindowHandle,
+        local_rows: Option<&[String]>,
         main: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -140,7 +162,7 @@ impl Desk {
         } else if main.has_active_dialog(cx) {
             return false;
         }
-        self.deliver_tree_notes(paths, path, target, main, cx)
+        self.deliver_tree_notes(paths, path, target, local_rows, main, cx)
     }
 }
 
@@ -176,7 +198,13 @@ impl Desk {
         }) {
             return Err("Unexpected send parameter");
         }
-        let target = if a["targetView"] == "main" {
+        let local = a["operation"] == "openSelection";
+        let target = if local {
+            if a.get("targetView").is_some() || a.get("selection").is_some() {
+                return Err("openSelection takes only the selected path, token and optional view");
+            }
+            from
+        } else if a["targetView"] == "main" {
             main
         } else {
             views
@@ -184,7 +212,7 @@ impl Desk {
                 .editor_window()
                 .ok_or("Choose another editor window or main")?
         };
-        if target == from {
+        if !local && target == from {
             return Err("Choose another window");
         }
         let path = a["path"]
@@ -193,7 +221,7 @@ impl Desk {
         if !rows.iter().any(|r| r == path) {
             return Err("Note hidden or absent");
         }
-        let paths = if a["selection"] == true {
+        let paths = if local || a["selection"] == true {
             if !selected.contains(path)
                 || rows.iter().filter(|r| selected.contains(*r)).count() != selected.len()
             {
@@ -205,6 +233,9 @@ impl Desk {
         };
         if paths.iter().any(|p| !self.v.contains_note(p)) {
             return Err("Only Markdown notes can be sent to editors");
+        }
+        if local && !self.can_open_tree_selection(&paths, target, main) {
+            return Err("A selected note is in another window, loading or in conflict");
         }
         Ok((target, path.to_owned(), paths))
     }
@@ -231,6 +262,7 @@ impl Popout {
         let (target, path, paths) =
             d.explorer_delivery(a, views, owner, from, rows, &self.files.selection.files)?;
         let drag = Drag::new(self, &path, rows, cx);
+        let local_rows = (target == from).then(|| rows.clone());
         let count = paths.len();
         cx.defer(move |cx| {
             let _ = owner.update(cx, |_, main, cx| {
@@ -243,7 +275,14 @@ impl Popout {
                     {
                         return;
                     }
-                    if d.send_explorer_notes(&paths, &path, target, main, cx) {
+                    if d.send_explorer_notes(
+                        &paths,
+                        &path,
+                        target,
+                        local_rows.as_deref().map(Vec::as_slice),
+                        main,
+                        cx,
+                    ) {
                         drag.clear_selection(cx)
                     }
                 });
@@ -291,15 +330,32 @@ pub(crate) fn transfer_menu(
     let mut choices = Vec::new();
     if paths.iter().all(|p| d.v.contains_note(p)) {
         if main != from {
-            choices.push(("Главное окно".to_owned(), main, TreeAim::Editor));
+            choices.push((
+                d.appearance
+                    .language
+                    .text("Главное окно", "Main window")
+                    .to_owned(),
+                main,
+                TreeAim::Editor,
+            ));
         }
         for (i, &target) in d.popouts.iter().enumerate() {
             if target == from || d.window_slides.contains_key(&target.window_id()) {
                 continue;
             }
-            let title = current(d, target).unwrap_or_else(|| "Новая вкладка".into());
+            let title = current(d, target).unwrap_or_else(|| {
+                d.appearance
+                    .language
+                    .text("Новая вкладка", "New tab")
+                    .into()
+            });
             choices.push((
-                format!("Окно {} · {}", i + 1, title),
+                format!(
+                    "{} {} · {}",
+                    d.appearance.language.text("Окно", "Window"),
+                    i + 1,
+                    title
+                ),
                 target,
                 TreeAim::Editor,
             ));
@@ -312,7 +368,11 @@ pub(crate) fn transfer_menu(
                 && v.accepts_file_cards()
             {
                 choices.push((
-                    format!("Холст · {}", v.path),
+                    format!(
+                        "{} · {}",
+                        d.appearance.language.text("Холст", "Canvas"),
+                        v.path
+                    ),
                     target,
                     TreeAim::Canvas {
                         path: v.path.clone(),
@@ -326,13 +386,23 @@ pub(crate) fn transfer_menu(
             add(link.window, link.view.read(cx));
         }
     }
-    if choices.is_empty() {
+    let local = paths.len() > 1 && d.can_open_tree_selection(&paths, from, main);
+    if choices.is_empty() && !local {
         return menu;
     }
     let title = if paths.len() > 1 {
-        format!("Отправить выбранные · {}", paths.len())
+        format!(
+            "{} · {}",
+            d.appearance
+                .language
+                .text("Отправить выбранные", "Send selection"),
+            paths.len()
+        )
     } else {
-        "Отправить в окно".to_owned()
+        d.appearance
+            .language
+            .text("Отправить в окно", "Send to window")
+            .to_owned()
     };
     let request = Rc::new(MenuTransfer {
         main,
@@ -344,6 +414,26 @@ pub(crate) fn transfer_menu(
         paths,
         path: path.into(),
     });
+    let menu = if local {
+        let request = request.clone();
+        let label = d
+            .appearance
+            .language
+            .text("Открыть выбранные во вкладках", "Open selection in tabs");
+        menu.item(
+            PopupMenuItem::new(format!("{label} · {}", request.paths.len())).on_click(
+                move |_, _, cx| {
+                    let request = request.clone();
+                    cx.defer(move |cx| request.dispatch(from, TreeAim::Editor, cx));
+                },
+            ),
+        )
+    } else {
+        menu
+    };
+    if choices.is_empty() {
+        return menu;
+    }
     menu.submenu(title, w, cx, move |mut sub, _, _| {
         sub = sub.max_h(px(420.)).scrollable(true);
         for (label, target, aim) in choices.iter().cloned() {
@@ -383,6 +473,11 @@ impl MenuTransfer {
         self.rows
             .as_ref()
             .is_some_and(|r| r.ptr_eq(&Rc::downgrade(&d.paths)))
+            && d.tree_cache.as_ref().is_some_and(|cache| {
+                cache.order == d.workspace.tree_order.unwrap_or_default()
+                    && cache.matches(&d.v, &d.collapsed)
+                    && Rc::ptr_eq(&cache.paths, &d.paths)
+            })
             && d.left
             && !d.bookmarks
             && !d.main_search_visible(w, cx)
@@ -399,16 +494,36 @@ impl MenuTransfer {
                 if !self.valid(d, w, cx) {
                     return;
                 }
-                if d.receive_tree_drop(&self.paths, &self.path, target, aim, w, cx) {
+                let local = target == self.from && matches!(aim, TreeAim::Editor);
+                let opened = if local {
+                    let rows = if let Some(drag) = &self.drag {
+                        drag.view
+                            .upgrade()
+                            .and_then(|v| v.read(cx).files.rows.clone())
+                    } else {
+                        Some(d.paths.clone())
+                    };
+                    rows.is_some_and(|rows| {
+                        d.send_explorer_notes(&self.paths, &self.path, target, Some(&rows), w, cx)
+                    })
+                } else {
+                    d.receive_tree_drop(&self.paths, &self.path, target, aim, w, cx)
+                };
+                if opened {
                     if let Some(drag) = &self.drag {
                         drag.clear_selection(cx)
                     } else {
                         d.selection = Default::default();
                     }
                 } else {
-                    d.status =
-                        "Не удалось передать файлы. Проверьте выбранные файлы и окно назначения"
-                            .into();
+                    d.status = d
+                        .appearance
+                        .language
+                        .text(
+                            "Не удалось открыть файлы. Проверьте выделение и окно назначения",
+                            "Could not open files. Check the selection and destination window",
+                        )
+                        .into();
                 }
                 cx.notify();
             });

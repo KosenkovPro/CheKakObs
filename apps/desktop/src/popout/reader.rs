@@ -498,9 +498,10 @@ impl Popout {
                 block_tail = false;
             }
             let indent = (line.depth + line.layout.quotes).min(16);
-            let list_indent = reading::lists::indent(line.layout.list_depth);
+            let list_indent = reading::lists::indent(line.layout.list_depth, d.appearance.font, d.appearance.light);
             let mut row = div()
                 .id(("reader-row", i))
+                .mt(reading::lists::gap(line.layout, d.appearance.font, d.appearance.light))
                 .ml(px(indent as f32 * 16. + list_indent + reading::lists::plain_indent(line.layout, d.appearance.font)))
                 .when((list_indent > 0. || line.layout.plain_guides != 0) && d.workspace.show_indent_guides(), |s| {
                     s.relative().child(reading::lists::guides(line.layout, d.appearance.font, d.appearance.light))
@@ -636,7 +637,7 @@ impl Popout {
             } else {
                 let mut start = line.layout.prefix_bytes;
                 if line.layout.list_depth>0 && line.task.is_none() && !line.heading && line.code.is_none() {
-                    row = row.flex().items_start().child(reading::lists::marker(line.layout, d.appearance.light));
+                    row = row.flex().items_start().child(reading::lists::marker(line.layout, d.appearance.light, d.appearance.font));
                 }
                 if let Some(task) = line.task.clone() {
                     let displayed = Arc::downgrade(&r.sources);

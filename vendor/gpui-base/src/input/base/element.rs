@@ -879,7 +879,7 @@ fn layout_overview_ruler<M: InputModeKind>(
     let padding_top_f64 = f64::from(f32::from(snapshot.padding_top));
     let line_height_f64 = f64::from(f32::from(snapshot.line_height));
     let y = |row: usize| {
-        let frac = ((padding_top_f64 + line_height_f64 * (row as f64)) / content_height_f64)
+        let frac = ((padding_top_f64 + state.list_gaps.y(row, line_height_f64)) / content_height_f64)
             .clamp(0.0, 1.0);
         track.top() + px((track_height_f64 * frac) as f32)
     };
@@ -1419,7 +1419,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             line_height,
         );
         let scroll_height_f64 = fit_content_height_f64(
-            display_rows as f64 * line_height_f64 + f64::from(f32::from(empty_bottom)),
+            state.list_gaps.y(display_rows, line_height_f64) + f64::from(f32::from(empty_bottom)),
             f64::from(f32::from(bounds_size.height)),
             window.scale_factor(),
         );
@@ -1427,7 +1427,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
 
         if let Some((offset, fraction)) = state.pending_text_anchor() {
             let row = state.display_map.offset_to_display_row(offset, false);
-            let y = -(row as f64 + f64::from(fraction) / 10_000.0) * line_height_f64;
+            let y = -state.list_gaps.y(row, line_height_f64) - f64::from(fraction) / 10_000.0 * line_height_f64;
             return (
                 clamp_vertical_scroll_offset_f64(y, scroll_height_f64, input_height_f64),
                 reveal_on_resize,
@@ -1483,7 +1483,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 viewport_visible_lines(bounds_size.height, line_height),
                 line_height,
             );
-            let cursor_y_f64 = line_height_f64 * (display_row_for(cursor) as f64);
+            let cursor_y_f64 = state.list_gaps.y(display_row_for(cursor), line_height_f64);
             scroll_y = reveal_row_f64(
                 scroll_y,
                 cursor_y_f64,
@@ -1494,12 +1494,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             resize_reveal_owned = reveal_on_resize;
 
             if selection.reversed {
-                let start_y_f64 = line_height_f64 * (display_row_for(selected_range.start) as f64);
+                let start_y_f64 = state.list_gaps.y(display_row_for(selected_range.start), line_height_f64);
                 if scroll_y + start_y_f64 < 0.0 {
                     scroll_y = -start_y_f64;
                 }
             } else {
-                let end_y_f64 = line_height_f64 * (display_row_for(selected_range.end) as f64);
+                let end_y_f64 = state.list_gaps.y(display_row_for(selected_range.end), line_height_f64);
                 if scroll_y + end_y_f64 <= 0.0 {
                     scroll_y = -end_y_f64;
                 }
@@ -1997,15 +1997,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             return (0..0, Vec::new(), 0, px(0.), 0..0);
         }
 
-        // Display rows are uniformly `line_height` tall, so the visible window maps
-        // directly to a display-row range in `f64` without losing precision past 2^24 px.
+        // Include fractional list gaps before mapping viewport pixels to rows.
+        // Keep f64 precision for large documents.
         let viewport_top = (-scroll_top_f64).max(0.0);
         let viewport_bottom = viewport_top + f64::from(f32::from(input_height));
         let line_height_f64 = f64::from(f32::from(line_height));
         let first_display =
-            ((viewport_top / line_height_f64).floor() as usize).min(display_count - 1);
-        let last_display =
-            ((viewport_bottom / line_height_f64).ceil() as usize).min(display_count - 1);
+            state.list_gaps.row_at(viewport_top, line_height_f64).min(display_count - 1);
+        let last_display = if state.list_gaps.rows.is_empty() {
+            ((viewport_bottom / line_height_f64).ceil() as usize).min(display_count - 1)
+        } else {
+            state.list_gaps.row_at(viewport_bottom, line_height_f64).saturating_add(1).min(display_count - 1)
+        };
 
         let start_line = state.display_map.display_row_to_buffer_line(first_display);
         let end_line = state.display_map.display_row_to_buffer_line(last_display);
@@ -2023,7 +2026,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             None => first_display,
         };
         let visible_top =
-            px(((anchor_display_row as f64) * line_height_f64 + scroll_top_f64) as f32);
+            px(((anchor_display_row as f64) * line_height_f64 + state.list_gaps.before(anchor_display_row) + scroll_top_f64) as f32);
 
         let visible_range = start_line..(end_line + 1 + extra_rows).min(buffer_line_count);
 
@@ -3448,6 +3451,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 state.display_map.line(buffer_line).map_or(0, |line| line.len()), font_size,
             );
             if let Some(visible) = text_window
+                && (state.list_indents.is_none() || state.list_indent_in(
+                    last_layout.visible_line_byte_offsets[vi], display_text.line_end_offset(buffer_line)
+                ).is_none())
                 && !has_inlays
                 && let Some(line) = Self::layout_windowed_line(
                     state,
@@ -3508,6 +3514,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     .shape_line(sub_line, font_size, &line_runs, None);
                 expand_tabs(&mut shaped_line, tab_stop);
 
+                let start = last_layout.visible_line_byte_offsets[vi] + range.start;
+                if let Some((prefix, levels, step)) = state.list_indent_in(start, start + range.len()) {
+                    let width = step * levels as f32;
+                    super::tab_stops::fit_list_prefix(&mut shaped_line, prefix.start.saturating_sub(start), prefix.end - start,
+                        width / prefix.len() as f32);
+                }
                 // CheKakObs: share projected coordinates between painting and hit testing.
                 if let Some(project) = &state.project_row {
                     project(&state.text, last_layout.visible_line_byte_offsets[vi] + range.start,
@@ -4251,6 +4263,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // Spacers move every row below them, so they are placed once the text
         // is wrapped to this width and before anything is laid out by row.
         self.ask_for_spacers((text_width - RIGHT_MARGIN).max(px(1.)), line_height, window, cx);
+        if self.state.read(cx).list_spacing.is_some() {
+            self.state.update(cx, |state, _| state.sync_list_spacing());
+        }
         let (resolved_scroll_y_f64, reveal_on_resize, resize_reveal_owned) =
             self.resolve_vertical_scroll_f64(bounds.size, line_height, window, cx);
         let state = self.state.read(cx);
@@ -4337,6 +4352,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             gutter_decorations_width: Self::gutter_decorations_width(state),
             ghost_lines: None,
             spacer_rows,
+            list_gaps: state.list_gaps.clone(),
             gutter_side,
             gutter_order: state.gutter_order,
             text_origin_x,
@@ -4564,7 +4580,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
         // last content row, so take the max rather than summing — summing
         // left a band of empty space the cursor could never reach.
         let scroll_height_f64 = fit_content_height_f64(
-            display_rows as f64 * f64::from(f32::from(line_height))
+            state.list_gaps.y(display_rows, f64::from(f32::from(line_height)))
                 + f64::from(f32::from(empty_bottom_height.max(ghost_lines_height))),
             f64::from(f32::from(bounds.size.height)),
             window.scale_factor(),
@@ -10881,6 +10897,7 @@ mod tests {
                     gutter_decorations_width: px(0.),
                     ghost_lines: None,
                     spacer_rows: Vec::new(),
+                    list_gaps: Default::default(),
                     gutter_side: crate::Side::Left,
                     gutter_order: crate::input::GutterColumn::DEFAULT_ORDER,
                     text_origin_x: px(60.),

@@ -412,7 +412,7 @@ impl Desk {
                 a.accent = format!("#{color:06x}");
             }
             ImportColors(plan)=>{
-                if !plan.changed() || !Arc::ptr_eq(&plan.session,&self.vault_session) || plan.before!=a.theme_colors || self.picker.is_some()
+                if !plan.changed() || !Arc::ptr_eq(&plan.session,&self.vault_session) || plan.before!=a.theme_colors || plan.accent!=a.accent || self.picker.is_some()
                     || self.review.is_some() || self.recovery_in_progress() || self.move_progress.is_some() {
                     return Err(a.language.text("Завершите текущую операцию и повторите просмотр.","Finish current operation and review again.").into());
                 }

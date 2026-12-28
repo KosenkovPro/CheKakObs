@@ -31,6 +31,43 @@ pub(crate) fn expand_tabs(line: &mut ShapedLine, stop: Pixels) {
     }
 }
 
+/// CheKakObs: retain one cursor position per source space/tab while fitting
+/// the entire prefix into the same width that soft wrap reserved for it.
+pub(super) fn fit_list_prefix(line: &mut ShapedLine, from: usize, bytes: usize, advance: Pixels) {
+    let count = bytes.min(line.len());
+    if count <= from || !line.text.as_bytes()[from..count].iter().all(|b| matches!(b, b' ' | b'\t')) {
+        return;
+    }
+    let left = line.x_for_index(from);
+    let old = line.x_for_index(count);
+    if old < left || !line.runs.iter().flat_map(|run| run.glyphs.iter().map(|g| g.index)).is_sorted() {
+        return;
+    }
+    let delta = left + advance * (count - from) as f32 - old;
+    let runs = line.runs.iter().map(|run| ShapedRun {
+        font_id: run.font_id,
+        glyphs: run.glyphs.iter().map(|g| {
+            let mut glyph = g.clone();
+            glyph.position.x = if g.index < from {
+                g.position.x
+            } else if g.index < count {
+                left + advance * (g.index - from) as f32
+            } else {
+                g.position.x + delta
+            };
+            glyph
+        }).collect(),
+    }).collect();
+    **line = Arc::new(LineLayout {
+        font_size: line.font_size,
+        width: (line.width + delta).max(px(0.)),
+        ascent: line.ascent,
+        descent: line.descent,
+        runs,
+        len: line.len(),
+    });
+}
+
 /// The width of `layout` (shaped from `text`) once its tabs are expanded.
 pub(crate) fn expanded_width(layout: &LineLayout, text: &str, stop: Pixels) -> Pixels {
     if stop <= px(0.) {

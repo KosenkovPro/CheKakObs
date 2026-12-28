@@ -3,7 +3,7 @@ use cssparser::{Delimiter, ParseError, Parser};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VARIABLES: [&str; 68] = [
+pub const VARIABLES: [&str; 84] = [
     "--callout-color",
     "--background-primary",
     "--background-secondary",
@@ -65,6 +65,22 @@ pub const VARIABLES: [&str; 68] = [
     "--checkbox-color-hover",
     "--checkbox-border-color",
     "--checkbox-border-color-hover",
+    "--nav-heading-color",
+    "--nav-heading-color-hover",
+    "--nav-heading-color-collapsed",
+    "--nav-heading-color-collapsed-hover",
+    "--nav-heading-color-colapsed-hover",
+    "--nav-item-color",
+    "--nav-item-color-hover",
+    "--nav-item-color-active",
+    "--nav-item-color-selected",
+    "--nav-item-color-highlighted",
+    "--nav-item-background-hover",
+    "--nav-item-background-active",
+    "--nav-item-background-selected",
+    "--nav-indentation-guide-color",
+    "--nav-collapse-icon-color",
+    "--nav-collapse-icon-color-collapsed",
     "--tab-container-background",
     "--tab-background-active",
     "--tab-divider-color",
@@ -102,7 +118,7 @@ pub use callout_styles::{ICON, default_icon, CalloutStyles, CALLOUT_STYLE_KEYS, 
 mod callouts;
 pub use callouts::LIMIT as CALLOUT_LIMIT;
 mod tasks;
-pub use tasks::{DECORATION, TASK_KEYS, TaskStyle};
+pub use tasks::{BULLET_BORDER, BULLET_TRANSFORM, DECORATION, NUMBERED, TASK_KEYS, TaskStyle};
 
 type Palette = BTreeMap<String, u32>;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +434,22 @@ pub fn supports_alpha(key: &str) -> bool {
             | "--table-drag-handle-color-active"
             | "--table-add-button-background"
             | "--table-add-button-border-color"
+            | "--nav-heading-color"
+            | "--nav-heading-color-hover"
+            | "--nav-heading-color-collapsed"
+            | "--nav-heading-color-collapsed-hover"
+            | "--nav-heading-color-colapsed-hover"
+            | "--nav-item-color"
+            | "--nav-item-color-hover"
+            | "--nav-item-color-active"
+            | "--nav-item-color-selected"
+            | "--nav-item-color-highlighted"
+            | "--nav-item-background-hover"
+            | "--nav-item-background-active"
+            | "--nav-item-background-selected"
+            | "--nav-indentation-guide-color"
+            | "--nav-collapse-icon-color"
+            | "--nav-collapse-icon-color-collapsed"
             | "--tab-divider-color"
             | "--hr-color"
             | "--code-background"

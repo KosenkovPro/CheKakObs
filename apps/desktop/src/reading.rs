@@ -1317,7 +1317,7 @@ impl Desk {
             let quoted = layout
                 .quotes
                 .saturating_sub(levels[i] + usize::from(header.is_some()));
-            let list_indent = lists::indent(layout.list_depth);
+            let list_indent = lists::indent(layout.list_depth, self.appearance.font, self.appearance.light);
             let indent = px(14. * line.depth as f32
                 + 18. * level.min(10) as f32
                 + list_indent + lists::plain_indent(layout, self.appearance.font)
@@ -1325,6 +1325,7 @@ impl Desk {
             let color = block.map_or_else(|| self.accent(), |c| callout_color(c.kind, &c.identifier, self.appearance.light));
             let decorate = |row| self.reader_actions(row, line, i, pane_target, cx);
             let base = div()
+                .mt(lists::gap(layout, self.appearance.font, self.appearance.light))
                 .ml(indent)
                 .when((list_indent > 0. || layout.plain_guides != 0) && self.workspace.show_indent_guides(), |s| {
                     s.relative().child(lists::guides(layout, self.appearance.font, self.appearance.light))

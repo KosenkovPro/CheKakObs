@@ -8,6 +8,7 @@ pub(crate) struct Visit {
     source: Rope,
     path: String,
     revision: String,
+    live: bool,
     action: NoteAction,
 }
 
@@ -88,6 +89,7 @@ impl Linked {
             source: editor.read(cx).committed_text().clone(),
             path: tab.n.path.clone(),
             revision: tab.n.rev.clone(),
+            live: d.workspace.live,
             action,
         };
         visit.current(d, self, cx)?;
@@ -147,7 +149,9 @@ impl Visit {
         if d.jump_busy(cx)
             || d.mcp_dialog_open()
             || cx.has_active_drag()
-            || (!navigation && (!d.workspace.live || link.inline_preview(cx) != Some(true)))
+            || (!navigation && (self.live != d.workspace.live
+                || link.inline_preview(cx) != Some(self.live)
+                || (!self.live && !matches!(&self.action, NoteAction::EditorJump(None, _)))))
         {
             return None;
         }

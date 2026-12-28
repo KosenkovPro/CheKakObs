@@ -1,10 +1,11 @@
 use super::*;
+use crate::tree_menu::TreeCopy;
 use gpui_component::menu::PopupMenu;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
-    Copy(Option<bool>),
+    Copy(TreeCopy),
     Show,
     Bookmark,
 }
@@ -12,9 +13,12 @@ pub(super) enum Action {
 impl Action {
     pub(super) fn parse(name: &str) -> Option<Self> {
         Some(match name {
-            "copyPaths" => Self::Copy(None),
-            "copyWikiLinks" => Self::Copy(Some(false)),
-            "copyMarkdownLinks" => Self::Copy(Some(true)),
+            "copyPaths" => Self::Copy(TreeCopy::Path),
+            "copyAbsolutePaths" => Self::Copy(TreeCopy::Absolute),
+            "copyUris" => Self::Copy(TreeCopy::Uri(false)),
+            "copyObsidianUris" => Self::Copy(TreeCopy::Uri(true)),
+            "copyWikiLinks" => Self::Copy(TreeCopy::Link(false)),
+            "copyMarkdownLinks" => Self::Copy(TreeCopy::Link(true)),
             "showFiles" => Self::Show,
             "bookmarkFiles" => Self::Bookmark,
             _ => return None,
@@ -88,17 +92,24 @@ impl Desk {
                 menu = item(
                     menu,
                     lang.text("Копировать пути файлов", "Copy file paths"),
-                    Change::Files(Action::Copy(None)),
+                    Change::Files(Action::Copy(TreeCopy::Path)),
                 );
+                for (title, format) in [
+                    (lang.text("Копировать полные пути", "Copy absolute paths"), TreeCopy::Absolute),
+                    (lang.text("Копировать URI CheKakObs", "Copy CheKakObs URIs"), TreeCopy::Uri(false)),
+                    (lang.text("Копировать URI Obsidian", "Copy Obsidian URIs"), TreeCopy::Uri(true)),
+                ] {
+                    menu = item(menu, title, Change::Files(Action::Copy(format)));
+                }
                 menu = item(
                     menu,
                     lang.text("Копировать вики-ссылки", "Copy wiki links"),
-                    Change::Files(Action::Copy(Some(false))),
+                    Change::Files(Action::Copy(TreeCopy::Link(false))),
                 );
                 menu = item(
                     menu,
                     lang.text("Копировать Markdown-ссылки", "Copy Markdown links"),
-                    Change::Files(Action::Copy(Some(true))),
+                    Change::Files(Action::Copy(TreeCopy::Link(true))),
                 );
                 if files {
                     menu = item(
@@ -184,7 +195,7 @@ impl Desk {
         }
         if let Action::Copy(format) = action {
             let files = paths.iter().map(String::as_str).collect::<Vec<_>>();
-            if !self.copy_tree_format(&files, format, cx) {
+            if !self.copy_tree_entries(&files, format, cx) {
                 return Ok(json!({"dispatched":false,"copied":false,"error":self.status}));
             }
             return Ok(json!({"dispatched":true,"copied":true,"count":count}));
